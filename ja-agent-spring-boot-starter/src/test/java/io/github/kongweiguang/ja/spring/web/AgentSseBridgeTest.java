@@ -17,6 +17,7 @@ import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
 import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
@@ -24,6 +25,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -162,6 +165,92 @@ class AgentSseBridgeTest {
         run.close();
     }
 
+    /** A blocked client writer must not delay another connection's heartbeat, events, or timeout cleanup. */
+    @Test
+    void slowClientSendBlockDoesNotDelayOtherConnectionHeartbeatOrTimeout() throws Exception {
+        FakeRun slowRun = new FakeRun();
+        FakeRun fastRun = new FakeRun();
+        BlockingEmitter slowEmitter = new BlockingEmitter();
+        RecordingEmitter fastEmitter = new RecordingEmitter();
+        TestBridge bridge = new TestBridge(Duration.ofMillis(40), slowEmitter, fastEmitter);
+        try (bridge) {
+            bridge.bridge(slowRun, 0, Duration.ofSeconds(5), MAPPER);
+            slowRun.emit(new AgentEvent.RunStarted("session", "run"));
+            assertThat(slowEmitter.awaitSendStarted(5, TimeUnit.SECONDS)).isTrue();
+
+            long startedNanos = System.nanoTime();
+            bridge.bridge(fastRun, 0, Duration.ofMillis(250), MAPPER);
+            fastRun.emit(new AgentEvent.RunStarted("session", "run"));
+            fastEmitter.awaitFramesContaining("event:run_started", 1);
+            fastEmitter.awaitFramesContaining(":keep-alive", 1);
+            fastEmitter.awaitCompletion();
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos);
+
+            assertThat(elapsedMillis).isLessThan(1_500L);
+            assertThat(fastEmitter.isCompleted()).isTrue();
+            assertThat(slowEmitter.isCompleted()).isFalse();
+            assertThat(bridge.activeConnectionCount()).isEqualTo(1);
+            assertThat(slowRun.abortInvocations).hasValue(0);
+            assertThat(fastRun.abortInvocations).hasValue(0);
+        }
+        assertThat(bridge.activeConnectionCount()).isZero();
+        assertThat(slowEmitter.isCompleted()).isTrue();
+        slowRun.close();
+        fastRun.close();
+    }
+
+    /** Redacts credentials inside tool text and every diagnostic error field, not only JSON keys. */
+    @Test
+    void serializerSanitizesCredentialsInToolTextAndErrors() {
+        AgentEventSerializer serializer = new AgentEventSerializer(MAPPER);
+        String bearerSecret = "Bearer abc.def.ghi";
+        String skSecret = "sk-live-secret-123";
+
+        ToolResult result = ToolResult.text("tool output " + bearerSecret + " and " + skSecret);
+        String toolJson = serializer.serialize(new AgentEvent.ToolExecutionEnd(
+                "session", "run", "call-1", "tool", result));
+        assertThat(toolJson).contains("[redacted]")
+                .doesNotContain("abc.def.ghi", "sk-live-secret-123");
+
+        AssistantMessage assistant = new AssistantMessage(
+                List.of(TextContent.of("done")),
+                ModelApi.MOCK,
+                "mock",
+                "test-model",
+                null,
+                Usage.ZERO,
+                StopReason.ERROR,
+                "upstream rejected " + bearerSecret + " " + skSecret,
+                Instant.now(),
+                Duration.ZERO);
+        String assistantJson = serializer.serialize(
+                new AgentEvent.MessageEnd("session", "run", assistant));
+        assertThat(assistantJson).contains("[redacted]")
+                .doesNotContain("abc.def.ghi", "sk-live-secret-123");
+
+        AgentResult failedResult = new AgentResult(
+                "session",
+                "run",
+                RunState.FAILED,
+                null,
+                List.of(),
+                Usage.ZERO,
+                1,
+                Duration.ZERO,
+                "terminal " + bearerSecret + " " + skSecret);
+        String resultJson = serializer.serialize(
+                new AgentEvent.RunCompleted("session", "run", failedResult));
+        assertThat(resultJson).contains("[redacted]")
+                .doesNotContain("abc.def.ghi", "sk-live-secret-123");
+
+        JaException failure = JaException.internalError(
+                "provider failure " + bearerSecret + " " + skSecret, null);
+        String failureJson = serializer.serialize(
+                new AgentEvent.RunFailed("session", "run", failure, RunState.FAILED));
+        assertThat(failureJson).contains("[redacted]")
+                .doesNotContain("abc.def.ghi", "sk-live-secret-123");
+    }
+
     /** Serializes a flat safe DTO and redacts credential-shaped tool arguments and error causes. */
     @Test
     void serializerIsFlatAndRedactsSensitiveInternals() {
@@ -222,24 +311,36 @@ class AgentSseBridgeTest {
         return Long.parseLong(matcher.group(1));
     }
 
-    /** Bridge subclass supplying a recording emitter without requiring a servlet container. */
+    /** Bridge subclass supplying recording emitters without requiring a servlet container. */
     private static final class TestBridge extends AgentSseBridge {
-        private final RecordingEmitter emitter = new RecordingEmitter();
+        private final RecordingEmitter emitter;
+        private final Queue<RecordingEmitter> pending = new ConcurrentLinkedQueue<>();
 
-        /** Creates a bridge with the requested heartbeat. */
+        /** Creates a bridge with the requested heartbeat and one default recording emitter. */
         private TestBridge(Duration heartbeatInterval) {
             super(heartbeatInterval);
+            emitter = new RecordingEmitter();
+            pending.add(emitter);
         }
 
-        /** Returns the recording transport for this test connection. */
+        /** Creates a bridge serving the ordered emitters for multi-connection isolation tests. */
+        private TestBridge(Duration heartbeatInterval, RecordingEmitter first, RecordingEmitter... rest) {
+            super(heartbeatInterval);
+            emitter = first;
+            pending.add(first);
+            pending.addAll(List.of(rest));
+        }
+
+        /** Returns the next recording transport for this test connection. */
         @Override
         protected SseEmitter createEmitter(Duration timeout) {
-            return emitter;
+            RecordingEmitter next = pending.poll();
+            return next == null ? emitter : next;
         }
     }
 
     /** In-memory SSE transport which exposes container callbacks to the tests. */
-    private static final class RecordingEmitter extends SseEmitter {
+    private static class RecordingEmitter extends SseEmitter {
         private final List<String> frames = Collections.synchronizedList(new ArrayList<>());
         private final CountDownLatch completion = new CountDownLatch(1);
         private volatile Runnable completionCallback;
@@ -308,6 +409,50 @@ class AgentSseBridgeTest {
         /** Waits for normal or exceptional emitter completion. */
         void awaitCompletion() throws InterruptedException {
             assertThat(completion.await(5, TimeUnit.SECONDS)).isTrue();
+        }
+
+        /** Returns whether completion or error completion was recorded. */
+        boolean isCompleted() {
+            return completion.getCount() == 0;
+        }
+
+        /** Waits for at least the requested number of frames containing a fragment. */
+        void awaitFramesContaining(String fragment, int count) throws InterruptedException {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (matchingFrames(fragment) < count && System.nanoTime() < deadline) {
+                Thread.sleep(10);
+            }
+            assertThat(matchingFrames(fragment)).isGreaterThanOrEqualTo(count);
+        }
+
+        /** Counts captured frames containing a fragment under the frame monitor. */
+        private long matchingFrames(String fragment) {
+            synchronized (frames) {
+                return frames.stream().filter(frame -> frame.contains(fragment)).count();
+            }
+        }
+    }
+
+    /** Emitter whose send blocks like a stuck network socket until interrupted or two seconds pass. */
+    private static final class BlockingEmitter extends RecordingEmitter {
+        private final CountDownLatch sendStarted = new CountDownLatch(1);
+
+        /** Simulates a blocked client write on this connection's dedicated writer thread. */
+        @Override
+        public void send(SseEventBuilder builder) throws IOException {
+            sendStarted.countDown();
+            try {
+                Thread.sleep(2_000L);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            super.send(builder);
+        }
+
+        /** Waits until the writer thread entered the blocked send. */
+        boolean awaitSendStarted(long timeout, TimeUnit unit) throws InterruptedException {
+            return sendStarted.await(timeout, unit);
         }
     }
 

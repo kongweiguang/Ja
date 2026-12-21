@@ -2,6 +2,7 @@
 package io.github.kongweiguang.ja.ai.infrastructure.http;
 
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.domain.spi.HttpResponseSpec;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import java.io.InterruptedIOException;
@@ -19,7 +20,7 @@ import java.time.format.DateTimeParseException;
  * @author kongweiguang
  */
 final class HttpErrors {
-    private static final int MAX_ERROR_BODY_CHARS = 2_048;
+    private static final int MAX_ERROR_BODY_CHARS = 256;
 
     /** Prevents instantiation of this static mapper. */
     private HttpErrors() {
@@ -28,10 +29,13 @@ final class HttpErrors {
     /** Maps a non-successful response to the module's stable error model. */
     static JaException fromResponse(HttpResponseSpec response) {
         int status = response.statusCode();
-        String message = describe(response);
         if (status == 401 || status == 403) {
-            return JaException.unauthorized(message, status, null);
+            // Authentication failures never echo the upstream body because gateways may reflect
+            // rejected credentials or internal policy details in the response payload.
+            return JaException.unauthorized(
+                    "HTTP " + status + " authentication failed", status, null);
         }
+        String message = describe(response);
         if (status == 429) {
             return JaException.rateLimited(
                     message, status, parseRetryAfter(response.header("Retry-After"), Instant.now()));
@@ -48,7 +52,9 @@ final class HttpErrors {
     /** Maps I/O failures while giving explicit caller cancellation highest priority. */
     static JaException fromIo(Throwable error, CancellationToken cancellation) {
         if (cancellation.isCancelled()) {
-            return JaException.cancelled(cancellation.reason(), error);
+            String reason = cancellation.reason();
+            return JaException.cancelled(
+                    reason == null || reason.isBlank() ? "Cancelled" : reason, error);
         }
         if (error instanceof SocketTimeoutException) {
             return JaException.networkTimeout("HTTP request timed out: " + error.getMessage(), error);
@@ -89,15 +95,13 @@ final class HttpErrors {
         }
     }
 
-    /** Builds a bounded diagnostic without dumping an unbounded upstream body. */
+    /** Builds a bounded, redacted diagnostic without dumping an unbounded upstream body. */
     private static String describe(HttpResponseSpec response) {
         String body = response.body();
         if (body == null || body.isBlank()) {
             return "HTTP " + response.statusCode();
         }
-        String bounded = body.length() <= MAX_ERROR_BODY_CHARS
-                ? body
-                : body.substring(0, MAX_ERROR_BODY_CHARS) + "...";
+        String bounded = SensitiveDataSanitizer.sanitizeDiagnostic(body, MAX_ERROR_BODY_CHARS);
         return "HTTP " + response.statusCode() + ": " + bounded;
     }
 }

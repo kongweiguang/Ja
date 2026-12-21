@@ -2,6 +2,7 @@
 package io.github.kongweiguang.ja.agent.application;
 
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
@@ -19,13 +20,18 @@ import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.domain.session.SessionStore;
 import io.github.kongweiguang.ja.agent.domain.session.SessionTree;
 import io.github.kongweiguang.ja.agent.domain.session.SteeringQueue;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -95,7 +101,7 @@ public final class AgentSession implements AutoCloseable {
             ensureAvailableLocked();
             if (normalizedOperationKey != null) {
                 Optional<String> existingRunId = store.findRunIdByOperationKey(
-                        sessionId(), normalizedOperationKey);
+                        key, normalizedOperationKey);
                 if (existingRunId.isPresent()) {
                     return runsById.computeIfAbsent(
                             existingRunId.get(),
@@ -103,7 +109,7 @@ public final class AgentSession implements AutoCloseable {
                 }
             }
             ensureNoActiveRunLocked();
-            String runId = UUID.randomUUID().toString();
+            String proposedRunId = UUID.randomUUID().toString();
             SessionSnapshot snapshot = snapshot();
             SessionEntry initialEntry = SessionEntry.message(
                     UUID.randomUUID().toString(),
@@ -112,14 +118,33 @@ public final class AgentSession implements AutoCloseable {
                     snapshot.version() + 1,
                     message,
                     Instant.now());
-            store.appendEntries(
-                    sessionId(),
-                    snapshot.version(),
-                    snapshot.tipEntryId(),
-                    List.of(initialEntry));
+            SessionStore.OperationAppendResult appendResult;
             if (normalizedOperationKey != null) {
-                store.recordRunOperation(sessionId(), normalizedOperationKey, runId);
+                // The initial user message and operation-key binding commit in one atomic store unit so a
+                // crash between two writes can never append the prompt twice on idempotent retry.
+                appendResult = store.appendEntriesWithOperation(
+                        key,
+                        snapshot.version(),
+                        snapshot.tipEntryId(),
+                        List.of(initialEntry),
+                        normalizedOperationKey,
+                        proposedRunId);
+            } else {
+                appendResult = new SessionStore.OperationAppendResult(
+                        store.appendEntries(
+                                key,
+                                snapshot.version(),
+                                snapshot.tipEntryId(),
+                                List.of(initialEntry)),
+                        proposedRunId,
+                        false);
             }
+            if (appendResult.existingOperation()) {
+                return runsById.computeIfAbsent(
+                        appendResult.runId(),
+                        runId -> restoredRun(runId, normalizedOperationKey));
+            }
+            String runId = appendResult.runId();
             DefaultAgentRun run = runtime.loop()
                     .createRun(this, runId, List.of(message), this::onRunTerminal);
             if (normalizedOperationKey != null) {
@@ -204,18 +229,18 @@ public final class AgentSession implements AutoCloseable {
             ensureAvailableLocked();
             ensureNoActiveRunLocked();
             SessionSnapshot snapshot = snapshot();
-            return store.switchTip(sessionId(), snapshot.version(), targetEntryId);
+            return store.switchTip(key, snapshot.version(), targetEntryId);
         }
     }
 
     /** Returns a fresh read-only tree projection from the store. */
     public SessionTree tree() {
-        return new SessionTree(snapshot(), store.loadEntries(sessionId()));
+        return new SessionTree(snapshot(), store.loadEntries(key));
     }
 
     /** Returns the latest durable session header. */
     public SessionSnapshot snapshot() {
-        return store.findSession(sessionId()).orElseThrow(() -> new SessionNotFoundException(sessionId()));
+        return store.findSession(key).orElseThrow(() -> new SessionNotFoundException(sessionId()));
     }
 
     /** Returns the active run when one currently owns this session. */
@@ -225,9 +250,23 @@ public final class AgentSession implements AutoCloseable {
         }
     }
 
-    /** Aborts active work, waits for closure, and removes this facade from the runtime cache. */
+    /** Aborts active work, waits up to the runtime shutdown timeout, and removes this facade from cache. */
     @Override
     public void close() {
+        close(runtime.shutdownTimeout());
+    }
+
+    /** Aborts active work and waits only up to the explicit finite timeout before releasing session state. */
+    public void close(Duration timeout) {
+        closeForShutdown(timeout, "Session closed");
+    }
+
+    /** Shared bounded closure path allowing runtime shutdown to supply its own abort reason and deadline. */
+    void closeForShutdown(Duration timeout, String abortReason) {
+        Objects.requireNonNull(timeout, "timeout");
+        if (timeout.isNegative()) {
+            throw JaException.invalidArgument("timeout cannot be negative");
+        }
         DefaultAgentRun run;
         synchronized (lock) {
             if (closed || closing) {
@@ -238,11 +277,9 @@ public final class AgentSession implements AutoCloseable {
         }
         try {
             if (run != null) {
-                run.abort("Session closed");
-                run.result().toCompletableFuture().join();
+                run.abort(abortReason);
+                awaitTerminalBounded(run, timeout);
             }
-        } catch (RuntimeException error) {
-            LOGGER.warn("Session {} close observed an abnormal run result", sessionId(), error);
         } finally {
             synchronized (lock) {
                 closed = true;
@@ -251,6 +288,37 @@ public final class AgentSession implements AutoCloseable {
                 lastRun = null;
             }
             closeListener.accept(this);
+        }
+    }
+
+    /** Waits for a terminal run only until the given deadline, logging a structured warning on timeout. */
+    private void awaitTerminalBounded(DefaultAgentRun run, Duration timeout) {
+        long timeoutNanos;
+        try {
+            timeoutNanos = timeout.toNanos();
+        } catch (ArithmeticException error) {
+            timeoutNanos = Long.MAX_VALUE;
+        }
+        try {
+            run.result().toCompletableFuture().get(timeoutNanos, TimeUnit.NANOSECONDS);
+        } catch (TimeoutException error) {
+            LOGGER.warn(
+                    "Session {} close timed out after {} ms while run {} was still active; releasing resources",
+                    sessionId(),
+                    timeout.toMillis(),
+                    run.runId());
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            LOGGER.warn(
+                    "Session {} close was interrupted while waiting for run {}; releasing resources",
+                    sessionId(),
+                    run.runId());
+        } catch (ExecutionException | CancellationException error) {
+            LOGGER.warn(
+                    "Session {} close observed an abnormal run result for run {}: {}",
+                    sessionId(),
+                    run.runId(),
+                    SensitiveDataSanitizer.sanitizeDiagnostic(extractMessage(error), 256));
         }
     }
 
@@ -277,7 +345,7 @@ public final class AgentSession implements AutoCloseable {
                 entries.add(entry);
                 parentId = entry.id();
             }
-            store.appendEntries(sessionId(), snapshot.version(), snapshot.tipEntryId(), entries);
+            store.appendEntries(key, snapshot.version(), snapshot.tipEntryId(), entries);
         }
     }
 
@@ -318,7 +386,7 @@ public final class AgentSession implements AutoCloseable {
                     payload.get(),
                     Instant.now());
             store.appendEntries(
-                    sessionId(), snapshot.version(), snapshot.tipEntryId(), List.of(entry));
+                    key, snapshot.version(), snapshot.tipEntryId(), List.of(entry));
         }
         if (run != null) {
             run.emit(new io.github.kongweiguang.ja.agent.domain.event.AgentEvent.ContextCompacted(
@@ -334,10 +402,13 @@ public final class AgentSession implements AutoCloseable {
             AgentResult result = run.terminalResult();
             if (operationKey != null && result != null && result.state() == RunState.COMPLETED) {
                 store.recordRunOperation(
-                        sessionId(), completedOperationKey(operationKey), run.runId());
+                        key, completedOperationKey(operationKey), run.runId());
             }
         } catch (RuntimeException error) {
-            LOGGER.warn("Failed to record completed operation for run {}", run.runId(), error);
+            LOGGER.warn(
+                    "Failed to record completed operation for run {}: {}",
+                    run.runId(),
+                    SensitiveDataSanitizer.sanitizeDiagnostic(extractMessage(error), 256));
         } finally {
             synchronized (lock) {
                 if (activeRun == run) {
@@ -371,10 +442,22 @@ public final class AgentSession implements AutoCloseable {
     /** Restores a recorded success or an explicit unknown outcome without re-executing user work. */
     private RestoredAgentRun restoredRun(String runId, String operationKey) {
         boolean completed = store.findRunIdByOperationKey(
-                        sessionId(), completedOperationKey(operationKey))
+                        key, completedOperationKey(operationKey))
                 .map(runId::equals)
                 .orElse(false);
         return new RestoredAgentRun(this, runId, completed);
+    }
+
+    /** Extracts a safe exception message for warning logs without dumping raw arguments. */
+    private static String extractMessage(Throwable error) {
+        Throwable current = error;
+        while (current.getCause() != null
+                && (current instanceof ExecutionException || current instanceof CancellationException)) {
+            current = current.getCause();
+        }
+        return current.getMessage() == null || current.getMessage().isBlank()
+                ? current.getClass().getSimpleName()
+                : current.getMessage();
     }
 
     /** Returns the internal completion-marker key for an operation key. */

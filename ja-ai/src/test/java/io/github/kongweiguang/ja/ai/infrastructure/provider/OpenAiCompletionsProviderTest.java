@@ -30,6 +30,7 @@ import io.github.kongweiguang.ja.ai.domain.stream.EventSubscriber;
 import io.github.kongweiguang.ja.ai.domain.stream.SequencedEvent;
 import io.github.kongweiguang.ja.ai.infrastructure.http.OkHttpTransport;
 import io.github.kongweiguang.ja.ai.support.ProviderTestSupport.Collector;
+import io.github.kongweiguang.ja.ai.support.StreamingSseServer;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -172,13 +173,15 @@ class OpenAiCompletionsProviderTest {
         collector.close();
     }
 
-    /** Verifies malformed complete arguments remain visible as argumentsError with empty arguments. */
+    /** Verifies malformed arguments remain visible as a safe error summary without raw JSON or secrets. */
     @Test
-    void capturesInvalidToolArgumentsInsteadOfDroppingThem() throws Exception {
+    void capturesInvalidToolArgumentsWithoutLeakingRawJson() throws Exception {
+        String rawArguments = "{\"api_key\":\"sk-live-secret987654\"";
+        String encodedArguments = rawArguments.replace("\\", "\\\\").replace("\"", "\\\"");
         enqueueSse(200, ""
                 + sse("{\"choices\":[{\"delta\":{\"tool_calls\":[{"
                         + "\"index\":0,\"id\":\"bad-call\",\"function\":{\"name\":\"weather\","
-                        + "\"arguments\":\"{\\\"city\\\":\"}}]}}]}")
+                        + "\"arguments\":\"" + encodedArguments + "\"}}]}}]}")
                 + sse("{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}")
                 + "data: [DONE]\n\n");
         EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
@@ -190,9 +193,68 @@ class OpenAiCompletionsProviderTest {
 
         ToolCall call = message.toolCalls().get(0);
         assertTrue(call.hasArgumentsError());
-        assertTrue(call.argumentsError().contains("{\"city\":"));
+        assertTrue(call.argumentsError().contains("Malformed JSON object"));
+        assertTrue(call.argumentsError().contains("raw length=" + rawArguments.length()));
+        assertFalse(call.argumentsError().contains("api_key"));
+        assertFalse(call.argumentsError().contains("sk-live-secret987654"));
         assertEquals(0, call.arguments().size());
         assertEquals(StopReason.TOOL_USE, message.stopReason());
+        collector.close();
+    }
+
+    /** Verifies incomplete tool argument fragments are invalidated without echoing raw secrets. */
+    @Test
+    void incompleteToolArgumentsNeverLeakRawSecretIntoErrorSnapshot() throws Exception {
+        String fragment = "{\"api_key\":\"sk-live-secret987654";
+        String encodedFragment = fragment.replace("\"", "\\\"");
+        server.enqueue(new MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(sse("{\"choices\":[{\"delta\":{\"tool_calls\":[{"
+                        + "\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"weather\","
+                        + "\"arguments\":\"" + encodedFragment + "\"}}]}}]}"))
+                .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END));
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(completions(server)), io.github.kongweiguang.ja.ai.domain.stream.CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        ExecutionException failure = assertThrows(ExecutionException.class,
+                () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        collector.awaitTerminal();
+
+        assertInstanceOf(JaException.class, failure.getCause());
+        AssistantMessageEvent.Error error = (AssistantMessageEvent.Error) collector.payloads()
+                .get(collector.payloads().size() - 1);
+        ToolCall call = error.errorMessage().toolCalls().get(0);
+        assertTrue(call.hasArgumentsError());
+        assertFalse(call.argumentsError().contains("sk-live-secret987654"));
+        assertFalse(call.argumentsError().contains("api_key"));
+        assertTrue(call.argumentsError().contains("raw length=" + fragment.length()));
+        collector.close();
+    }
+
+    /** Verifies authentication response bodies are discarded instead of leaking reflected credentials. */
+    @Test
+    void authenticationFailureDiscardsUpstreamResponseBody() throws Exception {
+        server.enqueue(new MockResponse()
+                .setResponseCode(401)
+                .setBody("{\"error\":\"bad key\",\"apiKey\":\"sk-live-secret987654\"}"));
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(completions(server)), io.github.kongweiguang.ja.ai.domain.stream.CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        ExecutionException failure = assertThrows(ExecutionException.class,
+                () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        collector.awaitTerminal();
+
+        JaException error = (JaException) failure.getCause();
+        assertEquals(JaErrorCode.UNAUTHORIZED, error.errorCode());
+        assertEquals("HTTP 401 authentication failed", error.getMessage());
+        assertFalse(error.getMessage().contains("sk-live-secret987654"));
+        assertFalse(error.getMessage().contains("bad key"));
+        AssistantMessageEvent.Error terminal = (AssistantMessageEvent.Error) collector.payloads()
+                .get(collector.payloads().size() - 1);
+        assertFalse(terminal.errorMessage().errorMessage().contains("sk-live-secret987654"));
         collector.close();
     }
 
@@ -261,40 +323,38 @@ class OpenAiCompletionsProviderTest {
     /** Verifies external cancellation interrupts an open SSE socket and terminates promptly. */
     @Test
     void cancellationInterruptsOpenSseStream() throws Exception {
-        server.enqueue(new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "text/event-stream")
-                .setChunkedBody(sse("{\"choices\":[{\"delta\":{\"content\":\"waiting\"}}]}"), 5)
-                .setSocketPolicy(SocketPolicy.KEEP_OPEN));
-        CancellationTokenSource cancellation = new CancellationTokenSource();
-        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
-                request(completions(server)), cancellation);
-        CountDownLatch delta = new CountDownLatch(1);
-        Collector collector = new Collector().attach(stream);
-        stream.subscribe(new EventSubscriber<>() {
-            @Override
-            public void onEvent(SequencedEvent<AssistantMessageEvent> event) {
-                if (event.event() instanceof AssistantMessageEvent.TextDelta) {
-                    delta.countDown();
+        try (StreamingSseServer openServer = new StreamingSseServer(
+                     sse("{\"choices\":[{\"delta\":{\"content\":\"waiting\"}}]}"));
+             CancellationTokenSource cancellation = new CancellationTokenSource();
+             Collector collector = new Collector()) {
+            EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                    request(completions(openServer.uri("/v1/chat/completions"))), cancellation);
+            CountDownLatch delta = new CountDownLatch(1);
+            collector.attach(stream);
+            stream.subscribe(new EventSubscriber<>() {
+                @Override
+                public void onEvent(SequencedEvent<AssistantMessageEvent> event) {
+                    if (event.event() instanceof AssistantMessageEvent.TextDelta) {
+                        delta.countDown();
+                    }
                 }
-            }
-        });
-        assertTrue(delta.await(5, TimeUnit.SECONDS));
+            });
+            assertTrue(delta.await(5, TimeUnit.SECONDS));
 
-        long started = System.nanoTime();
-        cancellation.cancel("test-stop");
-        ExecutionException failure = assertThrows(ExecutionException.class,
-                () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
-        long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
-        collector.awaitTerminal();
+            long started = System.nanoTime();
+            cancellation.cancel("test-stop");
+            ExecutionException failure = assertThrows(ExecutionException.class,
+                    () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            collector.awaitTerminal();
 
-        assertTrue(elapsedMillis < 3_000, "Cancellation took " + elapsedMillis + "ms");
-        assertInstanceOf(JaException.class, failure.getCause());
-        assertEquals(JaErrorCode.CANCELLED, ((JaException) failure.getCause()).errorCode());
-        assertEquals(StopReason.ABORTED, ((AssistantMessageEvent.Error) collector.payloads()
-                .get(collector.payloads().size() - 1)).reason());
-        collector.close();
-        cancellation.close();
+            assertTrue(elapsedMillis < 3_000, "Cancellation took " + elapsedMillis + "ms");
+            assertInstanceOf(JaException.class, failure.getCause());
+            assertEquals(JaErrorCode.CANCELLED, ((JaException) failure.getCause()).errorCode());
+            assertEquals(StopReason.ABORTED, ((AssistantMessageEvent.Error) collector.payloads()
+                    .get(collector.payloads().size() - 1)).reason());
+            openServer.verifyNoServerFailure();
+        }
     }
 
     /** Verifies metadata from a failed pre-output attempt cannot leak into a successful retry. */

@@ -28,6 +28,7 @@ import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionMode;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolOutputProjector;
 import io.github.kongweiguang.ja.agent.infrastructure.schema.NetworkntJsonSchemaValidator;
 import io.github.kongweiguang.ja.agent.infrastructure.store.InMemorySessionStore;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -74,7 +75,8 @@ public final class AgentRuntime implements AutoCloseable {
     private final JsonSchemaValidator schemaValidator;
     private final ExecutorService executor;
     private final ExecutorService toolExecutor;
-    private final ConcurrentHashMap<String, AgentSession> sessions = new ConcurrentHashMap<>();
+    private final Duration shutdownTimeout;
+    private final ConcurrentHashMap<SessionKey, AgentSession> sessions = new ConcurrentHashMap<>();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AgentLoop loop;
 
@@ -101,6 +103,7 @@ public final class AgentRuntime implements AutoCloseable {
         toolOutputProjector = builder.toolOutputProjector;
         thinkingLevel = builder.thinkingLevel;
         schemaValidator = builder.schemaValidator;
+        shutdownTimeout = builder.shutdownTimeout;
         executor = new ThreadPoolExecutor(
                 0,
                 MAX_CONCURRENT_RUNS,
@@ -132,40 +135,65 @@ public final class AgentRuntime implements AutoCloseable {
     public AgentSession openSession(SessionKey key) {
         ensureOpen();
         Objects.requireNonNull(key, "key");
-        return sessions.computeIfAbsent(key.sessionId(), sessionId -> {
-            Optional<SessionSnapshot> existing = sessionStore.findSession(sessionId);
+        return sessions.computeIfAbsent(key, requested -> {
+            Optional<SessionSnapshot> existing = sessionStore.findSession(requested);
             if (existing.isEmpty()) {
-                sessionStore.createSession(key, DEFAULT_TITLE, Map.of());
-                return new AgentSession(this, key, this::removeSession);
+                sessionStore.createSession(requested, DEFAULT_TITLE, Map.of());
+                return new AgentSession(this, requested, this::removeSession);
             }
-            if (!existing.get().key().equals(key)) {
+            if (!existing.get().key().equals(requested)) {
                 throw new SessionConflictException(
-                        sessionId, "Session identity is already bound to a different tenant or user");
+                        requested.sessionId(), "Session identity is already bound to a different tenant or user");
             }
             return new AgentSession(this, existing.get().key(), this::removeSession);
         });
     }
 
-    /** Returns an existing session facade or throws the domain missing-session exception. */
-    public AgentSession getSession(String sessionId) {
+    /** Returns an existing session facade by full tenant-scoped identity. */
+    public AgentSession getSession(SessionKey key) {
         ensureOpen();
-        AgentSession cached = sessions.get(sessionId);
+        Objects.requireNonNull(key, "key");
+        AgentSession cached = sessions.get(key);
         if (cached != null) {
             return cached;
         }
-        SessionSnapshot snapshot = sessionStore.findSession(sessionId)
-                .orElseThrow(() -> new SessionNotFoundException(sessionId));
+        SessionSnapshot snapshot = sessionStore.findSession(key)
+                .orElseThrow(() -> new SessionNotFoundException(key.sessionId()));
+        if (!snapshot.key().equals(key)) {
+            throw new SessionConflictException(
+                    key.sessionId(), "Session identity mismatch for requested tenant or user");
+        }
         return sessions.computeIfAbsent(
-                sessionId, ignored -> new AgentSession(this, snapshot.key(), this::removeSession));
+                key, ignored -> new AgentSession(this, snapshot.key(), this::removeSession));
     }
 
-    /** Returns an existing session facade when present. */
-    public Optional<AgentSession> findSession(String sessionId) {
+    /** Returns an existing session facade by default-tenant session id only. */
+    public AgentSession getSession(String sessionId) {
+        return getSession(SessionKey.of(sessionId));
+    }
+
+    /** Returns an existing session facade when present by full tenant-scoped identity. */
+    public Optional<AgentSession> findSession(SessionKey key) {
         ensureOpen();
-        if (sessions.containsKey(sessionId) || sessionStore.findSession(sessionId).isPresent()) {
-            return Optional.of(getSession(sessionId));
+        Objects.requireNonNull(key, "key");
+        if (sessions.containsKey(key)) {
+            return Optional.of(getSession(key));
         }
-        return Optional.empty();
+        Optional<SessionSnapshot> snapshot = sessionStore.findSession(key);
+        if (snapshot.isEmpty()) {
+            return Optional.empty();
+        }
+        if (!snapshot.get().key().equals(key)) {
+            throw new SessionConflictException(
+                    key.sessionId(), "Session identity mismatch for requested tenant or user");
+        }
+        return Optional.of(sessions.computeIfAbsent(
+                key, ignored -> new AgentSession(this, snapshot.get().key(), this::removeSession)));
+    }
+
+    /** Returns an existing session facade by default-tenant session id only. */
+    public Optional<AgentSession> findSession(String sessionId) {
+        return findSession(SessionKey.of(sessionId));
     }
 
     /** Lists session headers through the configured store. */
@@ -174,14 +202,20 @@ public final class AgentRuntime implements AutoCloseable {
         return sessionStore.listSessions(tenantId, userId, limit, offset);
     }
 
-    /** Closes a cached facade and deletes the durable session. */
-    public void deleteSession(String sessionId) {
+    /** Closes a cached facade and deletes the durable session by full tenant-scoped identity. */
+    public void deleteSession(SessionKey key) {
         ensureOpen();
-        AgentSession session = sessions.remove(sessionId);
+        Objects.requireNonNull(key, "key");
+        AgentSession session = sessions.remove(key);
         if (session != null) {
             session.close();
         }
-        sessionStore.deleteSession(sessionId);
+        sessionStore.deleteSession(key);
+    }
+
+    /** Closes and deletes only the default-tenant session with this id. */
+    public void deleteSession(String sessionId) {
+        deleteSession(SessionKey.of(sessionId));
     }
 
     /** Returns the frozen tool catalog. */
@@ -279,14 +313,30 @@ public final class AgentRuntime implements AutoCloseable {
         return schemaValidator;
     }
 
-    /** Closes every session and then releases the shared run executor. */
+    /** Returns the finite shutdown deadline applied by runtime and session closure. */
+    public Duration shutdownTimeout() {
+        return shutdownTimeout;
+    }
+
+    /**
+     * Aborts every session, waits only up to {@link #shutdownTimeout()}, then releases shared executors.
+     *
+     * <p>A worker which ignores cancellation cannot make runtime closure hang forever: the bounded wait
+     * logs a structured warning and forcibly shuts down the virtual-thread executors before returning.
+     */
     @Override
     public void close() {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
         List<AgentSession> openSessions = List.copyOf(sessions.values());
-        openSessions.forEach(AgentSession::close);
+        long startNanos = System.nanoTime();
+        long budgetNanos = nanosSaturated(shutdownTimeout);
+        for (AgentSession session : openSessions) {
+            long elapsed = Math.max(0L, System.nanoTime() - startNanos);
+            long remaining = Math.max(0L, budgetNanos - elapsed);
+            session.closeForShutdown(Duration.ofNanos(remaining), "Runtime shutting down");
+        }
         sessions.clear();
         executor.shutdownNow();
         toolExecutor.shutdownNow();
@@ -309,7 +359,16 @@ public final class AgentRuntime implements AutoCloseable {
 
     /** Removes a closed facade without affecting the durable store. */
     private void removeSession(AgentSession session) {
-        sessions.remove(session.sessionId(), session);
+        sessions.remove(session.key(), session);
+    }
+
+    /** Converts a timeout to nanos with saturation for very large caller-configured durations. */
+    private static long nanosSaturated(Duration timeout) {
+        try {
+            return timeout.toNanos();
+        } catch (ArithmeticException error) {
+            return Long.MAX_VALUE;
+        }
     }
 
     /** Rejects new work after runtime closure. */
@@ -365,6 +424,7 @@ public final class AgentRuntime implements AutoCloseable {
         private ToolOutputProjector toolOutputProjector = new DefaultToolOutputProjector();
         private ThinkingLevel thinkingLevel = ThinkingLevel.OFF;
         private JsonSchemaValidator schemaValidator = new NetworkntJsonSchemaValidator();
+        private Duration shutdownTimeout = Duration.ofSeconds(5);
 
         /** Creates an empty builder. */
         private Builder() {
@@ -498,6 +558,16 @@ public final class AgentRuntime implements AutoCloseable {
         /** Sets the replaceable JSON Schema validator port. */
         public Builder schemaValidator(JsonSchemaValidator value) {
             schemaValidator = Objects.requireNonNull(value, "schemaValidator");
+            return this;
+        }
+
+        /** Sets the finite shutdown deadline applied by session and runtime closure. */
+        public Builder shutdownTimeout(Duration value) {
+            Objects.requireNonNull(value, "shutdownTimeout");
+            if (value.isNegative()) {
+                throw JaException.invalidArgument("shutdownTimeout cannot be negative");
+            }
+            shutdownTimeout = value;
             return this;
         }
 

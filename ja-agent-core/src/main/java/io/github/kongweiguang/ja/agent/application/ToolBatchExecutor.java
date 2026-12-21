@@ -2,6 +2,7 @@
 package io.github.kongweiguang.ja.agent.application;
 
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
@@ -47,6 +48,7 @@ import org.slf4j.LoggerFactory;
 final class ToolBatchExecutor {
     private static final Logger LOGGER = LoggerFactory.getLogger(ToolBatchExecutor.class);
     private static final String ABORTED_MESSAGE = "Operation aborted";
+    private static final int MAX_ERROR_CHARS = 4_096;
 
     private final AgentRuntime runtime;
 
@@ -98,7 +100,7 @@ final class ToolBatchExecutor {
                     context.sessionId(), context.runId(), call.id(), call.name(), call.arguments()));
             plan.tool = runtime.tools().find(call.name()).orElse(null);
             plan.immediateResult = ToolResult.error(
-                    "Tool call '" + call.name() + "': " + reason);
+                    safeError("Tool call '" + call.name() + "': " + reason));
             plans.add(plan);
         }
         List<CompletedCall> completed = new ArrayList<>();
@@ -120,19 +122,20 @@ final class ToolBatchExecutor {
         }
         Optional<AgentTool> tool = runtime.tools().find(call.name());
         if (tool.isEmpty()) {
-            plan.immediateResult = ToolResult.error("Unknown tool: " + call.name());
+            plan.immediateResult = ToolResult.error(safeError("Unknown tool: " + call.name()));
             return plan;
         }
         plan.tool = tool.get();
         if (call.hasArgumentsError()) {
-            plan.immediateResult = ToolResult.error("Invalid tool arguments: " + call.argumentsError());
+            plan.immediateResult = ToolResult.error(
+                    safeError("Invalid tool arguments: " + call.argumentsError()));
             return plan;
         }
         try {
             List<String> errors = validate(plan.tool, plan.arguments);
             if (!errors.isEmpty()) {
-                plan.immediateResult = ToolResult.error(
-                        "Tool arguments failed Schema validation: " + String.join("; ", errors));
+                plan.immediateResult = ToolResult.error(safeError(
+                        "Tool arguments failed Schema validation: " + String.join("; ", errors)));
                 return plan;
             }
             for (ToolGuardrail guardrail : runtime.guardrails()) {
@@ -155,12 +158,12 @@ final class ToolBatchExecutor {
             }
             List<String> transformedErrors = validate(plan.tool, plan.arguments);
             if (!transformedErrors.isEmpty()) {
-                plan.immediateResult = ToolResult.error(
+                plan.immediateResult = ToolResult.error(safeError(
                         "Transformed tool arguments failed Schema validation: "
-                                + String.join("; ", transformedErrors));
+                                + String.join("; ", transformedErrors)));
             }
         } catch (RuntimeException error) {
-            plan.immediateResult = ToolResult.error("Tool preflight failed: " + safeMessage(error));
+            plan.immediateResult = ToolResult.error(safeError("Tool preflight failed: " + safeMessage(error)));
         }
         return plan;
     }
@@ -169,15 +172,15 @@ final class ToolBatchExecutor {
     private ToolResult applyDecision(Plan plan, GuardrailDecision decision) {
         Objects.requireNonNull(decision, "guardrail decision");
         if (decision instanceof GuardrailDecision.Deny deny) {
-            return ToolResult.error(deny.reason()).withTerminate(deny.terminate());
+            return ToolResult.error(safeError(deny.reason())).withTerminate(deny.terminate());
         }
         if (decision instanceof GuardrailDecision.Transform transform) {
             plan.arguments = transform.updatedArguments();
             List<String> errors = validate(plan.tool, plan.arguments);
             if (!errors.isEmpty()) {
-                return ToolResult.error(
+                return ToolResult.error(safeError(
                         "Transformed tool arguments failed Schema validation: "
-                                + String.join("; ", errors));
+                                + String.join("; ", errors)));
             }
         }
         return null;
@@ -257,7 +260,8 @@ final class ToolBatchExecutor {
                                 ABORTED_MESSAGE + "; the running tool outcome may be unknown")
                         .withDuration(duration));
             }
-            return new RawResult(ToolResult.error("Tool execution failed: " + safeMessage(unwrap(error)))
+            return new RawResult(ToolResult.error(safeError(
+                            "Tool execution failed: " + safeMessage(unwrap(error))))
                     .withDuration(duration));
         } finally {
             terminated.set(true);
@@ -315,7 +319,10 @@ final class ToolBatchExecutor {
                     plan.call.name(),
                     projected));
         } catch (RuntimeException error) {
-            LOGGER.warn("Tool update projection failed for {}", plan.call.name(), error);
+            LOGGER.warn(
+                    "Tool update projection failed for {}: {}",
+                    plan.call.name(),
+                    safeMessage(error));
         }
     }
 
@@ -331,7 +338,7 @@ final class ToolBatchExecutor {
                 }
                 result = runtime.toolOutputProjector().project(plan.context, plan.tool, result);
             } catch (RuntimeException error) {
-                result = ToolResult.error("Tool result processing failed: " + safeMessage(error))
+                result = ToolResult.error(safeError("Tool result processing failed: " + safeMessage(error)))
                         .withTerminate(result.terminate())
                         .withDuration(result.duration());
             }
@@ -367,7 +374,8 @@ final class ToolBatchExecutor {
             if (cancellation.isCancelled()) {
                 return new RawResult(ToolResult.error(ABORTED_MESSAGE));
             }
-            return new RawResult(ToolResult.error("Tool execution failed: " + safeMessage(unwrap(error))));
+            return new RawResult(ToolResult.error(safeError(
+                    "Tool execution failed: " + safeMessage(unwrap(error)))));
         }
     }
 
@@ -414,12 +422,18 @@ final class ToolBatchExecutor {
         return current;
     }
 
-    /** Returns a safe, concise error message without dumping tool arguments. */
+    /** Returns a sanitized, bounded error message without leaking credentials from tool arguments. */
     private static String safeMessage(Throwable error) {
         Throwable unwrapped = unwrap(error);
-        return unwrapped.getMessage() == null || unwrapped.getMessage().isBlank()
+        String message = unwrapped.getMessage() == null || unwrapped.getMessage().isBlank()
                 ? unwrapped.getClass().getSimpleName()
                 : unwrapped.getMessage();
+        return safeError(message);
+    }
+
+    /** Redacts and bounds a diagnostic string before writing it to results, events, or logs. */
+    private static String safeError(String message) {
+        return SensitiveDataSanitizer.sanitizeDiagnostic(message, MAX_ERROR_CHARS);
     }
 
     /** Closes a cancellation registration without masking the tool outcome. */
@@ -427,7 +441,9 @@ final class ToolBatchExecutor {
         try {
             registration.close();
         } catch (Exception error) {
-            LOGGER.warn("Failed to close tool cancellation registration", error);
+            LOGGER.warn(
+                    "Failed to close tool cancellation registration: {}",
+                    safeMessage(error));
         }
     }
 

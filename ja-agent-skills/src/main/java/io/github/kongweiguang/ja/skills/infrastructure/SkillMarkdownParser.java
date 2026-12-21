@@ -18,7 +18,9 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
 import java.util.Objects;
 
@@ -29,6 +31,10 @@ import java.util.Objects;
  */
 public final class SkillMarkdownParser {
     public static final int MAX_FILE_BYTES = 1_048_576;
+    public static final int MAX_YAML_TOKENS = 2_048;
+    public static final int MAX_YAML_OBJECT_FIELDS = 128;
+    public static final int MAX_YAML_ARRAY_ELEMENTS = 256;
+    public static final int MAX_YAML_SCALAR_BYTES = 16 * 1024;
     private static final String FRONTMATTER_DELIMITER = "---";
     private static final int MAX_YAML_DEPTH = 20;
     private final ObjectMapper yamlMapper;
@@ -39,11 +45,14 @@ public final class SkillMarkdownParser {
         yamlMapper.enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
     }
 
-    /** Parses an in-memory UTF-16 representation after applying the same size and syntax limits as files. */
+    /**
+     * Parses an in-memory representation after applying the same UTF-8 byte budget as file and stream inputs.
+     * Counting encoded bytes rather than UTF-16 units prevents multi-byte content from bypassing the file limit.
+     */
     public SkillDocument parse(String sourceId, String location, String markdown) {
         Objects.requireNonNull(markdown, "markdown");
-        if (markdown.length() > MAX_FILE_BYTES) {
-            throw invalid(location, "input exceeds " + MAX_FILE_BYTES + " characters", null);
+        if (exceedsUtf8Bytes(markdown, MAX_FILE_BYTES)) {
+            throw invalid(location, "input exceeds " + MAX_FILE_BYTES + " UTF-8 bytes", null);
         }
         String normalized = normalize(markdown);
         Frontmatter frontmatter = extractFrontmatter(location, normalized);
@@ -144,25 +153,124 @@ public final class SkillMarkdownParser {
         }
     }
 
-    /** Rejects excessive depth and aliases during streaming, before recursive tree materialization. */
+    /**
+     * Rejects excessive depth, aliases, tokens, container sizes, and scalar sizes during streaming.
+     * The stack tracks per-container element/field counts so shallow objects with huge field maps fail
+     * before tree materialization can allocate memory proportional to attacker-controlled input.
+     */
     private void validateYamlStructure(String location, String yaml) throws IOException {
         int depth = 0;
+        int tokens = 0;
+        Deque<ContainerState> containers = new ArrayDeque<>();
         try (JsonParser parser = yamlMapper.getFactory().createParser(yaml)) {
             JsonToken token;
             while ((token = parser.nextToken()) != null) {
-                if (token == JsonToken.START_OBJECT || token == JsonToken.START_ARRAY) {
-                    depth++;
-                    if (depth > MAX_YAML_DEPTH) {
-                        throw invalid(location, "YAML nesting exceeds " + MAX_YAML_DEPTH, null);
-                    }
-                } else if (token == JsonToken.END_OBJECT || token == JsonToken.END_ARRAY) {
-                    depth--;
+                tokens++;
+                if (tokens > MAX_YAML_TOKENS) {
+                    throw invalid(location, "YAML token count exceeds " + MAX_YAML_TOKENS, null);
                 }
                 if (parser instanceof YAMLParser yamlParser && yamlParser.isCurrentAlias()) {
                     throw invalid(location, "YAML aliases are not supported", null);
                 }
+                switch (token) {
+                    case START_OBJECT -> {
+                        countArrayElement(containers, location);
+                        depth = increaseDepth(location, depth);
+                        containers.push(ContainerState.object());
+                    }
+                    case START_ARRAY -> {
+                        countArrayElement(containers, location);
+                        depth = increaseDepth(location, depth);
+                        containers.push(ContainerState.array());
+                    }
+                    case END_OBJECT, END_ARRAY -> {
+                        depth--;
+                        if (!containers.isEmpty()) {
+                            containers.pop();
+                        }
+                    }
+                    case FIELD_NAME -> {
+                        ContainerState current = containers.peek();
+                        if (current != null && current.object) {
+                            current.count++;
+                            if (current.count > MAX_YAML_OBJECT_FIELDS) {
+                                throw invalid(
+                                        location,
+                                        "YAML object field count exceeds " + MAX_YAML_OBJECT_FIELDS,
+                                        null);
+                            }
+                        }
+                        validateScalarBytes(location, parser.getText());
+                    }
+                    case VALUE_STRING -> {
+                        countArrayElement(containers, location);
+                        validateScalarBytes(location, parser.getText());
+                    }
+                    default -> {
+                        if (token.isScalarValue()) {
+                            countArrayElement(containers, location);
+                        }
+                    }
+                }
             }
         }
+    }
+
+    /** Increments nesting depth and rejects structures deeper than the streaming safety bound. */
+    private static int increaseDepth(String location, int depth) {
+        int next = depth + 1;
+        if (next > MAX_YAML_DEPTH) {
+            throw invalid(location, "YAML nesting exceeds " + MAX_YAML_DEPTH, null);
+        }
+        return next;
+    }
+
+    /** Counts values directly contained by the current array so huge tag lists fail before tree building. */
+    private static void countArrayElement(Deque<ContainerState> containers, String location) {
+        ContainerState current = containers.peek();
+        if (current == null || current.object) {
+            return;
+        }
+        current.count++;
+        if (current.count > MAX_YAML_ARRAY_ELEMENTS) {
+            throw invalid(location, "YAML array element count exceeds " + MAX_YAML_ARRAY_ELEMENTS, null);
+        }
+    }
+
+    /** Rejects a YAML string token whose UTF-8 representation exceeds the per-scalar budget. */
+    private static void validateScalarBytes(String location, String value) {
+        if (exceedsUtf8Bytes(value, MAX_YAML_SCALAR_BYTES)) {
+            throw invalid(location, "YAML scalar exceeds " + MAX_YAML_SCALAR_BYTES + " UTF-8 bytes", null);
+        }
+    }
+
+    /** Counts UTF-8 bytes without allocating an encoded copy and stops as soon as the budget is crossed. */
+    private static boolean exceedsUtf8Bytes(String value, int maxBytes) {
+        if (value.length() > maxBytes) {
+            return true;
+        }
+        long bytes = 0;
+        for (int index = 0; index < value.length(); index++) {
+            char character = value.charAt(index);
+            if (character < 0x80) {
+                bytes += 1;
+            } else if (character < 0x800) {
+                bytes += 2;
+            } else if (Character.isHighSurrogate(character)
+                    && index + 1 < value.length()
+                    && Character.isLowSurrogate(value.charAt(index + 1))) {
+                bytes += 4;
+                index++;
+            } else if (Character.isSurrogate(character)) {
+                bytes += 1;
+            } else {
+                bytes += 3;
+            }
+            if (bytes > maxBytes) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Reads a required non-blank textual frontmatter field. */
@@ -213,5 +321,26 @@ public final class SkillMarkdownParser {
 
     /** Internal parsed frontmatter pair. */
     private record Frontmatter(String yaml, String body) {
+    }
+
+    /** Tracks one open YAML object or array with its current field or element count. */
+    private static final class ContainerState {
+        private final boolean object;
+        private int count;
+
+        /** Creates a state for one open container type. */
+        private ContainerState(boolean object) {
+            this.object = object;
+        }
+
+        /** Creates object state whose fields are counted when field names stream in. */
+        private static ContainerState object() {
+            return new ContainerState(true);
+        }
+
+        /** Creates array state whose elements are counted as each value token starts. */
+        private static ContainerState array() {
+            return new ContainerState(false);
+        }
     }
 }

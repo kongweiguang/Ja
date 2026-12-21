@@ -1,9 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.store.jdbc;
 
-import io.github.kongweiguang.ja.ai.domain.error.JaException;
-import io.github.kongweiguang.ja.ai.domain.json.JsonCodec;
-import io.github.kongweiguang.ja.ai.infrastructure.json.JacksonJsonCodec;
 import io.github.kongweiguang.ja.agent.domain.session.SessionConflictException;
 import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
@@ -11,6 +8,9 @@ import io.github.kongweiguang.ja.agent.domain.session.SessionNotFoundException;
 import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.domain.session.SessionStorageException;
 import io.github.kongweiguang.ja.agent.domain.session.SessionStore;
+import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.domain.json.JsonCodec;
+import io.github.kongweiguang.ja.ai.infrastructure.json.JacksonJsonCodec;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -27,10 +27,12 @@ import java.util.Set;
 import javax.sql.DataSource;
 
 /**
- * DDD repository adapter which persists session aggregates with relational transactions and optimistic CAS.
+ * DDD repository adapter which persists tenant-partitioned session aggregates with relational
+ * transactions and optimistic compare-and-set.
  *
- * <p>The store owns only borrowed JDBC connections and transactions. It never closes the injected
- * {@link DataSource}; schema installation is deliberately available through {@link JdbcSessionSchema}.
+ * <p>Every statement is scoped by the full {@link SessionKey} identity so equal session ids in
+ * different tenants or users can never observe or mutate each other's rows. The store borrows and
+ * returns JDBC connections and never closes the injected {@link DataSource}.
  *
  * @author kongweiguang
  */
@@ -41,26 +43,27 @@ public final class JdbcSessionStore implements SessionStore {
     private static final String ENTRY_COLUMNS =
             "id, session_id, parent_id, revision, entry_type, payload_json, created_at_ms";
     private static final String SELECT_SESSION =
-            "SELECT " + SESSION_COLUMNS + " FROM ja_session WHERE id = ?";
+            "SELECT " + SESSION_COLUMNS
+                    + " FROM ja_session WHERE tenant_id = ? AND user_id = ? AND id = ?";
     private static final String SELECT_SESSION_FOR_UPDATE = SELECT_SESSION + " FOR UPDATE";
     private static final String INSERT_SESSION =
             "INSERT INTO ja_session (id, tenant_id, user_id, version, tip_entry_id, title, "
                     + "metadata_json, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
     private static final String INSERT_ENTRY =
-            "INSERT INTO ja_session_entry (id, session_id, parent_id, revision, entry_type, "
-                    + "payload_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)";
+            "INSERT INTO ja_session_entry (tenant_id, user_id, id, session_id, parent_id, revision, "
+                    + "entry_type, payload_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
     private static final String INSERT_OPERATION =
-            "INSERT INTO ja_session_operation (session_id, operation_key, run_id, created_at_ms) "
-                    + "VALUES (?, ?, ?, ?)";
+            "INSERT INTO ja_session_operation (tenant_id, user_id, session_id, operation_key, "
+                    + "run_id, created_at_ms) VALUES (?, ?, ?, ?, ?, ?)";
     private static final String CAS_APPEND =
             "UPDATE ja_session SET version = version + ?, tip_entry_id = ?, updated_at_ms = ? "
-                    + "WHERE id = ? AND version = ?";
+                    + "WHERE tenant_id = ? AND user_id = ? AND id = ? AND version = ?";
     private static final String CAS_TIP =
             "UPDATE ja_session SET version = version + 1, tip_entry_id = ?, updated_at_ms = ? "
-                    + "WHERE id = ? AND version = ?";
+                    + "WHERE tenant_id = ? AND user_id = ? AND id = ? AND version = ?";
     private static final String CAS_METADATA =
             "UPDATE ja_session SET version = version + 1, title = ?, metadata_json = ?, "
-                    + "updated_at_ms = ? WHERE id = ? AND version = ?";
+                    + "updated_at_ms = ? WHERE tenant_id = ? AND user_id = ? AND id = ? AND version = ?";
 
     private final DataSource dataSource;
     private final JdbcSessionCodec codec;
@@ -76,7 +79,7 @@ public final class JdbcSessionStore implements SessionStore {
         this.codec = new JdbcSessionCodec(Objects.requireNonNull(codec, "codec"));
     }
 
-    /** Creates a version-zero header, translating a duplicate global identity to the SPI conflict. */
+    /** Creates a version-zero header inside one tenant partition, rejecting duplicate identities. */
     @Override
     public SessionSnapshot createSession(SessionKey key, String title, Map<String, String> metadata) {
         Objects.requireNonNull(key, "key");
@@ -103,7 +106,7 @@ public final class JdbcSessionStore implements SessionStore {
             });
         } catch (SessionStorageException error) {
             if (JdbcTransactions.isDuplicateKey(error)) {
-                long actualVersion = findSession(key.sessionId())
+                long actualVersion = findSession(key)
                         .map(SessionSnapshot::version)
                         .orElse(0L);
                 throw new SessionConflictException(key.sessionId(), 0L, actualVersion);
@@ -112,12 +115,12 @@ public final class JdbcSessionStore implements SessionStore {
         }
     }
 
-    /** Finds a header by its global identity without exposing a nullable domain snapshot. */
+    /** Finds a header by its full tenant-scoped identity without exposing a nullable domain snapshot. */
     @Override
-    public Optional<SessionSnapshot> findSession(String sessionId) {
-        Objects.requireNonNull(sessionId, "sessionId");
+    public Optional<SessionSnapshot> findSession(SessionKey key) {
+        Objects.requireNonNull(key, "key");
         try (Connection connection = dataSource.getConnection()) {
-            return Optional.ofNullable(findSession(connection, sessionId));
+            return Optional.ofNullable(findSession(connection, key, false));
         } catch (SQLException error) {
             throw JdbcTransactions.storage("find session", error);
         }
@@ -155,14 +158,28 @@ public final class JdbcSessionStore implements SessionStore {
         }
     }
 
-    /** Deletes children and the header atomically; deleting an absent identity remains a no-op. */
+    /** Deletes only the addressed tenant's children and header atomically; absent identity is a no-op. */
     @Override
-    public void deleteSession(String sessionId) {
-        Objects.requireNonNull(sessionId, "sessionId");
+    public void deleteSession(SessionKey key) {
+        Objects.requireNonNull(key, "key");
         JdbcTransactions.execute(dataSource, "delete session", connection -> {
-            executeUpdate(connection, "DELETE FROM ja_session_operation WHERE session_id = ?", sessionId);
-            executeUpdate(connection, "DELETE FROM ja_session_entry WHERE session_id = ?", sessionId);
-            executeUpdate(connection, "DELETE FROM ja_session WHERE id = ?", sessionId);
+            executeScopedIdentityUpdate(
+                    connection,
+                    "DELETE FROM ja_session_operation "
+                            + "WHERE tenant_id = ? AND user_id = ? AND session_id = ?",
+                    key,
+                    key.sessionId());
+            executeScopedIdentityUpdate(
+                    connection,
+                    "DELETE FROM ja_session_entry "
+                            + "WHERE tenant_id = ? AND user_id = ? AND session_id = ?",
+                    key,
+                    key.sessionId());
+            executeScopedIdentityUpdate(
+                    connection,
+                    "DELETE FROM ja_session WHERE tenant_id = ? AND user_id = ? AND id = ?",
+                    key,
+                    key.sessionId());
             return null;
         });
     }
@@ -170,27 +187,29 @@ public final class JdbcSessionStore implements SessionStore {
     /** Appends a complete linear batch while holding the session row lock and checking both CAS values. */
     @Override
     public SessionSnapshot appendEntries(
-            String sessionId,
+            SessionKey key,
             long expectedVersion,
             String expectedTipEntryId,
             List<SessionEntry> entries) {
-        Objects.requireNonNull(sessionId, "sessionId");
+        Objects.requireNonNull(key, "key");
         try {
             return JdbcTransactions.execute(dataSource, "append session entries", connection -> {
-                SessionSnapshot current = requireSession(connection, sessionId, true);
+                SessionSnapshot current = requireSession(connection, key, true);
                 Objects.requireNonNull(entries, "newEntries");
                 verifyVersion(current, expectedVersion);
                 verifyTip(current, expectedTipEntryId, expectedVersion);
                 if (entries.isEmpty()) {
                     return current;
                 }
-                return appendBatch(connection, current, expectedVersion, entries);
+                List<SessionEntry> batch = validateBatch(connection, key, current, entries);
+                insertEntries(connection, key, batch);
+                return commitAppendCas(connection, key, current, expectedVersion, batch);
             });
         } catch (SessionStorageException error) {
             // Some drivers may report a unique revision race before the header CAS can be attempted.
             if (JdbcTransactions.isDuplicateKey(error)) {
-                SessionSnapshot actual = findSession(sessionId)
-                        .orElseThrow(() -> new SessionNotFoundException(sessionId));
+                SessionSnapshot actual = findSession(key)
+                        .orElseThrow(() -> new SessionNotFoundException(key.sessionId()));
                 verifyVersion(actual, expectedVersion);
                 verifyTip(actual, expectedTipEntryId, expectedVersion);
             }
@@ -198,15 +217,75 @@ public final class JdbcSessionStore implements SessionStore {
         }
     }
 
-    /** Moves only the active tip to an entry in the same session, preserving every historical branch. */
+    /**
+     * Appends entries and binds an idempotency operation in one JDBC transaction.
+     *
+     * <p>The session header row is locked first, then the operation key is checked before any
+     * optimistic-lock validation so retries of an already committed operation return the current
+     * snapshot without appending entries or advancing the version. A new operation validates the
+     * batch, inserts entries, inserts the operation binding, and advances the header with one CAS;
+     * any failure rolls back the entire unit.
+     */
     @Override
-    public SessionSnapshot switchTip(String sessionId, long expectedVersion, String targetEntryId) {
-        Objects.requireNonNull(sessionId, "sessionId");
+    public OperationAppendResult appendEntriesWithOperation(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            List<SessionEntry> entries,
+            String operationKey,
+            String proposedRunId) {
+        Objects.requireNonNull(key, "key");
+        try {
+            return JdbcTransactions.execute(dataSource, "append session entries with operation", connection -> {
+                SessionSnapshot current = requireSession(connection, key, true);
+                Objects.requireNonNull(entries, "newEntries");
+                Objects.requireNonNull(operationKey, "operationKey");
+                if (operationKey.isBlank()) {
+                    throw JaException.invalidArgument("operationKey cannot be blank");
+                }
+                Objects.requireNonNull(proposedRunId, "proposedRunId");
+                if (proposedRunId.isBlank()) {
+                    throw JaException.invalidArgument("proposedRunId cannot be blank");
+                }
+                Optional<String> existing = findRunId(connection, key, operationKey);
+                if (existing.isPresent()) {
+                    return new OperationAppendResult(current, existing.get(), true);
+                }
+                verifyVersion(current, expectedVersion);
+                verifyTip(current, expectedTipEntryId, expectedVersion);
+                if (entries.isEmpty()) {
+                    insertOperation(connection, key, operationKey, proposedRunId);
+                    return new OperationAppendResult(current, proposedRunId, false);
+                }
+                List<SessionEntry> batch = validateBatch(connection, key, current, entries);
+                insertEntries(connection, key, batch);
+                insertOperation(connection, key, operationKey, proposedRunId);
+                SessionSnapshot updated = commitAppendCas(connection, key, current, expectedVersion, batch);
+                return new OperationAppendResult(updated, proposedRunId, false);
+            });
+        } catch (SessionStorageException error) {
+            // A driver without effective row-lock semantics can still race on the operation primary key.
+            if (JdbcTransactions.isDuplicateKey(error)) {
+                Optional<String> existing = findRunIdByOperationKey(key, operationKey);
+                if (existing.isPresent()) {
+                    SessionSnapshot current = findSession(key)
+                            .orElseThrow(() -> new SessionNotFoundException(key.sessionId()));
+                    return new OperationAppendResult(current, existing.get(), true);
+                }
+            }
+            throw error;
+        }
+    }
+
+    /** Moves only the active tip to an entry in the same tenant-scoped session, preserving branches. */
+    @Override
+    public SessionSnapshot switchTip(SessionKey key, long expectedVersion, String targetEntryId) {
+        Objects.requireNonNull(key, "key");
         return JdbcTransactions.execute(dataSource, "switch session tip", connection -> {
-            SessionSnapshot current = requireSession(connection, sessionId, true);
+            SessionSnapshot current = requireSession(connection, key, true);
             verifyVersion(current, expectedVersion);
             Objects.requireNonNull(targetEntryId, "targetEntryId");
-            if (!entryExists(connection, sessionId, targetEntryId)) {
+            if (!entryExists(connection, key, targetEntryId)) {
                 throw JaException.invalidArgument("Unknown target entry: " + targetEntryId);
             }
             if (targetEntryId.equals(current.tipEntryId())) {
@@ -216,10 +295,12 @@ public final class JdbcSessionStore implements SessionStore {
             try (PreparedStatement statement = connection.prepareStatement(CAS_TIP)) {
                 statement.setString(1, targetEntryId);
                 statement.setLong(2, updatedAt);
-                statement.setString(3, sessionId);
-                statement.setLong(4, expectedVersion);
+                statement.setString(3, key.tenantId());
+                statement.setString(4, key.userId());
+                statement.setString(5, key.sessionId());
+                statement.setLong(6, expectedVersion);
                 if (statement.executeUpdate() != 1) {
-                    throw casConflict(connection, sessionId, expectedVersion, current.version());
+                    throw casConflict(connection, key, expectedVersion, current.version());
                 }
             }
             return new SessionSnapshot(
@@ -236,10 +317,10 @@ public final class JdbcSessionStore implements SessionStore {
     /** Replaces mutable header data with one version increment and no change to tree history. */
     @Override
     public SessionSnapshot updateMetadata(
-            String sessionId, long expectedVersion, String title, Map<String, String> metadata) {
-        Objects.requireNonNull(sessionId, "sessionId");
+            SessionKey key, long expectedVersion, String title, Map<String, String> metadata) {
+        Objects.requireNonNull(key, "key");
         return JdbcTransactions.execute(dataSource, "update session metadata", connection -> {
-            SessionSnapshot current = requireSession(connection, sessionId, true);
+            SessionSnapshot current = requireSession(connection, key, true);
             verifyVersion(current, expectedVersion);
             Objects.requireNonNull(metadata, "metadata");
             long updatedAt = System.currentTimeMillis();
@@ -255,26 +336,31 @@ public final class JdbcSessionStore implements SessionStore {
                 statement.setString(1, updated.title());
                 statement.setString(2, codec.metadataToJson(updated.metadata()));
                 statement.setLong(3, updatedAt);
-                statement.setString(4, sessionId);
-                statement.setLong(5, expectedVersion);
+                statement.setString(4, key.tenantId());
+                statement.setString(5, key.userId());
+                statement.setString(6, key.sessionId());
+                statement.setLong(7, expectedVersion);
                 if (statement.executeUpdate() != 1) {
-                    throw casConflict(connection, sessionId, expectedVersion, current.version());
+                    throw casConflict(connection, key, expectedVersion, current.version());
                 }
             }
             return updated;
         });
     }
 
-    /** Loads all branches in revision/append order after requiring the owning session to exist. */
+    /** Loads all branches in revision/append order after requiring the owning tenant session to exist. */
     @Override
-    public List<SessionEntry> loadEntries(String sessionId) {
-        Objects.requireNonNull(sessionId, "sessionId");
+    public List<SessionEntry> loadEntries(SessionKey key) {
+        Objects.requireNonNull(key, "key");
         String sql = "SELECT " + ENTRY_COLUMNS + " FROM ja_session_entry "
-                + "WHERE session_id = ? ORDER BY revision ASC, id ASC";
+                + "WHERE tenant_id = ? AND user_id = ? AND session_id = ? "
+                + "ORDER BY revision ASC, id ASC";
         try (Connection connection = dataSource.getConnection()) {
-            requireSession(connection, sessionId, false);
+            requireSession(connection, key, false);
             try (PreparedStatement statement = connection.prepareStatement(sql)) {
-                statement.setString(1, sessionId);
+                statement.setString(1, key.tenantId());
+                statement.setString(2, key.userId());
+                statement.setString(3, key.sessionId());
                 try (ResultSet rows = statement.executeQuery()) {
                     List<SessionEntry> entries = new ArrayList<>();
                     while (rows.next()) {
@@ -290,12 +376,12 @@ public final class JdbcSessionStore implements SessionStore {
 
     /** Finds an idempotency binding only after applying the SPI's required-session check. */
     @Override
-    public Optional<String> findRunIdByOperationKey(String sessionId, String operationKey) {
-        Objects.requireNonNull(sessionId, "sessionId");
+    public Optional<String> findRunIdByOperationKey(SessionKey key, String operationKey) {
+        Objects.requireNonNull(key, "key");
         try (Connection connection = dataSource.getConnection()) {
-            requireSession(connection, sessionId, false);
+            requireSession(connection, key, false);
             Objects.requireNonNull(operationKey, "operationKey");
-            return findRunId(connection, sessionId, operationKey);
+            return findRunId(connection, key, operationKey);
         } catch (SQLException error) {
             throw JdbcTransactions.storage("find session operation", error);
         }
@@ -303,63 +389,63 @@ public final class JdbcSessionStore implements SessionStore {
 
     /** Records an operation once under the session lock, rejecting reuse by a different run. */
     @Override
-    public void recordRunOperation(String sessionId, String operationKey, String runId) {
-        Objects.requireNonNull(sessionId, "sessionId");
+    public void recordRunOperation(SessionKey key, String operationKey, String runId) {
+        Objects.requireNonNull(key, "key");
         try {
             JdbcTransactions.execute(dataSource, "record session operation", connection -> {
-                requireSession(connection, sessionId, true);
+                requireSession(connection, key, true);
                 Objects.requireNonNull(operationKey, "operationKey");
                 Objects.requireNonNull(runId, "runId");
-                Optional<String> existing = findRunId(connection, sessionId, operationKey);
+                Optional<String> existing = findRunId(connection, key, operationKey);
                 if (existing.isPresent()) {
                     if (!existing.get().equals(runId)) {
-                        throw operationConflict(sessionId, operationKey, existing.get());
+                        throw operationConflict(key.sessionId(), operationKey, existing.get());
                     }
                     return null;
                 }
-                try (PreparedStatement statement = connection.prepareStatement(INSERT_OPERATION)) {
-                    statement.setString(1, sessionId);
-                    statement.setString(2, operationKey);
-                    statement.setString(3, runId);
-                    statement.setLong(4, System.currentTimeMillis());
-                    if (statement.executeUpdate() != 1) {
-                        throw new SQLException("Operation insert did not affect exactly one row");
-                    }
-                }
+                insertOperation(connection, key, operationKey, runId);
                 return null;
             });
         } catch (SessionStorageException error) {
             // A driver without effective row-lock semantics can still race on the primary key.
             if (operationKey != null && runId != null && JdbcTransactions.isDuplicateKey(error)) {
-                Optional<String> existing = findRunIdByOperationKey(sessionId, operationKey);
+                Optional<String> existing = findRunIdByOperationKey(key, operationKey);
                 if (existing.isPresent()) {
                     if (existing.get().equals(runId)) {
                         return;
                     }
-                    throw operationConflict(sessionId, operationKey, existing.get());
+                    throw operationConflict(key.sessionId(), operationKey, existing.get());
                 }
             }
             throw error;
         }
     }
 
-    /** Validates and inserts a non-empty batch, then performs one atomic version/tip CAS update. */
-    private SessionSnapshot appendBatch(
+    /** Validates the complete batch chain against the locked session snapshot before any write. */
+    private List<SessionEntry> validateBatch(
             Connection connection,
+            SessionKey key,
             SessionSnapshot current,
-            long expectedVersion,
             List<SessionEntry> entries) throws SQLException {
-        String sessionId = current.sessionId();
         List<SessionEntry> batch = new ArrayList<>(entries);
-        Set<String> entryIds = loadEntryIds(connection, sessionId);
+        Set<String> entryIds = loadEntryIds(connection, key);
         String expectedParentId = current.tipEntryId();
         long expectedRevision = current.version();
         for (SessionEntry entry : batch) {
             expectedRevision++;
-            validateEntry(entry, sessionId, expectedParentId, expectedRevision, entryIds);
+            validateEntry(entry, key.sessionId(), expectedParentId, expectedRevision, entryIds);
             expectedParentId = entry.id();
         }
-        insertEntries(connection, batch);
+        return batch;
+    }
+
+    /** Performs the single header CAS matching the exact validated batch size and new tip. */
+    private SessionSnapshot commitAppendCas(
+            Connection connection,
+            SessionKey key,
+            SessionSnapshot current,
+            long expectedVersion,
+            List<SessionEntry> batch) throws SQLException {
         long updatedAt = System.currentTimeMillis();
         String newTip = batch.getLast().id();
         try (PreparedStatement statement = connection.prepareStatement(CAS_APPEND)) {
@@ -367,15 +453,17 @@ public final class JdbcSessionStore implements SessionStore {
             statement.setLong(1, batch.size());
             statement.setString(2, newTip);
             statement.setLong(3, updatedAt);
-            statement.setString(4, sessionId);
-            statement.setLong(5, expectedVersion);
+            statement.setString(4, key.tenantId());
+            statement.setString(5, key.userId());
+            statement.setString(6, key.sessionId());
+            statement.setLong(7, expectedVersion);
             if (statement.executeUpdate() != 1) {
-                throw casConflict(connection, sessionId, expectedVersion, current.version());
+                throw casConflict(connection, key, expectedVersion, current.version());
             }
         }
         return new SessionSnapshot(
                 current.key(),
-                expectedRevision,
+                current.version() + batch.size(),
                 newTip,
                 current.title(),
                 current.metadata(),
@@ -406,17 +494,20 @@ public final class JdbcSessionStore implements SessionStore {
         }
     }
 
-    /** Inserts all entry rows with one reusable parameterized statement. */
-    private void insertEntries(Connection connection, List<SessionEntry> entries) throws SQLException {
+    /** Inserts all entry rows with one reusable parameterized statement scoped to the tenant session. */
+    private void insertEntries(Connection connection, SessionKey key, List<SessionEntry> entries)
+            throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(INSERT_ENTRY)) {
             for (SessionEntry entry : entries) {
-                statement.setString(1, entry.id());
-                statement.setString(2, entry.sessionId());
-                statement.setString(3, entry.parentId());
-                statement.setLong(4, entry.revision());
-                statement.setString(5, entry.type().name());
-                statement.setString(6, codec.payloadToJson(entry.payload()));
-                statement.setLong(7, entry.createdAt().toEpochMilli());
+                statement.setString(1, key.tenantId());
+                statement.setString(2, key.userId());
+                statement.setString(3, entry.id());
+                statement.setString(4, entry.sessionId());
+                statement.setString(5, entry.parentId());
+                statement.setLong(6, entry.revision());
+                statement.setString(7, entry.type().name());
+                statement.setString(8, codec.payloadToJson(entry.payload()));
+                statement.setLong(9, entry.createdAt().toEpochMilli());
                 statement.addBatch();
             }
             int[] counts = statement.executeBatch();
@@ -428,40 +519,57 @@ public final class JdbcSessionStore implements SessionStore {
         }
     }
 
-    /** Returns the current header or the exact domain missing-session failure. */
-    private SessionSnapshot requireSession(Connection connection, String sessionId, boolean forUpdate)
+    /** Inserts one operation-to-run binding scoped to the tenant session. */
+    private static void insertOperation(
+            Connection connection, SessionKey key, String operationKey, String runId)
             throws SQLException {
-        Objects.requireNonNull(sessionId, "sessionId");
-        SessionSnapshot snapshot = findSession(connection, sessionId, forUpdate);
+        try (PreparedStatement statement = connection.prepareStatement(INSERT_OPERATION)) {
+            statement.setString(1, key.tenantId());
+            statement.setString(2, key.userId());
+            statement.setString(3, key.sessionId());
+            statement.setString(4, operationKey);
+            statement.setString(5, runId);
+            statement.setLong(6, System.currentTimeMillis());
+            if (statement.executeUpdate() != 1) {
+                throw new SQLException("Operation insert did not affect exactly one row");
+            }
+        }
+    }
+
+    /** Returns the current header or the exact domain missing-session failure. */
+    private SessionSnapshot requireSession(Connection connection, SessionKey key, boolean forUpdate)
+            throws SQLException {
+        Objects.requireNonNull(key, "key");
+        SessionSnapshot snapshot = findSession(connection, key, forUpdate);
         if (snapshot == null) {
-            throw new SessionNotFoundException(sessionId);
+            throw new SessionNotFoundException(key.sessionId());
         }
         return snapshot;
     }
 
-    /** Reads a header with an optional row lock using only explicit columns. */
-    private SessionSnapshot findSession(Connection connection, String sessionId) throws SQLException {
-        return findSession(connection, sessionId, false);
-    }
-
-    /** Reads a header with an optional row lock using only explicit columns. */
-    private SessionSnapshot findSession(Connection connection, String sessionId, boolean forUpdate)
+    /** Reads a header by full identity with an optional row lock using only explicit columns. */
+    private SessionSnapshot findSession(Connection connection, SessionKey key, boolean forUpdate)
             throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
                 forUpdate ? SELECT_SESSION_FOR_UPDATE : SELECT_SESSION)) {
-            statement.setString(1, sessionId);
+            statement.setString(1, key.tenantId());
+            statement.setString(2, key.userId());
+            statement.setString(3, key.sessionId());
             try (ResultSet row = statement.executeQuery()) {
                 return row.next() ? codec.snapshotFrom(row) : null;
             }
         }
     }
 
-    /** Loads the ids used by the same duplicate-identity rule as the in-memory state machine. */
-    private static Set<String> loadEntryIds(Connection connection, String sessionId) throws SQLException {
+    /** Loads the entry ids of exactly one tenant-scoped session for duplicate-identity validation. */
+    private static Set<String> loadEntryIds(Connection connection, SessionKey key) throws SQLException {
         Set<String> ids = new HashSet<>();
         try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT id FROM ja_session_entry WHERE session_id = ?")) {
-            statement.setString(1, sessionId);
+                "SELECT id FROM ja_session_entry "
+                        + "WHERE tenant_id = ? AND user_id = ? AND session_id = ?")) {
+            statement.setString(1, key.tenantId());
+            statement.setString(2, key.userId());
+            statement.setString(3, key.sessionId());
             try (ResultSet rows = statement.executeQuery()) {
                 while (rows.next()) {
                     ids.add(rows.getString("id"));
@@ -471,36 +579,47 @@ public final class JdbcSessionStore implements SessionStore {
         return ids;
     }
 
-    /** Checks target ownership as well as existence before allowing a branch switch. */
-    private static boolean entryExists(Connection connection, String sessionId, String entryId)
+    /** Checks target ownership within the same tenant-scoped session before a branch switch. */
+    private static boolean entryExists(Connection connection, SessionKey key, String entryId)
             throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT id FROM ja_session_entry WHERE session_id = ? AND id = ?")) {
-            statement.setString(1, sessionId);
-            statement.setString(2, entryId);
+                "SELECT id FROM ja_session_entry "
+                        + "WHERE tenant_id = ? AND user_id = ? AND session_id = ? AND id = ?")) {
+            statement.setString(1, key.tenantId());
+            statement.setString(2, key.userId());
+            statement.setString(3, key.sessionId());
+            statement.setString(4, entryId);
             try (ResultSet row = statement.executeQuery()) {
                 return row.next();
             }
         }
     }
 
-    /** Reads one operation binding without changing the aggregate version. */
+    /** Reads one operation binding scoped to the full tenant session identity. */
     private static Optional<String> findRunId(
-            Connection connection, String sessionId, String operationKey) throws SQLException {
+            Connection connection, SessionKey key, String operationKey) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT run_id FROM ja_session_operation WHERE session_id = ? AND operation_key = ?")) {
-            statement.setString(1, sessionId);
-            statement.setString(2, operationKey);
+                "SELECT run_id FROM ja_session_operation "
+                        + "WHERE tenant_id = ? AND user_id = ? AND session_id = ? "
+                        + "AND operation_key = ?")) {
+            statement.setString(1, key.tenantId());
+            statement.setString(2, key.userId());
+            statement.setString(3, key.sessionId());
+            statement.setString(4, operationKey);
             try (ResultSet row = statement.executeQuery()) {
                 return row.next() ? Optional.of(row.getString("run_id")) : Optional.empty();
             }
         }
     }
 
-    /** Executes a fixed one-parameter delete statement. */
-    private static void executeUpdate(Connection connection, String sql, String value) throws SQLException {
+    /** Executes one tenant-scoped delete/update statement with three identity parameters. */
+    private static void executeScopedIdentityUpdate(
+            Connection connection, String sql, SessionKey key, String thirdIdentity)
+            throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setString(1, value);
+            statement.setString(1, key.tenantId());
+            statement.setString(2, key.userId());
+            statement.setString(3, thirdIdentity);
             statement.executeUpdate();
         }
     }
@@ -529,19 +648,22 @@ public final class JdbcSessionStore implements SessionStore {
 
     /** Reads the actual version after a failed CAS so the domain conflict never reports stale diagnostics. */
     private static SessionConflictException casConflict(
-            Connection connection, String sessionId, long expectedVersion, long fallbackActualVersion)
+            Connection connection, SessionKey key, long expectedVersion, long fallbackActualVersion)
             throws SQLException {
         long actualVersion = fallbackActualVersion;
         try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT version FROM ja_session WHERE id = ?")) {
-            statement.setString(1, sessionId);
+                "SELECT version FROM ja_session "
+                        + "WHERE tenant_id = ? AND user_id = ? AND id = ?")) {
+            statement.setString(1, key.tenantId());
+            statement.setString(2, key.userId());
+            statement.setString(3, key.sessionId());
             try (ResultSet row = statement.executeQuery()) {
                 if (row.next()) {
                     actualVersion = row.getLong("version");
                 }
             }
         }
-        return new SessionConflictException(sessionId, expectedVersion, actualVersion);
+        return new SessionConflictException(key.sessionId(), expectedVersion, actualVersion);
     }
 
     /** Creates the exact non-version conflict used for conflicting idempotency-key reuse. */

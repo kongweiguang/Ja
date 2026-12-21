@@ -6,10 +6,13 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.spi.HttpRequestSpec;
 import io.github.kongweiguang.ja.ai.domain.spi.SseEvent;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
+import io.github.kongweiguang.ja.ai.domain.stream.CancellationTokenSource;
+import io.github.kongweiguang.ja.ai.support.StreamingSseServer;
 import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
@@ -18,7 +21,10 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import org.junit.jupiter.api.AfterEach;
@@ -80,6 +86,43 @@ class OkHttpTransportTest {
         }
     }
 
+    /** Verifies 401/403 discard response bodies while other failures redact and bound diagnostics. */
+    @Test
+    void authenticationErrorsDiscardBodyAndOtherErrorsAreSanitized() {
+        server.enqueue(new MockResponse()
+                .setResponseCode(401)
+                .setBody("{\"error\":\"bad credential\",\"apiKey\":\"sk-live-secret987654\"}"));
+        JaException unauthorized = assertThrows(JaException.class, () -> transport.execute(
+                new HttpRequestSpec(URI.create(server.url("/").toString()), "GET", Map.of(), null),
+                CancellationToken.none()));
+        assertEquals("HTTP 401 authentication failed", unauthorized.getMessage());
+        assertTrue(!unauthorized.getMessage().contains("sk-live-secret987654"));
+        assertTrue(!unauthorized.getMessage().contains("bad credential"));
+
+        server.enqueue(new MockResponse()
+                .setResponseCode(403)
+                .setBody("Bearer forbidden-secret-token"));
+        JaException forbidden = assertThrows(JaException.class, () -> transport.execute(
+                new HttpRequestSpec(URI.create(server.url("/").toString()), "GET", Map.of(), null),
+                CancellationToken.none()));
+        assertEquals("HTTP 403 authentication failed", forbidden.getMessage());
+        assertTrue(!forbidden.getMessage().contains("forbidden-secret-token"));
+
+        server.enqueue(new MockResponse()
+                .setResponseCode(400)
+                .setBody("Authorization: Bearer bearer-secret-token api_key=plain-secret sk-live-secret987654 "
+                        + "x".repeat(400)));
+        JaException badRequest = assertThrows(JaException.class, () -> transport.execute(
+                new HttpRequestSpec(URI.create(server.url("/").toString()), "GET", Map.of(), null),
+                CancellationToken.none()));
+        assertTrue(badRequest.getMessage().startsWith("HTTP 400: "));
+        assertTrue(badRequest.getMessage().contains("[redacted]"));
+        assertTrue(!badRequest.getMessage().contains("bearer-secret-token"));
+        assertTrue(!badRequest.getMessage().contains("plain-secret"));
+        assertTrue(!badRequest.getMessage().contains("sk-live-secret987654"));
+        assertTrue(badRequest.getMessage().length() <= "HTTP 400: ".length() + 256);
+    }
+
     /** Verifies delta seconds, HTTP dates, past dates, and malformed Retry-After values. */
     @Test
     void parsesRetryAfterFormsAndBoundaries() {
@@ -112,6 +155,56 @@ class OkHttpTransportTest {
                 CancellationToken.none());
 
         assertEquals(List.of("first\nsecond", "[DONE]"), events);
+    }
+
+    /** Verifies cancelling an open SSE stream maps to CANCELLED despite okhttp-sse's 200 response. */
+    @Test
+    void cancellationInterruptsOpenSseWithoutLeakingProviderError() throws Exception {
+        try (StreamingSseServer openServer = new StreamingSseServer("data: first\n\n");
+             CancellationTokenSource cancellation = new CancellationTokenSource()) {
+            CountDownLatch received = new CountDownLatch(1);
+            AtomicReference<Throwable> observed = new AtomicReference<>();
+            Thread caller = Thread.startVirtualThread(() -> {
+                try {
+                    transport.streamSse(
+                            new HttpRequestSpec(openServer.uri("/sse"), "GET", Map.of(), null),
+                            event -> received.countDown(),
+                            cancellation);
+                } catch (Throwable error) {
+                    observed.set(error);
+                }
+            });
+
+            assertTrue(received.await(5, TimeUnit.SECONDS));
+            cancellation.cancel("test-stop");
+            caller.join(5_000);
+
+            assertTrue(!caller.isAlive(), "SSE call did not terminate after cancellation");
+            assertTrue(observed.get() instanceof JaException);
+            JaException error = (JaException) observed.get();
+            assertEquals(JaErrorCode.CANCELLED, error.errorCode());
+            assertEquals("test-stop", error.getMessage());
+            openServer.verifyNoServerFailure();
+        }
+    }
+
+    /** Verifies cancellation from a callback cannot be masked by stream close or socket failure. */
+    @Test
+    void callbackCancellationWinsOverStreamTermination() {
+        server.enqueue(new MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody("data: first\n\n"));
+        CancellationTokenSource cancellation = new CancellationTokenSource();
+
+        JaException error = assertThrows(JaException.class, () -> transport.streamSse(
+                new HttpRequestSpec(URI.create(server.url("/sse").toString()), "GET", Map.of(), null),
+                event -> cancellation.cancel("listener-stop"),
+                cancellation));
+
+        assertEquals(JaErrorCode.CANCELLED, error.errorCode());
+        assertEquals("listener-stop", error.getMessage());
+        cancellation.close();
     }
 
     /** Verifies listener exceptions are propagated rather than swallowed on OkHttp threads. */

@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.store.jdbc;
 
 import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
 import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
+import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -49,16 +50,31 @@ final class JdbcTestSupport {
     }
 
     /** Sets a deterministic header timestamp for pagination ordering assertions. */
-    static void setUpdatedAt(DataSource dataSource, String sessionId, long updatedAtMs) throws SQLException {
+    static void setUpdatedAt(DataSource dataSource, SessionKey key, long updatedAtMs) throws SQLException {
         try (Connection connection = dataSource.getConnection();
                 PreparedStatement statement = connection.prepareStatement(
-                        "UPDATE ja_session SET updated_at_ms = ? WHERE id = ?")) {
+                        "UPDATE ja_session SET updated_at_ms = ? "
+                                + "WHERE tenant_id = ? AND user_id = ? AND id = ?")) {
             statement.setLong(1, updatedAtMs);
-            statement.setString(2, sessionId);
+            statement.setString(2, key.tenantId());
+            statement.setString(3, key.userId());
+            statement.setString(4, key.sessionId());
             if (statement.executeUpdate() != 1) {
-                throw new SQLException("Missing pagination fixture session: " + sessionId);
+                throw new SQLException("Missing pagination fixture session: " + key.sessionId());
             }
         }
+    }
+
+    /** Creates a message entry with caller-supplied text for tenant isolation assertions. */
+    static SessionEntry entry(
+            String sessionId, String id, String parentId, long revision, String text) {
+        return SessionEntry.message(
+                id,
+                sessionId,
+                parentId,
+                revision,
+                UserMessage.text(text),
+                Instant.ofEpochMilli(1_700_000_000_000L + revision));
     }
 
     /** Counts rows in one of the fixed schema tables. */

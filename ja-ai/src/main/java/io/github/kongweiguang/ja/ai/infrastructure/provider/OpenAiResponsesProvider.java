@@ -285,7 +285,8 @@ public final class OpenAiResponsesProvider extends AbstractStreamingProvider {
                 if (!assembly.ended) {
                     accumulator.invalidateToolCall(
                             assembly.contentIndex,
-                            "Incomplete tool arguments after stream failure; raw=" + assembly.raw);
+                            "Incomplete tool arguments after stream failure (raw length="
+                                    + assembly.raw.length() + ")");
                     assembly.ended = true;
                 }
             }
@@ -426,11 +427,45 @@ public final class OpenAiResponsesProvider extends AbstractStreamingProvider {
             }
         }
 
-        /** Marks completed or incomplete responses and reads their final usage. */
+        /**
+         * Marks completed or incomplete responses and validates the exact incomplete termination reason.
+         *
+         * <p>Only {@code max_output_tokens} means the provider hit the output token limit. Other reasons
+         * (filtering, timeout, unknown, or missing metadata) must surface as real failures rather than a
+         * fake {@link StopReason#LENGTH} which could alter tool truncation handling.
+         */
         private void completeResponse(JsonObject root, boolean incomplete) {
             readResponse(root);
-            terminal = true;
-            stopReason = incomplete ? StopReason.LENGTH : StopReason.STOP;
+            if (!incomplete) {
+                terminal = true;
+                stopReason = StopReason.STOP;
+                return;
+            }
+            JsonObject response = ProviderRequestSupport.object(root, "response");
+            JsonObject details = response == null
+                    ? null
+                    : ProviderRequestSupport.object(response, "incomplete_details");
+            if (details == null) {
+                details = ProviderRequestSupport.object(root, "incomplete_details");
+            }
+            String reason = details == null
+                    ? null
+                    : ProviderRequestSupport.string(details, "reason");
+            if ("max_output_tokens".equals(reason)) {
+                terminal = true;
+                stopReason = StopReason.LENGTH;
+                return;
+            }
+            if ("content_filter".equals(reason)) {
+                throw JaException.providerError(
+                        "OpenAI Responses output was filtered: content_filter", false, null, null);
+            }
+            if (reason == null || reason.isBlank()) {
+                throw JaException.protocolError(
+                        "OpenAI Responses incomplete event is missing incomplete_details.reason");
+            }
+            throw JaException.protocolError(
+                    "OpenAI Responses incomplete event has unsupported reason: " + reason);
         }
 
         /** Returns and parses one final tool call exactly once. */

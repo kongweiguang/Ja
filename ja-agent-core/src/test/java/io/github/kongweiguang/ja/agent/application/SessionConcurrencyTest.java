@@ -178,7 +178,7 @@ class SessionConcurrencyTest {
         InMemorySessionStore store = new InMemorySessionStore();
         SessionKey key = SessionKey.of("unknown");
         store.createSession(key, "title", java.util.Map.of());
-        store.recordRunOperation(key.sessionId(), "operation", "run-missing");
+        store.recordRunOperation(key, "operation", "run-missing");
         AtomicInteger requests = new AtomicInteger();
         AgentMiddleware countdown = new AgentMiddleware() {
             @Override

@@ -208,6 +208,83 @@ class StreamableHttpMcpClientTest {
         }
     }
 
+    /** Verifies 401 and 403 auth failures never echo upstream bodies or credentials. */
+    @Test
+    void authenticationFailuresDiscardSensitiveResponseBodies() {
+        for (int status : new int[] {401, 403}) {
+            String leakedBody = "rejected Authorization: Bearer secret-xyz api_key=sk-live-secret123";
+            server.enqueue(new MockResponse().setResponseCode(status).setBody(leakedBody));
+            try (StreamableHttpMcpClient client = newClient(Duration.ofSeconds(2))) {
+                JaException error = assertThrows(
+                        JaException.class, () -> client.initialize(CancellationToken.none()));
+                assertEquals(JaErrorCode.UNAUTHORIZED, error.errorCode());
+                assertEquals(status, error.httpStatus());
+                assertEquals("MCP server HTTP " + status + " authentication failed", error.getMessage());
+                assertFalse(error.getMessage().contains("secret-xyz"));
+                assertFalse(error.getMessage().contains("sk-live-secret123"));
+                assertFalse(error.getMessage().contains("Authorization"));
+            }
+        }
+    }
+
+    /** Verifies non-auth HTTP failures redact and bound sensitive tokens in the response body. */
+    @Test
+    void http500ResponseBodyIsRedactedAndBounded() {
+        String leaked = "upstream failure Authorization: Bearer secret-xyz token=sk-live-secret123 "
+                + "api_key=super-secret-value";
+        server.enqueue(new MockResponse().setResponseCode(500).setBody(leaked));
+        try (StreamableHttpMcpClient client = newClient(Duration.ofSeconds(2))) {
+            JaException error = assertThrows(
+                    JaException.class, () -> client.initialize(CancellationToken.none()));
+            assertEquals(JaErrorCode.PROVIDER_ERROR, error.errorCode());
+            assertEquals(500, error.httpStatus());
+            assertTrue(error.getMessage().contains("500"));
+            assertTrue(error.getMessage().contains("[redacted]"));
+            assertFalse(error.getMessage().contains("secret-xyz"));
+            assertFalse(error.getMessage().contains("sk-live-secret123"));
+            assertFalse(error.getMessage().contains("super-secret-value"));
+        }
+    }
+
+    /** Verifies JSON-RPC error messages carrying credentials are sanitized before mapping. */
+    @Test
+    void jsonRpcErrorMessageIsRedacted() {
+        server.enqueue(json(initializeResult(1), null));
+        server.enqueue(accepted());
+        server.enqueue(json(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32603,"
+                        + "\"message\":\"upstream denied Bearer secret-xyz sk-live-secret123\","
+                        + "\"data\":{\"authorization\":\"Bearer secret-xyz\"}}}",
+                null));
+
+        try (StreamableHttpMcpClient client = newClient(Duration.ofSeconds(2))) {
+            client.initialize(CancellationToken.none());
+            JaException error = assertThrows(
+                    JaException.class, () -> client.listTools(CancellationToken.none()));
+            assertEquals(JaErrorCode.PROTOCOL_ERROR, error.errorCode());
+            assertTrue(error.getMessage().contains("-32603"));
+            assertTrue(error.getMessage().contains("[redacted]"));
+            assertFalse(error.getMessage().contains("secret-xyz"));
+            assertFalse(error.getMessage().contains("sk-live-secret123"));
+        }
+    }
+
+    /** Verifies probe error snapshots redact credentials before exposing status diagnostics. */
+    @Test
+    void probeErrorStatusIsRedacted() {
+        server.enqueue(new MockResponse()
+                .setResponseCode(500)
+                .setBody("failure Bearer secret-xyz sk-live-secret123"));
+        try (StreamableHttpMcpClient client = newClient(Duration.ofSeconds(2))) {
+            McpServerStatus status = client.probe(CancellationToken.none());
+            assertFalse(status.available());
+            assertTrue(status.errorMessage().contains("500"));
+            assertTrue(status.errorMessage().contains("[redacted]"));
+            assertFalse(status.errorMessage().contains("secret-xyz"));
+            assertFalse(status.errorMessage().contains("sk-live-secret123"));
+        }
+    }
+
     /** Verifies caller cancellation cancels the blocked HTTP exchange and reaches the caller promptly. */
     @Test
     void cancellationPropagatesToBlockedRequest() throws Exception {

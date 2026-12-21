@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.mcp.infrastructure;
 
 import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
 import io.github.kongweiguang.ja.ai.domain.json.JsonCodec;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
@@ -60,7 +61,7 @@ public final class StreamableHttpMcpClient implements McpClient {
     private static final String SSE_MEDIA_TYPE = "text/event-stream";
     private static final String SESSION_HEADER = "Mcp-Session-Id";
     private static final String PROTOCOL_HEADER = "MCP-Protocol-Version";
-    private static final int MAX_ERROR_BODY_CHARS = 1_024;
+    private static final int MAX_ERROR_BODY_CHARS = 256;
     private static final int MAX_LIST_PAGES = 1_000;
 
     private final McpServerConfig config;
@@ -491,15 +492,21 @@ public final class StreamableHttpMcpClient implements McpClient {
         }
     }
 
-    /** Builds a bounded, non-sensitive HTTP diagnostic from a response body. */
+    /**
+     * Builds a bounded, redacted HTTP diagnostic; authentication failures discard the upstream body
+     * because gateways may echo rejected credentials or internal policy details in it.
+     */
     private static String httpErrorMessage(HttpResponseSpec response) {
-        String body = response.body() == null ? "" : response.body().trim();
-        if (body.length() > MAX_ERROR_BODY_CHARS) {
-            body = body.substring(0, MAX_ERROR_BODY_CHARS) + "...";
+        int status = response.statusCode();
+        if (status == 401 || status == 403) {
+            return "MCP server HTTP " + status + " authentication failed";
         }
-        return body.isEmpty()
-                ? "MCP HTTP request failed with status " + response.statusCode()
-                : "MCP HTTP request failed with status " + response.statusCode() + ": " + body;
+        String body = response.body() == null ? "" : response.body().trim();
+        if (body.isEmpty()) {
+            return "MCP HTTP request failed with status " + status;
+        }
+        return "MCP HTTP request failed with status " + status + ": "
+                + SensitiveDataSanitizer.sanitizeDiagnostic(body, MAX_ERROR_BODY_CHARS);
     }
 
     /** Creates the owned streaming transport only after the endpoint has passed validation. */
@@ -539,16 +546,14 @@ public final class StreamableHttpMcpClient implements McpClient {
         return current;
     }
 
-    /** Returns a concise diagnostic without dumping configuration headers or tool arguments. */
+    /** Returns a concise, redacted diagnostic without dumping configuration headers or tool arguments. */
     private static String safeMessage(Throwable error) {
         Throwable unwrapped = unwrap(error);
         String message = unwrapped.getMessage();
         if (message == null || message.isBlank()) {
             return unwrapped.getClass().getSimpleName();
         }
-        return message.length() <= MAX_ERROR_BODY_CHARS
-                ? message
-                : message.substring(0, MAX_ERROR_BODY_CHARS) + "...";
+        return SensitiveDataSanitizer.sanitizeDiagnostic(message, MAX_ERROR_BODY_CHARS);
     }
 
     /** Rejects operations after close with the shared client-error category. */

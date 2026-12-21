@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.ai.infrastructure.provider;
 
 import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
 import io.github.kongweiguang.ja.ai.domain.model.StopReason;
@@ -108,6 +109,7 @@ public abstract class AbstractStreamingProvider implements ModelProvider {
             DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream) {
         AssistantMessageAccumulator accumulator = new AssistantMessageAccumulator(request, stream);
         try {
+            requestCancellation.throwIfCancelled();
             String credential = resolveCredential(request);
             accumulator.start();
             int attempt = 1;
@@ -117,6 +119,7 @@ public abstract class AbstractStreamingProvider implements ModelProvider {
                 try {
                     HttpRequestSpec httpRequest = buildRequest(request, credential);
                     transport.streamSse(httpRequest, parser::onEvent, requestCancellation);
+                    requestCancellation.throwIfCancelled();
                     AssistantMessage message = parser.complete();
                     requestCancellation.throwIfCancelled();
                     stream.complete(new AssistantMessageEvent.Done(message.stopReason(), message), message);
@@ -128,6 +131,7 @@ public abstract class AbstractStreamingProvider implements ModelProvider {
                     } catch (RuntimeException parserError) {
                         failure.addSuppressed(parserError);
                     }
+                    failure = finalizeFailure(failure, requestCancellation);
                     if (retryPolicy.shouldRetry(
                             attempt, failure, accumulator.hasEmittedVisibleOutput())) {
                         Duration delay = retryPolicy.nextDelay(attempt, failure);
@@ -140,6 +144,7 @@ public abstract class AbstractStreamingProvider implements ModelProvider {
                         attempt++;
                         continue;
                     }
+                    failure = finalizeFailure(failure, requestCancellation);
                     AssistantMessage errorMessage = accumulator.error(failure);
                     stream.fail(
                             new AssistantMessageEvent.Error(
@@ -149,7 +154,8 @@ public abstract class AbstractStreamingProvider implements ModelProvider {
                 }
             }
         } catch (Throwable error) {
-            JaException failure = normalize(error, requestCancellation);
+            JaException failure = finalizeFailure(
+                    normalize(error, requestCancellation), requestCancellation);
             AssistantMessage errorMessage = accumulator.error(failure);
             stream.fail(
                     new AssistantMessageEvent.Error(errorMessage.stopReason(), errorMessage, failure),
@@ -176,14 +182,14 @@ public abstract class AbstractStreamingProvider implements ModelProvider {
     /** Converts arbitrary adapter failures to stable errors and unwraps asynchronous wrappers. */
     private JaException normalize(Throwable error, CancellationToken cancellation) {
         if (cancellation.isCancelled()) {
-            return JaException.cancelled(cancellation.reason(), error);
+            return cancelled(cancellation, error);
         }
         Throwable unwrapped = error;
         while (unwrapped instanceof CompletionException && unwrapped.getCause() != null) {
             unwrapped = unwrapped.getCause();
         }
         if (unwrapped instanceof JaException jaException) {
-            return jaException;
+            return sanitizeFailure(jaException);
         }
         if (unwrapped instanceof InterruptedException) {
             Thread.currentThread().interrupt();
@@ -193,9 +199,56 @@ public abstract class AbstractStreamingProvider implements ModelProvider {
             return JaException.networkTimeout("Provider request timed out", unwrapped);
         }
         if (unwrapped instanceof IOException) {
-            return JaException.providerError("Provider I/O failed: " + unwrapped.getMessage(), true, null, unwrapped);
+            return JaException.providerError(
+                    "Provider I/O failed: " + SensitiveDataSanitizer.sanitize(unwrapped.getMessage()),
+                    true,
+                    null,
+                    unwrapped);
         }
-        return JaException.internalError("Provider adapter failed: " + unwrapped.getMessage(), unwrapped);
+        return JaException.internalError(
+                "Provider adapter failed: " + SensitiveDataSanitizer.sanitize(unwrapped.getMessage()),
+                unwrapped);
+    }
+
+    /** Builds the deterministic cancellation error with a non-null reason fallback. */
+    private static JaException cancelled(CancellationToken cancellation, Throwable cause) {
+        String reason = cancellation.reason();
+        return JaException.cancelled(
+                reason == null || reason.isBlank() ? "Cancelled" : reason, cause);
+    }
+
+    /**
+     * Re-checks cancellation at terminal classification boundaries so a failure racing with
+     * cancellation cannot surface as PROVIDER_ERROR or another protocol error.
+     */
+    private static JaException finalizeFailure(
+            JaException failure, CancellationToken cancellation) {
+        if (!cancellation.isCancelled()) {
+            return failure;
+        }
+        String reason = cancellation.reason();
+        String effectiveReason = reason == null || reason.isBlank() ? "Cancelled" : reason;
+        if (failure.errorCode() == JaErrorCode.CANCELLED
+                && Objects.equals(failure.getMessage(), effectiveReason)) {
+            return failure;
+        }
+        return JaException.cancelled(effectiveReason, failure);
+    }
+
+    /** Preserves provider error metadata while ensuring diagnostic messages never expose credentials. */
+    private static JaException sanitizeFailure(JaException failure) {
+        String original = failure.getMessage();
+        String sanitized = SensitiveDataSanitizer.sanitizeDiagnostic(original, 1_024);
+        if (Objects.equals(original, sanitized)) {
+            return failure;
+        }
+        return new JaException(
+                failure.errorCode(),
+                failure.retryable(),
+                failure.httpStatus(),
+                failure.retryAfter(),
+                sanitized,
+                failure.getCause());
     }
 
     /** Waits for backoff with a latch so cancellation does not need to wait for the full delay. */

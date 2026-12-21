@@ -262,6 +262,7 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
         private final Map<Integer, BlockAssembly> blocksByIndex = new LinkedHashMap<>();
         private final List<BlockAssembly> blockOrder = new ArrayList<>();
         private boolean terminal;
+        private boolean stopReasonReceived;
         private StopReason stopReason = StopReason.STOP;
         private String responseId;
         private long inputTokens;
@@ -296,7 +297,7 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
                 case "content_block_delta" -> appendBlockDelta(root);
                 case "content_block_stop" -> finishBlock(requireBlock(root));
                 case "message_delta" -> appendMessageDelta(root);
-                case "message_stop" -> terminal = true;
+                case "message_stop" -> terminateMessage(root);
                 case "error" -> throw streamError(root);
                 case "ping" -> {
                     // Keepalive requires no state transition.
@@ -313,6 +314,10 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
             if (!terminal) {
                 throw JaException.providerError(
                         "Anthropic stream ended before message_stop", true, null, null);
+            }
+            if (!stopReasonReceived) {
+                throw JaException.protocolError(
+                        "Anthropic stream reached message_stop without a non-empty stop_reason");
             }
             blockOrder.forEach(this::finishBlock);
             long total = totalTokens != 0 ? totalTokens : Math.addExact(inputTokens, outputTokens);
@@ -336,7 +341,8 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
                 if (!block.ended && block.kind == BlockKind.TOOL) {
                     accumulator.invalidateToolCall(
                             block.contentIndex,
-                            "Incomplete tool arguments after stream failure; raw=" + block.raw);
+                            "Incomplete tool arguments after stream failure (raw length="
+                                    + block.raw.length() + ")");
                     block.ended = true;
                 }
             }
@@ -437,14 +443,24 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
             JsonObject delta = ProviderRequestSupport.object(root, "delta");
             if (delta != null) {
                 String reason = ProviderRequestSupport.string(delta, "stop_reason");
-                if (reason != null) {
+                if (reason != null && !reason.isBlank()) {
                     stopReason = mapStopReason(reason);
+                    stopReasonReceived = true;
                 }
             }
             JsonObject usage = ProviderRequestSupport.object(root, "usage");
             if (usage != null) {
                 readUsage(usage);
             }
+        }
+
+        /** Closes the stream only after a real terminal reason has been observed. */
+        private void terminateMessage(JsonObject root) {
+            if (!stopReasonReceived) {
+                throw JaException.protocolError(
+                        "Anthropic stream reached message_stop without a non-empty stop_reason");
+            }
+            terminal = true;
         }
 
         /** Ends one block and parses complete tool input exactly once. */

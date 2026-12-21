@@ -6,6 +6,7 @@ import io.github.kongweiguang.ja.agent.domain.session.SessionConflictException;
 import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
 import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
+import io.github.kongweiguang.ja.agent.domain.session.SessionStore;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -93,6 +94,54 @@ final class SessionState {
                 snapshot.createdAt(),
                 updatedAt);
         return snapshot;
+    }
+
+    /**
+     * Atomically appends entries and binds an idempotency key under this state's single monitor.
+     *
+     * <p>Checking the key first makes retries safe even after the expected version advanced because
+     * the original operation succeeded; only a brand-new key participates in optimistic-lock checks.
+     */
+    synchronized SessionStore.OperationAppendResult appendEntriesWithOperation(
+            long expectedVersion,
+            String expectedTipEntryId,
+            List<SessionEntry> newEntries,
+            String operationKey,
+            String proposedRunId) {
+        return appendEntriesWithOperation(
+                expectedVersion,
+                expectedTipEntryId,
+                newEntries,
+                operationKey,
+                proposedRunId,
+                Instant.now());
+    }
+
+    /** Replays or performs one atomic append-with-operation using an explicit update timestamp. */
+    synchronized SessionStore.OperationAppendResult appendEntriesWithOperation(
+            long expectedVersion,
+            String expectedTipEntryId,
+            List<SessionEntry> newEntries,
+            String operationKey,
+            String proposedRunId,
+            Instant updatedAt) {
+        Objects.requireNonNull(newEntries, "newEntries");
+        Objects.requireNonNull(operationKey, "operationKey");
+        if (operationKey.isBlank()) {
+            throw JaException.invalidArgument("operationKey cannot be blank");
+        }
+        Objects.requireNonNull(proposedRunId, "proposedRunId");
+        if (proposedRunId.isBlank()) {
+            throw JaException.invalidArgument("proposedRunId cannot be blank");
+        }
+        String existing = operations.get(operationKey);
+        if (existing != null) {
+            return new SessionStore.OperationAppendResult(snapshot, existing, true);
+        }
+        SessionSnapshot updated = appendEntries(
+                expectedVersion, expectedTipEntryId, newEntries, updatedAt);
+        operations.put(operationKey, proposedRunId);
+        return new SessionStore.OperationAppendResult(updated, proposedRunId, false);
     }
 
     /** Moves the tip without copying entries and increments the mutation version once. */

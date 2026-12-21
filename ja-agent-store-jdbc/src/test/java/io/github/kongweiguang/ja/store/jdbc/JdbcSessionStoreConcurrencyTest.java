@@ -33,7 +33,8 @@ class JdbcSessionStoreConcurrencyTest {
     void concurrentAppendHasExactlyOneCasWinner(String mode) throws Exception {
         JdbcDataSource dataSource = JdbcTestSupport.dataSource(mode);
         JdbcSessionStore store = JdbcTestSupport.store(dataSource);
-        store.createSession(SessionKey.of("s"), "title", Map.of());
+        SessionKey key = SessionKey.of("s");
+        store.createSession(key, "title", Map.of());
         CountDownLatch ready = new CountDownLatch(WRITERS);
         CountDownLatch start = new CountDownLatch(1);
         ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
@@ -46,7 +47,7 @@ class JdbcSessionStoreConcurrencyTest {
                     try {
                         start.await();
                         store.appendEntries(
-                                "s",
+                                key,
                                 0L,
                                 null,
                                 List.of(JdbcTestSupport.entry("s", entryId, null, 1L)));
@@ -78,11 +79,11 @@ class JdbcSessionStoreConcurrencyTest {
             executor.shutdownNow();
         }
 
-        SessionSnapshot snapshot = store.findSession("s").orElseThrow();
+        SessionSnapshot snapshot = store.findSession(key).orElseThrow();
         assertEquals(1L, snapshot.version());
-        assertEquals(1, store.loadEntries("s").size());
-        assertEquals(snapshot.tipEntryId(), store.loadEntries("s").getFirst().id());
-        assertEquals(1L, store.loadEntries("s").getFirst().revision());
+        assertEquals(1, store.loadEntries(key).size());
+        assertEquals(snapshot.tipEntryId(), store.loadEntries(key).getFirst().id());
+        assertEquals(1L, store.loadEntries(key).getFirst().revision());
         assertEquals(1, JdbcTestSupport.count(dataSource, JdbcSessionSchema.SESSION_TABLE));
         assertEquals(1, JdbcTestSupport.count(dataSource, JdbcSessionSchema.ENTRY_TABLE));
         assertEquals(0, JdbcTestSupport.count(dataSource, JdbcSessionSchema.OPERATION_TABLE));
@@ -94,7 +95,8 @@ class JdbcSessionStoreConcurrencyTest {
     void concurrentOperationKeyHasOneBinding(String mode) throws Exception {
         JdbcDataSource dataSource = JdbcTestSupport.dataSource(mode);
         JdbcSessionStore store = JdbcTestSupport.store(dataSource);
-        store.createSession(SessionKey.of("s"), "title", Map.of());
+        SessionKey key = SessionKey.of("s");
+        store.createSession(key, "title", Map.of());
         CountDownLatch ready = new CountDownLatch(WRITERS);
         CountDownLatch start = new CountDownLatch(1);
         ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
@@ -106,7 +108,7 @@ class JdbcSessionStoreConcurrencyTest {
                     ready.countDown();
                     try {
                         start.await();
-                        store.recordRunOperation("s", "operation", runId);
+                        store.recordRunOperation(key, "operation", runId);
                         return runId;
                     } catch (SessionConflictException error) {
                         return "conflict";
@@ -132,8 +134,8 @@ class JdbcSessionStoreConcurrencyTest {
             }
             assertEquals(1, successes);
             assertEquals(WRITERS - 1, conflicts);
-            assertEquals(java.util.Optional.of(winner), store.findRunIdByOperationKey("s", "operation"));
-            assertEquals(0L, store.findSession("s").orElseThrow().version());
+            assertEquals(java.util.Optional.of(winner), store.findRunIdByOperationKey(key, "operation"));
+            assertEquals(0L, store.findSession(key).orElseThrow().version());
             assertEquals(1, JdbcTestSupport.count(dataSource, JdbcSessionSchema.OPERATION_TABLE));
         } finally {
             start.countDown();

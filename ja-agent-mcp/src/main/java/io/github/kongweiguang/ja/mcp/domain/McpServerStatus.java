@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.mcp.domain;
 
+import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
 import java.net.URI;
 import java.time.Instant;
 import java.util.Objects;
@@ -23,7 +24,9 @@ public record McpServerStatus(
         int toolCount,
         String errorMessage,
         Instant checkedAt) {
-    /** Validates the snapshot and its non-negative tool count. */
+    private static final int MAX_ERROR_CHARS = 256;
+
+    /** Validates the snapshot, bounds the diagnostic, and redacts embedded credentials. */
     public McpServerStatus {
         Objects.requireNonNull(serverId, "serverId");
         Objects.requireNonNull(endpoint, "endpoint");
@@ -31,5 +34,8 @@ public record McpServerStatus(
         if (toolCount < 0) {
             throw new IllegalArgumentException("toolCount cannot be negative");
         }
+        errorMessage = errorMessage == null
+                ? null
+                : SensitiveDataSanitizer.sanitizeDiagnostic(errorMessage, MAX_ERROR_CHARS);
     }
 }

@@ -8,9 +8,16 @@ import io.github.kongweiguang.ja.skills.domain.SkillSource;
 import io.github.kongweiguang.ja.skills.domain.SkillSourceException;
 import io.github.kongweiguang.ja.skills.domain.SkillValidationException;
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -114,8 +121,7 @@ public final class FileSystemSkillSource implements SkillSource {
             if (current.realRoot() == null) {
                 throw new IOException("Skill root is unavailable");
             }
-            Path realFile = resolveConfinedFile(current.realRoot(), path);
-            SkillDocument document = parser.parse(sourceId, realFile);
+            SkillDocument document = parseConfinedFile(current.realRoot(), path);
             if (!document.descriptor().name().equals(validName)) {
                 throw new SkillValidationException(
                         "Skill file name changed from '" + validName + "' to '"
@@ -208,7 +214,7 @@ public final class FileSystemSkillSource implements SkillSource {
         }
         Path location = realFile;
         try {
-            SkillDocument document = parser.parse(sourceId, realFile);
+            SkillDocument document = parseConfinedFile(realRoot, realFile);
             SkillDescriptor descriptor = document.descriptor();
             SkillDescriptor existing = discovery.descriptors.putIfAbsent(descriptor.name(), descriptor);
             if (existing == null) {
@@ -230,19 +236,144 @@ public final class FileSystemSkillSource implements SkillSource {
         }
     }
 
-    /** Revalidates root confinement at read time so a discovered path cannot be swapped to an outside target. */
+    /**
+     * Reads one confined skill file after no-follow inspection, then rechecks root ownership after open and read.
+     * Checking file identity when the filesystem exposes a file key catches same-root replacement races as well.
+     */
+    private SkillDocument parseConfinedFile(Path realRoot, Path candidate) throws IOException {
+        Path confined = resolveConfinedFile(realRoot, candidate);
+        BasicFileAttributes attributes = readAttributesNoFollow(confined, "Cannot inspect skill file");
+        Object fileKey = attributes.fileKey();
+        try (InputStream input = openConfinedStream(realRoot, confined, fileKey)) {
+            SkillDocument document = parser.parse(sourceId, confined.toString(), input);
+            verifyBoundary(realRoot, confined, fileKey, "after read");
+            return document;
+        }
+    }
+
+    /**
+     * Rejects symbolic-link drift with NOFOLLOW attributes and revalidates real-path confinement at read time.
+     * Permission and I/O failures are wrapped with the affected path so diagnostics stay actionable.
+     */
     static Path resolveConfinedFile(Path realRoot, Path candidate) throws IOException {
-        if (realRoot == null || !Files.isDirectory(realRoot)) {
+        if (realRoot == null) {
+            throw new IOException("Skill root is unavailable");
+        }
+        if (!Files.isDirectory(realRoot)) {
             throw new IOException("Skill root is not a directory: " + realRoot);
         }
-        Path realPath = candidate.toRealPath();
+        if (candidate == null) {
+            throw new IOException("Skill path is unavailable");
+        }
+        Path normalized = candidate.toAbsolutePath().normalize();
+        BasicFileAttributes attributes = readAttributesNoFollow(normalized, "Cannot inspect skill path");
+        if (attributes.isSymbolicLink()) {
+            throw new IOException("Skill path is a symbolic link: " + normalized);
+        }
+        if (!attributes.isRegularFile()) {
+            throw new IOException("Skill path is not a regular file: " + normalized);
+        }
+        Path realPath = resolveRealPath(normalized, "Cannot resolve skill path");
         if (!realPath.startsWith(realRoot)) {
             throw new IOException("Path outside skill root: " + realPath);
         }
-        if (!Files.isRegularFile(realPath)) {
-            throw new IOException("Skill path is not a file: " + realPath);
-        }
         return realPath;
+    }
+
+    /** Opens a no-follow read channel, then verifies the opened path still belongs to the root. */
+    private static InputStream openConfinedStream(
+            Path realRoot, Path confined, Object expectedFileKey) throws IOException {
+        SeekableByteChannel channel = openReadChannel(confined);
+        boolean transferred = false;
+        try {
+            verifyBoundary(realRoot, confined, expectedFileKey, "after open");
+            InputStream input = Channels.newInputStream(channel);
+            transferred = true;
+            return input;
+        } finally {
+            if (!transferred) {
+                closeQuietly(channel);
+            }
+        }
+    }
+
+    /** Opens a read-only channel with NOFOLLOW_LINKS, falling back only when the provider cannot honor it. */
+    private static SeekableByteChannel openReadChannel(Path file) throws IOException {
+        try {
+            return Files.newByteChannel(
+                    file, Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS));
+        } catch (UnsupportedOperationException error) {
+            return openFallbackReadChannel(file);
+        } catch (SecurityException error) {
+            throw new IOException("Cannot open skill file due to restricted permissions: " + file, error);
+        } catch (IOException error) {
+            throw new IOException(
+                    "Cannot open skill file: " + file + " (" + safeMessage(error) + ")", error);
+        }
+    }
+
+    /** Opens the fallback read-only channel after preflight validation when NOFOLLOW is unsupported. */
+    private static SeekableByteChannel openFallbackReadChannel(Path file) throws IOException {
+        try {
+            return FileChannel.open(file, StandardOpenOption.READ);
+        } catch (SecurityException error) {
+            throw new IOException("Cannot open skill file due to restricted permissions: " + file, error);
+        } catch (IOException error) {
+            throw new IOException(
+                    "Cannot open skill file: " + file + " (" + safeMessage(error) + ")", error);
+        }
+    }
+
+    /** Rechecks no-follow type, optional file identity, and real-path confinement for one boundary phase. */
+    private static void verifyBoundary(
+            Path realRoot, Path file, Object expectedFileKey, String phase) throws IOException {
+        BasicFileAttributes attributes = readAttributesNoFollow(file, "Cannot verify skill path " + phase);
+        if (attributes.isSymbolicLink()) {
+            throw new IOException("Skill path became a symbolic link " + phase + ": " + file);
+        }
+        if (!attributes.isRegularFile()) {
+            throw new IOException("Skill path is not a regular file " + phase + ": " + file);
+        }
+        if (expectedFileKey != null
+                && attributes.fileKey() != null
+                && !expectedFileKey.equals(attributes.fileKey())) {
+            throw new IOException("Skill file changed " + phase + ": " + file);
+        }
+        Path realPath = resolveRealPath(file, "Cannot resolve skill path " + phase);
+        if (!realPath.startsWith(realRoot)) {
+            throw new IOException("Path outside skill root " + phase + ": " + realPath);
+        }
+    }
+
+    /** Reads NOFOLLOW attributes and turns permission or I/O failures into clear path-aware errors. */
+    private static BasicFileAttributes readAttributesNoFollow(Path path, String action) throws IOException {
+        try {
+            return Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        } catch (SecurityException error) {
+            throw new IOException(action + " due to restricted permissions: " + path, error);
+        } catch (IOException error) {
+            throw new IOException(action + ": " + path + " (" + safeMessage(error) + ")", error);
+        }
+    }
+
+    /** Resolves the canonical path and reports permission or I/O failures with the affected path. */
+    private static Path resolveRealPath(Path path, String action) throws IOException {
+        try {
+            return path.toRealPath();
+        } catch (SecurityException error) {
+            throw new IOException(action + " due to restricted permissions: " + path, error);
+        } catch (IOException error) {
+            throw new IOException(action + ": " + path + " (" + safeMessage(error) + ")", error);
+        }
+    }
+
+    /** Closes an unclaimed channel without hiding the boundary failure that caused the abandonment. */
+    private static void closeQuietly(SeekableByteChannel channel) {
+        try {
+            channel.close();
+        } catch (IOException ignored) {
+            // Preserve the original open or validation error.
+        }
     }
 
     /** Resolves symlinks and rejects any real path outside the configured root before reading it. */

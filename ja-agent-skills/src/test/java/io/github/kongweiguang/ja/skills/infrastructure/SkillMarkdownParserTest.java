@@ -167,6 +167,92 @@ class SkillMarkdownParserTest {
                         () -> parser.parse("test", "memory:large", oversizedBody)));
     }
 
+    /** Verifies multi-byte in-memory input respects the UTF-8 byte budget rather than UTF-16 length. */
+    @Test
+    void rejectsMultibyteInMemoryInputExceedingUtf8ByteBudget() {
+        // Arrange: 349,526 three-byte characters fit under the character count but exceed the byte limit.
+        String multibyte = "你".repeat(SkillMarkdownParser.MAX_FILE_BYTES / 3 + 1);
+        assertTrue(multibyte.length() <= SkillMarkdownParser.MAX_FILE_BYTES);
+        assertTrue(multibyte.getBytes(StandardCharsets.UTF_8).length > SkillMarkdownParser.MAX_FILE_BYTES);
+
+        // Act and assert
+        SkillValidationException error = assertThrows(SkillValidationException.class,
+                () -> parser.parse("test", "memory:multibyte", multibyte));
+        assertTrue(error.getMessage().contains("UTF-8 bytes"));
+    }
+
+    /** Verifies a shallow YAML object with hundreds of fields is rejected during streaming. */
+    @Test
+    void rejectsShallowYamlObjectExceedingFieldBudget() {
+        // Arrange
+        StringBuilder markdown = new StringBuilder("---\nname: shallow\ndescription: Shallow\n");
+        for (int index = 0; index < 298; index++) {
+            markdown.append("extra-").append(index).append(": value\n");
+        }
+        markdown.append("---\nBody");
+
+        // Act and assert
+        SkillValidationException error = assertThrows(SkillValidationException.class,
+                () -> parser.parse("test", "memory:shallow-fields", markdown.toString()));
+        assertTrue(error.getMessage().contains("field count exceeds"));
+    }
+
+    /** Verifies an oversized YAML array with hundreds of tags is rejected during streaming. */
+    @Test
+    void rejectsYamlArrayExceedingElementBudget() {
+        // Arrange
+        StringBuilder markdown = new StringBuilder("---\nname: tags\ndescription: Many tags\ntags: [");
+        for (int index = 0; index < 500; index++) {
+            if (index > 0) {
+                markdown.append(", ");
+            }
+            markdown.append("tag").append(index);
+        }
+        markdown.append("]\n---\nBody");
+
+        // Act and assert
+        SkillValidationException error = assertThrows(SkillValidationException.class,
+                () -> parser.parse("test", "memory:many-tags", markdown.toString()));
+        assertTrue(error.getMessage().contains("array element count exceeds"));
+    }
+
+    /** Verifies an individual YAML scalar exceeding the UTF-8 byte budget is rejected. */
+    @Test
+    void rejectsYamlScalarExceedingByteBudget() {
+        // Arrange
+        String markdown = "---\nname: scalar\ndescription: "
+                + "x".repeat(SkillMarkdownParser.MAX_YAML_SCALAR_BYTES + 1)
+                + "\n---\nBody";
+
+        // Act and assert
+        SkillValidationException error = assertThrows(SkillValidationException.class,
+                () -> parser.parse("test", "memory:scalar", markdown));
+        assertTrue(error.getMessage().contains("scalar exceeds"));
+    }
+
+    /** Verifies total YAML token volume is bounded even when field and array counts stay legal. */
+    @Test
+    void rejectsYamlTokenCountExceedingBudget() {
+        // Arrange: 120 legal fields each holding a legal 15-element array exceeds the 2,048 token cap.
+        StringBuilder markdown = new StringBuilder("---\nname: tokens\ndescription: Many tokens\n");
+        for (int field = 0; field < 120; field++) {
+            markdown.append("extra-").append(field).append(": [");
+            for (int element = 0; element < 15; element++) {
+                if (element > 0) {
+                    markdown.append(", ");
+                }
+                markdown.append(element);
+            }
+            markdown.append("]\n");
+        }
+        markdown.append("---\nBody");
+
+        // Act and assert
+        SkillValidationException error = assertThrows(SkillValidationException.class,
+                () -> parser.parse("test", "memory:tokens", markdown.toString()));
+        assertTrue(error.getMessage().contains("token count exceeds"));
+    }
+
     /** Verifies deeply nested YAML is rejected before it can exhaust the parser stack or heap. */
     @Test
     void rejectsExcessiveYamlNesting() {

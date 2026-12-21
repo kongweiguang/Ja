@@ -325,7 +325,8 @@ public final class OpenAiCompletionsProvider extends AbstractStreamingProvider {
                 if (!assembly.ended) {
                     accumulator.invalidateToolCall(
                             assembly.contentIndex,
-                            "Incomplete tool arguments after stream failure; raw=" + assembly.raw);
+                            "Incomplete tool arguments after stream failure (raw length="
+                                    + assembly.raw.length() + ")");
                     assembly.ended = true;
                 }
             }

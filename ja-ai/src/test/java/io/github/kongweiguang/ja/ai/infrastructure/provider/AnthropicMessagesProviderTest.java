@@ -21,9 +21,14 @@ import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
 import io.github.kongweiguang.ja.ai.domain.spi.RetryPolicy;
 import io.github.kongweiguang.ja.ai.domain.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
+import io.github.kongweiguang.ja.ai.domain.stream.CancellationTokenSource;
 import io.github.kongweiguang.ja.ai.domain.stream.EventStream;
+import io.github.kongweiguang.ja.ai.domain.stream.EventSubscriber;
+import io.github.kongweiguang.ja.ai.domain.stream.SequencedEvent;
 import io.github.kongweiguang.ja.ai.infrastructure.http.OkHttpTransport;
 import io.github.kongweiguang.ja.ai.support.ProviderTestSupport.Collector;
+import io.github.kongweiguang.ja.ai.support.StreamingSseServer;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import okhttp3.mockwebserver.MockResponse;
@@ -169,6 +174,31 @@ class AnthropicMessagesProviderTest {
         collector.close();
     }
 
+    /** Verifies message_stop without any real message_delta.stop_reason is a C0200 protocol failure. */
+    @Test
+    void missingStopReasonAtMessageStopFailsWithProtocolError() throws Exception {
+        enqueueSse(""
+                + sse("{\"type\":\"message_start\",\"message\":{\"id\":\"msg-missing-stop\","
+                        + "\"usage\":{}}}")
+                + sse("{\"type\":\"message_delta\",\"delta\":{},\"usage\":{}}")
+                + sse("{\"type\":\"message_stop\"}"));
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(anthropic(server)), CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        ExecutionException failure = assertThrows(ExecutionException.class,
+                () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        collector.awaitTerminal();
+
+        JaException error = (JaException) failure.getCause();
+        assertEquals(JaErrorCode.PROTOCOL_ERROR, error.errorCode());
+        assertEquals("C0200", error.code());
+        AssistantMessageEvent.Error terminal = (AssistantMessageEvent.Error) collector.payloads()
+                .get(collector.payloads().size() - 1);
+        assertEquals(StopReason.ERROR, terminal.reason());
+        collector.close();
+    }
+
     /** Verifies Anthropic error events become structured failures instead of successful completion. */
     @Test
     void mapsErrorEventToStructuredFailure() throws Exception {
@@ -187,6 +217,48 @@ class AnthropicMessagesProviderTest {
         assertInstanceOf(AssistantMessageEvent.Error.class,
                 collector.payloads().get(collector.payloads().size() - 1));
         collector.close();
+    }
+
+    /** Verifies external cancellation interrupts an open Anthropic stream as CANCELLED/ABORTED. */
+    @Test
+    void cancellationInterruptsOpenSseStream() throws Exception {
+        String payload = ""
+                + sse("{\"type\":\"message_start\",\"message\":{\"id\":\"msg-open\",\"usage\":{}}}")
+                + sse("{\"type\":\"content_block_start\",\"index\":0,"
+                        + "\"content_block\":{\"type\":\"text\",\"text\":\"\"}}")
+                + sse("{\"type\":\"content_block_delta\",\"index\":0,"
+                        + "\"delta\":{\"type\":\"text_delta\",\"text\":\"waiting\"}}");
+        try (StreamingSseServer openServer = new StreamingSseServer(payload);
+             CancellationTokenSource cancellation = new CancellationTokenSource();
+             Collector collector = new Collector()) {
+            EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                    request(anthropic(openServer.uri("/v1/messages"))), cancellation);
+            CountDownLatch delta = new CountDownLatch(1);
+            collector.attach(stream);
+            stream.subscribe(new EventSubscriber<>() {
+                @Override
+                public void onEvent(SequencedEvent<AssistantMessageEvent> event) {
+                    if (event.event() instanceof AssistantMessageEvent.TextDelta) {
+                        delta.countDown();
+                    }
+                }
+            });
+            assertTrue(delta.await(5, TimeUnit.SECONDS));
+
+            long started = System.nanoTime();
+            cancellation.cancel("test-stop");
+            ExecutionException failure = assertThrows(ExecutionException.class,
+                    () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            collector.awaitTerminal();
+
+            assertTrue(elapsedMillis < 3_000, "Cancellation took " + elapsedMillis + "ms");
+            assertInstanceOf(JaException.class, failure.getCause());
+            assertEquals(JaErrorCode.CANCELLED, ((JaException) failure.getCause()).errorCode());
+            assertEquals(StopReason.ABORTED, ((AssistantMessageEvent.Error) collector.payloads()
+                    .get(collector.payloads().size() - 1)).reason());
+            openServer.verifyNoServerFailure();
+        }
     }
 
     /** Enqueues one local SSE response. */

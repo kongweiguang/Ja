@@ -36,6 +36,7 @@ import io.github.kongweiguang.ja.agent.infrastructure.store.InMemorySessionStore
 import io.github.kongweiguang.ja.agent.infrastructure.store.JsonlSessionStore;
 import io.github.kongweiguang.ja.spring.properties.JaAgentProperties;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -75,6 +76,7 @@ class JaAgentAutoConfigurationTest {
             assertThat(runtime.model().model()).isEqualTo("gpt-4.1-mini");
             assertThat(runtime.model().api()).isEqualTo(ModelApi.OPENAI_COMPLETIONS);
             assertThat(runtime.maxTurns()).isEqualTo(16);
+            assertThat(runtime.shutdownTimeout()).isEqualTo(Duration.ofSeconds(5));
             assertThat(runtime.contextBudget().contextWindowTokens()).isEqualTo(128_000);
             assertThat(runtime.contextBudget().outputReserveTokens()).isEqualTo(8_192);
             assertThat(runtime.contextBudget().autoCompactThreshold()).isEqualTo(0.80);
@@ -87,6 +89,16 @@ class JaAgentAutoConfigurationTest {
                     .contains(ModelApi.OPENAI_COMPLETIONS,
                             ModelApi.OPENAI_RESPONSES,
                             ModelApi.ANTHROPIC_MESSAGES);
+        });
+    }
+
+    /** Binds the finite runtime shutdown deadline through relaxed Boot property binding. */
+    @Test
+    void shutdownTimeoutIsBoundFromProperties() {
+        contextRunner.withPropertyValues("ja.agent.shutdown-timeout=2s").run(context -> {
+            assertThat(context).hasNotFailed();
+            assertThat(context.getBean(AgentRuntime.class).shutdownTimeout())
+                    .isEqualTo(Duration.ofSeconds(2));
         });
     }
 

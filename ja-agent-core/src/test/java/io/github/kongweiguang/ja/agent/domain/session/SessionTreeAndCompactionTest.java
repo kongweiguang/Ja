@@ -68,14 +68,15 @@ class SessionTreeAndCompactionTest {
         try (AgentRuntime runtime = AgentTestSupport.runtime(new ScriptedMockProvider())
                 .sessionStore(store)
                 .build()) {
-            AgentSession session = runtime.openSession(SessionKey.of("s"));
+            SessionKey key = SessionKey.of("s");
+            AgentSession session = runtime.openSession(key);
             SessionSnapshot first = store.appendEntries(
-                    "s", 0, null, List.of(entry("e1", null, 1, UserMessage.text("one"))));
+                    key, 0, null, List.of(entry("e1", null, 1, UserMessage.text("one"))));
             SessionSnapshot second = store.appendEntries(
-                    "s", first.version(), "e1", List.of(entry("e2", "e1", 2, UserMessage.text("two"))));
+                    key, first.version(), "e1", List.of(entry("e2", "e1", 2, UserMessage.text("two"))));
             session.branch("e1");
             SessionSnapshot branched = store.appendEntries(
-                    "s",
+                    key,
                     second.version() + 1,
                     "e1",
                     List.of(entry("e3", "e1", 4, UserMessage.text("three"))));
@@ -93,19 +94,19 @@ class SessionTreeAndCompactionTest {
             SessionConflictException conflict = assertThrows(
                     SessionConflictException.class,
                     () -> store.appendEntries(
-                            "s",
+                            key,
                             branched.version(),
                             "e3",
                             List.of(entry("stale", "e3", branched.version() + 1, UserMessage.text("stale")))));
             assertEquals("A0409", conflict.code());
 
-            store.recordRunOperation("s", "operation", "run-1");
-            store.recordRunOperation("s", "operation", "run-1");
-            assertEquals(Optional.of("run-1"), store.findRunIdByOperationKey("s", "operation"));
+            store.recordRunOperation(key, "operation", "run-1");
+            store.recordRunOperation(key, "operation", "run-1");
+            assertEquals(Optional.of("run-1"), store.findRunIdByOperationKey(key, "operation"));
             assertThrows(
                     SessionConflictException.class,
-                    () -> store.recordRunOperation("s", "operation", "run-2"));
-            assertEquals(Optional.of("run-1"), store.findRunIdByOperationKey("s", "operation"));
+                    () -> store.recordRunOperation(key, "operation", "run-2"));
+            assertEquals(Optional.of("run-1"), store.findRunIdByOperationKey(key, "operation"));
             assertEquals(1, store.listSessions("default", "default", 10, 0).size());
         }
     }
@@ -117,35 +118,35 @@ class SessionTreeAndCompactionTest {
         SessionKey key = new SessionKey("tenant", "user", "session/一");
         store.createSession(key, "title", Map.of("key", "value"));
         SessionSnapshot first = store.appendEntries(
-                key.sessionId(), 0, null, List.of(entry(key.sessionId(), "e1", null, 1, UserMessage.text("one"))));
+                key, 0, null, List.of(entry(key.sessionId(), "e1", null, 1, UserMessage.text("one"))));
         SessionSnapshot second = store.appendEntries(
-                key.sessionId(),
+                key,
                 first.version(),
                 "e1",
                 List.of(entry(key.sessionId(), "e2", "e1", 2, UserMessage.text("two"))));
-        store.switchTip(key.sessionId(), second.version(), "e1");
+        store.switchTip(key, second.version(), "e1");
         SessionSnapshot tip = store.appendEntries(
-                key.sessionId(),
+                key,
                 second.version() + 1,
                 "e1",
                 List.of(entry(key.sessionId(), "e3", "e1", 4, UserMessage.text("three"))));
-        store.recordRunOperation(key.sessionId(), "operation", "run-1");
+        store.recordRunOperation(key, "operation", "run-1");
 
         JsonlSessionStore restored = new JsonlSessionStore(directory);
-        SessionSnapshot restoredTip = restored.findSession(key.sessionId()).orElseThrow();
+        SessionSnapshot restoredTip = restored.findSession(key).orElseThrow();
         assertEquals(tip, restoredTip);
-        assertEquals(store.loadEntries(key.sessionId()), restored.loadEntries(key.sessionId()));
+        assertEquals(store.loadEntries(key), restored.loadEntries(key));
         assertEquals(
                 List.of("e1", "e3"),
-                ids(new SessionTree(restoredTip, restored.loadEntries(key.sessionId())).activePath()));
+                ids(new SessionTree(restoredTip, restored.loadEntries(key)).activePath()));
         assertEquals(
                 Optional.of("run-1"),
-                restored.findRunIdByOperationKey(key.sessionId(), "operation"));
+                restored.findRunIdByOperationKey(key, "operation"));
         assertEquals(1, restored.listSessions("tenant", "user", 10, 0).size());
         assertTrue(restored.listSessions("other", "user", 10, 0).isEmpty());
         assertThrows(
                 SessionConflictException.class,
-                () -> restored.appendEntries(key.sessionId(), 0, null, List.of()));
+                () -> restored.appendEntries(key, 0, null, List.of()));
         try (var files = Files.list(directory)) {
             assertTrue(files.noneMatch(path -> path.getFileName().toString().endsWith(".tmp")));
         }
@@ -159,8 +160,8 @@ class SessionTreeAndCompactionTest {
         store.createSession(SessionKey.of("A"), "upper", Map.of());
 
         assertEquals(2, store.listSessions("default", "default", 10, 0).size());
-        assertEquals("lower", store.findSession("a").orElseThrow().title());
-        assertEquals("upper", store.findSession("A").orElseThrow().title());
+        assertEquals("lower", store.findSession(SessionKey.of("a")).orElseThrow().title());
+        assertEquals("upper", store.findSession(SessionKey.of("A")).orElseThrow().title());
     }
 
     /** Verifies two concurrent writers cannot both win the same JSONL compare-and-set append. */
@@ -181,7 +182,10 @@ class SessionTreeAndCompactionTest {
                 try {
                     start.await();
                     store.appendEntries(
-                            "s", 0, null, List.of(entry(entryId, null, 1, UserMessage.text(entryId))));
+                            SessionKey.of("s"),
+                            0,
+                            null,
+                            List.of(entry(entryId, null, 1, UserMessage.text(entryId))));
                     successes.incrementAndGet();
                 } catch (InterruptedException error) {
                     Thread.currentThread().interrupt();
@@ -202,7 +206,7 @@ class SessionTreeAndCompactionTest {
         assertEquals(0, failures.get());
         assertEquals(1, successes.get());
         assertEquals(1, conflicts.get());
-        assertEquals(1, store.loadEntries("s").size());
+        assertEquals(1, store.loadEntries(SessionKey.of("s")).size());
     }
 
     /** Verifies compaction skips an unsafe user boundary and appends rather than rewriting old entries. */
@@ -290,11 +294,12 @@ class SessionTreeAndCompactionTest {
                 .sessionStore(store)
                 .compaction(new ContextBudget(10, 1, 0.80, 1), compaction)
                 .build()) {
-            AgentSession session = runtime.openSession(SessionKey.of("s"));
-            store.appendEntries("s", 0, null, List.of(entry("e1", null, 1, UserMessage.text("old one"))));
-            store.appendEntries("s", 1, "e1", List.of(entry("e2", "e1", 2, assistant("old answer"))));
-            store.appendEntries("s", 2, "e2", List.of(entry("e3", "e2", 3, UserMessage.text("recent one"))));
-            store.appendEntries("s", 3, "e3", List.of(entry("e4", "e3", 4, assistant("recent answer"))));
+            SessionKey key = SessionKey.of("s");
+            AgentSession session = runtime.openSession(key);
+            store.appendEntries(key, 0, null, List.of(entry("e1", null, 1, UserMessage.text("old one"))));
+            store.appendEntries(key, 1, "e1", List.of(entry("e2", "e1", 2, assistant("old answer"))));
+            store.appendEntries(key, 2, "e2", List.of(entry("e3", "e2", 3, UserMessage.text("recent one"))));
+            store.appendEntries(key, 3, "e3", List.of(entry("e4", "e3", 4, assistant("recent answer"))));
             AgentRun run = session.prompt("new");
             assertTrue(summaryStarted.await(5, TimeUnit.SECONDS));
             assertEquals(RunState.COMPACTING, run.state());

@@ -16,6 +16,8 @@ import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
 import io.github.kongweiguang.ja.ai.domain.model.SystemMessage;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
+import com.fasterxml.jackson.core.JacksonException;
+import com.fasterxml.jackson.core.JsonLocation;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -162,9 +164,11 @@ final class ProviderRequestSupport {
     }
 
     /**
-     * Parses complete tool arguments or returns an invalid call containing both cause and raw text.
+     * Parses complete tool arguments or returns a safe invalid-call diagnostic without raw JSON text.
      *
-     * <p>Partial JSON is never returned as a valid object, preventing accidental tool execution.
+     * <p>Raw arguments may contain credentials, so failures only retain an error category, a parser
+     * location when available, and the raw character length. Partial JSON is never returned as a valid
+     * object, preventing accidental tool execution.
      */
     static ToolCall parseToolCall(String id, String name, String rawArguments, JsonCodec codec) {
         String raw = rawArguments == null ? "" : rawArguments;
@@ -176,13 +180,33 @@ final class ProviderRequestSupport {
             return ToolCall.invalid(
                     id,
                     name,
-                    "Invalid tool arguments: expected a JSON object; raw=" + raw);
+                    "Invalid tool arguments: expected a JSON object (raw length=" + raw.length() + ")");
         } catch (JaException error) {
-            return ToolCall.invalid(
-                    id,
-                    name,
-                    "Invalid tool arguments JSON: " + error.getMessage() + "; raw=" + raw);
+            return ToolCall.invalid(id, name, malformedArgumentsMessage(error, raw.length()));
         }
+    }
+
+    /** Builds a safe malformed-JSON summary from parser location metadata without echoing input text. */
+    private static String malformedArgumentsMessage(JaException error, int rawLength) {
+        JsonLocation location = jacksonLocation(error);
+        if (location != null) {
+            return "Malformed JSON object at line " + location.getLineNr()
+                    + ", column " + location.getColumnNr()
+                    + " (raw length=" + rawLength + ")";
+        }
+        return "Malformed JSON object (raw length=" + rawLength + ")";
+    }
+
+    /** Extracts Jackson source coordinates when the configured codec retained the original parse cause. */
+    private static JsonLocation jacksonLocation(Throwable error) {
+        Throwable current = error;
+        while (current != null) {
+            if (current instanceof JacksonException jackson && jackson.getLocation() != null) {
+                return jackson.getLocation();
+            }
+            current = current.getCause() == current ? null : current.getCause();
+        }
+        return null;
     }
 
     /** Creates a consistent third-party protocol error for an upstream field type mismatch. */

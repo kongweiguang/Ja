@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import okhttp3.Call;
 import okhttp3.ConnectionPool;
@@ -76,8 +77,10 @@ public final class OkHttpTransport implements HttpTransport, AutoCloseable {
         try (Response response = call.execute()) {
             HttpResponseSpec spec = fromResponse(response);
             if (!spec.isSuccessful()) {
+                cancellation.throwIfCancelled();
                 throw HttpErrors.fromResponse(spec);
             }
+            cancellation.throwIfCancelled();
             return spec;
         } catch (IOException error) {
             throw HttpErrors.fromIo(error, cancellation);
@@ -103,16 +106,27 @@ public final class OkHttpTransport implements HttpTransport, AutoCloseable {
         CountDownLatch terminated = new CountDownLatch(1);
         AtomicReference<Throwable> failure = new AtomicReference<>();
         AtomicReference<EventSource> sourceReference = new AtomicReference<>();
+        // Tracks the cancellation callback itself so custom tokens cannot lose that signal in a race
+        // where the callback runs before the shared source reference is visible.
+        AtomicBoolean cancellationTriggered = new AtomicBoolean();
         EventSourceListener eventListener = new EventSourceListener() {
             @Override
             public void onEvent(EventSource eventSource, String id, String type, String data) {
                 if (terminated.getCount() == 0 || failure.get() != null) {
                     return;
                 }
+                if (cancellationRequested(cancellation, cancellationTriggered)) {
+                    failure.compareAndSet(null, cancelledFailure(cancellation, null));
+                    eventSource.cancel();
+                    return;
+                }
                 try {
                     listener.onEvent(new SseEvent(type, data, id, List.of()));
                 } catch (Throwable error) {
-                    failure.compareAndSet(null, listenerFailure(error));
+                    Throwable mapped = cancellationRequested(cancellation, cancellationTriggered)
+                            ? cancelledFailure(cancellation, error)
+                            : listenerFailure(error);
+                    failure.compareAndSet(null, mapped);
                     eventSource.cancel();
                     // onFailure/onClosed releases the waiter after OkHttp's callback chain ends.
                 }
@@ -120,21 +134,36 @@ public final class OkHttpTransport implements HttpTransport, AutoCloseable {
 
             @Override
             public void onClosed(EventSource eventSource) {
+                if (cancellationRequested(cancellation, cancellationTriggered)) {
+                    failure.compareAndSet(null, cancelledFailure(cancellation, null));
+                }
                 terminated.countDown();
             }
 
             @Override
             public void onFailure(EventSource eventSource, Throwable throwable, Response response) {
-                if (response != null) {
-                    failure.compareAndSet(null, responseFailure(response));
+                Throwable mapped;
+                if (cancellationRequested(cancellation, cancellationTriggered)) {
+                    mapped = cancelledFailure(cancellation, throwable);
+                } else if (response != null && !response.isSuccessful()) {
+                    mapped = responseFailure(response);
+                } else if (throwable != null) {
+                    // okhttp-sse passes the synthetic successful response on mid-stream failures;
+                    // the throwable, not the 200 status, describes the real failure.
+                    mapped = HttpErrors.fromIo(throwable, cancellation);
+                } else if (response != null) {
+                    mapped = JaException.internalError(
+                            "SSE event source failed with HTTP " + response.code(), null);
                 } else {
-                    failure.compareAndSet(null, HttpErrors.fromIo(throwable, cancellation));
+                    mapped = JaException.internalError("SSE event source failed without a cause", null);
                 }
+                failure.compareAndSet(null, mapped);
                 terminated.countDown();
             }
         };
 
         AutoCloseable registration = cancellation.onCancel(() -> {
+            cancellationTriggered.set(true);
             EventSource source = sourceReference.get();
             if (source != null) {
                 source.cancel();
@@ -144,7 +173,7 @@ public final class OkHttpTransport implements HttpTransport, AutoCloseable {
         try {
             EventSource source = eventSourceFactory.newEventSource(toOkHttpRequest(request), eventListener);
             sourceReference.set(source);
-            if (cancellation.isCancelled()) {
+            if (cancellationRequested(cancellation, cancellationTriggered)) {
                 source.cancel();
             }
             while (true) {
@@ -162,10 +191,13 @@ public final class OkHttpTransport implements HttpTransport, AutoCloseable {
 
         if (interrupted) {
             Thread.currentThread().interrupt();
+            if (cancellationRequested(cancellation, cancellationTriggered)) {
+                throw cancelledFailure(cancellation, failure.get());
+            }
             throw JaException.cancelled("SSE waiting thread was interrupted", failure.get());
         }
-        if (cancellation.isCancelled()) {
-            throw JaException.cancelled(cancellation.reason(), failure.get());
+        if (cancellationRequested(cancellation, cancellationTriggered)) {
+            throw cancelledFailure(cancellation, failure.get());
         }
         Throwable terminalFailure = failure.get();
         if (terminalFailure instanceof JaException jaException) {
@@ -236,6 +268,19 @@ public final class OkHttpTransport implements HttpTransport, AutoCloseable {
                     response.code(),
                     error);
         }
+    }
+
+    /** Treats an invoked cancellation callback as terminal cancellation even for custom tokens. */
+    private static boolean cancellationRequested(
+            CancellationToken cancellation, AtomicBoolean cancellationTriggered) {
+        return cancellationTriggered.get() || cancellation.isCancelled();
+    }
+
+    /** Builds the deterministic cancellation error with a non-null reason fallback. */
+    private static JaException cancelledFailure(CancellationToken cancellation, Throwable cause) {
+        String reason = cancellation.reason();
+        return JaException.cancelled(
+                reason == null || reason.isBlank() ? "Cancelled" : reason, cause);
     }
 
     /** Contains listener failures as module exceptions rather than losing them on OkHttp threads. */

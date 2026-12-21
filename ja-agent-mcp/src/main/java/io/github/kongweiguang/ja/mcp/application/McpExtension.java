@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.mcp.application;
 
 import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationTokenSource;
 import io.github.kongweiguang.ja.agent.domain.extension.AgentExtension;
@@ -45,7 +46,7 @@ public final class McpExtension implements AgentExtension, AutoCloseable {
     public static final String ID = "mcp";
 
     private static final Logger LOGGER = LoggerFactory.getLogger(McpExtension.class);
-    private static final int MAX_ERROR_CHARS = 1_024;
+    private static final int MAX_ERROR_CHARS = 256;
 
     private final List<ServerBinding> bindings;
     private final Object refreshLock = new Object();
@@ -304,11 +305,17 @@ public final class McpExtension implements AgentExtension, AutoCloseable {
 
     /** Creates a failed discovery result and emits only a bounded server-scoped diagnostic. */
     private Discovery failed(ServerBinding binding, String message, Throwable error) {
-        String diagnostic = message == null || message.isBlank() ? "MCP server unavailable" : message;
+        String raw = message == null || message.isBlank() ? "MCP server unavailable" : message;
+        String diagnostic = SensitiveDataSanitizer.sanitizeDiagnostic(raw, MAX_ERROR_CHARS);
         if (error == null) {
             LOGGER.warn("MCP server {} is unavailable: {}", binding.config().id(), diagnostic);
         } else {
-            LOGGER.warn("MCP server {} is unavailable: {}", binding.config().id(), diagnostic, error);
+            // Avoid logging the raw throwable message because injected clients may echo credentials.
+            LOGGER.warn(
+                    "MCP server {} is unavailable: {} ({})",
+                    binding.config().id(),
+                    diagnostic,
+                    error.getClass().getSimpleName());
         }
         return new Discovery(
                 List.of(),
@@ -355,9 +362,7 @@ public final class McpExtension implements AgentExtension, AutoCloseable {
         if (message == null || message.isBlank()) {
             return current.getClass().getSimpleName();
         }
-        return message.length() <= MAX_ERROR_CHARS
-                ? message
-                : message.substring(0, MAX_ERROR_CHARS) + "...";
+        return SensitiveDataSanitizer.sanitizeDiagnostic(message, MAX_ERROR_CHARS);
     }
 
     /** Removes a parent cancellation registration without masking the discovery result. */

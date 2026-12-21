@@ -40,7 +40,8 @@ class JdbcSessionStoreTransactionTest {
         DataSource dataSource = trackingDataSource(
                 h2, commits, rollbacks, closes, failRollback, lastAutoCommit);
         JdbcSessionStore store = new JdbcSessionStore(dataSource);
-        store.createSession(SessionKey.of("s"), "title", Map.of());
+        SessionKey key = SessionKey.of("s");
+        store.createSession(key, "title", Map.of());
 
         assertEquals(1, commits.get());
         assertEquals(Boolean.TRUE, lastAutoCommit.get());
@@ -48,7 +49,7 @@ class JdbcSessionStoreTransactionTest {
         assertThrows(
                 JaException.class,
                 () -> store.appendEntries(
-                        "s",
+                        key,
                         0,
                         null,
                         List.of(JdbcTestSupport.entry("s", "bad", "missing-parent", 1))));
@@ -60,7 +61,7 @@ class JdbcSessionStoreTransactionTest {
         JaException failure = assertThrows(
                 JaException.class,
                 () -> store.appendEntries(
-                        "s",
+                        key,
                         0,
                         null,
                         List.of(JdbcTestSupport.entry("s", "bad-2", "missing-parent", 1))));

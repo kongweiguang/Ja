@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.agent.application;
 
 import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
@@ -105,14 +106,12 @@ public final class AgentLoop {
                     new AgentEvent.RunFailed(
                             run.sessionId(), run.runId(), failure, terminalState));
             if (!cancelled) {
+                String diagnostic = SensitiveDataSanitizer.sanitizeDiagnostic(failure.getMessage(), 512);
                 LOGGER.warn(
                         "Agent run {} failed in session {}: {}",
                         run.runId(),
                         run.sessionId(),
-                        failure.getMessage());
-                if (LOGGER.isDebugEnabled()) {
-                    LOGGER.debug("Agent run failure detail", failure);
-                }
+                        diagnostic);
             }
         }
     }
@@ -252,7 +251,7 @@ public final class AgentLoop {
         if (assistantMessage.stopReason() == StopReason.ERROR) {
             String message = assistantMessage.errorMessage() == null
                     ? "Model provider returned an error"
-                    : assistantMessage.errorMessage();
+                    : SensitiveDataSanitizer.sanitize(assistantMessage.errorMessage());
             throw JaException.providerError(message, false, null, null);
         }
         if (assistantMessage.stopReason() == StopReason.ABORTED) {
@@ -431,22 +430,42 @@ public final class AgentLoop {
         run.transition(terminalState);
     }
 
-    /** Converts arbitrary failures to the module's structured exception without losing the cause. */
+    /** Converts arbitrary failures to sanitized structured exceptions without exposing credential text. */
     private static JaException asJaException(Throwable error) {
         Throwable unwrapped = unwrap(error);
         if (unwrapped instanceof JaException jaException) {
-            return jaException;
+            return sanitizeFailure(jaException);
         }
-        return JaException.internalError("Agent run failed: " + safeMessage(unwrapped), unwrapped);
+        return JaException.internalError(
+                "Agent run failed: " + SensitiveDataSanitizer.sanitize(safeMessage(unwrapped)),
+                unwrapped);
+    }
+
+    /** Sanitizes an existing failure message while preserving its structured retry and HTTP metadata. */
+    private static JaException sanitizeFailure(JaException failure) {
+        String original = failure.getMessage();
+        String sanitized = SensitiveDataSanitizer.sanitizeDiagnostic(original, 1_024);
+        if (Objects.equals(original, sanitized)) {
+            return failure;
+        }
+        return new JaException(
+                failure.errorCode(),
+                failure.retryable(),
+                failure.httpStatus(),
+                failure.retryAfter(),
+                sanitized,
+                failure.getCause());
     }
 
     /** Returns a runtime failure for asynchronous unwrapping call sites. */
     private static RuntimeException propagate(Throwable error) {
         Throwable unwrapped = unwrap(error);
         if (unwrapped instanceof RuntimeException runtimeException) {
-            return runtimeException;
+            return sanitizeFailure(asJaException(runtimeException));
         }
-        return JaException.internalError("Agent stream failed: " + safeMessage(unwrapped), unwrapped);
+        return JaException.internalError(
+                "Agent stream failed: " + SensitiveDataSanitizer.sanitize(safeMessage(unwrapped)),
+                unwrapped);
     }
 
     /** Unwraps completion and execution wrappers. */
@@ -471,7 +490,9 @@ public final class AgentLoop {
         try {
             registration.close();
         } catch (Exception error) {
-            LOGGER.warn("Failed to close provider event subscription", error);
+            LOGGER.warn(
+                    "Failed to close provider event subscription: {}",
+                    SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(error), 256));
         }
     }
 
@@ -512,8 +533,11 @@ public final class AgentLoop {
                     totalUsage);
         }
 
-        /** Builds the terminal result with the actual monotonic duration. */
+        /** Builds the terminal result with sanitized diagnostics and actual monotonic duration. */
         private AgentResult result(RunState state, String errorMessage) {
+            String sanitizedError = errorMessage == null
+                    ? null
+                    : SensitiveDataSanitizer.sanitizeDiagnostic(errorMessage, 1_024);
             return new AgentResult(
                     run.sessionId(),
                     run.runId(),
@@ -523,7 +547,7 @@ public final class AgentLoop {
                     totalUsage,
                     turns,
                     Duration.ofNanos(System.nanoTime() - startedAt),
-                    errorMessage);
+                    sanitizedError);
         }
     }
 }

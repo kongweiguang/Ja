@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.ai.infrastructure.provider;
 
 import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
 import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
@@ -188,7 +189,7 @@ public final class AssistantMessageAccumulator {
     public synchronized AssistantMessage error(JaException cause) {
         Objects.requireNonNull(cause, "cause");
         stopReason = cause.errorCode() == JaErrorCode.CANCELLED ? StopReason.ABORTED : StopReason.ERROR;
-        errorMessage = cause.getMessage();
+        errorMessage = SensitiveDataSanitizer.sanitizeDiagnostic(cause.getMessage(), 1_024);
         return snapshot(true);
     }
 

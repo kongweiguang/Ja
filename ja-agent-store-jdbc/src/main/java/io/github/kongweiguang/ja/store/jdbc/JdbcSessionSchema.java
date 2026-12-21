@@ -19,8 +19,9 @@ import javax.sql.DataSource;
 /**
  * Idempotent relational schema owner for the JDBC session repository adapter.
  *
- * <p>All identifiers are fixed DDL constants; runtime values are never interpolated into SQL. The
- * installation borrows and returns connections but never closes the supplied {@link DataSource}.
+ * <p>Every table is physically partitioned by {@code (tenant_id, user_id)} and every primary or
+ * foreign key includes that partition so equal session/entry/operation identifiers can never
+ * collide across tenant boundaries.
  *
  * @author kongweiguang
  */
@@ -36,13 +37,15 @@ public final class JdbcSessionSchema {
             "id, tenant_id, user_id, version, tip_entry_id, title, metadata_json, "
                     + "created_at_ms, updated_at_ms";
     private static final String ENTRY_COLUMNS =
-            "id, session_id, parent_id, revision, entry_type, payload_json, created_at_ms";
-    private static final String OPERATION_COLUMNS = "session_id, operation_key, run_id, created_at_ms";
+            "tenant_id, user_id, id, session_id, parent_id, revision, entry_type, payload_json, "
+                    + "created_at_ms";
+    private static final String OPERATION_COLUMNS =
+            "tenant_id, user_id, session_id, operation_key, run_id, created_at_ms";
 
     private static final String CREATE_SESSION_TABLE =
             """
             CREATE TABLE IF NOT EXISTS ja_session (
-                id VARCHAR(128) PRIMARY KEY,
+                id VARCHAR(128) NOT NULL,
                 tenant_id VARCHAR(128) NOT NULL,
                 user_id VARCHAR(128) NOT NULL,
                 version BIGINT NOT NULL,
@@ -50,34 +53,43 @@ public final class JdbcSessionSchema {
                 title VARCHAR(255),
                 metadata_json TEXT NOT NULL,
                 created_at_ms BIGINT NOT NULL,
-                updated_at_ms BIGINT NOT NULL
+                updated_at_ms BIGINT NOT NULL,
+                PRIMARY KEY (tenant_id, user_id, id)
             )
             """;
     private static final String CREATE_ENTRY_TABLE =
             """
             CREATE TABLE IF NOT EXISTS ja_session_entry (
-                id VARCHAR(128) PRIMARY KEY,
+                tenant_id VARCHAR(128) NOT NULL,
+                user_id VARCHAR(128) NOT NULL,
+                id VARCHAR(128) NOT NULL,
                 session_id VARCHAR(128) NOT NULL,
                 parent_id VARCHAR(128),
                 revision BIGINT NOT NULL,
                 entry_type VARCHAR(64) NOT NULL,
                 payload_json TEXT NOT NULL,
                 created_at_ms BIGINT NOT NULL,
-                CONSTRAINT uq_ja_session_entry_revision UNIQUE (session_id, revision),
-                CONSTRAINT fk_ja_session_entry_session FOREIGN KEY (session_id)
-                    REFERENCES ja_session (id) ON DELETE CASCADE
+                PRIMARY KEY (tenant_id, user_id, session_id, id),
+                CONSTRAINT uq_ja_session_entry_revision
+                    UNIQUE (tenant_id, user_id, session_id, revision),
+                CONSTRAINT fk_ja_session_entry_session
+                    FOREIGN KEY (tenant_id, user_id, session_id)
+                    REFERENCES ja_session (tenant_id, user_id, id) ON DELETE CASCADE
             )
             """;
     private static final String CREATE_OPERATION_TABLE =
             """
             CREATE TABLE IF NOT EXISTS ja_session_operation (
+                tenant_id VARCHAR(128) NOT NULL,
+                user_id VARCHAR(128) NOT NULL,
                 session_id VARCHAR(128) NOT NULL,
                 operation_key VARCHAR(256) NOT NULL,
                 run_id VARCHAR(128) NOT NULL,
                 created_at_ms BIGINT NOT NULL,
-                PRIMARY KEY (session_id, operation_key),
-                CONSTRAINT fk_ja_session_operation_session FOREIGN KEY (session_id)
-                    REFERENCES ja_session (id) ON DELETE CASCADE
+                PRIMARY KEY (tenant_id, user_id, session_id, operation_key),
+                CONSTRAINT fk_ja_session_operation_session
+                    FOREIGN KEY (tenant_id, user_id, session_id)
+                    REFERENCES ja_session (tenant_id, user_id, id) ON DELETE CASCADE
             )
             """;
     private static final String CREATE_SESSION_INDEX =
@@ -85,7 +97,7 @@ public final class JdbcSessionSchema {
                     + "(tenant_id, user_id, updated_at_ms)";
     private static final String CREATE_ENTRY_INDEX =
             "CREATE INDEX idx_ja_session_entry_session_parent ON ja_session_entry "
-                    + "(session_id, parent_id)";
+                    + "(tenant_id, user_id, session_id, parent_id)";
 
     /** Creates the schema and its indexes when absent; repeated installation is safe. */
     public static void install(DataSource dataSource) {
@@ -133,8 +145,13 @@ public final class JdbcSessionSchema {
                 ENTRY_TABLE,
                 "idx_ja_session_entry_session_parent",
                 false,
-                List.of("session_id", "parent_id"));
-        requireIndex(connection, ENTRY_TABLE, null, true, List.of("session_id", "revision"));
+                List.of("tenant_id", "user_id", "session_id", "parent_id"));
+        requireIndex(
+                connection,
+                ENTRY_TABLE,
+                null,
+                true,
+                List.of("tenant_id", "user_id", "session_id", "revision"));
     }
 
     /** Executes fixed DDL with a short-lived statement. */

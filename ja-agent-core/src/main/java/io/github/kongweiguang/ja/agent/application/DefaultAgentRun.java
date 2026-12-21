@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.application;
 
+import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationTokenSource;
 import io.github.kongweiguang.ja.ai.domain.stream.DefaultEventStream;
 import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
@@ -139,7 +140,11 @@ final class DefaultAgentRun implements AgentRun {
         try {
             terminalCallback.accept(this);
         } catch (RuntimeException error) {
-            LOGGER.warn("Terminal callback failed for run {}", runId, error);
+            String message = error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage();
+            LOGGER.warn(
+                    "Terminal callback failed for run {}: {}",
+                    runId,
+                    SensitiveDataSanitizer.sanitizeDiagnostic(message, 256));
         } finally {
             events.complete(terminalEvent, result);
         }

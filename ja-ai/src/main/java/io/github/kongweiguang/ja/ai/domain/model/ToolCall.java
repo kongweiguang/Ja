@@ -11,7 +11,7 @@ import java.util.Objects;
  * @param id provider call identifier
  * @param name tool name
  * @param arguments parsed JSON object arguments
- * @param argumentsError parse error and original raw text when arguments are invalid
+ * @param argumentsError safe parse error category, position, and length summary without raw JSON text
  */
 public record ToolCall(String id, String name, JsonObject arguments, String argumentsError)
         implements ContentBlock {
@@ -30,7 +30,7 @@ public record ToolCall(String id, String name, JsonObject arguments, String argu
         return new ToolCall(id, name, arguments, null);
     }
 
-    /** Creates an invalid call whose arguments are guaranteed to be empty. */
+    /** Creates an invalid call whose arguments are guaranteed to be empty and whose error is safe diagnostics. */
     public static ToolCall invalid(String id, String name, String argumentsError) {
         return new ToolCall(id, name, JsonObject.empty(), argumentsError);
     }

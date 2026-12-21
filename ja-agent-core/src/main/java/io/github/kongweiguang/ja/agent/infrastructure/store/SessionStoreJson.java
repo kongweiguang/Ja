@@ -141,6 +141,11 @@ final class SessionStoreJson {
         return string.value();
     }
 
+    /** Reads an optional nullable string field for replay metadata. */
+    static String optionalString(JsonObject object, String name) {
+        return nullableString(object, name);
+    }
+
     /** Reads a nullable string field. */
     private static String nullableString(JsonObject object, String name) {
         JsonValue value = object.get(name);

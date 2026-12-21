@@ -157,6 +157,7 @@ public class JaAgentAutoConfiguration {
                 .providerRegistry(providerRegistry)
                 .systemPrompt(nullToEmpty(properties.getSystemPrompt()))
                 .maxTurns(properties.getMaxTurns())
+                .shutdownTimeout(properties.getShutdownTimeout())
                 .toolExecutionMode(properties.getToolExecutionMode())
                 .steeringMode(properties.getSteeringMode())
                 .followUpMode(properties.getFollowUpMode())

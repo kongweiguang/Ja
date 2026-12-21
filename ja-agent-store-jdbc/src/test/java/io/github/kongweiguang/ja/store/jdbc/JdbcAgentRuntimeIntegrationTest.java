@@ -92,7 +92,7 @@ class JdbcAgentRuntimeIntegrationTest {
             assertTrue(session.tree().allEntries().stream()
                     .anyMatch(entry -> entry.type() == EntryType.COMPACTION));
             persistedSnapshot = session.snapshot();
-            persistedEntries = store.loadEntries(key.sessionId());
+            persistedEntries = store.loadEntries(key);
             persistedEntryCount = persistedEntries.size();
         }
 
@@ -101,7 +101,7 @@ class JdbcAgentRuntimeIntegrationTest {
         try (AgentRuntime restoredRuntime = runtime(restoredProvider, restoredStore)) {
             AgentSession restored = restoredRuntime.openSession(key);
             assertEquals(persistedSnapshot, restored.snapshot());
-            assertEquals(persistedEntries, restoredStore.loadEntries(key.sessionId()));
+            assertEquals(persistedEntries, restoredStore.loadEntries(key));
             assertEquals(persistedEntryCount, restored.tree().allEntries().size());
             assertTrue(restored.tree().allEntries().stream()
                     .anyMatch(entry -> entry.type() == EntryType.COMPACTION));

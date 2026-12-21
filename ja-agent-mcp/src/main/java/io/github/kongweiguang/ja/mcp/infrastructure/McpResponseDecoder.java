@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.mcp.infrastructure;
 
 import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
 import io.github.kongweiguang.ja.ai.domain.json.JsonBoolean;
 import io.github.kongweiguang.ja.ai.domain.json.JsonCodec;
@@ -29,7 +30,7 @@ import java.util.Objects;
  * @author kongweiguang
  */
 final class McpResponseDecoder {
-    private static final int MAX_ERROR_DATA_CHARS = 512;
+    private static final int MAX_ERROR_DIAGNOSTIC_CHARS = 256;
 
     private final JsonCodec codec;
 
@@ -241,17 +242,17 @@ final class McpResponseDecoder {
         } catch (ArithmeticException exception) {
             throw JaException.protocolError("MCP JSON-RPC error code is not an exact integer", exception);
         }
-        String message = requiredString(error, "message");
+        String rawMessage = requiredString(error, "message");
+        String message = SensitiveDataSanitizer.sanitizeDiagnostic(
+                rawMessage, MAX_ERROR_DIAGNOSTIC_CHARS);
         StringBuilder diagnostic = new StringBuilder("MCP JSON-RPC error ")
                 .append(code)
                 .append(": ")
                 .append(message);
         JsonValue data = error.get("data");
         if (data != null) {
-            String rendered = codec.toJson(data);
-            if (rendered.length() > MAX_ERROR_DATA_CHARS) {
-                rendered = rendered.substring(0, MAX_ERROR_DATA_CHARS) + "...";
-            }
+            String rendered = SensitiveDataSanitizer.sanitizeDiagnostic(
+                    codec.toJson(data), MAX_ERROR_DIAGNOSTIC_CHARS);
             diagnostic.append("; data=").append(rendered);
         }
         return JaException.of(

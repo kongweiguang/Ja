@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -75,6 +76,25 @@ class McpExtensionResilienceTest {
                             .map(tool -> tool.definition().name())
                             .toList());
             assertEquals(refreshed, extension.statuses());
+        }
+    }
+
+    /** Verifies extension statuses never echo credentials from an authentication failure body. */
+    @Test
+    void authenticationFailureStatusIsRedacted() {
+        slowServer.enqueue(new MockResponse()
+                .setResponseCode(401)
+                .setBody("rejected Bearer secret-xyz sk-live-secret123"));
+        McpServerConfig unauthorized =
+                config(slowServer, "unauthorized", Duration.ofSeconds(2), false);
+
+        try (McpExtension extension = new McpExtension(List.of(unauthorized))) {
+            McpServerStatus status = extension.refresh().getFirst();
+
+            assertFalse(status.available());
+            assertEquals("MCP server HTTP 401 authentication failed", status.errorMessage());
+            assertFalse(status.errorMessage().contains("secret-xyz"));
+            assertFalse(status.errorMessage().contains("sk-live-secret123"));
         }
     }
 }

@@ -20,9 +20,14 @@ import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
 import io.github.kongweiguang.ja.ai.domain.spi.RetryPolicy;
 import io.github.kongweiguang.ja.ai.domain.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
+import io.github.kongweiguang.ja.ai.domain.stream.CancellationTokenSource;
 import io.github.kongweiguang.ja.ai.domain.stream.EventStream;
+import io.github.kongweiguang.ja.ai.domain.stream.EventSubscriber;
+import io.github.kongweiguang.ja.ai.domain.stream.SequencedEvent;
 import io.github.kongweiguang.ja.ai.infrastructure.http.OkHttpTransport;
 import io.github.kongweiguang.ja.ai.support.ProviderTestSupport.Collector;
+import io.github.kongweiguang.ja.ai.support.StreamingSseServer;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import okhttp3.mockwebserver.MockResponse;
@@ -170,12 +175,13 @@ class OpenAiResponsesProviderTest {
         collector.close();
     }
 
-    /** Verifies response.incomplete maps to LENGTH rather than a generic provider failure. */
+    /** Verifies max_output_tokens is the only incomplete reason mapped to LENGTH. */
     @Test
-    void mapsIncompleteResponseToLength() throws Exception {
+    void mapsMaxOutputTokensIncompleteResponseToLength() throws Exception {
         enqueueSse(""
                 + sse("{\"type\":\"response.output_text.delta\",\"item_id\":\"msg-1\",\"delta\":\"partial\"}")
-                + sse("{\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp-5\"}}"));
+                + sse("{\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp-5\","
+                        + "\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}"));
         EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
                 request(responses(server)), CancellationToken.none());
         Collector collector = new Collector().attach(stream);
@@ -186,6 +192,89 @@ class OpenAiResponsesProviderTest {
         assertEquals(StopReason.LENGTH, message.stopReason());
         assertEquals("partial", message.text());
         collector.close();
+    }
+
+    /** Verifies content_filter incomplete responses fail explicitly instead of masquerading as LENGTH. */
+    @Test
+    void mapsContentFilterIncompleteResponseToError() throws Exception {
+        enqueueSse(""
+                + sse("{\"type\":\"response.output_text.delta\",\"item_id\":\"msg-1\",\"delta\":\"partial\"}")
+                + sse("{\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp-6\","
+                        + "\"incomplete_details\":{\"reason\":\"content_filter\"}}}"));
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(responses(server)), CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        ExecutionException failure = assertThrows(ExecutionException.class,
+                () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        collector.awaitTerminal();
+
+        JaException error = (JaException) failure.getCause();
+        assertEquals(JaErrorCode.PROVIDER_ERROR, error.errorCode());
+        AssistantMessageEvent.Error terminal = (AssistantMessageEvent.Error) collector.payloads()
+                .get(collector.payloads().size() - 1);
+        assertEquals(StopReason.ERROR, terminal.reason());
+        collector.close();
+    }
+
+    /** Verifies incomplete responses without a reason are protocol errors, never LENGTH. */
+    @Test
+    void mapsMissingIncompleteReasonToProtocolError() throws Exception {
+        enqueueSse(""
+                + sse("{\"type\":\"response.output_text.delta\",\"item_id\":\"msg-1\",\"delta\":\"partial\"}")
+                + sse("{\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp-7\"}}"));
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(responses(server)), CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        ExecutionException failure = assertThrows(ExecutionException.class,
+                () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        collector.awaitTerminal();
+
+        JaException error = (JaException) failure.getCause();
+        assertEquals(JaErrorCode.PROTOCOL_ERROR, error.errorCode());
+        AssistantMessageEvent.Error terminal = (AssistantMessageEvent.Error) collector.payloads()
+                .get(collector.payloads().size() - 1);
+        assertEquals(StopReason.ERROR, terminal.reason());
+        collector.close();
+    }
+
+    /** Verifies external cancellation interrupts an open Responses stream as CANCELLED/ABORTED. */
+    @Test
+    void cancellationInterruptsOpenSseStream() throws Exception {
+        try (StreamingSseServer openServer = new StreamingSseServer(sse(
+                     "{\"type\":\"response.output_text.delta\","
+                             + "\"item_id\":\"msg-1\",\"delta\":\"waiting\"}"));
+             CancellationTokenSource cancellation = new CancellationTokenSource();
+             Collector collector = new Collector()) {
+            EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                    request(responses(openServer.uri("/v1/responses"))), cancellation);
+            CountDownLatch delta = new CountDownLatch(1);
+            collector.attach(stream);
+            stream.subscribe(new EventSubscriber<>() {
+                @Override
+                public void onEvent(SequencedEvent<AssistantMessageEvent> event) {
+                    if (event.event() instanceof AssistantMessageEvent.TextDelta) {
+                        delta.countDown();
+                    }
+                }
+            });
+            assertTrue(delta.await(5, TimeUnit.SECONDS));
+
+            long started = System.nanoTime();
+            cancellation.cancel("test-stop");
+            ExecutionException failure = assertThrows(ExecutionException.class,
+                    () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            collector.awaitTerminal();
+
+            assertTrue(elapsedMillis < 3_000, "Cancellation took " + elapsedMillis + "ms");
+            assertInstanceOf(JaException.class, failure.getCause());
+            assertEquals(JaErrorCode.CANCELLED, ((JaException) failure.getCause()).errorCode());
+            assertEquals(StopReason.ABORTED, ((AssistantMessageEvent.Error) collector.payloads()
+                    .get(collector.payloads().size() - 1)).reason());
+            openServer.verifyNoServerFailure();
+        }
     }
 
     /** Enqueues one local SSE response. */

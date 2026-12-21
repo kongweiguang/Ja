@@ -2,6 +2,7 @@
 package io.github.kongweiguang.ja.mcp.infrastructure;
 
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
 import io.github.kongweiguang.ja.ai.domain.json.JsonCodec;
 import io.github.kongweiguang.ja.ai.domain.json.JsonNumber;
@@ -46,6 +47,7 @@ import org.slf4j.LoggerFactory;
  */
 final class OkHttpStreamableTransport implements HttpTransport, AutoCloseable {
     private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
+    private static final int MAX_ERROR_BODY_CHARS = 256;
     private static final Logger LOGGER = LoggerFactory.getLogger(OkHttpStreamableTransport.class);
 
     private final OkHttpClient client;
@@ -78,7 +80,15 @@ final class OkHttpStreamableTransport implements HttpTransport, AutoCloseable {
         try (Response response = call.execute()) {
             Map<String, String> headers = headers(response);
             if (!response.isSuccessful()) {
-                return new HttpResponseSpec(response.code(), headers, readBody(response.body()));
+                if (response.code() == 401 || response.code() == 403) {
+                    // Authentication failures never surface the upstream body past the transport.
+                    return new HttpResponseSpec(response.code(), headers, "");
+                }
+                return new HttpResponseSpec(
+                        response.code(),
+                        headers,
+                        SensitiveDataSanitizer.sanitizeDiagnostic(
+                                readBody(response.body()), MAX_ERROR_BODY_CHARS));
             }
             if (requestId == null) {
                 return new HttpResponseSpec(response.code(), headers, "");
@@ -205,7 +215,8 @@ final class OkHttpStreamableTransport implements HttpTransport, AutoCloseable {
             }
             return builder.build();
         } catch (IllegalArgumentException error) {
-            throw JaException.invalidArgument("Invalid HTTP request: " + error.getMessage());
+            throw JaException.invalidArgument("Invalid HTTP request: "
+                    + SensitiveDataSanitizer.sanitizeDiagnostic(error.getMessage(), MAX_ERROR_BODY_CHARS));
         }
     }
 
@@ -238,11 +249,13 @@ final class OkHttpStreamableTransport implements HttpTransport, AutoCloseable {
         if (cancellation.isCancelled()) {
             return JaException.cancelled(cancellation.reason(), error);
         }
+        String message = SensitiveDataSanitizer.sanitizeDiagnostic(
+                error.getMessage(), MAX_ERROR_BODY_CHARS);
         if (error instanceof SocketTimeoutException || error instanceof InterruptedIOException) {
-            return JaException.networkTimeout("MCP HTTP request timed out: " + error.getMessage(), error);
+            return JaException.networkTimeout("MCP HTTP request timed out: " + message, error);
         }
         return JaException.providerError(
-                "MCP HTTP transport failed: " + error.getMessage(), true, null, error);
+                "MCP HTTP transport failed: " + message, true, null, error);
     }
 
     /** Builds a bounded native client; the outer client still enforces the complete operation deadline. */

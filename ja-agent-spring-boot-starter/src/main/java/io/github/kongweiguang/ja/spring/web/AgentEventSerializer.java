@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
 import io.github.kongweiguang.ja.ai.domain.json.JsonBoolean;
 import io.github.kongweiguang.ja.ai.domain.json.JsonNull;
@@ -40,7 +41,9 @@ import java.util.Set;
  *
  * <p>Only explicit fields are emitted. In particular, provider signatures, image payloads, exception
  * causes and stack traces, and complete internal message/result object graphs are never exposed.
- * Common credential-shaped keys in tool arguments and details are redacted recursively.
+ * Credential-shaped keys in tool arguments and details are redacted recursively, and free-form
+ * tool text plus assistant, result, and exception diagnostics pass through the shared credential
+ * sanitizer before serialization.
  *
  * @author kongweiguang
  */
@@ -98,7 +101,7 @@ public final class AgentEventSerializer {
         } else if (event instanceof AgentEvent.ContextCompacted compacted) {
             node = base(event, compacted.sessionId(), compacted.runId());
             node.put("firstKeptEntryId", compacted.compaction().firstKeptEntryId());
-            node.put("summary", compacted.compaction().summary());
+            node.put("summary", sanitize(compacted.compaction().summary()));
             node.put("tokensBefore", compacted.compaction().tokensBefore());
             node.put("tokensAfter", compacted.compaction().tokensAfter());
         } else if (event instanceof AgentEvent.TurnEnd ended) {
@@ -214,7 +217,7 @@ public final class AgentEventSerializer {
     private static void putMessage(ObjectNode node, Message message) {
         if (message instanceof UserMessage user) {
             node.put("messageType", "user");
-            node.put("text", textOf(user.content()));
+            node.put("text", sanitize(textOf(user.content())));
         } else if (message instanceof AssistantMessage assistant) {
             node.put("messageType", "assistant");
             putAssistant(node, assistant);
@@ -225,7 +228,7 @@ public final class AgentEventSerializer {
             node.put("messageType", "tool");
             node.put("toolCallId", result.toolCallId());
             node.put("toolName", result.toolName());
-            node.put("text", textOf(result.content()));
+            node.put("text", sanitize(textOf(result.content())));
             node.put("isError", result.isError());
             node.put("durationMillis", result.duration().toMillis());
         } else {
@@ -235,11 +238,11 @@ public final class AgentEventSerializer {
 
     /** Adds visible assistant output and accounting while omitting replay signatures and images. */
     private static void putAssistant(ObjectNode node, AssistantMessage message) {
-        node.put("text", message.text());
+        node.put("text", sanitize(message.text()));
         node.put("toolCallCount", message.toolCalls().size());
         node.put("stopReason", message.stopReason().name());
         if (message.errorMessage() != null) {
-            node.put("errorMessage", message.errorMessage());
+            node.put("errorMessage", sanitize(message.errorMessage()));
         }
         putUsage(node, message.usage());
     }
@@ -265,22 +268,22 @@ public final class AgentEventSerializer {
         } else if (delta instanceof AssistantMessageEvent.TextDelta text) {
             node.put("deltaType", "text_delta");
             node.put("contentIndex", text.contentIndex());
-            node.put("delta", text.delta());
+            node.put("delta", sanitize(text.delta()));
         } else if (delta instanceof AssistantMessageEvent.TextEnd text) {
             node.put("deltaType", "text_end");
             node.put("contentIndex", text.contentIndex());
-            node.put("text", text.content());
+            node.put("text", sanitize(text.content()));
         } else if (delta instanceof AssistantMessageEvent.ThinkingStart thinking) {
             node.put("deltaType", "thinking_start");
             node.put("contentIndex", thinking.contentIndex());
         } else if (delta instanceof AssistantMessageEvent.ThinkingDelta thinking) {
             node.put("deltaType", "thinking_delta");
             node.put("contentIndex", thinking.contentIndex());
-            node.put("delta", thinking.delta());
+            node.put("delta", sanitize(thinking.delta()));
         } else if (delta instanceof AssistantMessageEvent.ThinkingEnd thinking) {
             node.put("deltaType", "thinking_end");
             node.put("contentIndex", thinking.contentIndex());
-            node.put("text", thinking.content());
+            node.put("text", sanitize(thinking.content()));
         } else if (delta instanceof AssistantMessageEvent.ToolCallStart call) {
             node.put("deltaType", "tool_call_start");
             node.put("contentIndex", call.contentIndex());
@@ -320,7 +323,7 @@ public final class AgentEventSerializer {
 
     /** Adds safe tool outcome fields and redacted optional details. */
     private void putToolResult(ObjectNode node, ToolResult result) {
-        node.put("text", result.text());
+        node.put("text", sanitize(result.text()));
         node.put("isError", result.isError());
         node.put("terminate", result.terminate());
         node.put("durationMillis", result.duration().toMillis());
@@ -336,7 +339,7 @@ public final class AgentEventSerializer {
         node.put("durationMillis", result.duration().toMillis());
         node.put("newMessageCount", result.newMessages().size());
         if (result.errorMessage() != null) {
-            node.put("errorMessage", result.errorMessage());
+            node.put("errorMessage", sanitize(result.errorMessage()));
         }
         if (result.finalMessage() != null) {
             putAssistant(node, result.finalMessage());
@@ -347,7 +350,7 @@ public final class AgentEventSerializer {
 
     /** Adds only the safe diagnostic contract of a Ja exception, never its cause or stack trace. */
     private static void putError(ObjectNode node, JaException error) {
-        node.put("error", error.getMessage());
+        node.put("error", sanitize(error.getMessage()));
         node.put("errorCode", error.errorCode().name());
         node.put("code", error.code());
         node.put("retryable", error.retryable());
@@ -362,7 +365,7 @@ public final class AgentEventSerializer {
             return JsonNodeFactory.instance.nullNode();
         }
         if (value instanceof JsonString string) {
-            return JsonNodeFactory.instance.textNode(string.value());
+            return JsonNodeFactory.instance.textNode(sanitize(string.value()));
         }
         if (value instanceof JsonNumber number) {
             return JsonNodeFactory.instance.numberNode(number.value());
@@ -387,6 +390,11 @@ public final class AgentEventSerializer {
             return node;
         }
         throw new IllegalArgumentException("Unsupported JSON value: " + value.getClass().getName());
+    }
+
+    /** Applies the shared credential sanitizer to every free-form text or diagnostic value. */
+    private static String sanitize(String value) {
+        return SensitiveDataSanitizer.sanitize(value);
     }
 
     /** Returns whether a key commonly carries a credential rather than ordinary model output. */

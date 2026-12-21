@@ -26,6 +26,7 @@ public class JaAgentProperties {
     private final ModelProperties model = new ModelProperties();
     private String systemPrompt = "";
     private int maxTurns = 16;
+    private Duration shutdownTimeout = Duration.ofSeconds(5);
     private ToolExecutionMode toolExecutionMode = ToolExecutionMode.PARALLEL;
     private QueueDrainMode steeringMode = QueueDrainMode.ONE_AT_A_TIME;
     private QueueDrainMode followUpMode = QueueDrainMode.ONE_AT_A_TIME;
@@ -69,6 +70,16 @@ public class JaAgentProperties {
     /** Sets the maximum number of model turns in one run. */
     public void setMaxTurns(int maxTurns) {
         this.maxTurns = maxTurns;
+    }
+
+    /** Returns the finite deadline applied when closing the runtime and its sessions. */
+    public Duration getShutdownTimeout() {
+        return shutdownTimeout;
+    }
+
+    /** Sets the finite deadline applied when closing the runtime and its sessions. */
+    public void setShutdownTimeout(Duration shutdownTimeout) {
+        this.shutdownTimeout = shutdownTimeout;
     }
 
     /** Returns the tool execution policy. */

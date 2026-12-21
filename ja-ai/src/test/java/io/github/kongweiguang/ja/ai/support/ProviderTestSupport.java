@@ -49,35 +49,38 @@ public final class ProviderTestSupport {
 
     /** Creates a completions model with standard compatibility. */
     public static ModelRef completions(MockWebServer server) {
-        return new ModelRef(
-                "test",
-                "test-model",
-                ModelApi.OPENAI_COMPLETIONS,
-                uri(server, "/v1/chat/completions"),
-                "test-key",
-                CompatibilityProfile.standard());
+        return completions(uri(server, "/v1/chat/completions"));
+    }
+
+    /** Creates a completions model with standard compatibility at an explicit endpoint. */
+    public static ModelRef completions(URI endpoint) {
+        return model(ModelApi.OPENAI_COMPLETIONS, endpoint);
     }
 
     /** Creates a responses model pointing at the supplied local server. */
     public static ModelRef responses(MockWebServer server) {
-        return new ModelRef(
-                "test",
-                "test-model",
-                ModelApi.OPENAI_RESPONSES,
-                uri(server, "/v1/responses"),
-                "test-key",
-                CompatibilityProfile.standard());
+        return responses(uri(server, "/v1/responses"));
+    }
+
+    /** Creates a responses model with standard compatibility at an explicit endpoint. */
+    public static ModelRef responses(URI endpoint) {
+        return model(ModelApi.OPENAI_RESPONSES, endpoint);
     }
 
     /** Creates an Anthropic model pointing at the supplied local server. */
     public static ModelRef anthropic(MockWebServer server) {
+        return anthropic(uri(server, "/v1/messages"));
+    }
+
+    /** Creates an Anthropic model with standard compatibility at an explicit endpoint. */
+    public static ModelRef anthropic(URI endpoint) {
+        return model(ModelApi.ANTHROPIC_MESSAGES, endpoint);
+    }
+
+    /** Creates a standard-compatibility test model for one local endpoint. */
+    private static ModelRef model(String api, URI endpoint) {
         return new ModelRef(
-                "test",
-                "test-model",
-                ModelApi.ANTHROPIC_MESSAGES,
-                uri(server, "/v1/messages"),
-                "test-key",
-                CompatibilityProfile.standard());
+                "test", "test-model", api, endpoint, "test-key", CompatibilityProfile.standard());
     }
 
     /** Creates a basic request with system, user, and one tool schema. */
