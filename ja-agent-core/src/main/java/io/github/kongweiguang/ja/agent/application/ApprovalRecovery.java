@@ -6,9 +6,11 @@ import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchStatus;
 import io.github.kongweiguang.ja.agent.domain.approval.RunContinuation;
 import io.github.kongweiguang.ja.agent.domain.output.OutputContract;
+import io.github.kongweiguang.ja.agent.domain.session.RunOwnership;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
 import io.github.kongweiguang.ja.agent.domain.session.SessionStore;
 import io.github.kongweiguang.ja.agent.domain.session.StoredApprovalBatch;
+import io.github.kongweiguang.ja.agent.domain.session.StoredRun;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -67,6 +69,25 @@ final class ApprovalRecovery {
     }
 
     /**
+     * Verifies the frozen model route fingerprint still matches the current runtime route before
+     * any approval claim is attempted, rejecting silent route substitution after restart.
+     *
+     * @param runtime owning runtime with current model route
+     * @param continuation frozen continuation checkpoint
+     * @throws JaException approval conflict when the route fingerprint changed
+     */
+    static void verifyRouteFingerprint(AgentRuntime runtime, RunContinuation continuation) {
+        Objects.requireNonNull(runtime, "runtime");
+        Objects.requireNonNull(continuation, "continuation");
+        String current = computeRouteFingerprint(runtime.model());
+        if (!current.equals(continuation.routeFingerprint())) {
+            throw JaException.approvalConflict(
+                    "Model route fingerprint changed since suspension; frozen route "
+                            + continuation.routeFingerprint());
+        }
+    }
+
+    /**
      * Resolves the frozen structured-output contract by registered identity and verifies its
      * fingerprint without ever loading classes from persisted strings.
      *
@@ -97,11 +118,21 @@ final class ApprovalRecovery {
      * Rejects batches with unknown side-effect outcome and converts orphaned executing batches into
      * the durable {@code OUTCOME_UNKNOWN} state so automatic replay can never occur.
      *
+     * <p>For batches with a persisted renewable lease, uses the atomic
+     * {@code markExpiredBatchOutcomeUnknown} which re-verifies the lease is STILL expired under
+     * the store lock. If a concurrent heartbeat renewed the lease past {@code now}, the batch
+     * stays {@code EXECUTING} and this method throws a busy/conflict instead of falsely marking
+     * the live owner's work as unknown.
+     *
+     * <p>For legacy claims without a persisted lease, falls back to the explicit
+     * {@code markBatchOutcomeUnknown} since there is no lease to re-verify atomically.
+     *
      * @param store owning session store
      * @param key tenant-scoped session identity
      * @param stored open approval batch observed by the caller
      * @param now server evaluation time
-     * @throws JaException {@code B0400} when the batch outcome is or becomes unknown
+     * @throws JaException {@code B0400} when the batch outcome is or becomes unknown, or
+     *     {@code APPROVAL_CONFLICT} when the lease was concurrently renewed
      */
     static void verifyNotOrphanedExecuting(
             SessionStore store, SessionKey key, StoredApprovalBatch stored, Instant now) {
@@ -119,9 +150,36 @@ final class ApprovalRecovery {
                         "Executing approval batch '" + stored.batch().batchId()
                                 + "' has no claim identity");
             }
-            store.markBatchOutcomeUnknown(key, stored.batch().batchId(), claimId, now);
+            if (stored.leaseExpiresAt() == null) {
+                // Legacy claim without a persisted renewable lease: no lease to re-verify
+                // atomically, so use the explicit owner-loss transition directly.
+                store.markBatchOutcomeUnknown(key, stored.batch().batchId(), claimId, now);
+                throw unknownOutcome(stored);
+            }
+            // P1-02: Atomically re-verify the lease is STILL expired under the store lock before
+            // transitioning to OUTCOME_UNKNOWN. If the owner's heartbeat renewed the lease past
+            // now, markExpiredBatchOutcomeUnknown returns false and we treat the batch as actively
+            // executing remotely (busy/conflict), NEVER OUTCOME_UNKNOWN.
+            long expectedGeneration = resolveExpectedGeneration(store, key, stored);
+            boolean transitioned = store.markExpiredBatchOutcomeUnknown(
+                    key, stored.batch().batchId(), claimId, expectedGeneration, now);
+            if (!transitioned) {
+                throw JaException.approvalConflict(
+                        "Approval batch '" + stored.batch().batchId()
+                                + "' lease was renewed by its live owner; it is still executing remotely");
+            }
             throw unknownOutcome(stored);
         }
+    }
+
+    /** Resolves the run's persisted execution generation for the expired-claim fence, or 0. */
+    private static long resolveExpectedGeneration(
+            SessionStore store, SessionKey key, StoredApprovalBatch stored) {
+        String runId = stored.batch().continuation().runId();
+        return store.findRun(key, runId)
+                .map(StoredRun::executionOwnership)
+                .map(RunOwnership::executionGeneration)
+                .orElse(0L);
     }
 
     /** Builds the stable {@code B0400} failure for one batch with an unknown side-effect outcome. */

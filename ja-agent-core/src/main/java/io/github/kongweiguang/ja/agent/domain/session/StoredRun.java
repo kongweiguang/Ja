@@ -32,6 +32,9 @@ import java.util.Objects;
  * @param createdAt creation time truncated to milliseconds
  * @param updatedAt last update time truncated to milliseconds
  * @param completedAt terminal completion time truncated to milliseconds, nullable while running
+ * @param executionOwner durable runtime owner fencing this run, nullable for legacy direct writes
+ * @param executionGeneration monotonically increasing execution fence, zero when unowned
+ * @param executionLeaseExpiresAt absolute recovery lease deadline, nullable for legacy records
  */
 public record StoredRun(
         SessionKey sessionKey,
@@ -52,7 +55,10 @@ public record StoredRun(
         String errorMessage,
         Instant createdAt,
         Instant updatedAt,
-        Instant completedAt) {
+        Instant completedAt,
+        String executionOwner,
+        long executionGeneration,
+        Instant executionLeaseExpiresAt) {
     /** Validates persistence boundaries, required fields, and millisecond timestamp precision. */
     public StoredRun {
         sessionKey = Objects.requireNonNull(sessionKey, "sessionKey");
@@ -84,6 +90,130 @@ public record StoredRun(
         if (completedAt != null) {
             completedAt = completedAt.truncatedTo(ChronoUnit.MILLIS);
         }
+        executionOwner = optionalText(executionOwner, "executionOwner");
+        if (executionGeneration < 0L
+                || (executionOwner == null) != (executionGeneration == 0L)) {
+            throw new IllegalArgumentException(
+                    "executionOwner and positive executionGeneration must be present together");
+        }
+        if (executionLeaseExpiresAt != null) {
+            executionLeaseExpiresAt = executionLeaseExpiresAt.truncatedTo(ChronoUnit.MILLIS);
+        }
+    }
+
+    /**
+     * Retains the original run-record constructor for legacy direct-store fixtures.
+     *
+     * <p>New runtime writes use the canonical constructor so ownership cannot accidentally be
+     * dropped while constructing a terminal or recovered record.
+     */
+    public StoredRun(
+            SessionKey sessionKey,
+            String runId,
+            RunState state,
+            long version,
+            String firstEntryId,
+            String finalEntryId,
+            int turns,
+            Usage totalUsage,
+            Duration activeDuration,
+            String outputContractId,
+            String outputContractFingerprint,
+            String parentSessionId,
+            String parentRunId,
+            int depth,
+            String errorCode,
+            String errorMessage,
+            Instant createdAt,
+            Instant updatedAt,
+            Instant completedAt) {
+        this(
+                sessionKey,
+                runId,
+                state,
+                version,
+                firstEntryId,
+                finalEntryId,
+                turns,
+                totalUsage,
+                activeDuration,
+                outputContractId,
+                outputContractFingerprint,
+                parentSessionId,
+                parentRunId,
+                depth,
+                errorCode,
+                errorMessage,
+                createdAt,
+                updatedAt,
+                completedAt,
+                null,
+                0L,
+                null);
+    }
+
+    /** Returns the durable fencing token, or {@code null} for a legacy unowned run. */
+    public RunOwnership executionOwnership() {
+        return executionOwner == null
+                ? null
+                : new RunOwnership(
+                        executionOwner, executionGeneration, executionLeaseExpiresAt);
+    }
+
+    /** Returns a copy with fencing fields replaced without changing lifecycle version or timestamps. */
+    public StoredRun withExecutionOwnership(RunOwnership ownership) {
+        return new StoredRun(
+                sessionKey,
+                runId,
+                state,
+                version,
+                firstEntryId,
+                finalEntryId,
+                turns,
+                totalUsage,
+                activeDuration,
+                outputContractId,
+                outputContractFingerprint,
+                parentSessionId,
+                parentRunId,
+                depth,
+                errorCode,
+                errorMessage,
+                createdAt,
+                updatedAt,
+                completedAt,
+                ownership == null ? null : ownership.executionOwner(),
+                ownership == null ? 0L : ownership.executionGeneration(),
+                ownership == null ? null : ownership.leaseExpiresAt());
+    }
+
+    /** Returns a copy with a new fencing generation and incremented run version. */
+    public StoredRun withExecutionOwnership(RunOwnership ownership, Instant now) {
+        Objects.requireNonNull(ownership, "ownership");
+        Objects.requireNonNull(now, "now");
+        return new StoredRun(
+                sessionKey,
+                runId,
+                state,
+                version + 1L,
+                firstEntryId,
+                finalEntryId,
+                turns,
+                totalUsage,
+                activeDuration,
+                outputContractId,
+                outputContractFingerprint,
+                parentSessionId,
+                parentRunId,
+                depth,
+                errorCode,
+                errorMessage,
+                createdAt,
+                now,
+                completedAt,
+                ownership.executionOwner(),
+                ownership.executionGeneration(),
+                ownership.leaseExpiresAt());
     }
 
     /** Requires a non-null, non-blank string field. */

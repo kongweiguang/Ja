@@ -134,12 +134,17 @@ class StructuredOutputDiagnosticTest {
         OutputContract<JsonObject> toolOnly =
                 schemaContract.withStrategy(OutputStrategyMode.TOOL_FALLBACK);
 
-        JaException clientError = JaException.clientError("unsupported response_format", 400);
-        JaException protocolError = JaException.protocolError("unsupported schema field");
-        assertTrue(coordinator.canFallbackFromNative(auto, withTools, clientError));
-        assertTrue(coordinator.canFallbackFromNative(auto, withTools, protocolError));
+        JaException unsupportedFormat = JaException.unsupportedResponseFormat(
+                "provider rejected response_format json_schema");
+        assertTrue(coordinator.canFallbackFromNative(auto, withTools, unsupportedFormat));
+        assertEquals(
+                JaErrorCode.UNSUPPORTED_RESPONSE_FORMAT, unsupportedFormat.errorCode());
 
+        // Generic client/protocol errors carry no affirmative evidence of format rejection and
+        // must never trigger fallback, along with auth, rate-limit, network, and attachment errors.
         List<JaException> nonFallback = List.of(
+                JaException.clientError("generic HTTP 400", 400),
+                JaException.protocolError("malformed upstream payload"),
                 JaException.unauthorized("bad key"),
                 JaException.rateLimited("slow down", 429, Duration.ofSeconds(1)),
                 JaException.networkTimeout("timed out", new RuntimeException("socket")),
@@ -155,15 +160,12 @@ class StructuredOutputDiagnosticTest {
                     coordinator.canFallbackFromNative(auto, withTools, error),
                     "must not fall back for " + error.errorCode());
         }
-        assertEquals(JaErrorCode.CLIENT_ERROR, clientError.errorCode());
-        assertEquals(JaErrorCode.PROTOCOL_ERROR, protocolError.errorCode());
 
-        assertFalse(coordinator.canFallbackFromNative(auto, withoutTools, clientError));
-        assertFalse(coordinator.canFallbackFromNative(auto, withoutTools, protocolError));
-        assertFalse(coordinator.canFallbackFromNative(nativeOnly, withTools, clientError));
-        assertFalse(coordinator.canFallbackFromNative(toolOnly, withTools, clientError));
-        assertFalse(coordinator.canFallbackFromNative(null, withTools, clientError));
-        assertFalse(coordinator.canFallbackFromNative(auto, null, clientError));
+        assertFalse(coordinator.canFallbackFromNative(auto, withoutTools, unsupportedFormat));
+        assertFalse(coordinator.canFallbackFromNative(nativeOnly, withTools, unsupportedFormat));
+        assertFalse(coordinator.canFallbackFromNative(toolOnly, withTools, unsupportedFormat));
+        assertFalse(coordinator.canFallbackFromNative(null, withTools, unsupportedFormat));
+        assertFalse(coordinator.canFallbackFromNative(auto, null, unsupportedFormat));
         assertFalse(coordinator.canFallbackFromNative(auto, withTools, null));
     }
 

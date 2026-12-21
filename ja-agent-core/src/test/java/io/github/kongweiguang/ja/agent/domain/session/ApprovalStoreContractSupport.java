@@ -28,10 +28,12 @@ import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.json.JsonNumber;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
+import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
 import io.github.kongweiguang.ja.ai.domain.model.MediaModality;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
+import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
 import java.nio.charset.StandardCharsets;
@@ -40,6 +42,7 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -565,7 +568,7 @@ public abstract class ApprovalStoreContractSupport {
         }
     }
 
-    /** Verifies completeBatch commits results and attachments, closes the batch, and lifts guards. */
+    /** Verifies completeBatch commits correlated tool results, attachments, and close state. */
     @Test
     void completeBatchCommitsToolResultsAtomicallyAndClosesBatch() {
         Suspension suspension = suspend("complete", "batch-complete", 2, T0.plusSeconds(3600));
@@ -575,10 +578,26 @@ public abstract class ApprovalStoreContractSupport {
         assertEquals(ApprovalBatchStatus.EXECUTING, store().findBatch(key, batchId).orElseThrow().state());
         String assistantId = suspension.batch().assistantEntryId();
 
-        SessionEntry tool1 =
-                messageEntry("tool-1", key, assistantId, 3, "result-1", T0.plusSeconds(40));
-        SessionEntry tool2 =
-                messageEntry("tool-2", key, "tool-1", 4, "result-2", T0.plusSeconds(41));
+        SessionEntry tool1 = toolResultEntry(
+                "tool-1",
+                key,
+                assistantId,
+                3,
+                "call-batch-complete-1",
+                "refund_order",
+                "result-1",
+                false,
+                T0.plusSeconds(40));
+        SessionEntry tool2 = toolResultEntry(
+                "tool-2",
+                key,
+                "tool-1",
+                4,
+                "call-batch-complete-2",
+                "refund_order",
+                "result-2",
+                false,
+                T0.plusSeconds(41));
         byte[] toolBytes = {9, 8, 7};
         StoredAttachment toolAttachment = imageAttachment("tool-att", toolBytes);
         EntryBatch toolBatch = new EntryBatch(List.of(tool1, tool2), List.of(toolAttachment));
@@ -617,7 +636,7 @@ public abstract class ApprovalStoreContractSupport {
         assertEquals("after", after.tipEntryId());
     }
 
-    /** Verifies cancelWaitingBatch preserves decided audit facts while closing pending and batch. */
+    /** Verifies cancellation preserves decided audit facts while closing every call with errors. */
     @Test
     void cancelWaitingBatchCancelsPendingApprovalsAndClosesBatch() {
         Suspension suspension = suspend("cancel", "batch-cancel", 2, T0.plusSeconds(3600));
@@ -633,10 +652,26 @@ public abstract class ApprovalStoreContractSupport {
         assertEquals(1L, decided.batch().batchVersion());
         assertEquals(ApprovalBatchStatus.WAITING, store().findBatch(key, batchId).orElseThrow().state());
         String assistantId = suspension.batch().assistantEntryId();
-        SessionEntry cancel1 =
-                messageEntry("cancel-1", key, assistantId, 3, "cancelled-1", T0.plusSeconds(20));
-        SessionEntry cancel2 =
-                messageEntry("cancel-2", key, "cancel-1", 4, "cancelled-2", T0.plusSeconds(21));
+        SessionEntry cancel1 = toolResultEntry(
+                "cancel-1",
+                key,
+                assistantId,
+                3,
+                "call-batch-cancel-1",
+                "refund_order",
+                "cancelled-1",
+                true,
+                T0.plusSeconds(20));
+        SessionEntry cancel2 = toolResultEntry(
+                "cancel-2",
+                key,
+                "cancel-1",
+                4,
+                "call-batch-cancel-2",
+                "refund_order",
+                "cancelled-2",
+                true,
+                T0.plusSeconds(21));
 
         SessionSnapshot cancelled = store().cancelWaitingBatch(
                 key, batchId, 1L, List.of(cancel1, cancel2), T0.plusSeconds(22));
@@ -777,13 +812,21 @@ public abstract class ApprovalStoreContractSupport {
                 approvalView(stillWaiting.approvals(), approvalId("batch-exp-60", 1)).status());
     }
 
-    /** Verifies seeded session creation, source metadata, attachments, partition isolation, and conflicts. */
+    /** Verifies seeded session metadata, attachment references, validation, and conflict rejection. */
     @Test
     void createSeededSessionFreezesContextAndRejectsInvalidTargets() {
         SessionKey sourceKey = new SessionKey("tenant-a", "user-a", "parent-seed");
         SessionKey childKey = new SessionKey("tenant-a", "user-a", "child-seed");
+        byte[] attachmentBytes = "seeded attachment".getBytes(StandardCharsets.UTF_8);
+        StoredAttachment attachment =
+                pdfAttachment("seed-att-1", attachmentBytes, "seed.pdf");
+        DocumentContent seededDocument = new DocumentContent(
+                Base64.getEncoder().encodeToString(attachmentBytes),
+                "application/pdf",
+                "seed.pdf");
         UserMessage first = textMessage("first", T0);
-        UserMessage second = textMessage("second", T0.plusMillis(500));
+        UserMessage second = new UserMessage(
+                List.of(TextContent.of("second"), seededDocument), T0.plusMillis(500));
         Instant capturedAt = Instant.parse("2026-01-01T00:00:05.987654321Z");
         InitialContextSeed seed = new InitialContextSeed(
                 sourceKey,
@@ -794,9 +837,6 @@ public abstract class ApprovalStoreContractSupport {
                 "parent summary",
                 1,
                 capturedAt);
-        byte[] attachmentBytes = "seeded attachment".getBytes(StandardCharsets.UTF_8);
-        StoredAttachment attachment =
-                pdfAttachment("seed-att-1", attachmentBytes, "seed.pdf");
 
         SessionSnapshot snapshot = store().createSeededSession(
                 childKey, "Child", Map.of("origin", "seed"), seed, List.of(attachment));
@@ -818,7 +858,13 @@ public abstract class ApprovalStoreContractSupport {
         assertEquals(entries.get(1).id(), entries.get(2).parentId());
         assertEquals(entries.get(2).id(), snapshot.tipEntryId());
         assertEquals(first, MessageCodec.fromJson(entries.get(0).payload()));
-        assertEquals(second, MessageCodec.fromJson(entries.get(1).payload()));
+        UserMessage decodedSecond = (UserMessage) MessageCodec.fromJson(
+                entries.get(1).payload(),
+                reference -> {
+                    assertEquals(attachment.reference(), reference);
+                    return seededDocument;
+                });
+        assertEquals(second, decodedSecond);
         assertNotEquals(entries.get(0).id(), entries.get(1).id());
         JsonObject sourceRecord = (JsonObject) entries.get(2).payload();
         assertEquals("initial_context_seed", sourceRecord.getString("kind"));
@@ -1163,6 +1209,30 @@ public abstract class ApprovalStoreContractSupport {
             Instant createdAt) {
         return SessionEntry.message(
                 id, key.sessionId(), parentId, revision, textMessage(text, createdAt), createdAt);
+    }
+
+    /**
+     * Builds one canonical tool-result message entry correlated to a frozen tool call so the
+     * hardened {@code BatchClosureValidator} accepts it during batch completion or cancellation.
+     */
+    private static SessionEntry toolResultEntry(
+            String id,
+            SessionKey key,
+            String parentId,
+            long revision,
+            String toolCallId,
+            String toolName,
+            String text,
+            boolean isError,
+            Instant createdAt) {
+        ToolResultMessage message = new ToolResultMessage(
+                toolCallId,
+                toolName,
+                List.of(TextContent.of(text)),
+                isError,
+                createdAt,
+                Duration.ZERO);
+        return SessionEntry.message(id, key.sessionId(), parentId, revision, message, createdAt);
     }
 
     /** Builds one stored image attachment with a valid computed SHA-256 digest. */

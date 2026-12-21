@@ -17,14 +17,29 @@ public record SessionKey(String tenantId, String userId, String sessionId) {
     /** Default user partition. */
     public static final String DEFAULT_USER = "default";
 
-    /** Normalizes optional partition values and rejects a missing session identity. */
+    /**
+     * Normalizes optional partition values and rejects missing, padded, or whitespace-decorated identities.
+     *
+     * <p>Leading/trailing whitespace is rejected rather than trimmed so PAD SPACE SQL collations
+     * cannot treat distinct Java identities such as {@code "TenantA"} and {@code "TenantA "} as
+     * equal across primary keys, unique indexes, foreign keys, and operation bindings.
+     */
     public SessionKey {
-        tenantId = tenantId == null || tenantId.isBlank() ? DEFAULT_TENANT : tenantId;
-        userId = userId == null || userId.isBlank() ? DEFAULT_USER : userId;
+        tenantId = tenantId == null || tenantId.isBlank() ? DEFAULT_TENANT : requireUnpadded(tenantId, "tenantId");
+        userId = userId == null || userId.isBlank() ? DEFAULT_USER : requireUnpadded(userId, "userId");
         Objects.requireNonNull(sessionId, "sessionId");
         if (sessionId.isBlank()) {
             throw new IllegalArgumentException("sessionId cannot be blank");
         }
+        sessionId = requireUnpadded(sessionId, "sessionId");
+    }
+
+    /** Rejects leading or trailing whitespace at identity boundaries to block PAD SPACE equivalence. */
+    private static String requireUnpadded(String value, String name) {
+        if (!value.equals(value.trim())) {
+            throw new IllegalArgumentException(name + " cannot have leading or trailing whitespace");
+        }
+        return value;
     }
 
     /** Creates a session key in the default tenant and user partitions. */

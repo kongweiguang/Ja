@@ -2,6 +2,8 @@
 package io.github.kongweiguang.ja.ai.infrastructure.json;
 
 import com.fasterxml.jackson.core.JacksonException;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -28,7 +30,12 @@ import java.util.Objects;
  * @author kongweiguang
  */
 public final class JacksonJsonCodec implements JsonCodec {
+    private static final int STRICT_MAX_NESTING_DEPTH = 64;
+    private static final int STRICT_MAX_NUMBER_LENGTH = 256;
+    private static final int STRICT_MAX_STRING_LENGTH = 16_777_216;
+
     private final ObjectMapper objectMapper;
+    private final ObjectMapper strictObjectMapper;
 
     /** Creates an immutable-after-construction mapper with Java time support and exact decimals. */
     public JacksonJsonCodec() {
@@ -44,6 +51,7 @@ public final class JacksonJsonCodec implements JsonCodec {
         this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper")
                 .copy()
                 .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
+        this.strictObjectMapper = strictObjectMapper(this.objectMapper);
     }
 
     /** Serializes any domain JSON value without exposing a Jackson node. */
@@ -78,6 +86,31 @@ public final class JacksonJsonCodec implements JsonCodec {
         throw JaException.protocolError("Expected a JSON object root");
     }
 
+    /**
+     * Parses tool-call arguments with duplicate-key, trailing-token, and bounded parser constraints.
+     *
+     * <p>Strict parsing happens at the first raw JSON boundary so duplicate fields cannot collapse
+     * and trailing tokens cannot be discarded before a structured-output fallback sees the value.
+     * The thrown protocol error retains only parser diagnostics, never re-serialized partial input.
+     */
+    @Override
+    public JsonObject parseStrictObject(String json) {
+        Objects.requireNonNull(json, "json");
+        try {
+            JsonNode node = strictObjectMapper.readValue(json, JsonNode.class);
+            if (node == null || !node.isObject()) {
+                throw JaException.protocolError("Expected a JSON object root");
+            }
+            return (JsonObject) fromNode(node);
+        } catch (JacksonException error) {
+            String detail = error.getOriginalMessage();
+            throw JaException.protocolError(
+                    "Invalid strict JSON object: "
+                            + (detail == null || detail.isBlank() ? "malformed JSON" : detail),
+                    error);
+        }
+    }
+
     /** Serializes DTOs and domain values through the same mapper. */
     @Override
     public <T> String serialize(T value) {
@@ -107,6 +140,19 @@ public final class JacksonJsonCodec implements JsonCodec {
         } catch (JacksonException error) {
             throw JaException.protocolError("Failed to deserialize JSON: " + error.getOriginalMessage(), error);
         }
+    }
+
+    /** Builds an isolated mapper enforcing strict duplicate, trailing-token, and size limits. */
+    private static ObjectMapper strictObjectMapper(ObjectMapper base) {
+        ObjectMapper strict = base.copy();
+        strict.enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
+        strict.enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+        strict.getFactory().setStreamReadConstraints(StreamReadConstraints.builder()
+                .maxNestingDepth(STRICT_MAX_NESTING_DEPTH)
+                .maxNumberLength(STRICT_MAX_NUMBER_LENGTH)
+                .maxStringLength(STRICT_MAX_STRING_LENGTH)
+                .build());
+        return strict;
     }
 
     /** Builds the default mapper before safe publication to worker threads. */

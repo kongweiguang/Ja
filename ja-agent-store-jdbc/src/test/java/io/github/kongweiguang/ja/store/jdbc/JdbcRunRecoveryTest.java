@@ -31,6 +31,7 @@ import io.github.kongweiguang.ja.agent.domain.subrun.InitialContextSeed;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
 import io.github.kongweiguang.ja.ai.domain.json.JsonNumber;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
+import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
@@ -42,6 +43,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -219,12 +221,12 @@ class JdbcRunRecoveryTest {
         assertEquals(ApprovalDecision.APPROVE, claim.resolutions().getFirst().decision());
         assertEquals(RunState.RUNNING, store.findRun(parentKey, runId).orElseThrow().state());
 
-        SessionEntry tool1 = JdbcApprovalTestFixtures.messageEntry(
-                "tool-1", parentKey, "a1", 3, "read_order result", t0.plusSeconds(30));
-        SessionEntry tool2 = JdbcApprovalTestFixtures.messageEntry(
-                "tool-2", parentKey, "tool-1", 4, "refund result", t0.plusSeconds(31));
-        SessionEntry tool3 = JdbcApprovalTestFixtures.messageEntry(
-                "tool-3", parentKey, "tool-2", 5, "rejected result", t0.plusSeconds(32));
+        SessionEntry tool1 = JdbcApprovalTestFixtures.toolResultEntry(
+                "tool-1", parentKey, "a1", 3, "c0", "read_order", false, t0.plusSeconds(30));
+        SessionEntry tool2 = JdbcApprovalTestFixtures.toolResultEntry(
+                "tool-2", parentKey, "tool-1", 4, "c1", "refund_order", false, t0.plusSeconds(31));
+        SessionEntry tool3 = JdbcApprovalTestFixtures.toolResultEntry(
+                "tool-3", parentKey, "tool-2", 5, "c2", "delete_invoice", true, t0.plusSeconds(32));
         StoredAttachment toolAttachment =
                 JdbcApprovalTestFixtures.imageAttachment("tool-att", new byte[] {9, 8, 7});
         SessionSnapshot completed = store.completeBatch(
@@ -302,11 +304,16 @@ class JdbcRunRecoveryTest {
 
         SessionKey childKey = new SessionKey("tenant-a", "user-a", "child-run");
         Instant capturedAt = t0.plusSeconds(100).plusNanos(987_654_321L);
+        byte[] seedBytes = JdbcApprovalTestFixtures.utf8("seeded attachment");
+        StoredAttachment seedAttachment =
+                JdbcApprovalTestFixtures.pdfAttachment("seed-att", seedBytes, "seed.pdf");
+        DocumentContent seedDocument = new DocumentContent(
+                Base64.getEncoder().encodeToString(seedBytes), "application/pdf", "seed.pdf");
         UserMessage firstContext = new UserMessage(
                 List.of(TextContent.of("context-1")),
                 t0.plusSeconds(97));
         UserMessage secondContext = new UserMessage(
-                List.of(TextContent.of("context-2")),
+                List.of(TextContent.of("context-2"), seedDocument),
                 t0.plusSeconds(98));
         InitialContextSeed seed = new InitialContextSeed(
                 parentKey,
@@ -317,9 +324,6 @@ class JdbcRunRecoveryTest {
                 "parent summary",
                 1,
                 capturedAt);
-        byte[] seedBytes = JdbcApprovalTestFixtures.utf8("seeded attachment");
-        StoredAttachment seedAttachment =
-                JdbcApprovalTestFixtures.pdfAttachment("seed-att", seedBytes, "seed.pdf");
         SessionSnapshot seeded = store.createSeededSession(
                 childKey, "child", Map.of("origin", "seed"), seed, List.of(seedAttachment));
         assertEquals(3L, seeded.version());
@@ -330,7 +334,13 @@ class JdbcRunRecoveryTest {
         assertEquals(EntryType.CUSTOM, seededEntries.get(2).type());
         assertEquals(seededEntries.get(2).id(), seeded.tipEntryId());
         assertEquals(firstContext, MessageCodec.fromJson(seededEntries.get(0).payload()));
-        assertEquals(secondContext, MessageCodec.fromJson(seededEntries.get(1).payload()));
+        UserMessage decodedSecondContext = (UserMessage) MessageCodec.fromJson(
+                seededEntries.get(1).payload(),
+                reference -> {
+                    assertEquals(seedAttachment.reference(), reference);
+                    return seedDocument;
+                });
+        assertEquals(secondContext, decodedSecondContext);
         assertNotEquals(seededEntries.get(0).id(), seededEntries.get(1).id());
         JsonObject sourceRecord = (JsonObject) seededEntries.get(2).payload();
         assertEquals("initial_context_seed", sourceRecord.getString("kind"));

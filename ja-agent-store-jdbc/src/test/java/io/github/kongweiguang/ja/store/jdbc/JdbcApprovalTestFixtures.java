@@ -16,6 +16,7 @@ import io.github.kongweiguang.ja.ai.domain.model.MediaModality;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
+import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
 import java.nio.charset.StandardCharsets;
@@ -81,6 +82,31 @@ final class JdbcApprovalTestFixtures {
                 parentId,
                 revision,
                 new UserMessage(List.of(TextContent.of(text)), createdAt),
+                createdAt);
+    }
+
+    /** Builds one canonical tool-result message entry correlated to a frozen tool call. */
+    static SessionEntry toolResultEntry(
+            String id,
+            SessionKey key,
+            String parentId,
+            long revision,
+            String toolCallId,
+            String toolName,
+            boolean isError,
+            Instant createdAt) {
+        return SessionEntry.message(
+                id,
+                key.sessionId(),
+                parentId,
+                revision,
+                new ToolResultMessage(
+                        toolCallId,
+                        toolName,
+                        List.of(TextContent.of((isError ? "error:" : "result:") + id)),
+                        isError,
+                        createdAt,
+                        Duration.ZERO),
                 createdAt);
     }
 

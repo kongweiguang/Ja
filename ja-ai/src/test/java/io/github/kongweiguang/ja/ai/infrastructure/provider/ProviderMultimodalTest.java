@@ -12,6 +12,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
+import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
@@ -28,12 +30,15 @@ import io.github.kongweiguang.ja.ai.domain.spi.RetryPolicy;
 import io.github.kongweiguang.ja.ai.domain.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.domain.stream.EventStream;
+import io.github.kongweiguang.ja.ai.application.media.MediaTestFixtures;
 import io.github.kongweiguang.ja.ai.infrastructure.http.OkHttpTransport;
 import io.github.kongweiguang.ja.ai.support.ProviderTestSupport.Collector;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
@@ -48,9 +53,11 @@ import org.junit.jupiter.api.Test;
  * @author kongweiguang
  */
 class ProviderMultimodalTest {
-    private static final String PDF_TEXT = "%PDF-1.7 sample";
     private static final String DOCUMENT_TEXT = "hello world";
-    private static final String IMAGE_BASE64 = "iVBORw0KGgo=";
+    private static final String PDF_BASE64 = Base64.getEncoder()
+            .encodeToString(MediaTestFixtures.minimalPdf());
+    private static final String IMAGE_BASE64 = Base64.getEncoder()
+            .encodeToString(MediaTestFixtures.png(2, 2));
 
     private MockWebServer server;
     private OkHttpTransport transport;
@@ -253,6 +260,34 @@ class ProviderMultimodalTest {
         assertEquals(ModelCapabilities.textOnly(), mockProvider.capabilities(null));
     }
 
+    /** Verifies direct provider calls reject forged media before any HTTP request is attempted. */
+    @Test
+    void rejectsForgedAttachmentContentBeforeAnyHttpRequest() throws Exception {
+        OpenAiCompletionsProvider provider =
+                new OpenAiCompletionsProvider(transport, CODEC, CREDENTIALS, RetryPolicy.none());
+        byte[] headerOnlyPng = Arrays.copyOf(MediaTestFixtures.png(2, 2), 29);
+        CompletionRequest request = CompletionRequest.builder()
+                .model(completions(server).withCapabilities(fullCapabilities()))
+                .addMessage(new UserMessage(List.of(
+                        new ImageContent(
+                                Base64.getEncoder().encodeToString(headerOnlyPng),
+                                "image/png"))))
+                .build();
+        EventStream<AssistantMessageEvent, AssistantMessage> stream =
+                provider.stream(request, CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        ExecutionException failure = org.junit.jupiter.api.Assertions.assertThrows(
+                ExecutionException.class,
+                () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        collector.awaitTerminal();
+
+        JaException error = (JaException) failure.getCause();
+        assertEquals(JaErrorCode.INVALID_ATTACHMENT, error.errorCode());
+        assertEquals(0, server.getRequestCount());
+        collector.close();
+    }
+
     /** Builds one user message carrying text, PDF, text document, and image blocks in order. */
     private static CompletionRequest multimodalRequest(ModelRef model) {
         return CompletionRequest.builder()
@@ -285,9 +320,9 @@ class ProviderMultimodalTest {
                 AttachmentLimits.defaults());
     }
 
-    /** Returns the base64 encoding of the synthetic PDF fixture. */
+    /** Returns the base64 encoding of the structurally valid PDF fixture. */
     private static String pdfBase64() {
-        return Base64.getEncoder().encodeToString(PDF_TEXT.getBytes(StandardCharsets.UTF_8));
+        return PDF_BASE64;
     }
 
     /** Extracts the user content array from a JSON message object. */

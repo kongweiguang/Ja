@@ -94,8 +94,13 @@ final class McpResponseDecoder {
         return new McpToolDescriptor(name, description, inputSchema);
     }
 
-    /** Converts a tools/call result into model content while retaining its original result object. */
-    McpCallResult callResult(JsonObject result) {
+    /**
+     * Converts a tools/call result into model content and bounded metadata without retaining raw payloads.
+     *
+     * <p>The original MCP result object may contain Base64 image or embedded resource bodies; projecting
+     * it immediately prevents those bodies from flowing into ToolResult details, SSE frames, or logs.
+     */
+    McpCallResult callResult(JsonObject result, String serverId, String toolName) {
         List<ContentBlock> content = new ArrayList<>();
         JsonValue contentValue = result.get("content");
         if (contentValue != null && !(contentValue instanceof JsonNull)) {
@@ -112,7 +117,14 @@ final class McpResponseDecoder {
                 content.add(TextContent.of(codec.toJson(structured)));
             }
         }
-        return new McpCallResult(content, optionalBoolean(result, "isError"), result);
+        boolean isError = optionalBoolean(result, "isError");
+        JsonObject metadata = McpCallResult.safeDetails(serverId, toolName, isError, content);
+        return new McpCallResult(content, isError, metadata);
+    }
+
+    /** Compatibility helper that projects metadata with empty server and tool identity. */
+    McpCallResult callResult(JsonObject result) {
+        return callResult(result, "", "");
     }
 
     /** Returns a MIME type without parameters, normalized for case-insensitive comparison. */

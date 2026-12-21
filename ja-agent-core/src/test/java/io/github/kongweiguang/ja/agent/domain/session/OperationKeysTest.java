@@ -73,6 +73,26 @@ class OperationKeysTest {
         assertInvalid(() -> OperationKeys.requireValidRunId(maxRunId + "r"));
     }
 
+    /** Regression #2: PAD SPACE identity equivalence is impossible at domain boundaries. */
+    @Test
+    void rejectsLeadingAndTrailingWhitespaceIdentities() {
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new SessionKey("TenantA ", "user-a", "session-a"));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new SessionKey(" tenant-a", "user-a", "session-a"));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new SessionKey("tenant-a", "user-a ", "session-a"));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new SessionKey("tenant-a", "user-a", "session-a "));
+        assertInvalid(() -> OperationKeys.requireValidOperationKey("operation-1 "));
+        assertInvalid(() -> OperationKeys.requireValidOperationKey(" operation-1"));
+        assertInvalid(() -> OperationKeys.requireValidRunId("run-1 "));
+    }
+
     /** Asserts one validation failure reports the invalid-argument error code. */
     private static void assertInvalid(org.junit.jupiter.api.function.Executable executable) {
         JaException error = assertThrows(JaException.class, executable);

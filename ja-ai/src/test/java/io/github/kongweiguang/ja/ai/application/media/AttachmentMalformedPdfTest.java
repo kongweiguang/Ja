@@ -115,6 +115,28 @@ class AttachmentMalformedPdfTest {
         assertFalse(error.getMessage().contains(base64(overLimit)));
     }
 
+    /** Proves token-only PDFs, broken xref offsets, and non-xref objects are rejected. */
+    @Test
+    void rejectsBareTokenOnlyAndBrokenXrefPdfs() {
+        assertInvalidPdf("%PDF-1.7\nstartxref\n0\n%%EOF\n"
+                .getBytes(StandardCharsets.US_ASCII));
+        assertInvalidPdf("%PDF-1.7\nstartxref\n999999\n%%EOF\n"
+                .getBytes(StandardCharsets.US_ASCII));
+        assertInvalidPdf(("%PDF-1.7\n"
+                        + "1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Root 1 0 R >>\nendobj\n"
+                        + "2 0 obj\n<< /Type /Pages /Count 1 >>\nendobj\n"
+                        + "startxref\n9\n%%EOF\n")
+                .getBytes(StandardCharsets.US_ASCII));
+        assertInvalidPdf(("%PDF-1.7\n"
+                        + "xref\n0 1\n0000000000 65535 f \n"
+                        + "startxref\n9\n%%EOF\n")
+                .getBytes(StandardCharsets.US_ASCII));
+        assertInvalidPdf(("%PDF-1.7\n"
+                        + "1 0 obj\n<< /Type /Catalog >>\nendobj\n"
+                        + "startxref\n9\n%%EOF\n")
+                .getBytes(StandardCharsets.US_ASCII));
+    }
+
     /** Asserts PDF bytes fail with INVALID_ATTACHMENT / A0701. */
     private void assertInvalidPdf(byte[] bytes) {
         JaException error = assertThrows(

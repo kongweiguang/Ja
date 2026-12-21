@@ -89,6 +89,33 @@ final class ToolBatchPreflight {
             long expectedSessionVersion,
             String expectedTipEntryId,
             CancellationToken cancellation) {
+        return prepare(
+                sessionKey,
+                context,
+                assistant,
+                expectedSessionVersion,
+                expectedTipEntryId,
+                cancellation,
+                0,
+                false);
+    }
+
+    /**
+     * Freezes one complete tool batch with the supplied sub-run depth so disallowed child tools
+     * become immediate locked errors before any approval or execution can happen.
+     *
+     * @param allowSyntheticStructuredTool whether the synthetic structured-output tool is active
+     *     for this run so it is not rejected by the child allowlist before structured extraction
+     */
+    PreparedToolBatch prepare(
+            SessionKey sessionKey,
+            RunContext context,
+            AssistantMessage assistant,
+            long expectedSessionVersion,
+            String expectedTipEntryId,
+            CancellationToken cancellation,
+            int subRunDepth,
+            boolean allowSyntheticStructuredTool) {
         Objects.requireNonNull(sessionKey, "sessionKey");
         Objects.requireNonNull(context, "context");
         Objects.requireNonNull(assistant, "assistant");
@@ -108,7 +135,9 @@ final class ToolBatchPreflight {
                     call,
                     expectedSessionVersion,
                     expectedTipEntryId,
-                    cancellation);
+                    cancellation,
+                    subRunDepth,
+                    allowSyntheticStructuredTool);
             frozenCalls.add(preparedCall.frozenCall());
             if (preparedCall.approval() != null) {
                 approvals.add(preparedCall.approval());
@@ -126,13 +155,31 @@ final class ToolBatchPreflight {
             ToolCall call,
             long expectedSessionVersion,
             String expectedTipEntryId,
-            CancellationToken cancellation) {
+            CancellationToken cancellation,
+            int subRunDepth,
+            boolean allowSyntheticStructuredTool) {
         if (cancellation.isCancelled()) {
             return immediate(
                     callIndex,
                     call,
                     call.arguments(),
                     ToolResult.error(ABORTED_MESSAGE),
+                    null,
+                    null);
+        }
+        // P0-01: A child run may never execute a tool excluded by its sub-run allowlist, even if
+        // the provider hallucinates the call; mark it as a locked error before any approval check.
+        if (subRunDepth > 0
+                && !runtime.isToolAllowedForDepth(call.name(), subRunDepth)
+                && !(allowSyntheticStructuredTool
+                        && io.github.kongweiguang.ja.agent.application.output.ToolFallbackStrategy
+                                .isSyntheticTool(call.name()))) {
+            return immediate(
+                    callIndex,
+                    call,
+                    call.arguments(),
+                    ToolResult.error(safeError(
+                            "Tool '" + call.name() + "' is not allowed for this sub-run")),
                     null,
                     null);
         }
@@ -374,7 +421,9 @@ final class ToolBatchPreflight {
         switch (value) {
             case JsonNull ignored -> out.append("null");
             case JsonBoolean bool -> out.append(bool.value() ? "true" : "false");
-            case JsonNumber number -> out.append(number.value().stripTrailingZeros().toPlainString());
+            case JsonNumber number -> out.append(
+                    io.github.kongweiguang.ja.agent.application.output.StructuredOutputJson
+                            .formatNumber(number.value()));
             case JsonString string -> appendQuoted(string.value(), out);
             case JsonArray array -> {
                 out.append('[');

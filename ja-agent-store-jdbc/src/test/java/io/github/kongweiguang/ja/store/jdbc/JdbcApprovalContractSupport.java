@@ -44,6 +44,7 @@ import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.json.JsonNumber;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
+import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
 import io.github.kongweiguang.ja.ai.domain.model.MediaModality;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
@@ -56,6 +57,7 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -591,10 +593,24 @@ abstract class JdbcApprovalContractSupport {
         assertEquals(ApprovalBatchStatus.EXECUTING, store().findBatch(key, batchId).orElseThrow().state());
         String assistantId = suspension.batch().assistantEntryId();
 
-        SessionEntry tool1 =
-                messageEntry("tool-1", key, assistantId, 3, "result-1", T0.plusSeconds(40));
-        SessionEntry tool2 =
-                messageEntry("tool-2", key, "tool-1", 4, "result-2", T0.plusSeconds(41));
+        SessionEntry tool1 = toolResultEntry(
+                "tool-1",
+                key,
+                assistantId,
+                3,
+                "call-batch-complete-1",
+                "refund_order",
+                false,
+                T0.plusSeconds(40));
+        SessionEntry tool2 = toolResultEntry(
+                "tool-2",
+                key,
+                "tool-1",
+                4,
+                "call-batch-complete-2",
+                "refund_order",
+                false,
+                T0.plusSeconds(41));
         byte[] toolBytes = {9, 8, 7};
         StoredAttachment toolAttachment = imageAttachment("tool-att", toolBytes);
         EntryBatch toolBatch = new EntryBatch(List.of(tool1, tool2), List.of(toolAttachment));
@@ -649,10 +665,24 @@ abstract class JdbcApprovalContractSupport {
         assertEquals(1L, decided.batch().batchVersion());
         assertEquals(ApprovalBatchStatus.WAITING, store().findBatch(key, batchId).orElseThrow().state());
         String assistantId = suspension.batch().assistantEntryId();
-        SessionEntry cancel1 =
-                messageEntry("cancel-1", key, assistantId, 3, "cancelled-1", T0.plusSeconds(20));
-        SessionEntry cancel2 =
-                messageEntry("cancel-2", key, "cancel-1", 4, "cancelled-2", T0.plusSeconds(21));
+        SessionEntry cancel1 = toolResultEntry(
+                "cancel-1",
+                key,
+                assistantId,
+                3,
+                "call-batch-cancel-1",
+                "refund_order",
+                true,
+                T0.plusSeconds(20));
+        SessionEntry cancel2 = toolResultEntry(
+                "cancel-2",
+                key,
+                "cancel-1",
+                4,
+                "call-batch-cancel-2",
+                "refund_order",
+                true,
+                T0.plusSeconds(21));
 
         SessionSnapshot cancelled = store().cancelWaitingBatch(
                 key, batchId, 1L, List.of(cancel1, cancel2), T0.plusSeconds(22));
@@ -721,8 +751,15 @@ abstract class JdbcApprovalContractSupport {
 
         assertTrue(store().claimReadyBatch(key, batchId, 3L, "new-claim", T0.plusSeconds(42))
                 .isEmpty());
-        SessionEntry resultEntry = messageEntry(
-                "tool-result", key, suspension.batch().assistantEntryId(), 3, "result", T0.plusSeconds(43));
+        SessionEntry resultEntry = toolResultEntry(
+                "tool-result",
+                key,
+                suspension.batch().assistantEntryId(),
+                3,
+                "call-batch-unknown-1",
+                "refund_order",
+                true,
+                T0.plusSeconds(43));
         assertApprovalConflict(() -> store().completeBatch(
                 key, claim, EntryBatch.single(resultEntry)));
         assertApprovalConflict(() -> store().markBatchOutcomeUnknown(
@@ -798,8 +835,16 @@ abstract class JdbcApprovalContractSupport {
     void createSeededSessionFreezesContextAndRejectsInvalidTargets() {
         SessionKey sourceKey = new SessionKey("tenant-a", "user-a", "parent-seed");
         SessionKey childKey = new SessionKey("tenant-a", "user-a", "child-seed");
+        byte[] attachmentBytes = "seeded attachment".getBytes(StandardCharsets.UTF_8);
+        StoredAttachment attachment =
+                pdfAttachment("seed-att-1", attachmentBytes, "seed.pdf");
+        DocumentContent seededDocument = new DocumentContent(
+                Base64.getEncoder().encodeToString(attachmentBytes),
+                "application/pdf",
+                "seed.pdf");
         UserMessage first = textMessage("first", T0);
-        UserMessage second = textMessage("second", T0.plusMillis(500));
+        UserMessage second = new UserMessage(
+                List.of(TextContent.of("second"), seededDocument), T0.plusMillis(500));
         Instant capturedAt = Instant.parse("2026-01-01T00:00:05.987654321Z");
         InitialContextSeed seed = new InitialContextSeed(
                 sourceKey,
@@ -810,9 +855,6 @@ abstract class JdbcApprovalContractSupport {
                 "parent summary",
                 1,
                 capturedAt);
-        byte[] attachmentBytes = "seeded attachment".getBytes(StandardCharsets.UTF_8);
-        StoredAttachment attachment =
-                pdfAttachment("seed-att-1", attachmentBytes, "seed.pdf");
 
         SessionSnapshot snapshot = store().createSeededSession(
                 childKey, "Child", Map.of("origin", "seed"), seed, List.of(attachment));
@@ -834,7 +876,13 @@ abstract class JdbcApprovalContractSupport {
         assertEquals(entries.get(1).id(), entries.get(2).parentId());
         assertEquals(entries.get(2).id(), snapshot.tipEntryId());
         assertEquals(first, MessageCodec.fromJson(entries.get(0).payload()));
-        assertEquals(second, MessageCodec.fromJson(entries.get(1).payload()));
+        UserMessage decodedSecond = (UserMessage) MessageCodec.fromJson(
+                entries.get(1).payload(),
+                reference -> {
+                    assertEquals(attachment.reference(), reference);
+                    return seededDocument;
+                });
+        assertEquals(second, decodedSecond);
         assertNotEquals(entries.get(0).id(), entries.get(1).id());
         JsonObject sourceRecord = (JsonObject) entries.get(2).payload();
         assertEquals("initial_context_seed", sourceRecord.getString("kind"));
@@ -1167,6 +1215,20 @@ abstract class JdbcApprovalContractSupport {
     /** Builds a deterministic text message for entry payload fixtures. */
     private static UserMessage textMessage(String text, Instant timestamp) {
         return new UserMessage(List.of(TextContent.of(text)), timestamp);
+    }
+
+    /** Builds one canonical tool-result message entry correlated to a frozen tool call. */
+    private static SessionEntry toolResultEntry(
+            String id,
+            SessionKey key,
+            String parentId,
+            long revision,
+            String toolCallId,
+            String toolName,
+            boolean isError,
+            Instant createdAt) {
+        return JdbcApprovalTestFixtures.toolResultEntry(
+                id, key, parentId, revision, toolCallId, toolName, isError, createdAt);
     }
 
     /** Builds one canonical text message session entry with fixed revision and timestamp. */

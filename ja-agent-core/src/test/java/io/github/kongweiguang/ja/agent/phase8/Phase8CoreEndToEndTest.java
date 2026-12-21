@@ -83,6 +83,7 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -92,6 +93,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.CRC32;
+import java.util.zip.Deflater;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -1029,33 +1032,84 @@ class Phase8CoreEndToEndTest {
         assertTrue(AgentTestSupport.text(results.getFirst()).contains("cancelled before execution"));
     }
 
-    /** Builds a structurally valid minimal 33-byte 1x1 PNG fixture accepted by the attachment policy. */
+    /**
+     * Builds a complete 1x1 RGBA PNG with a real IHDR, zlib-compressed IDAT payload, IEND chunk,
+     * and valid CRC-32 checksums for every chunk so {@code MediaFormatInspector} accepts it.
+     */
     private static byte[] pngBytes() {
-        ByteArrayOutputStream output = new ByteArrayOutputStream();
-        output.writeBytes(new byte[] {
+        byte[] signature = {
             (byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A
-        });
-        writeUInt32BE(output, 13L);
-        output.writeBytes("IHDR".getBytes(StandardCharsets.US_ASCII));
-        writeUInt32BE(output, 1L);
-        writeUInt32BE(output, 1L);
-        output.write(8);
-        output.write(6);
-        output.write(0);
-        output.write(0);
-        output.write(0);
-        writeUInt32BE(output, 0L);
+        };
+        byte[] ihdr = {
+            0, 0, 0, 1,
+            0, 0, 0, 1,
+            8, 6, 0, 0, 0
+        };
+        // One scanline: filter byte 0 followed by a single opaque RGBA pixel.
+        byte[] rawScanline = {0, 0, 0, 0, (byte) 0xFF};
+        byte[] idat = zlibDeflate(rawScanline);
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        output.writeBytes(signature);
+        writePngChunk(output, "IHDR", ihdr);
+        writePngChunk(output, "IDAT", idat);
+        writePngChunk(output, "IEND", new byte[0]);
         return output.toByteArray();
     }
 
-    /** Builds a minimal structurally complete one-page PDF fixture accepted by the policy. */
+    /** Compresses bytes into a standard zlib stream suitable for a PNG IDAT chunk. */
+    private static byte[] zlibDeflate(byte[] input) {
+        Deflater deflater = new Deflater();
+        try {
+            deflater.setInput(input);
+            deflater.finish();
+            ByteArrayOutputStream compressed = new ByteArrayOutputStream();
+            byte[] buffer = new byte[64];
+            while (!deflater.finished()) {
+                int count = deflater.deflate(buffer);
+                compressed.write(buffer, 0, count);
+            }
+            return compressed.toByteArray();
+        } finally {
+            deflater.end();
+        }
+    }
+
+    /** Writes one PNG chunk with its length, type, data, and CRC-32 over type plus data. */
+    private static void writePngChunk(ByteArrayOutputStream output, String type, byte[] data) {
+        writeUInt32BE(output, data.length);
+        byte[] typeBytes = type.getBytes(StandardCharsets.US_ASCII);
+        output.writeBytes(typeBytes);
+        output.writeBytes(data);
+        CRC32 crc = new CRC32();
+        crc.update(typeBytes);
+        crc.update(data);
+        writeUInt32BE(output, crc.getValue());
+    }
+
+    /**
+     * Builds a structurally complete one-page PDF with a catalog, pages tree, page object, a real
+     * classic xref table using actual byte offsets, trailer, startxref offset, and %%EOF.
+     */
     private static byte[] pdfBytes() {
-        String pdf = "%PDF-1.7\n"
-                + "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
-                + "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
-                + "3 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n"
-                + "startxref\n0\n%%EOF\n";
-        return pdf.getBytes(StandardCharsets.UTF_8);
+        StringBuilder builder = new StringBuilder();
+        builder.append("%PDF-1.7\n");
+        int[] offsets = new int[4];
+        offsets[1] = builder.length();
+        builder.append("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        offsets[2] = builder.length();
+        builder.append("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        offsets[3] = builder.length();
+        builder.append("3 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n");
+        int xrefOffset = builder.length();
+        builder.append("xref\n0 4\n");
+        builder.append("0000000000 65535 f \n");
+        for (int index = 1; index <= 3; index++) {
+            builder.append(String.format(Locale.ROOT, "%010d 00000 n \n", offsets[index]));
+        }
+        builder.append("trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n")
+                .append(xrefOffset)
+                .append("\n%%EOF\n");
+        return builder.toString().getBytes(StandardCharsets.US_ASCII);
     }
 
     /** Writes a big-endian 32-bit integer into a byte stream. */

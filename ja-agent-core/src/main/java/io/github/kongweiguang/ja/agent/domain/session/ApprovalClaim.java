@@ -18,13 +18,15 @@ import java.util.Objects;
  * @param batchVersion batch version after the claim transition
  * @param batch immutable frozen batch
  * @param resolutions immutable terminal resolutions in original approval order
+ * @param executionOwnership durable run fencing token acquired with this claim, nullable for legacy claims
  */
 public record ApprovalClaim(
         String batchId,
         String claimId,
         long batchVersion,
         SuspendedToolBatch batch,
-        List<ApprovalResolution> resolutions) {
+        List<ApprovalResolution> resolutions,
+        RunOwnership executionOwnership) {
     /** Validates claim ownership, version, and required frozen batch data. */
     public ApprovalClaim {
         batchId = requireText(batchId, "batchId");
@@ -34,6 +36,16 @@ public record ApprovalClaim(
         }
         batch = Objects.requireNonNull(batch, "batch");
         resolutions = List.copyOf(Objects.requireNonNull(resolutions, "resolutions"));
+    }
+
+    /** Retains the original constructor for synthetic legacy claims without run fencing. */
+    public ApprovalClaim(
+            String batchId,
+            String claimId,
+            long batchVersion,
+            SuspendedToolBatch batch,
+            List<ApprovalResolution> resolutions) {
+        this(batchId, claimId, batchVersion, batch, resolutions, null);
     }
 
     /** Rejects missing or blank identity text. */

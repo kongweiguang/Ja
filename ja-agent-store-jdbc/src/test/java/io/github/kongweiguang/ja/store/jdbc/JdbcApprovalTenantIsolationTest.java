@@ -172,8 +172,15 @@ class JdbcApprovalTenantIsolationTest {
                 .orElseThrow();
         assertFalse(claimA.claimId().equals(claimB.claimId()));
 
-        SessionEntry toolA = JdbcApprovalTestFixtures.messageEntry(
-                "tool-1", tenantA, "assistant-1", 3, "tool-a", JdbcApprovalTestFixtures.T0.plusSeconds(30));
+        SessionEntry toolA = JdbcApprovalTestFixtures.toolResultEntry(
+                "tool-1",
+                tenantA,
+                "assistant-1",
+                3,
+                "call-batch-shared-0",
+                "refund_order",
+                false,
+                JdbcApprovalTestFixtures.T0.plusSeconds(30));
         store.completeBatch(tenantA, claimA, List.of(toolA));
         assertEquals(ApprovalBatchStatus.COMPLETED, store.findBatch(tenantA, batchId).orElseThrow().state());
         assertEquals(ApprovalBatchStatus.EXECUTING, store.findBatch(tenantB, batchId).orElseThrow().state());
@@ -200,8 +207,15 @@ class JdbcApprovalTenantIsolationTest {
         assertEquals(1, JdbcTestSupport.count(dataSource, JdbcSessionSchema.APPROVAL_REQUEST_TABLE));
         assertEquals(1, JdbcTestSupport.count(dataSource, JdbcSessionSchema.ATTACHMENT_TABLE));
 
-        SessionEntry toolB = JdbcApprovalTestFixtures.messageEntry(
-                "tool-1", tenantB, "assistant-1", 3, "tool-b", JdbcApprovalTestFixtures.T0.plusSeconds(31));
+        SessionEntry toolB = JdbcApprovalTestFixtures.toolResultEntry(
+                "tool-1",
+                tenantB,
+                "assistant-1",
+                3,
+                "call-batch-shared-0",
+                "refund_order",
+                false,
+                JdbcApprovalTestFixtures.T0.plusSeconds(31));
         store.completeBatch(tenantB, claimB, List.of(toolB));
         store.deleteSession(tenantB);
         assertTrue(store.findSession(tenantB).isEmpty());

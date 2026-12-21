@@ -68,6 +68,11 @@ public final class AgentRuntime implements AutoCloseable {
     private static final long EXECUTOR_TERMINATION_WAIT_MILLIS = 500L;
     private static final Duration APPROVAL_SCAN_INTERVAL = Duration.ofSeconds(30);
     private static final String DEFAULT_TITLE = "New session";
+    private static final int MAX_CLOSED_INSTANCES = 1_024;
+    /** Tracks runtime instances currently open in this JVM for cross-instance claim ownership. */
+    private static final Set<String> OPEN_INSTANCES = ConcurrentHashMap.newKeySet();
+    /** Bounded record of recently closed runtime instances for confirmed-owner-loss detection. */
+    private static final Set<String> CLOSED_INSTANCES = ConcurrentHashMap.newKeySet();
 
     private final ModelRef model;
     private final ProviderRegistry providerRegistry;
@@ -98,6 +103,8 @@ public final class AgentRuntime implements AutoCloseable {
     private final ExecutorService executor;
     private final ExecutorService toolExecutor;
     private final Duration shutdownTimeout;
+    private final String instanceId;
+    private final Duration executingClaimLease;
     private final ConcurrentHashMap<SessionKey, AgentSession> sessions = new ConcurrentHashMap<>();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AgentLoop loop;
@@ -136,6 +143,12 @@ public final class AgentRuntime implements AutoCloseable {
         thinkingLevel = builder.thinkingLevel;
         schemaValidator = builder.schemaValidator;
         shutdownTimeout = builder.shutdownTimeout;
+        instanceId = builder.instanceId != null
+                ? builder.instanceId
+                : "rt-" + UUID.randomUUID();
+        executingClaimLease = builder.executingClaimLease;
+        OPEN_INSTANCES.add(instanceId);
+        CLOSED_INSTANCES.remove(instanceId);
         executor = new ThreadPoolExecutor(
                 0,
                 MAX_CONCURRENT_RUNS,
@@ -272,6 +285,41 @@ public final class AgentRuntime implements AutoCloseable {
     /** Returns the frozen tool catalog. */
     public ToolCatalog tools() {
         return tools;
+    }
+
+    /**
+     * Returns the run-scoped effective tool definitions after applying the sub-run allowlist.
+     *
+     * <p>Child runs ({@code depth > 0}) only see business tools permitted by
+     * {@link SubRunPolicy#isToolAllowed(String)}; top-level runs see the full catalog. The synthetic
+     * structured-output tool is governed separately by the active output contract and is never
+     * filtered here.
+     *
+     * @param depth sub-run nesting depth of the requesting run
+     * @return immutable tool definitions visible to a run at the given depth
+     */
+    public List<io.github.kongweiguang.ja.ai.domain.model.ToolDefinition> effectiveToolDefinitions(int depth) {
+        if (depth <= 0) {
+            return tools.definitions();
+        }
+        SubRunPolicy policy = subRunPolicy;
+        return tools.tools().stream()
+                .filter(tool -> policy.isToolAllowed(tool.definition().name()))
+                .map(AgentTool::definition)
+                .toList();
+    }
+
+    /**
+     * Returns whether a tool name is permitted for a run at the given sub-run depth.
+     *
+     * <p>Used at preflight and dispatch boundaries to enforce the child tool allowlist even when
+     * a provider hallucinates a call for a tool omitted from the request schema.
+     */
+    public boolean isToolAllowedForDepth(String toolName, int depth) {
+        if (depth <= 0) {
+            return true;
+        }
+        return subRunPolicy.isToolAllowed(toolName);
     }
 
     /** Returns registered extensions in composition order. */
@@ -432,6 +480,36 @@ public final class AgentRuntime implements AutoCloseable {
         return shutdownTimeout;
     }
 
+    /** Returns the immutable identity uniquely distinguishing this runtime instance across a store. */
+    public String instanceId() {
+        return instanceId;
+    }
+
+    /** Returns the lease duration after which a remote owner's executing claim is considered orphaned. */
+    public Duration executingClaimLease() {
+        return executingClaimLease;
+    }
+
+    /**
+     * Returns whether another runtime instance with this identity is currently open in this JVM.
+     *
+     * <p>Used by approval recovery to avoid marking a live peer runtime's executing batch as
+     * orphaned when both runtimes share one store inside the same process.
+     */
+    public static boolean isInstanceOpen(String ownerId) {
+        return ownerId != null && OPEN_INSTANCES.contains(ownerId);
+    }
+
+    /**
+     * Returns whether a runtime instance with this identity was explicitly closed in this JVM.
+     *
+     * <p>A closed owner is confirmed lost, so its executing claims may be transitioned to
+     * {@code OUTCOME_UNKNOWN} without waiting for the remote lease to elapse.
+     */
+    public static boolean isInstanceClosed(String ownerId) {
+        return ownerId != null && CLOSED_INSTANCES.contains(ownerId);
+    }
+
     /**
      * Aborts every session, waits only up to {@link #shutdownTimeout()}, then releases shared executors.
      *
@@ -443,20 +521,28 @@ public final class AgentRuntime implements AutoCloseable {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
-        expiryScheduler.close();
-        List<AgentSession> openSessions = List.copyOf(sessions.values());
-        long startNanos = System.nanoTime();
-        long budgetNanos = nanosSaturated(shutdownTimeout);
-        for (AgentSession session : openSessions) {
-            long elapsed = Math.max(0L, System.nanoTime() - startNanos);
-            long remaining = Math.max(0L, budgetNanos - elapsed);
-            session.closeForShutdown(Duration.ofNanos(remaining), "Runtime shutting down");
+        try {
+            expiryScheduler.close();
+            List<AgentSession> openSessions = List.copyOf(sessions.values());
+            long startNanos = System.nanoTime();
+            long budgetNanos = nanosSaturated(shutdownTimeout);
+            for (AgentSession session : openSessions) {
+                long elapsed = Math.max(0L, System.nanoTime() - startNanos);
+                long remaining = Math.max(0L, budgetNanos - elapsed);
+                session.closeForShutdown(Duration.ofNanos(remaining), "Runtime shutting down");
+            }
+            sessions.clear();
+            executor.shutdownNow();
+            toolExecutor.shutdownNow();
+            awaitExecutorTermination("ja-run", executor, startNanos, budgetNanos);
+            awaitExecutorTermination("ja-tool-invoke", toolExecutor, startNanos, budgetNanos);
+        } finally {
+            // P1-01/P1-02: Only after every active session has finished shutting down do we
+            // publish owner loss so peers cannot orphan or steal still-closing execution work.
+            OPEN_INSTANCES.remove(instanceId);
+            CLOSED_INSTANCES.add(instanceId);
+            trimClosedInstances();
         }
-        sessions.clear();
-        executor.shutdownNow();
-        toolExecutor.shutdownNow();
-        awaitExecutorTermination("ja-run", executor, startNanos, budgetNanos);
-        awaitExecutorTermination("ja-tool-invoke", toolExecutor, startNanos, budgetNanos);
     }
 
     /**
@@ -525,6 +611,22 @@ public final class AgentRuntime implements AutoCloseable {
         }
     }
 
+    /**
+     * Bounds the closed-instance registry so long-running processes do not accumulate unbounded
+     * identity strings; the oldest entries are dropped once the cap is exceeded.
+     */
+    private static void trimClosedInstances() {
+        while (CLOSED_INSTANCES.size() > MAX_CLOSED_INSTANCES) {
+            var iterator = CLOSED_INSTANCES.iterator();
+            if (iterator.hasNext()) {
+                iterator.next();
+                iterator.remove();
+            } else {
+                break;
+            }
+        }
+    }
+
     /** Rejects new work after runtime closure. */
     private void ensureOpen() {
         if (closed.get()) {
@@ -585,6 +687,8 @@ public final class AgentRuntime implements AutoCloseable {
         private final Map<String, OutputContract<?>> outputContracts = new LinkedHashMap<>();
         private SubRunPolicy subRunPolicy = SubRunPolicy.defaults();
         private boolean enableSubtaskTool;
+        private String instanceId;
+        private Duration executingClaimLease = Duration.ofMinutes(5);
 
         /** Creates an empty builder. */
         private Builder() {
@@ -781,6 +885,33 @@ public final class AgentRuntime implements AutoCloseable {
         /** Enables the built-in delegate_subtask and get_subtask_result tools when true. */
         public Builder enableSubtaskTool(boolean enabled) {
             enableSubtaskTool = enabled;
+            return this;
+        }
+
+        /**
+         * Sets an explicit stable identity for this runtime instance used in durable claim ownership.
+         *
+         * <p>When unset, a random {@code rt-<uuid>} identity is generated at build time. Supplying a
+         * stable identity allows operators to correlate claims across restarts in logs and stores.
+         */
+        public Builder instanceId(String value) {
+            if (value != null && value.isBlank()) {
+                throw JaException.invalidArgument("instanceId cannot be blank");
+            }
+            instanceId = value;
+            return this;
+        }
+
+        /**
+         * Sets the lease after which an executing claim owned by an unknown remote runtime is
+         * considered orphaned and may be transitioned to {@code OUTCOME_UNKNOWN}.
+         */
+        public Builder executingClaimLease(Duration value) {
+            Objects.requireNonNull(value, "executingClaimLease");
+            if (value.isNegative() || value.isZero()) {
+                throw JaException.invalidArgument("executingClaimLease must be positive");
+            }
+            executingClaimLease = value;
             return this;
         }
 

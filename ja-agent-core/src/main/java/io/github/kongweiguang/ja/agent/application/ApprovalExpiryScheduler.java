@@ -3,9 +3,13 @@ package io.github.kongweiguang.ja.agent.application;
 
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
+import io.github.kongweiguang.ja.agent.domain.session.ExpiredApprovalRef;
+import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
 import java.time.Duration;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -23,6 +27,9 @@ final class ApprovalExpiryScheduler implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(ApprovalExpiryScheduler.class);
     private static final Duration DEFAULT_SCAN_INTERVAL = Duration.ofSeconds(30);
     private static final String THREAD_NAME = "ja-approval-expiry";
+    private static final int DURABLE_EXPIRY_SCAN_LIMIT = 512;
+    private static final int PARTITION_DISCOVERY_PAGE_SIZE = 256;
+    private static final int MAX_PARTITION_DISCOVERY_PAGES = 128;
 
     private final AgentRuntime runtime;
     private final long intervalMillis;
@@ -82,8 +89,10 @@ final class ApprovalExpiryScheduler implements AutoCloseable {
         } catch (RuntimeException error) {
             return 0;
         }
+        Set<SessionKey> processed = new LinkedHashSet<>();
         int expired = 0;
         for (AgentSession session : sessions) {
+            processed.add(session.key());
             try {
                 if (session.expireApprovals(runtime.clock().instant()).isPresent()) {
                     expired++;
@@ -93,6 +102,88 @@ final class ApprovalExpiryScheduler implements AutoCloseable {
                         "Approval expiry scan failed for session {}: {}",
                         session.sessionId(),
                         SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(error), 256));
+            }
+        }
+        expired += scanDurableExpiredApprovals(processed);
+        return expired;
+    }
+
+    /**
+     * Scans durable stores for expired pending approvals in every known or default tenant/user
+     * partition so untouched sessions after restart still expire even when never opened.
+     */
+    private int scanDurableExpiredApprovals(Set<SessionKey> processed) {
+        Set<String> partitions = new LinkedHashSet<>();
+        partitions.add(SessionKey.DEFAULT_TENANT + "\u0000" + SessionKey.DEFAULT_USER);
+        for (SessionKey key : processed) {
+            partitions.add(key.tenantId() + "\u0000" + key.userId());
+        }
+        // P2: Discover every persisted tenant/user partition through bounded pagination so an
+        // uncached non-default partition with expired approvals is found after restart.
+        int offset = 0;
+        for (int page = 0; page < MAX_PARTITION_DISCOVERY_PAGES; page++) {
+            List<io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot> sessions;
+            try {
+                sessions = runtime.sessionStore()
+                        .listAllSessions(PARTITION_DISCOVERY_PAGE_SIZE, offset);
+            } catch (RuntimeException error) {
+                LOGGER.warn(
+                        "Durable session partition discovery failed: {}",
+                        SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(error), 256));
+                break;
+            }
+            if (sessions.isEmpty()) {
+                break;
+            }
+            for (io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot snapshot : sessions) {
+                SessionKey key = snapshot.key();
+                partitions.add(key.tenantId() + "\u0000" + key.userId());
+            }
+            if (sessions.size() < PARTITION_DISCOVERY_PAGE_SIZE) {
+                break;
+            }
+            offset += sessions.size();
+        }
+        int expired = 0;
+        for (String partition : partitions) {
+            String[] parts = partition.split("\u0000", 2);
+            String tenantId = parts[0];
+            String userId = parts.length > 1 ? parts[1] : SessionKey.DEFAULT_USER;
+            List<ExpiredApprovalRef> refs;
+            try {
+                refs = runtime.sessionStore().findExpiredApprovals(
+                        tenantId,
+                        userId,
+                        runtime.clock().instant(),
+                        DURABLE_EXPIRY_SCAN_LIMIT);
+            } catch (RuntimeException error) {
+                LOGGER.warn(
+                        "Durable approval expiry lookup failed for partition {}/{}: {}",
+                        tenantId,
+                        userId,
+                        SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(error), 256));
+                continue;
+            }
+            for (ExpiredApprovalRef ref : refs) {
+                if (!processed.add(ref.sessionKey())) {
+                    continue;
+                }
+                try {
+                    var sessionOpt = runtime.findSession(ref.sessionKey());
+                    if (sessionOpt.isEmpty()) {
+                        continue;
+                    }
+                    if (sessionOpt.get()
+                            .expireApprovals(runtime.clock().instant())
+                            .isPresent()) {
+                        expired++;
+                    }
+                } catch (RuntimeException error) {
+                    LOGGER.warn(
+                            "Durable approval expiry scan failed for session {}: {}",
+                            ref.sessionKey().sessionId(),
+                            SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(error), 256));
+                }
             }
         }
         return expired;

@@ -2,12 +2,12 @@
 package io.github.kongweiguang.ja.store.jdbc;
 
 import io.github.kongweiguang.ja.agent.domain.session.SessionStorageException;
+import io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -46,6 +46,25 @@ public final class JdbcSessionSchema {
     /** Binary attachment table. */
     public static final String ATTACHMENT_TABLE = "ja_session_attachment";
 
+    private static final List<String> ALL_TABLES = List.of(
+            SESSION_TABLE,
+            ENTRY_TABLE,
+            OPERATION_TABLE,
+            RUN_TABLE,
+            APPROVAL_BATCH_TABLE,
+            APPROVAL_REQUEST_TABLE,
+            ATTACHMENT_TABLE);
+
+    /**
+     * Minimum physical character/binary capacity accepted for large-object columns.
+     *
+     * <p>Tied directly to the supported attachment storage contract: a default-policy attachment
+     * may consume {@link AttachmentLimits#DEFAULT_MAX_FILE_BYTES} (10 MiB), so bounded declarations
+     * such as {@code BLOB(2097152)}, {@code CLOB(65536)}, or {@code VARCHAR(65536)} can silently
+     * reject valid payloads and must fail verification instead of relying on a smaller heuristic.
+     */
+    private static final long MIN_LARGE_COLUMN_SIZE = AttachmentLimits.DEFAULT_MAX_FILE_BYTES;
+
     private static final List<String> SESSION_COLUMNS = List.of(
             "id", "tenant_id", "user_id", "version", "tip_entry_id", "title", "metadata_json",
             "created_at_ms", "updated_at_ms");
@@ -59,13 +78,14 @@ public final class JdbcSessionSchema {
             "first_entry_id", "final_entry_id", "turn_count", "usage_json", "active_duration_ms",
             "output_contract_id", "output_contract_fingerprint", "parent_session_id",
             "parent_run_id", "subrun_depth", "error_code", "error_message", "created_at_ms",
-            "updated_at_ms", "completed_at_ms");
+            "updated_at_ms", "completed_at_ms", "execution_owner", "execution_generation",
+            "execution_lease_expires_at_ms");
     private static final List<String> APPROVAL_BATCH_COLUMNS = List.of(
             "tenant_id", "user_id", "session_id", "batch_id", "run_id", "turn_index",
             "assistant_entry_id", "expected_session_version", "expected_tip_entry_id",
             "batch_state", "batch_version", "policy_revision", "frozen_batch_json",
             "continuation_json", "claim_id", "claimed_at_ms", "created_at_ms", "updated_at_ms",
-            "completed_at_ms");
+            "completed_at_ms", "lease_expires_at_ms");
     private static final List<String> APPROVAL_REQUEST_COLUMNS = List.of(
             "tenant_id", "user_id", "session_id", "approval_id", "batch_id", "call_index",
             "tool_call_id", "tool_name", "expected_session_version", "argument_summary_json",
@@ -87,7 +107,7 @@ public final class JdbcSessionSchema {
     private static final List<String> RUN_REQUIRED = List.of(
             "tenant_id", "user_id", "session_id", "run_id", "run_state", "run_version",
             "first_entry_id", "turn_count", "usage_json", "active_duration_ms", "subrun_depth",
-            "created_at_ms", "updated_at_ms");
+            "created_at_ms", "updated_at_ms", "execution_generation");
     private static final List<String> APPROVAL_BATCH_REQUIRED = List.of(
             "tenant_id", "user_id", "session_id", "batch_id", "run_id", "turn_index",
             "assistant_entry_id", "expected_session_version", "expected_tip_entry_id",
@@ -196,14 +216,7 @@ public final class JdbcSessionSchema {
         JdbcTransactions.execute(dataSource, "install schema", connection -> {
             JdbcDialect dialect = JdbcDialect.detect(connection);
             boolean h2PostgresMode = JdbcDialect.h2PostgresMode(connection);
-            for (String table : List.of(
-                    SESSION_TABLE,
-                    ENTRY_TABLE,
-                    OPERATION_TABLE,
-                    RUN_TABLE,
-                    APPROVAL_BATCH_TABLE,
-                    APPROVAL_REQUEST_TABLE,
-                    ATTACHMENT_TABLE)) {
+            for (String table : ALL_TABLES) {
                 execute(connection, createTableSql(dialect, h2PostgresMode, table));
             }
             for (IndexSpec index : INDEXES) {
@@ -228,7 +241,7 @@ public final class JdbcSessionSchema {
         Objects.requireNonNull(dialect, "dialect");
         String largeJson = dialect.largeJsonType();
         String binary = dialect.binaryType(h2PostgresMode);
-        return switch (table) {
+        String ddl = switch (table) {
             case SESSION_TABLE -> """
                     CREATE TABLE IF NOT EXISTS ja_session (
                         id VARCHAR(128) NOT NULL,
@@ -299,6 +312,9 @@ public final class JdbcSessionSchema {
                         created_at_ms BIGINT NOT NULL,
                         updated_at_ms BIGINT NOT NULL,
                         completed_at_ms BIGINT,
+                        execution_owner VARCHAR(128),
+                        execution_generation BIGINT NOT NULL DEFAULT 0,
+                        execution_lease_expires_at_ms BIGINT,
                         PRIMARY KEY (tenant_id, user_id, session_id, run_id),
                         CONSTRAINT fk_ja_run_session
                             FOREIGN KEY (tenant_id, user_id, session_id)
@@ -326,6 +342,7 @@ public final class JdbcSessionSchema {
                         created_at_ms BIGINT NOT NULL,
                         updated_at_ms BIGINT NOT NULL,
                         completed_at_ms BIGINT,
+                        lease_expires_at_ms BIGINT,
                         PRIMARY KEY (tenant_id, user_id, session_id, batch_id),
                         CONSTRAINT uk_ja_approval_run_turn
                             UNIQUE (tenant_id, user_id, session_id, run_id, turn_index),
@@ -394,6 +411,8 @@ public final class JdbcSessionSchema {
                     """.formatted(binary);
             default -> throw new IllegalArgumentException("Unknown schema table: " + table);
         };
+        String tableOptions = dialect.tableOptions();
+        return tableOptions.isEmpty() ? ddl : ddl.stripTrailing() + tableOptions;
     }
 
     /**
@@ -416,114 +435,177 @@ public final class JdbcSessionSchema {
     /** Verifies through an existing connection so installation can validate before committing. */
     private static void verify(Connection connection) throws SQLException {
         JdbcDialect dialect = JdbcDialect.detect(connection);
+        Map<String, TableRef> resolved = new LinkedHashMap<>();
+        TableRef session = resolveTable(connection, dialect, SESSION_TABLE);
+        resolved.put(SESSION_TABLE, session);
+        TableRef entry = resolveTable(connection, dialect, ENTRY_TABLE);
+        resolved.put(ENTRY_TABLE, entry);
+        TableRef operation = resolveTable(connection, dialect, OPERATION_TABLE);
+        resolved.put(OPERATION_TABLE, operation);
 
         // Legacy tables are validated first so partial legacy schemas report their exact defect.
-        verifyColumns(connection, SESSION_TABLE, SESSION_COLUMNS);
-        verifyColumns(connection, ENTRY_TABLE, ENTRY_COLUMNS);
-        verifyColumns(connection, OPERATION_TABLE, OPERATION_COLUMNS);
-        requireNotNullColumns(connection, SESSION_TABLE, SESSION_REQUIRED);
-        requireNotNullColumns(connection, ENTRY_TABLE, ENTRY_REQUIRED);
-        requireNotNullColumns(connection, OPERATION_TABLE, OPERATION_REQUIRED);
+        verifyColumns(connection, session, SESSION_TABLE, SESSION_COLUMNS);
+        verifyColumns(connection, entry, ENTRY_TABLE, ENTRY_COLUMNS);
+        verifyColumns(connection, operation, OPERATION_TABLE, OPERATION_COLUMNS);
+        requireNotNullColumns(connection, session, SESSION_TABLE, SESSION_REQUIRED);
+        requireNotNullColumns(connection, entry, ENTRY_TABLE, ENTRY_REQUIRED);
+        requireNotNullColumns(connection, operation, OPERATION_TABLE, OPERATION_REQUIRED);
         requireIndex(
                 connection,
+                session,
                 SESSION_TABLE,
                 "idx_ja_session_tenant_user_updated",
                 false,
                 List.of("tenant_id", "user_id", "updated_at_ms"));
         requireIndex(
                 connection,
+                entry,
                 ENTRY_TABLE,
                 "idx_ja_session_entry_session_parent",
                 false,
                 List.of("tenant_id", "user_id", "session_id", "parent_id"));
         requireIndex(
                 connection,
+                entry,
                 ENTRY_TABLE,
                 null,
                 true,
                 List.of("tenant_id", "user_id", "session_id", "revision"));
-        requirePrimaryKey(connection, SESSION_TABLE, SESSION_PRIMARY_KEY);
-        requirePrimaryKey(connection, ENTRY_TABLE, ENTRY_PRIMARY_KEY);
-        requirePrimaryKey(connection, OPERATION_TABLE, OPERATION_PRIMARY_KEY);
+        requirePrimaryKey(connection, session, SESSION_TABLE, SESSION_PRIMARY_KEY);
+        requirePrimaryKey(connection, entry, ENTRY_TABLE, ENTRY_PRIMARY_KEY);
+        requirePrimaryKey(connection, operation, OPERATION_TABLE, OPERATION_PRIMARY_KEY);
         requireForeignKey(
-                connection, ENTRY_TABLE, SESSION_TABLE, ENTRY_SESSION_FOREIGN_KEY);
+                connection,
+                entry,
+                ENTRY_TABLE,
+                session,
+                SESSION_TABLE,
+                ENTRY_SESSION_FOREIGN_KEY);
         requireForeignKey(
-                connection, OPERATION_TABLE, SESSION_TABLE, OPERATION_SESSION_FOREIGN_KEY);
+                connection,
+                operation,
+                OPERATION_TABLE,
+                session,
+                SESSION_TABLE,
+                OPERATION_SESSION_FOREIGN_KEY);
 
-        verifyColumns(connection, RUN_TABLE, RUN_COLUMNS);
-        verifyColumns(connection, APPROVAL_BATCH_TABLE, APPROVAL_BATCH_COLUMNS);
-        verifyColumns(connection, APPROVAL_REQUEST_TABLE, APPROVAL_REQUEST_COLUMNS);
-        verifyColumns(connection, ATTACHMENT_TABLE, ATTACHMENT_COLUMNS);
-        requireNotNullColumns(connection, RUN_TABLE, RUN_REQUIRED);
-        requireNotNullColumns(connection, APPROVAL_BATCH_TABLE, APPROVAL_BATCH_REQUIRED);
-        requireNotNullColumns(connection, APPROVAL_REQUEST_TABLE, APPROVAL_REQUEST_REQUIRED);
-        requireNotNullColumns(connection, ATTACHMENT_TABLE, ATTACHMENT_REQUIRED);
+        TableRef run = resolveTable(connection, dialect, RUN_TABLE);
+        resolved.put(RUN_TABLE, run);
+        TableRef batch = resolveTable(connection, dialect, APPROVAL_BATCH_TABLE);
+        resolved.put(APPROVAL_BATCH_TABLE, batch);
+        TableRef request = resolveTable(connection, dialect, APPROVAL_REQUEST_TABLE);
+        resolved.put(APPROVAL_REQUEST_TABLE, request);
+        TableRef attachment = resolveTable(connection, dialect, ATTACHMENT_TABLE);
+        resolved.put(ATTACHMENT_TABLE, attachment);
+        verifyColumns(connection, run, RUN_TABLE, RUN_COLUMNS);
+        verifyColumns(connection, batch, APPROVAL_BATCH_TABLE, APPROVAL_BATCH_COLUMNS);
+        verifyColumns(connection, request, APPROVAL_REQUEST_TABLE, APPROVAL_REQUEST_COLUMNS);
+        verifyColumns(connection, attachment, ATTACHMENT_TABLE, ATTACHMENT_COLUMNS);
+        requireNotNullColumns(connection, run, RUN_TABLE, RUN_REQUIRED);
+        requireNotNullColumns(
+                connection, batch, APPROVAL_BATCH_TABLE, APPROVAL_BATCH_REQUIRED);
+        requireNotNullColumns(
+                connection, request, APPROVAL_REQUEST_TABLE, APPROVAL_REQUEST_REQUIRED);
+        requireNotNullColumns(
+                connection, attachment, ATTACHMENT_TABLE, ATTACHMENT_REQUIRED);
 
         requireIndex(
                 connection,
+                run,
                 RUN_TABLE,
                 "idx_ja_run_session_state",
                 false,
                 List.of("tenant_id", "user_id", "session_id", "run_state"));
         requireIndex(
                 connection,
+                run,
                 RUN_TABLE,
                 "idx_ja_run_parent",
                 false,
                 List.of("tenant_id", "user_id", "parent_session_id", "parent_run_id"));
         requireIndex(
                 connection,
+                batch,
                 APPROVAL_BATCH_TABLE,
                 "idx_ja_batch_session_state",
                 false,
                 List.of("tenant_id", "user_id", "session_id", "batch_state"));
         requireIndex(
                 connection,
+                request,
                 APPROVAL_REQUEST_TABLE,
                 "idx_ja_approval_pending_expiry",
                 false,
                 List.of("tenant_id", "user_id", "approval_status", "expires_at_ms"));
         requireIndex(
                 connection,
+                batch,
                 APPROVAL_BATCH_TABLE,
                 null,
                 true,
                 List.of("tenant_id", "user_id", "session_id", "run_id", "turn_index"));
         requireIndex(
                 connection,
+                request,
                 APPROVAL_REQUEST_TABLE,
                 null,
                 true,
                 List.of("tenant_id", "user_id", "session_id", "batch_id", "call_index"));
         requireIndex(
                 connection,
+                attachment,
                 ATTACHMENT_TABLE,
                 null,
                 true,
                 List.of("tenant_id", "user_id", "session_id", "entry_id", "block_index"));
 
-        requirePrimaryKey(connection, RUN_TABLE, RUN_PRIMARY_KEY);
-        requirePrimaryKey(connection, APPROVAL_BATCH_TABLE, APPROVAL_BATCH_PRIMARY_KEY);
-        requirePrimaryKey(connection, APPROVAL_REQUEST_TABLE, APPROVAL_REQUEST_PRIMARY_KEY);
-        requirePrimaryKey(connection, ATTACHMENT_TABLE, ATTACHMENT_PRIMARY_KEY);
-        requireForeignKey(connection, RUN_TABLE, SESSION_TABLE, RUN_SESSION_FOREIGN_KEY);
+        requirePrimaryKey(connection, run, RUN_TABLE, RUN_PRIMARY_KEY);
+        requirePrimaryKey(
+                connection, batch, APPROVAL_BATCH_TABLE, APPROVAL_BATCH_PRIMARY_KEY);
+        requirePrimaryKey(
+                connection, request, APPROVAL_REQUEST_TABLE, APPROVAL_REQUEST_PRIMARY_KEY);
+        requirePrimaryKey(
+                connection, attachment, ATTACHMENT_TABLE, ATTACHMENT_PRIMARY_KEY);
         requireForeignKey(
-                connection, APPROVAL_BATCH_TABLE, RUN_TABLE, APPROVAL_BATCH_RUN_FOREIGN_KEY);
+                connection, run, RUN_TABLE, session, SESSION_TABLE, RUN_SESSION_FOREIGN_KEY);
         requireForeignKey(
                 connection,
+                batch,
+                APPROVAL_BATCH_TABLE,
+                run,
+                RUN_TABLE,
+                APPROVAL_BATCH_RUN_FOREIGN_KEY);
+        requireForeignKey(
+                connection,
+                request,
                 APPROVAL_REQUEST_TABLE,
+                batch,
                 APPROVAL_BATCH_TABLE,
                 APPROVAL_REQUEST_BATCH_FOREIGN_KEY);
         requireForeignKey(
-                connection, ATTACHMENT_TABLE, ENTRY_TABLE, ATTACHMENT_ENTRY_FOREIGN_KEY);
+                connection,
+                attachment,
+                ATTACHMENT_TABLE,
+                entry,
+                ENTRY_TABLE,
+                ATTACHMENT_ENTRY_FOREIGN_KEY);
 
-        verifyLargeJsonColumn(connection, ENTRY_TABLE, "payload_json", dialect);
-        verifyLargeJsonColumn(connection, RUN_TABLE, "usage_json", dialect);
-        verifyLargeJsonColumn(connection, APPROVAL_BATCH_TABLE, "frozen_batch_json", dialect);
-        verifyLargeJsonColumn(connection, APPROVAL_BATCH_TABLE, "continuation_json", dialect);
+        verifyLargeJsonColumn(connection, entry, ENTRY_TABLE, "payload_json", dialect);
+        verifyLargeJsonColumn(connection, run, RUN_TABLE, "usage_json", dialect);
         verifyLargeJsonColumn(
-                connection, APPROVAL_REQUEST_TABLE, "argument_summary_json", dialect);
-        verifyBinaryColumn(connection, ATTACHMENT_TABLE, "content_data", dialect);
+                connection, batch, APPROVAL_BATCH_TABLE, "frozen_batch_json", dialect);
+        verifyLargeJsonColumn(
+                connection, batch, APPROVAL_BATCH_TABLE, "continuation_json", dialect);
+        verifyLargeJsonColumn(
+                connection,
+                request,
+                APPROVAL_REQUEST_TABLE,
+                "argument_summary_json",
+                dialect);
+        verifyBinaryColumn(connection, attachment, ATTACHMENT_TABLE, "content_data", dialect);
+        if (dialect == JdbcDialect.MYSQL) {
+            verifyMysqlExactIdentityCollation(connection, resolved);
+        }
     }
 
     /** Executes fixed DDL with a short-lived statement. */
@@ -539,7 +621,8 @@ public final class JdbcSessionSchema {
         String product = connection.getMetaData().getDatabaseProductName();
         String normalized = product == null ? "" : product.toLowerCase(Locale.ROOT);
         if (normalized.contains("mysql") || normalized.contains("mariadb")) {
-            if (!indexExists(connection, table, index)) {
+            TableRef tableRef = resolveTable(connection, JdbcDialect.detect(connection), table);
+            if (!indexExists(connection, tableRef, index)) {
                 execute(connection, createSql);
             }
             return;
@@ -556,8 +639,11 @@ public final class JdbcSessionSchema {
 
     /** Verifies all required explicit columns exist and reports missing columns by name. */
     private static void verifyColumns(
-            Connection connection, String table, List<String> expectedColumns) throws SQLException {
-        Map<String, ColumnInfo> actual = columns(connection, table);
+            Connection connection,
+            TableRef tableRef,
+            String table,
+            List<String> expectedColumns) throws SQLException {
+        Map<String, ColumnInfo> actual = columns(connection, tableRef, table);
         for (String column : expectedColumns) {
             if (!actual.containsKey(column)) {
                 throw new SessionStorageException(
@@ -568,8 +654,11 @@ public final class JdbcSessionSchema {
 
     /** Requires every listed persistence-critical column to reject SQL NULL values. */
     private static void requireNotNullColumns(
-            Connection connection, String table, List<String> requiredColumns) throws SQLException {
-        Map<String, ColumnInfo> actual = columns(connection, table);
+            Connection connection,
+            TableRef tableRef,
+            String table,
+            List<String> requiredColumns) throws SQLException {
+        Map<String, ColumnInfo> actual = columns(connection, tableRef, table);
         for (String column : requiredColumns) {
             ColumnInfo info = actual.get(column);
             if (info == null) {
@@ -585,77 +674,127 @@ public final class JdbcSessionSchema {
         }
     }
 
-    /** Requires a large-JSON column to use a dialect-appropriate unbounded or >64KiB type. */
+    /** Requires a large-JSON column to use a dialect-appropriate unbounded large-object type. */
     private static void verifyLargeJsonColumn(
-            Connection connection, String table, String column, JdbcDialect dialect)
-            throws SQLException {
-        ColumnInfo info = columns(connection, table).get(column);
+            Connection connection,
+            TableRef tableRef,
+            String table,
+            String column,
+            JdbcDialect dialect) throws SQLException {
+        ColumnInfo info = columns(connection, tableRef, table).get(column);
         if (info == null) {
             throw new SessionStorageException(
                     "Missing required column on " + table + ": " + column, null);
         }
         String type = normalizeType(info.typeName());
-        boolean largeEnough = info.size() <= 0 || info.size() >= 65_536L;
-        boolean valid = switch (dialect) {
-            case H2 -> info.dataType() == Types.CLOB
-                    || type.equals("character large object")
+        boolean unboundedType = switch (dialect) {
+            case H2 -> type.equals("character large object")
                     || type.equals("clob")
-                    || ((type.equals("text")
-                                    || type.equals("character varying")
-                                    || type.equals("varchar"))
-                            && largeEnough);
-            case POSTGRESQL -> type.equals("text")
-                    || type.equals("clob")
-                    || (type.equals("character varying") && largeEnough);
+                    || type.equals("nclob")
+                    || type.equals("text");
+            case POSTGRESQL -> type.equals("text") || type.equals("jsonb");
             case MYSQL -> type.equals("longtext");
         };
+        boolean valid = unboundedType && hasSufficientLargeCapacity(
+                info.typeName(), info.size(), dialect);
         if (!valid) {
             throw new SessionStorageException(
                     "Invalid large JSON column type on " + table + "." + column
-                            + ": expected " + dialect.largeJsonType() + " but found "
-                            + info.typeName(),
+                            + ": expected " + dialect.largeJsonType() + " with at least "
+                            + MIN_LARGE_COLUMN_SIZE + " bytes or an unbounded declaration but found "
+                            + info.typeName() + "(" + info.size() + ")",
                     null);
         }
     }
 
-    /** Requires the attachment payload column to use a dialect-appropriate binary type. */
+    /** Requires the attachment payload column to use a dialect-appropriate large binary type. */
     private static void verifyBinaryColumn(
-            Connection connection, String table, String column, JdbcDialect dialect)
-            throws SQLException {
-        ColumnInfo info = columns(connection, table).get(column);
+            Connection connection,
+            TableRef tableRef,
+            String table,
+            String column,
+            JdbcDialect dialect) throws SQLException {
+        ColumnInfo info = columns(connection, tableRef, table).get(column);
         if (info == null) {
             throw new SessionStorageException(
                     "Missing required column on " + table + ": " + column, null);
         }
         String type = normalizeType(info.typeName());
-        boolean largeEnough = info.size() <= 0 || info.size() >= 65_536L;
-        boolean valid = switch (dialect) {
-            case H2 -> info.dataType() == Types.BLOB
+        boolean unboundedType = isDialectProvenUnboundedBinaryType(type, dialect);
+        boolean boundedBinaryType = switch (dialect) {
+            case H2 -> type.equals("binary")
+                    || type.equals("varbinary")
+                    || type.equals("binary varying");
+            case POSTGRESQL -> false;
+            case MYSQL -> type.equals("binary")
+                    || type.equals("varbinary")
+                    || type.equals("tinyblob")
                     || type.equals("blob")
-                    || type.equals("binary large object")
-                    || (type.equals("bytea") && largeEnough);
-            case POSTGRESQL -> type.equals("bytea");
-            case MYSQL -> type.equals("longblob");
+                    || type.equals("mediumblob");
         };
+        boolean valid = (unboundedType || boundedBinaryType)
+                && hasSufficientLargeCapacity(info.typeName(), info.size(), dialect);
         if (!valid) {
             boolean h2PostgresMode = dialect == JdbcDialect.H2
                     && JdbcDialect.h2PostgresMode(connection);
             throw new SessionStorageException(
                     "Invalid binary attachment column type on " + table + "." + column
                             + ": expected " + dialect.binaryType(h2PostgresMode)
-                            + " but found " + info.typeName(),
+                            + " with at least " + MIN_LARGE_COLUMN_SIZE
+                            + " bytes or an unbounded declaration but found "
+                            + info.typeName() + "(" + info.size() + ")",
                     null);
         }
+    }
+
+    /**
+     * Checks physical column capacity without trusting unknown sizes for bounded SQL types.
+     *
+     * <p>Unknown or non-positive driver capacities are accepted only for physical types which the
+     * selected dialect proves unbounded. Bounded binary declarations must expose a measurable
+     * capacity of at least {@link AttachmentLimits#DEFAULT_MAX_FILE_BYTES}; in particular H2
+     * {@code VARBINARY}/{@code BINARY VARYING} can never pass with an unknown size.
+     */
+    static boolean hasSufficientLargeCapacity(
+            String typeName, long size, JdbcDialect dialect) {
+        if (size >= MIN_LARGE_COLUMN_SIZE) {
+            return true;
+        }
+        return size <= 0 && isDialectProvenUnboundedType(normalizeType(typeName), dialect);
+    }
+
+    /** Returns whether the dialect proves that a physical type has no bounded declaration. */
+    private static boolean isDialectProvenUnboundedType(String type, JdbcDialect dialect) {
+        return isDialectProvenUnboundedBinaryType(type, dialect)
+                || switch (dialect) {
+                    case H2 -> type.equals("clob")
+                            || type.equals("nclob")
+                            || type.equals("character large object")
+                            || type.equals("text");
+                    case POSTGRESQL -> type.equals("text") || type.equals("jsonb");
+                    case MYSQL -> type.equals("longtext");
+                };
+    }
+
+    /** Returns whether the dialect proves that a binary physical type is unbounded. */
+    private static boolean isDialectProvenUnboundedBinaryType(
+            String type, JdbcDialect dialect) {
+        return switch (dialect) {
+            case H2 -> type.equals("blob") || type.equals("binary large object");
+            case POSTGRESQL -> type.equals("bytea");
+            case MYSQL -> type.equals("longblob");
+        };
     }
 
     /** Finds an index by name, or by uniqueness and ordered columns when name is null. */
     private static void requireIndex(
             Connection connection,
+            TableRef tableRef,
             String table,
             String indexName,
             boolean unique,
             List<String> columns) throws SQLException {
-        for (IndexInfo index : indexes(connection, table)) {
+        for (IndexInfo index : indexes(connection, tableRef, table)) {
             boolean nameMatches = indexName == null || index.name().equalsIgnoreCase(indexName);
             if (nameMatches && index.unique() == unique && index.columns().equals(columns)) {
                 return;
@@ -669,23 +808,26 @@ public final class JdbcSessionSchema {
 
     /** Requires the primary key columns to match the tenant-scoped definition in exact order. */
     private static void requirePrimaryKey(
-            Connection connection, String table, List<String> expectedColumns) throws SQLException {
+            Connection connection,
+            TableRef tableRef,
+            String table,
+            List<String> expectedColumns) throws SQLException {
         DatabaseMetaData metadata = connection.getMetaData();
         List<String> actualFound = null;
-        for (TableRef tableRef : tables(connection, table)) {
-            List<PrimaryKeyColumn> columns = new ArrayList<>();
-            try (ResultSet rows = metadata.getPrimaryKeys(
-                    tableRef.catalog(), tableRef.schema(), tableRef.table())) {
-                while (rows.next()) {
-                    String column = rows.getString("COLUMN_NAME");
-                    if (column != null) {
-                        columns.add(new PrimaryKeyColumn(rows.getShort("KEY_SEQ"), normalize(column)));
-                    }
+        List<PrimaryKeyColumn> columns = new ArrayList<>();
+        try (ResultSet rows = metadata.getPrimaryKeys(
+                tableRef.catalog(), tableRef.schema(), tableRef.table())) {
+            while (rows.next()) {
+                if (!isExactTableIdentity(rows, "TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", tableRef)) {
+                    continue;
+                }
+                String column = rows.getString("COLUMN_NAME");
+                if (column != null) {
+                    columns.add(new PrimaryKeyColumn(rows.getShort("KEY_SEQ"), normalize(column)));
                 }
             }
-            if (columns.isEmpty()) {
-                continue;
-            }
+        }
+        if (!columns.isEmpty()) {
             List<String> actual = columns.stream()
                     .sorted(Comparator.comparingInt(PrimaryKeyColumn::position))
                     .map(PrimaryKeyColumn::column)
@@ -706,54 +848,69 @@ public final class JdbcSessionSchema {
                         + String.join(",", actualFound) + ")", null);
     }
 
-    /** Requires an imported foreign key with the exact tenant-scoped mapping and CASCADE rule. */
+    /** Requires an imported foreign key with exact source/target table identity, mapping, and CASCADE. */
     private static void requireForeignKey(
             Connection connection,
+            TableRef tableRef,
             String table,
+            TableRef referencedRef,
             String referencedTable,
             List<ForeignKeyColumn> expected) throws SQLException {
         DatabaseMetaData metadata = connection.getMetaData();
         ActualForeignKey actualFound = null;
-        for (TableRef tableRef : tables(connection, table)) {
-            Map<String, MutableForeignKey> grouped = new LinkedHashMap<>();
-            try (ResultSet rows = metadata.getImportedKeys(
-                    tableRef.catalog(), tableRef.schema(), tableRef.table())) {
-                while (rows.next()) {
-                    String pkTable = rows.getString("PKTABLE_NAME");
-                    String fkColumn = rows.getString("FKCOLUMN_NAME");
-                    String pkColumn = rows.getString("PKCOLUMN_NAME");
-                    if (pkTable == null || fkColumn == null || pkColumn == null
-                            || !pkTable.equalsIgnoreCase(referencedTable)) {
-                        continue;
-                    }
-                    String fkName = rows.getString("FK_NAME");
-                    String key = (fkName == null ? "" : fkName.toLowerCase(Locale.ROOT))
-                            + "|" + normalize(rows.getString("PKTABLE_SCHEM"))
-                            + "|" + normalize(pkTable);
-                    MutableForeignKey foreignKey = grouped.get(key);
-                    if (foreignKey == null) {
-                        foreignKey = new MutableForeignKey();
-                        grouped.put(key, foreignKey);
-                    }
-                    foreignKey.deleteRule = rows.getShort("DELETE_RULE");
-                    foreignKey.columns.add(new PositionedForeignKeyColumn(
-                            rows.getShort("KEY_SEQ"), normalize(fkColumn), normalize(pkColumn)));
+        Map<String, MutableForeignKey> grouped = new LinkedHashMap<>();
+        try (ResultSet rows = metadata.getImportedKeys(
+                tableRef.catalog(), tableRef.schema(), tableRef.table())) {
+            while (rows.next()) {
+                if (!isExactTableIdentity(
+                                rows,
+                                "FKTABLE_CAT",
+                                "FKTABLE_SCHEM",
+                                "FKTABLE_NAME",
+                                tableRef)
+                        || !isExactTableIdentity(
+                                rows,
+                                "PKTABLE_CAT",
+                                "PKTABLE_SCHEM",
+                                "PKTABLE_NAME",
+                                referencedRef)) {
+                    continue;
                 }
-            }
-            for (MutableForeignKey foreignKey : grouped.values()) {
-                ActualForeignKey actual = foreignKey.freeze();
-                if (sameForeignKey(actual.columns(), expected)
-                        && actual.deleteRule() == DatabaseMetaData.importedKeyCascade) {
-                    return;
+                String pkTable = rows.getString("PKTABLE_NAME");
+                String fkColumn = rows.getString("FKCOLUMN_NAME");
+                String pkColumn = rows.getString("PKCOLUMN_NAME");
+                if (pkTable == null || fkColumn == null || pkColumn == null) {
+                    continue;
                 }
-                actualFound = actual;
+                String fkName = rows.getString("FK_NAME");
+                String key = (fkName == null ? "" : fkName.toLowerCase(Locale.ROOT))
+                        + "|" + normalize(rows.getString("PKTABLE_CAT"))
+                        + "|" + normalize(rows.getString("PKTABLE_SCHEM"))
+                        + "|" + normalize(pkTable);
+                MutableForeignKey foreignKey = grouped.get(key);
+                if (foreignKey == null) {
+                    foreignKey = new MutableForeignKey();
+                    grouped.put(key, foreignKey);
+                }
+                foreignKey.deleteRule = rows.getShort("DELETE_RULE");
+                foreignKey.columns.add(new PositionedForeignKeyColumn(
+                        rows.getShort("KEY_SEQ"), normalize(fkColumn), normalize(pkColumn)));
             }
+        }
+        for (MutableForeignKey foreignKey : grouped.values()) {
+            ActualForeignKey actual = foreignKey.freeze();
+            if (sameForeignKey(actual.columns(), expected)
+                    && actual.deleteRule() == DatabaseMetaData.importedKeyCascade) {
+                return;
+            }
+            actualFound = actual;
         }
         String expectedDescription = describeForeignKey(expected) + " ON DELETE CASCADE";
         if (actualFound == null) {
             throw new SessionStorageException(
                     "Missing foreign key on " + table + " referencing " + referencedTable
-                            + ": expected (" + expectedDescription + ")", null);
+                            + " in the current schema: expected (" + expectedDescription + ")",
+                    null);
         }
         throw new SessionStorageException(
                 "Invalid foreign key on " + table + " referencing " + referencedTable
@@ -798,100 +955,319 @@ public final class JdbcSessionSchema {
         return typeName == null ? "" : typeName.toLowerCase(Locale.ROOT);
     }
 
-    /** Returns whether a named index is visible through JDBC metadata. */
-    private static boolean indexExists(Connection connection, String table, String indexName)
+    /** Compares metadata identifiers exactly while treating null and empty as the same absent value. */
+    private static boolean exactIdentifier(String actual, String expected) {
+        return Objects.equals(actual == null ? "" : actual, expected == null ? "" : expected);
+    }
+
+    /** Checks returned metadata row identity against the resolved physical table identity. */
+    private static boolean isExactTableIdentity(
+            ResultSet rows,
+            String catalogColumn,
+            String schemaColumn,
+            String tableColumn,
+            TableRef expected) throws SQLException {
+        return exactIdentifier(rows.getString(catalogColumn), expected.catalog())
+                && exactIdentifier(rows.getString(schemaColumn), expected.schema())
+                && exactIdentifier(rows.getString(tableColumn), expected.table());
+    }
+
+    /** Escapes JDBC metadata pattern wildcards so underscore-containing table names match literally. */
+    private static String escapePattern(String identifier, DatabaseMetaData metadata)
             throws SQLException {
-        return indexes(connection, table).stream()
-                .anyMatch(index -> index.name().equalsIgnoreCase(indexName));
+        String escape = metadata.getSearchStringEscape();
+        if (escape == null || escape.isEmpty()) {
+            escape = "\\";
+        }
+        StringBuilder escaped = new StringBuilder(identifier.length() + 4);
+        for (int index = 0; index < identifier.length(); index++) {
+            char character = identifier.charAt(index);
+            if (character == '_' || character == '%' || escape.indexOf(character) >= 0) {
+                escaped.append(escape);
+            }
+            escaped.append(character);
+        }
+        return escaped.toString();
     }
 
-    /** Reads and groups index columns in ordinal order using case-insensitive identifier matching. */
-    private static List<IndexInfo> indexes(Connection connection, String table) throws SQLException {
+    /**
+     * Resolves one physical table identity using dialect-aware metadata identifier rules.
+     *
+     * <p>Unquoted logical table names are folded exactly like the driver reports it stores them, so
+     * distinct quoted identifiers that differ only in case never collapse into each other. Schema
+     * based dialects fail closed when the connection reports no active schema instead of matching a
+     * same-named table from an arbitrary schema in the catalog.
+     */
+    private static TableRef resolveTable(
+            Connection connection, JdbcDialect dialect, String logicalTable) throws SQLException {
         DatabaseMetaData metadata = connection.getMetaData();
-        List<TableRef> tables = tables(connection, table);
-        List<IndexInfo> result = new ArrayList<>();
-        for (TableRef tableRef : tables) {
-            Map<String, MutableIndex> grouped = new LinkedHashMap<>();
-            try (ResultSet rows = metadata.getIndexInfo(
-                    tableRef.catalog(), tableRef.schema(), tableRef.table(), false, false)) {
-                while (rows.next()) {
-                    String name = rows.getString("INDEX_NAME");
-                    String column = rows.getString("COLUMN_NAME");
-                    if (name == null || column == null) {
-                        continue;
-                    }
-                    String key = name.toLowerCase(Locale.ROOT);
-                    MutableIndex index = grouped.get(key);
-                    if (index == null) {
-                        index = new MutableIndex(name, rows.getBoolean("NON_UNIQUE"));
-                        grouped.put(key, index);
-                    }
-                    index.columns.add(new IndexedColumn(rows.getShort("ORDINAL_POSITION"), column));
-                }
+        String currentCatalog = connection.getCatalog();
+        String currentSchema = connection.getSchema();
+        boolean catalogPresent = hasText(currentCatalog);
+        boolean schemaPresent = hasText(currentSchema);
+        if (dialect == JdbcDialect.H2 || dialect == JdbcDialect.POSTGRESQL) {
+            if (!schemaPresent) {
+                throw new SessionStorageException(
+                        "Cannot resolve required table " + logicalTable
+                                + ": JDBC connection reports no active schema",
+                        null);
             }
-            grouped.values().forEach(index -> result.add(index.freeze()));
+        } else if (!schemaPresent && !catalogPresent) {
+            throw new SessionStorageException(
+                    "Cannot resolve required table " + logicalTable
+                            + ": JDBC connection reports no active database namespace",
+                    null);
         }
-        return result;
-    }
-
-    /** Reads explicit column metadata for one table, failing clearly when the table is absent. */
-    private static Map<String, ColumnInfo> columns(Connection connection, String table)
-            throws SQLException {
-        DatabaseMetaData metadata = connection.getMetaData();
-        List<TableRef> tableRefs = tables(connection, table);
-        if (tableRefs.isEmpty()) {
-            throw new SessionStorageException("Missing required table: " + table, null);
-        }
-        Map<String, ColumnInfo> columns = new LinkedHashMap<>();
-        for (TableRef tableRef : tableRefs) {
-            try (ResultSet rows = metadata.getColumns(
-                    tableRef.catalog(), tableRef.schema(), tableRef.table(), null)) {
-                while (rows.next()) {
-                    String name = rows.getString("COLUMN_NAME");
-                    if (name == null) {
-                        continue;
-                    }
-                    columns.putIfAbsent(
-                            normalize(name),
-                            new ColumnInfo(
-                                    name,
-                                    rows.getString("TYPE_NAME"),
-                                    rows.getInt("DATA_TYPE"),
-                                    rows.getLong("COLUMN_SIZE"),
-                                    rows.getInt("NULLABLE") == DatabaseMetaData.columnNullable));
-                }
-            }
-            if (!columns.isEmpty()) {
-                return columns;
-            }
-        }
-        throw new SessionStorageException("Missing required table: " + table, null);
-    }
-
-    /** Resolves actual catalog/schema/table spelling, preferring the connection's own schema. */
-    private static List<TableRef> tables(Connection connection, String table) throws SQLException {
-        DatabaseMetaData metadata = connection.getMetaData();
-        List<TableRef> all = new ArrayList<>();
+        String expectedPhysicalName = storedIdentifier(metadata, logicalTable);
+        Map<TableRef, TableRef> matches = new LinkedHashMap<>();
         try (ResultSet rows = metadata.getTables(null, null, null, null)) {
             while (rows.next()) {
                 String candidate = rows.getString("TABLE_NAME");
-                if (candidate != null && candidate.equalsIgnoreCase(table)) {
-                    all.add(new TableRef(
-                            rows.getString("TABLE_CAT"), rows.getString("TABLE_SCHEM"), candidate));
+                if (candidate == null || !candidate.equals(expectedPhysicalName)) {
+                    continue;
+                }
+                TableRef ref = new TableRef(
+                        rows.getString("TABLE_CAT"), rows.getString("TABLE_SCHEM"), candidate);
+                if (inCurrentNamespace(ref, currentCatalog, currentSchema, dialect)) {
+                    matches.putIfAbsent(ref, ref);
                 }
             }
         }
-        String catalog = normalize(connection.getCatalog());
-        String schema = normalize(connection.getSchema());
-        List<TableRef> preferred = new ArrayList<>();
-        for (TableRef ref : all) {
-            boolean catalogMatches = catalog.isEmpty() || normalize(ref.catalog()).equals(catalog);
-            boolean schemaMatches = schema.isEmpty() || normalize(ref.schema()).equals(schema);
-            if (catalogMatches && schemaMatches) {
-                preferred.add(ref);
+        if (matches.isEmpty()) {
+            throw new SessionStorageException(
+                    "Missing required table " + expectedPhysicalName
+                            + " in active schema",
+                    null);
+        }
+        if (matches.size() > 1) {
+            throw new SessionStorageException(
+                    "Ambiguous required table in current schema: " + logicalTable
+                            + " matches " + matches.keySet(),
+                    null);
+        }
+        return matches.values().iterator().next();
+    }
+
+    /**
+     * Converts one unquoted logical identifier into the driver's stored physical spelling.
+     *
+     * <p>JDBC metadata reports exactly one identifier storage convention; ambiguity or an unknown
+     * convention fails closed instead of falling back to case-insensitive matching.
+     */
+    private static String storedIdentifier(DatabaseMetaData metadata, String logicalIdentifier)
+            throws SQLException {
+        boolean upper = metadata.storesUpperCaseIdentifiers();
+        boolean lower = metadata.storesLowerCaseIdentifiers();
+        boolean mixed = metadata.storesMixedCaseIdentifiers();
+        int conventions = (upper ? 1 : 0) + (lower ? 1 : 0) + (mixed ? 1 : 0);
+        if (conventions != 1) {
+            throw new SessionStorageException(
+                    "Cannot determine JDBC identifier storage convention for physical table lookup",
+                    null);
+        }
+        if (upper) {
+            return logicalIdentifier.toUpperCase(Locale.ROOT);
+        }
+        if (lower) {
+            return logicalIdentifier.toLowerCase(Locale.ROOT);
+        }
+        return logicalIdentifier;
+    }
+
+    /** Determines whether a metadata table belongs strictly to the connection's active namespace. */
+    private static boolean inCurrentNamespace(
+            TableRef candidate,
+            String currentCatalog,
+            String currentSchema,
+            JdbcDialect dialect) {
+        boolean catalogPresent = hasText(currentCatalog);
+        boolean schemaPresent = hasText(currentSchema);
+        if (catalogPresent && !exactIdentifier(candidate.catalog(), currentCatalog)) {
+            return false;
+        }
+        if (schemaPresent) {
+            if (hasText(candidate.schema())) {
+                return exactIdentifier(candidate.schema(), currentSchema);
+            }
+            // MySQL reports databases as catalogs with a null schema while some drivers expose the
+            // database through getSchema(); accept that exact catalog pair only when both names agree.
+            return dialect == JdbcDialect.MYSQL
+                    && catalogPresent
+                    && exactIdentifier(currentCatalog, currentSchema);
+        }
+        if (dialect == JdbcDialect.MYSQL) {
+            return catalogPresent
+                    && !hasText(candidate.schema())
+                    && exactIdentifier(candidate.catalog(), currentCatalog);
+        }
+        return false;
+    }
+
+    /** Returns whether a nullable JDBC identifier contains non-blank text. */
+    private static boolean hasText(String value) {
+        return value != null && !value.isBlank();
+    }
+
+    /** Returns whether a named index is visible through metadata for the resolved table. */
+    private static boolean indexExists(Connection connection, TableRef tableRef, String indexName)
+            throws SQLException {
+        return indexes(connection, tableRef, "table").stream()
+                .anyMatch(index -> index.name().equalsIgnoreCase(indexName));
+    }
+
+    /** Reads and groups index columns in ordinal order for one exact physical table identity. */
+    private static List<IndexInfo> indexes(
+            Connection connection, TableRef tableRef, String table) throws SQLException {
+        DatabaseMetaData metadata = connection.getMetaData();
+        List<IndexInfo> result = new ArrayList<>();
+        Map<String, MutableIndex> grouped = new LinkedHashMap<>();
+        try (ResultSet rows = metadata.getIndexInfo(
+                tableRef.catalog(), tableRef.schema(), tableRef.table(), false, false)) {
+            while (rows.next()) {
+                String rowTable = rows.getString("TABLE_NAME");
+                String rowCatalog = rows.getString("TABLE_CAT");
+                String rowSchema = rows.getString("TABLE_SCHEM");
+                if ((rowTable != null && !exactIdentifier(rowTable, tableRef.table()))
+                        || (rowCatalog != null && !exactIdentifier(rowCatalog, tableRef.catalog()))
+                        || (rowSchema != null && !exactIdentifier(rowSchema, tableRef.schema()))) {
+                    continue;
+                }
+                String name = rows.getString("INDEX_NAME");
+                String column = rows.getString("COLUMN_NAME");
+                if (name == null || column == null) {
+                    continue;
+                }
+                String key = name.toLowerCase(Locale.ROOT);
+                MutableIndex index = grouped.get(key);
+                if (index == null) {
+                    index = new MutableIndex(name, rows.getBoolean("NON_UNIQUE"));
+                    grouped.put(key, index);
+                }
+                index.columns.add(new IndexedColumn(rows.getShort("ORDINAL_POSITION"), column));
             }
         }
-        return preferred.isEmpty() ? all : preferred;
+        grouped.values().forEach(index -> result.add(index.freeze()));
+        return result;
+    }
+
+    /** Reads explicit column metadata for one exact table identity with an escaped table pattern. */
+    private static Map<String, ColumnInfo> columns(
+            Connection connection, TableRef tableRef, String table) throws SQLException {
+        DatabaseMetaData metadata = connection.getMetaData();
+        String pattern = escapePattern(tableRef.table(), metadata);
+        Map<String, ColumnInfo> columns = new LinkedHashMap<>();
+        try (ResultSet rows = metadata.getColumns(
+                tableRef.catalog(), tableRef.schema(), pattern, null)) {
+            while (rows.next()) {
+                if (!isExactTableIdentity(
+                        rows, "TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", tableRef)) {
+                    continue;
+                }
+                String name = rows.getString("COLUMN_NAME");
+                if (name == null) {
+                    continue;
+                }
+                columns.putIfAbsent(
+                        normalize(name),
+                        new ColumnInfo(
+                                name,
+                                rows.getString("TYPE_NAME"),
+                                rows.getInt("DATA_TYPE"),
+                                rows.getLong("COLUMN_SIZE"),
+                                rows.getInt("NULLABLE") == DatabaseMetaData.columnNullable));
+            }
+        }
+        if (columns.isEmpty()) {
+            throw new SessionStorageException("Missing required table: " + table, null);
+        }
+        return columns;
+    }
+
+    /** Verifies every MySQL identity column resolves to an exact no-pad binary collation. */
+    private static void verifyMysqlExactIdentityCollation(
+            Connection connection, Map<String, TableRef> resolved) throws SQLException {
+        String sql = "SELECT c.COLUMN_NAME, c.COLLATION_NAME, p.PAD_ATTRIBUTE "
+                + "FROM INFORMATION_SCHEMA.COLUMNS c "
+                + "LEFT JOIN INFORMATION_SCHEMA.COLLATIONS p "
+                + "ON p.COLLATION_NAME = c.COLLATION_NAME "
+                + "WHERE c.TABLE_SCHEMA = ? AND c.TABLE_NAME = ?";
+        for (Map.Entry<String, TableRef> entry : resolved.entrySet()) {
+            String table = entry.getKey();
+            TableRef tableRef = entry.getValue();
+            String schema = hasText(tableRef.schema())
+                    ? tableRef.schema()
+                    : hasText(tableRef.catalog())
+                            ? tableRef.catalog()
+                            : connection.getCatalog();
+            Map<String, CollationRecord> collations = new LinkedHashMap<>();
+            try (java.sql.PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setString(1, schema);
+                statement.setString(2, tableRef.table());
+                try (ResultSet rows = statement.executeQuery()) {
+                    while (rows.next()) {
+                        String column = rows.getString("COLUMN_NAME");
+                        if (column != null) {
+                            collations.put(
+                                    normalize(column),
+                                    new CollationRecord(
+                                            rows.getString("COLLATION_NAME"),
+                                            rows.getString("PAD_ATTRIBUTE")));
+                        }
+                    }
+                }
+            }
+            if (collations.isEmpty()) {
+                throw new SessionStorageException(
+                        "Cannot verify MySQL identity collation for table: " + table, null);
+            }
+            List<String> expectedColumns = switch (table) {
+                case SESSION_TABLE -> SESSION_COLUMNS;
+                case ENTRY_TABLE -> ENTRY_COLUMNS;
+                case OPERATION_TABLE -> OPERATION_COLUMNS;
+                case RUN_TABLE -> RUN_COLUMNS;
+                case APPROVAL_BATCH_TABLE -> APPROVAL_BATCH_COLUMNS;
+                case APPROVAL_REQUEST_TABLE -> APPROVAL_REQUEST_COLUMNS;
+                case ATTACHMENT_TABLE -> ATTACHMENT_COLUMNS;
+                default -> List.of();
+            };
+            for (String column : expectedColumns) {
+                if (!isIdentityColumn(column)) {
+                    continue;
+                }
+                CollationRecord info = collations.get(normalize(column));
+                if (info == null || !isNoPadIdentityCollation(info.collationName(), info.padAttribute())) {
+                    throw new SessionStorageException(
+                            "Invalid MySQL identity column collation on " + table + "." + column
+                                    + ": expected no-pad binary collation utf8mb4_0900_bin but found "
+                                    + (info == null ? null : info.collationName())
+                                    + " (PAD_ATTRIBUTE="
+                                    + (info == null ? null : info.padAttribute()) + ")",
+                            null);
+                }
+            }
+        }
+    }
+
+    /**
+     * Accepts only the exact MySQL 8 binary identity collation with explicit {@code NO PAD} semantics.
+     *
+     * <p>Case-sensitive {@code *_cs} collations are not binary identity equivalence: they can still
+     * apply linguistic or Unicode comparisons. Legacy {@code utf8mb4_bin} and every {@code PAD SPACE}
+     * collation are also rejected because trailing-space identifiers could compare equal.
+     */
+    static boolean isNoPadIdentityCollation(String collationName, String padAttribute) {
+        return collationName != null
+                && "utf8mb4_0900_bin".equals(collationName.toLowerCase(Locale.ROOT))
+                && padAttribute != null
+                && "NO PAD".equalsIgnoreCase(padAttribute.trim());
+    }
+
+    /** Returns whether a column participates in exact tenant, session, entity, or operation identity. */
+    private static boolean isIdentityColumn(String column) {
+        String normalized = normalize(column);
+        return normalized.equals("id")
+                || normalized.endsWith("_id")
+                || normalized.equals("operation_key");
     }
 
     /** Mutable metadata accumulator used only while reading a driver result set. */
@@ -961,6 +1337,10 @@ public final class JdbcSessionSchema {
 
     /** Actual imported foreign key mapping paired with its delete rule. */
     private record ActualForeignKey(List<ForeignKeyColumn> columns, int deleteRule) {
+    }
+
+    /** MySQL column collation metadata paired with its comparator padding attribute. */
+    private record CollationRecord(String collationName, String padAttribute) {
     }
 
     /** Actual JDBC metadata table identity. */

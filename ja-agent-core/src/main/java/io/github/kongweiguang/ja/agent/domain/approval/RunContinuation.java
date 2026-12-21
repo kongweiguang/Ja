@@ -4,6 +4,7 @@ package io.github.kongweiguang.ja.agent.domain.approval;
 import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
+import io.github.kongweiguang.ja.agent.domain.output.OutputStrategyMode;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
@@ -27,6 +28,8 @@ import java.util.Objects;
  * @param subRunDepth nested sub-run depth of the suspended run
  * @param pendingSteering immutable steering queue snapshot
  * @param pendingFollowUps immutable follow-up queue snapshot
+ * @param effectiveStrategy resolved structured-output strategy mode, nullable when not structured
+ * @param nativeFallbackUsed whether the single AUTO native-to-tool fallback was already consumed
  */
 public record RunContinuation(
         String runId,
@@ -42,7 +45,9 @@ public record RunContinuation(
         int correctionAttempts,
         int subRunDepth,
         List<UserMessage> pendingSteering,
-        List<UserMessage> pendingFollowUps) {
+        List<UserMessage> pendingFollowUps,
+        OutputStrategyMode effectiveStrategy,
+        boolean nativeFallbackUsed) {
     /** Validates required checkpoint fields and defensively copies both pending user queues. */
     public RunContinuation {
         runId = ApprovalValidation.requireId(runId, "runId");
@@ -64,5 +69,69 @@ public record RunContinuation(
         }
         pendingSteering = List.copyOf(Objects.requireNonNull(pendingSteering, "pendingSteering"));
         pendingFollowUps = List.copyOf(Objects.requireNonNull(pendingFollowUps, "pendingFollowUps"));
+    }
+
+    /**
+     * Advances exactly one model turn while preserving every accounting and queue field.
+     *
+     * <p>Used only for the atomic post-tool checkpoint: tool results belong to the current turn,
+     * and recovery must continue at the following model turn without replaying those tools.
+     */
+    public RunContinuation nextPostToolTurn() {
+        return new RunContinuation(
+                runId,
+                operationKey,
+                firstEntryId,
+                Math.addExact(turnIndex, 1),
+                totalUsage,
+                activeDuration,
+                routeFingerprint,
+                thinkingLevel,
+                outputContractId,
+                outputContractFingerprint,
+                correctionAttempts,
+                subRunDepth,
+                pendingSteering,
+                pendingFollowUps,
+                effectiveStrategy,
+                nativeFallbackUsed);
+    }
+
+    /**
+     * Backward-compatible 14-arg constructor delegating with no effective strategy and no native
+     * fallback consumed, preserving source compatibility for existing callers and persisted records.
+     */
+    public RunContinuation(
+            String runId,
+            String operationKey,
+            String firstEntryId,
+            int turnIndex,
+            Usage totalUsage,
+            Duration activeDuration,
+            String routeFingerprint,
+            ThinkingLevel thinkingLevel,
+            String outputContractId,
+            String outputContractFingerprint,
+            int correctionAttempts,
+            int subRunDepth,
+            List<UserMessage> pendingSteering,
+            List<UserMessage> pendingFollowUps) {
+        this(
+                runId,
+                operationKey,
+                firstEntryId,
+                turnIndex,
+                totalUsage,
+                activeDuration,
+                routeFingerprint,
+                thinkingLevel,
+                outputContractId,
+                outputContractFingerprint,
+                correctionAttempts,
+                subRunDepth,
+                pendingSteering,
+                pendingFollowUps,
+                null,
+                false);
     }
 }

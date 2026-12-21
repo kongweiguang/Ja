@@ -7,10 +7,14 @@ import io.github.kongweiguang.ja.agent.domain.approval.ApprovalSubmission;
 import io.github.kongweiguang.ja.agent.domain.approval.SuspendedToolBatch;
 import io.github.kongweiguang.ja.agent.domain.session.ApprovalClaim;
 import io.github.kongweiguang.ja.agent.domain.session.AttachmentRef;
+import io.github.kongweiguang.ja.agent.domain.session.ChildRunAdmission;
+import io.github.kongweiguang.ja.agent.domain.session.AttachmentResolver;
+import io.github.kongweiguang.ja.agent.domain.session.AttachmentWriter;
 import io.github.kongweiguang.ja.agent.domain.session.DecisionWriteResult;
 import io.github.kongweiguang.ja.agent.domain.session.EntryBatch;
 import io.github.kongweiguang.ja.agent.domain.session.ExpiredApprovalRef;
 import io.github.kongweiguang.ja.agent.domain.session.OperationKeys;
+import io.github.kongweiguang.ja.agent.domain.session.RunOwnership;
 import io.github.kongweiguang.ja.agent.domain.session.SessionConflictException;
 import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
@@ -27,9 +31,15 @@ import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
 import io.github.kongweiguang.ja.ai.domain.json.JsonNull;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
+import io.github.kongweiguang.ja.ai.domain.model.AttachmentContent;
+import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
+import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
+import java.nio.file.AccessDeniedException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
@@ -40,12 +50,14 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 import org.slf4j.Logger;
@@ -64,15 +76,24 @@ public final class JsonlSessionStore implements SessionStore {
     private static final String LOCK_SUFFIX = ".lock";
     private static final String ATTACHMENT_SUFFIX = ".attachments";
     private static final String ATTACHMENT_FILE_SUFFIX = ".bin";
+    private static final String CHILD_ADMISSION_LOCK_NAME = ".child-admission";
+    private static final long MAX_ATTACHMENT_READ_BYTES = 25L * 1024L * 1024L;
     private static final Logger LOGGER = LoggerFactory.getLogger(JsonlSessionStore.class);
     private static final int LOCK_STRIPES = 256;
     private static final ReentrantLock[] LOCKS = createLocks();
 
     private final Path directory;
+    private final DirectorySyncer directorySyncer;
 
     /** Creates a store rooted at the supplied directory, creating it when absent. */
     public JsonlSessionStore(Path directory) {
+        this(directory, JsonlSessionStore::forceDirectory);
+    }
+
+    /** Creates a store with an injectable directory sync boundary for durability fault tests. */
+    JsonlSessionStore(Path directory, DirectorySyncer directorySyncer) {
         Path normalized = Objects.requireNonNull(directory, "directory").toAbsolutePath().normalize();
+        this.directorySyncer = Objects.requireNonNull(directorySyncer, "directorySyncer");
         try {
             Files.createDirectories(normalized);
             Path realDirectory = normalized.toRealPath();
@@ -101,6 +122,20 @@ public final class JsonlSessionStore implements SessionStore {
     /** Creates a store rooted at a filesystem path. */
     public JsonlSessionStore(String directory) {
         this(Path.of(directory));
+    }
+
+    /** Filesystem directory-fence boundary isolated so post-rename failures can be tested. */
+    @FunctionalInterface
+    interface DirectorySyncer {
+        /** Forces one directory or propagates a genuine durability failure. */
+        void force(Path directory) throws IOException;
+    }
+
+    /** Marks a failure which happened after an atomic rename had already published the file. */
+    private static final class PostRenameDurabilityException extends IOException {
+        private PostRenameDurabilityException(Path path, IOException cause) {
+            super("Directory sync failed after publishing " + path, cause);
+        }
     }
 
     /** Creates and atomically persists a version-zero session header. */
@@ -177,6 +212,131 @@ public final class JsonlSessionStore implements SessionStore {
                 .toList();
     }
 
+    /** Lists all sessions across every partition with bounded pagination for partition discovery. */
+    @Override
+    public List<SessionSnapshot> listAllSessions(int limit, int offset) {
+        if (limit < 0 || offset < 0) {
+            throw JaException.invalidArgument("limit and offset cannot be negative");
+        }
+        if (limit == 0) {
+            return List.of();
+        }
+        List<SessionSnapshot> all = new ArrayList<>();
+        for (Path path : sessionFiles()) {
+            withLock(path, () -> {
+                SessionState state = readLog(path).state();
+                if (state == null) {
+                    return null;
+                }
+                if (!fileFor(state.snapshot().key()).equals(path)) {
+                    throw new SessionStorageException(
+                            "Session file name does not match stored header identity: " + path, null);
+                }
+                all.add(state.snapshot());
+                return null;
+            });
+        }
+        return all.stream()
+                .sorted(Comparator.comparing(SessionSnapshot::updatedAt)
+                        .reversed()
+                        .thenComparing(snapshot -> snapshot.key().tenantId())
+                        .thenComparing(snapshot -> snapshot.key().userId())
+                        .thenComparing(SessionSnapshot::sessionId))
+                .skip(offset)
+                .limit(limit)
+                .toList();
+    }
+
+    /**
+     * Atomically admits a child while holding the shared root file lock across independent stores.
+     *
+     * <p>Fresh child runs are read from disk after lock acquisition; the seeded session, initial run,
+     * operation binding, ownership fence, and attachment references are then published before the
+     * lock is released. No reservation is retained in this store instance.
+     */
+    @Override
+    public Optional<OperationAppendResult> admitChildRun(ChildRunAdmission admission) {
+        Objects.requireNonNull(admission, "admission");
+        Path lockPath = directory.resolve(CHILD_ADMISSION_LOCK_NAME);
+        return withLock(lockPath, () -> {
+            int active = countActiveChildren(admission.parentKey(), admission.parentRunId());
+            if (active >= admission.maxConcurrentChildren()) {
+                return Optional.empty();
+            }
+            SessionKey childKey = admission.childKey();
+            Path path = fileFor(childKey);
+            if (Files.exists(path)) {
+                Log existingLog = readLog(path);
+                long version = existingLog.state() == null
+                        ? 0L
+                        : existingLog.state().snapshot().version();
+                throw new SessionConflictException(childKey.sessionId(), 0L, version);
+            }
+            SessionState state = SessionState.fromChildAdmission(admission);
+            SessionSnapshot finalSnapshot = state.snapshot();
+            SessionSnapshot header = new SessionSnapshot(
+                    childKey,
+                    0L,
+                    null,
+                    finalSnapshot.title(),
+                    finalSnapshot.metadata(),
+                    finalSnapshot.createdAt(),
+                    finalSnapshot.createdAt());
+            List<AttachmentRef> refs = refsOf(admission.attachments());
+            AttachmentWrite written = writeAttachments(path, admission.attachments());
+            try {
+                List<String> lines = List.of(
+                        SessionStoreJson.line("session", header, null, null, null),
+                        SessionStoreJson.line(
+                                "entries", finalSnapshot, admission.entries(), null, null, refs),
+                        runStartLine(
+                                finalSnapshot,
+                                List.of(),
+                                List.of(),
+                                admission.operationKey(),
+                                admission.initialRun().runId(),
+                                admission.initialRun()));
+                writeLog(path, lines);
+            } catch (RuntimeException error) {
+                rollbackAttachments(written, error);
+                throw error;
+            }
+            return Optional.of(new OperationAppendResult(
+                    finalSnapshot,
+                    admission.initialRun().runId(),
+                    false,
+                    admission.initialRun().executionOwnership()));
+        });
+    }
+
+    /** Counts durable non-terminal children matching one parent run across all session files. */
+    private int countActiveChildren(SessionKey parentKey, String parentRunId) {
+        int count = 0;
+        for (Path path : sessionFiles()) {
+            count += withLock(path, () -> {
+                SessionState state = readLog(path).state();
+                if (state == null) {
+                    return 0;
+                }
+                SessionSnapshot snapshot = state.snapshot();
+                if (!snapshot.key().tenantId().equals(parentKey.tenantId())
+                        || !snapshot.key().userId().equals(parentKey.userId())) {
+                    return 0;
+                }
+                int matches = 0;
+                for (StoredRun run : state.runs()) {
+                    if (parentKey.sessionId().equals(run.parentSessionId())
+                            && parentRunId.equals(run.parentRunId())
+                            && ChildRunAdmission.isAdmissionActive(run.state())) {
+                        matches++;
+                    }
+                }
+                return matches;
+            });
+        }
+        return count;
+    }
+
     /** Deletes one session file and its attachment directory while rejecting busy sessions. */
     @Override
     public void deleteSession(SessionKey key) {
@@ -218,6 +378,51 @@ public final class JsonlSessionStore implements SessionStore {
             if (!entries.isEmpty()) {
                 String line = SessionStoreJson.line("entries", snapshot, entries, null, null);
                 writeLog(path, append(log.lines(), line));
+            }
+            return snapshot;
+        });
+    }
+
+    /** Appends entries with durable active-run ownership fencing. */
+    @Override
+    public SessionSnapshot appendEntriesOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            List<SessionEntry> entries,
+            String expectedRunId,
+            String ownerId) {
+        Path path = fileFor(key);
+        return withLock(path, () -> {
+            Log log = readRequiredLog(path, key);
+            SessionSnapshot snapshot = log.state().appendEntriesOwned(
+                    expectedVersion, expectedTipEntryId, entries, expectedRunId, ownerId);
+            if (!entries.isEmpty()) {
+                String line = SessionStoreJson.line("entries", snapshot, entries, null, null);
+                writeLog(path, append(log.lines(), line));
+            }
+            return snapshot;
+        });
+    }
+
+    /** Appends entries under the exact owner-and-generation fence and persists the same transaction. */
+    @Override
+    public SessionSnapshot appendEntriesOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            List<SessionEntry> entries,
+            String expectedRunId,
+            RunOwnership ownership) {
+        Path path = fileFor(key);
+        return withLock(path, () -> {
+            Log log = readRequiredLog(path, key);
+            SessionSnapshot snapshot = log.state().appendEntriesOwned(
+                    expectedVersion, expectedTipEntryId, entries, expectedRunId, ownership);
+            if (!entries.isEmpty()) {
+                writeLog(path, append(
+                        log.lines(),
+                        SessionStoreJson.line("entries", snapshot, entries, null, null)));
             }
             return snapshot;
         });
@@ -335,6 +540,69 @@ public final class JsonlSessionStore implements SessionStore {
         });
     }
 
+    /** Appends an attachment batch with durable active-run ownership fencing. */
+    @Override
+    public SessionSnapshot appendBatchOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            EntryBatch batch,
+            String expectedRunId,
+            String ownerId) {
+        Path path = fileFor(key);
+        return withLock(path, () -> {
+            Log log = readRequiredLog(path, key);
+            SessionSnapshot snapshot = log.state().appendBatchOwned(
+                    expectedVersion, expectedTipEntryId, batch, expectedRunId, ownerId);
+            List<AttachmentRef> refs = refsOf(batch.attachments());
+            if (!batch.entries().isEmpty() || !refs.isEmpty()) {
+                AttachmentWrite written = writeAttachments(path, batch.attachments());
+                try {
+                    String line = SessionStoreJson.line(
+                            "entries", snapshot, batch.entries(), null, null, refs);
+                    writeLog(path, append(log.lines(), line));
+                } catch (RuntimeException error) {
+                    rollbackAttachments(written, error);
+                    throw error;
+                }
+            }
+            return snapshot;
+        });
+    }
+
+    /** Appends an attachment batch under the exact owner-and-generation fence. */
+    @Override
+    public SessionSnapshot appendBatchOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            EntryBatch batch,
+            String expectedRunId,
+            RunOwnership ownership) {
+        Path path = fileFor(key);
+        return withLock(path, () -> {
+            Log log = readRequiredLog(path, key);
+            SessionSnapshot snapshot = log.state().appendBatchOwned(
+                    expectedVersion, expectedTipEntryId, batch, expectedRunId, ownership);
+            List<AttachmentRef> refs = refsOf(batch.attachments());
+            if (!batch.entries().isEmpty() || !refs.isEmpty()) {
+                AttachmentWrite written = writeAttachments(path, batch.attachments());
+                try {
+                    writeLog(
+                            path,
+                            append(
+                                    log.lines(),
+                                    SessionStoreJson.line(
+                                            "entries", snapshot, batch.entries(), null, null, refs)));
+                } catch (RuntimeException error) {
+                    rollbackAttachments(written, error);
+                    throw error;
+                }
+            }
+            return snapshot;
+        });
+    }
+
     /** Atomically persists entries, attachment metadata, and attachment payloads. */
     @Override
     public SessionSnapshot appendBatch(
@@ -354,7 +622,7 @@ public final class JsonlSessionStore implements SessionStore {
                             "entries", snapshot, batch.entries(), null, null, refs);
                     writeLog(path, append(log.lines(), line));
                 } catch (RuntimeException error) {
-                    rollbackAttachments(written);
+                    rollbackAttachments(written, error);
                     throw error;
                 }
             }
@@ -386,7 +654,7 @@ public final class JsonlSessionStore implements SessionStore {
                         "entries", result.snapshot(), batch.entries(), operationKey, proposedRunId, refs);
                 writeLog(path, append(log.lines(), line));
             } catch (RuntimeException error) {
-                rollbackAttachments(written);
+                rollbackAttachments(written, error);
                 throw error;
             }
             return result;
@@ -415,7 +683,19 @@ public final class JsonlSessionStore implements SessionStore {
                             "Missing attachment payload '" + attachmentId + "' for session file: " + path,
                             null);
                 }
-                return Optional.of(new StoredAttachment(reference.get(), Files.readAllBytes(file)));
+                AttachmentRef expected = reference.get();
+                long boundedLimit = Math.min(expected.sizeBytes(), MAX_ATTACHMENT_READ_BYTES);
+                int readLimit = Math.toIntExact(boundedLimit + 1L);
+                byte[] bytes;
+                try (InputStream input = Files.newInputStream(file)) {
+                    bytes = input.readNBytes(readLimit);
+                }
+                if (bytes.length > boundedLimit) {
+                    throw JaException.invalidAttachment(
+                            "Attachment payload '" + attachmentId
+                                    + "' exceeds its verified or bounded read limit");
+                }
+                return Optional.of(new StoredAttachment(expected, bytes));
             } catch (IOException error) {
                 throw new SessionStorageException(
                         "Cannot read attachment payload '" + attachmentId + "' for session file: " + path,
@@ -483,22 +763,98 @@ public final class JsonlSessionStore implements SessionStore {
             EntryBatch initialBatch,
             StoredRun run,
             String operationKey) {
+        return startRunInternal(
+                key,
+                expectedVersion,
+                expectedTipEntryId,
+                initialBatch,
+                run,
+                operationKey,
+                null,
+                null);
+    }
+
+    /** Starts a run bound to one runtime execution owner identity. */
+    @Override
+    public OperationAppendResult startRunOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            EntryBatch initialBatch,
+            StoredRun run,
+            String operationKey,
+            String ownerId) {
+        return startRunInternal(
+                key,
+                expectedVersion,
+                expectedTipEntryId,
+                initialBatch,
+                run,
+                operationKey,
+                ownerId,
+                Instant.now().plus(RunOwnership.DEFAULT_LEASE));
+    }
+
+    /** Starts a run with an explicit absolute ownership lease deadline. */
+    @Override
+    public OperationAppendResult startRunOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            EntryBatch initialBatch,
+            StoredRun run,
+            String operationKey,
+            String ownerId,
+            Instant leaseExpiresAt) {
+        return startRunInternal(
+                key,
+                expectedVersion,
+                expectedTipEntryId,
+                initialBatch,
+                run,
+                operationKey,
+                ownerId,
+                leaseExpiresAt);
+    }
+
+    /** Shared owned/unowned atomic run start implementation. */
+    private OperationAppendResult startRunInternal(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            EntryBatch initialBatch,
+            StoredRun run,
+            String operationKey,
+            String ownerId,
+            Instant leaseExpiresAt) {
         Path path = fileFor(key);
         return withLock(path, () -> {
             Log log = readRequiredLog(path, key);
             OperationAppendResult result = log.state().startRun(
-                    expectedVersion, expectedTipEntryId, initialBatch, run, operationKey);
+                    expectedVersion,
+                    expectedTipEntryId,
+                    initialBatch,
+                    run,
+                    operationKey,
+                    ownerId,
+                    leaseExpiresAt);
             if (result.existingOperation()) {
                 return result;
             }
             List<AttachmentRef> refs = refsOf(initialBatch.attachments());
             AttachmentWrite written = writeAttachments(path, initialBatch.attachments());
             try {
+                StoredRun persistedRun = log.state().findRun(result.runId()).orElseThrow();
                 String line = runStartLine(
-                        result.snapshot(), initialBatch.entries(), refs, operationKey, result.runId(), run);
+                        result.snapshot(),
+                        initialBatch.entries(),
+                        refs,
+                        operationKey,
+                        result.runId(),
+                        persistedRun);
                 writeLog(path, append(log.lines(), line));
             } catch (RuntimeException error) {
-                rollbackAttachments(written);
+                rollbackAttachments(written, error);
                 throw error;
             }
             return result;
@@ -514,6 +870,174 @@ public final class JsonlSessionStore implements SessionStore {
             EntryBatch finalBatch,
             StoredRun terminalRun,
             String operationKey) {
+        return finishRunInternal(
+                key,
+                expectedVersion,
+                expectedTipEntryId,
+                finalBatch,
+                terminalRun,
+                operationKey,
+                (String) null);
+    }
+
+    /** Claims durable execution ownership and persists the new fencing generation. */
+    @Override
+    public boolean claimRunExecutionOwner(SessionKey key, String runId, String ownerId) {
+        Instant now = Instant.now();
+        return claimRunExecutionOwner(
+                key, runId, ownerId, now, now.plus(RunOwnership.DEFAULT_LEASE));
+    }
+
+    /** Claims the next execution generation and persists it before releasing the file lock. */
+    @Override
+    public boolean claimRunExecutionOwner(
+            SessionKey key,
+            String runId,
+            String ownerId,
+            Instant now,
+            Instant leaseExpiresAt) {
+        Path path = fileFor(key);
+        return withLock(path, () -> {
+            Log log = readRequiredLog(path, key);
+            Optional<StoredRun> claimed = log.state().claimRunExecutionOwnership(
+                    runId, ownerId, now, leaseExpiresAt);
+            if (claimed.isPresent()) {
+                writeLog(path, append(log.lines(), runOwnershipLine(claimed.get())));
+            }
+            return claimed.isPresent();
+        });
+    }
+
+    /** Atomically claims a committed post-tool checkpoint using the default store lease. */
+    @Override
+    public boolean claimPostToolRecovery(
+            SessionKey key, String runId, String ownerId, Instant now) {
+        return claimPostToolRecovery(
+                key, runId, ownerId, now, now.plus(RunOwnership.DEFAULT_LEASE));
+    }
+
+    /** Atomically claims a committed post-tool checkpoint and persists the winning generation. */
+    @Override
+    public boolean claimPostToolRecovery(
+            SessionKey key,
+            String runId,
+            String ownerId,
+            Instant now,
+            Instant leaseExpiresAt) {
+        Path path = fileFor(key);
+        return withLock(path, () -> {
+            Log log = readRequiredLog(path, key);
+            Optional<StoredRun> claimed = log.state().claimPostToolRecovery(
+                    runId, ownerId, now, leaseExpiresAt);
+            if (claimed.isPresent()) {
+                writeLog(path, append(log.lines(), runOwnershipLine(claimed.get())));
+            }
+            return claimed.isPresent();
+        });
+    }
+
+    /** Renews a non-terminal RUNNING run's execution lease and persists the new deadline. */
+    @Override
+    public boolean renewRunExecutionLease(
+            SessionKey key,
+            String runId,
+            String ownerId,
+            long generation,
+            Instant newLeaseExpiresAt) {
+        Path path = fileFor(key);
+        return withLock(path, () -> {
+            Log log = readRequiredLog(path, key);
+            boolean renewed = log.state()
+                    .renewRunExecutionLease(runId, ownerId, generation, newLeaseExpiresAt);
+            if (!renewed) {
+                return false;
+            }
+            StoredRun updated = log.state().findRun(runId).orElseThrow();
+            writeLog(path, append(log.lines(), runOwnershipLine(updated)));
+            return true;
+        });
+    }
+
+    /** Finishes a run while fencing terminal publication to its durable execution owner. */
+    @Override
+    public SessionSnapshot finishRunOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            EntryBatch finalBatch,
+            StoredRun terminalRun,
+            String operationKey,
+            String ownerId) {
+        return finishRunInternal(
+                key,
+                expectedVersion,
+                expectedTipEntryId,
+                finalBatch,
+                terminalRun,
+                operationKey,
+                ownerId);
+    }
+
+    /** Finishes a run under the exact owner-and-generation fence. */
+    @Override
+    public SessionSnapshot finishRunOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            EntryBatch finalBatch,
+            StoredRun terminalRun,
+            String operationKey,
+            RunOwnership ownership) {
+        return finishRunInternal(
+                key,
+                expectedVersion,
+                expectedTipEntryId,
+                finalBatch,
+                terminalRun,
+                operationKey,
+                log -> log.state().finishRun(
+                        expectedVersion,
+                        expectedTipEntryId,
+                        finalBatch,
+                        terminalRun,
+                        operationKey,
+                        ownership));
+    }
+
+    /** Shared owner-id atomic run completion implementation. */
+    private SessionSnapshot finishRunInternal(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            EntryBatch finalBatch,
+            StoredRun terminalRun,
+            String operationKey,
+            String ownerId) {
+        return finishRunInternal(
+                key,
+                expectedVersion,
+                expectedTipEntryId,
+                finalBatch,
+                terminalRun,
+                operationKey,
+                log -> log.state().finishRun(
+                        expectedVersion,
+                        expectedTipEntryId,
+                        finalBatch,
+                        terminalRun,
+                        operationKey,
+                        ownerId));
+    }
+
+    /** Persists one already-fenced finish invocation and its exact durable run record. */
+    private SessionSnapshot finishRunInternal(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            EntryBatch finalBatch,
+            StoredRun terminalRun,
+            String operationKey,
+            Function<Log, SessionSnapshot> invocation) {
         Objects.requireNonNull(finalBatch, "finalBatch");
         Objects.requireNonNull(terminalRun, "terminalRun");
         String completedKey = OperationKeys.completedKey(operationKey);
@@ -524,24 +1048,24 @@ public final class JsonlSessionStore implements SessionStore {
                     .findRunId(completedKey)
                     .map(existing -> existing.equals(terminalRun.runId()))
                     .orElse(false);
-            SessionSnapshot snapshot = log.state().finishRun(
-                    expectedVersion, expectedTipEntryId, finalBatch, terminalRun, operationKey);
+            SessionSnapshot snapshot = invocation.apply(log);
             if (alreadyCompleted) {
                 return snapshot;
             }
             List<AttachmentRef> refs = refsOf(finalBatch.attachments());
             AttachmentWrite written = writeAttachments(path, finalBatch.attachments());
             try {
+                StoredRun persistedRun = log.state().findRun(terminalRun.runId()).orElseThrow();
                 String line = runFinishLine(
                         snapshot,
                         finalBatch.entries(),
                         refs,
                         completedKey,
                         terminalRun.runId(),
-                        terminalRun);
+                        persistedRun);
                 writeLog(path, append(log.lines(), line));
             } catch (RuntimeException error) {
-                rollbackAttachments(written);
+                rollbackAttachments(written, error);
                 throw error;
             }
             return snapshot;
@@ -572,7 +1096,10 @@ public final class JsonlSessionStore implements SessionStore {
                 long actualVersion = existing == null ? 0L : existing.snapshot().version();
                 throw new SessionConflictException(childKey.sessionId(), 0L, actualVersion);
             }
-            SessionState state = SessionState.seeded(childKey, title, metadata, seed, attachments);
+            SessionState.SeededState seeded =
+                    SessionState.seeded(childKey, title, metadata, seed, attachments);
+            SessionState state = seeded.state();
+            List<StoredAttachment> effectiveAttachments = seeded.attachments();
             SessionSnapshot finalSnapshot = state.snapshot();
             SessionSnapshot header = new SessionSnapshot(
                     childKey,
@@ -582,8 +1109,8 @@ public final class JsonlSessionStore implements SessionStore {
                     finalSnapshot.metadata(),
                     finalSnapshot.createdAt(),
                     finalSnapshot.createdAt());
-            List<AttachmentRef> refs = refsOf(attachments);
-            AttachmentWrite written = writeAttachments(path, attachments);
+            List<AttachmentRef> refs = refsOf(effectiveAttachments);
+            AttachmentWrite written = writeAttachments(path, effectiveAttachments);
             try {
                 List<String> lines = List.of(
                         SessionStoreJson.line("session", header, null, null, null),
@@ -591,7 +1118,7 @@ public final class JsonlSessionStore implements SessionStore {
                                 "entries", finalSnapshot, state.entries(), null, null, refs));
                 writeLog(path, lines);
             } catch (RuntimeException error) {
-                rollbackAttachments(written);
+                rollbackAttachments(written, error);
                 throw error;
             }
             return finalSnapshot;
@@ -635,18 +1162,76 @@ public final class JsonlSessionStore implements SessionStore {
             String expectedTipEntryId,
             SessionEntry assistantEntry,
             SuspendedToolBatch batch) {
+        return suspendBatchInternal(
+                key, expectedVersion, expectedTipEntryId, assistantEntry, batch, (String) null);
+    }
+
+    /** Suspends a batch while fencing its owning run. */
+    @Override
+    public SessionSnapshot suspendBatchOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            SessionEntry assistantEntry,
+            SuspendedToolBatch batch,
+            String ownerId) {
+        return suspendBatchInternal(
+                key, expectedVersion, expectedTipEntryId, assistantEntry, batch, ownerId);
+    }
+
+    /** Suspends a batch under the exact owner-and-generation fence. */
+    @Override
+    public SessionSnapshot suspendBatchOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            SessionEntry assistantEntry,
+            SuspendedToolBatch batch,
+            RunOwnership ownership) {
         Path path = fileFor(key);
         return withLock(path, () -> {
             Log log = readRequiredLog(path, key);
             SessionSnapshot snapshot = log.state().suspendBatch(
-                    expectedVersion, expectedTipEntryId, assistantEntry, batch);
+                    expectedVersion, expectedTipEntryId, assistantEntry, batch, ownership);
             StoredApprovalBatch stored = log.state().findBatch(batch.batchId()).orElseThrow();
             StoredRun run = log.state()
                     .findRun(stored.batch().continuation().runId())
                     .orElse(null);
-            writeLog(
+            EncodedApprovalBatch encoded = encodeApprovalBatch(log, stored);
+            writeLogWithEncodedAttachments(
                     path,
-                    append(log.lines(), approvalSuspendLine(snapshot, assistantEntry, stored, run)));
+                    log,
+                    approvalSuspendLine(
+                            snapshot, assistantEntry, encoded.json(), run, encoded.refs()),
+                    encoded);
+            return snapshot;
+        });
+    }
+
+    /** Shared owned/unowned suspension transaction implementation. */
+    private SessionSnapshot suspendBatchInternal(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            SessionEntry assistantEntry,
+            SuspendedToolBatch batch,
+            String ownerId) {
+        Path path = fileFor(key);
+        return withLock(path, () -> {
+            Log log = readRequiredLog(path, key);
+            SessionSnapshot snapshot = log.state().suspendBatch(
+                    expectedVersion, expectedTipEntryId, assistantEntry, batch, ownerId);
+            StoredApprovalBatch stored = log.state().findBatch(batch.batchId()).orElseThrow();
+            StoredRun run = log.state()
+                    .findRun(stored.batch().continuation().runId())
+                    .orElse(null);
+            EncodedApprovalBatch encoded = encodeApprovalBatch(log, stored);
+            writeLogWithEncodedAttachments(
+                    path,
+                    log,
+                    approvalSuspendLine(
+                            snapshot, assistantEntry, encoded.json(), run, encoded.refs()),
+                    encoded);
             return snapshot;
         });
     }
@@ -663,7 +1248,12 @@ public final class JsonlSessionStore implements SessionStore {
                 StoredApprovalBatch stored = log.state()
                         .findBatch(result.batch().batchId())
                         .orElseThrow();
-                writeLog(path, append(log.lines(), approvalUpdateLine(stored, null)));
+                EncodedApprovalBatch encoded = encodeApprovalBatch(log, stored);
+                writeLogWithEncodedAttachments(
+                        path,
+                        log,
+                        approvalUpdateLine(encoded.json(), null, null, encoded.refs()),
+                        encoded);
             }
             return result;
         });
@@ -689,7 +1279,16 @@ public final class JsonlSessionStore implements SessionStore {
             StoredRun run = log.state()
                     .findRun(stored.batch().continuation().runId())
                     .orElse(null);
-            writeLog(path, append(log.lines(), approvalUpdateLine(stored, run)));
+            EncodedApprovalBatch encoded = encodeApprovalBatch(log, stored);
+            writeLogWithEncodedAttachments(
+                    path,
+                    log,
+                    approvalUpdateLine(
+                            encoded.json(),
+                            run,
+                            log.state().findClaimResolutions(batchId).orElse(null),
+                            encoded.refs()),
+                    encoded);
             return claimed;
         });
     }
@@ -698,31 +1297,46 @@ public final class JsonlSessionStore implements SessionStore {
     @Override
     public SessionSnapshot completeBatch(
             SessionKey key, ApprovalClaim claim, EntryBatch toolResultBatch) {
+        return completeBatch(key, claim, toolResultBatch, null);
+    }
+
+    /** Commits tool results, batch completion, and the advanced checkpoint in one JSONL line. */
+    @Override
+    public SessionSnapshot completeBatch(
+            SessionKey key,
+            ApprovalClaim claim,
+            EntryBatch toolResultBatch,
+            io.github.kongweiguang.ja.agent.domain.approval.RunContinuation postToolContinuation) {
         Objects.requireNonNull(claim, "claim");
         Objects.requireNonNull(toolResultBatch, "toolResultBatch");
         Path path = fileFor(key);
         return withLock(path, () -> {
             Log log = readRequiredLog(path, key);
-            StoredApprovalBatch before = log.state().findBatch(claim.batchId()).orElse(null);
-            boolean alreadyCompleted = before != null
-                    && before.state() == ApprovalBatchStatus.COMPLETED
-                    && Objects.equals(before.claimId(), claim.claimId());
-            SessionSnapshot snapshot = log.state().completeBatch(claim, toolResultBatch);
-            if (alreadyCompleted) {
-                return snapshot;
+            SessionState.Completion completion = log.state().completeBatchTransaction(
+                    claim, toolResultBatch, postToolContinuation);
+            if (completion.alreadyCompleted()) {
+                return completion.snapshot();
             }
-            StoredApprovalBatch updated = log.state().findBatch(claim.batchId()).orElseThrow();
-            List<AttachmentRef> refs = refsOf(toolResultBatch.attachments());
-            AttachmentWrite written = writeAttachments(path, toolResultBatch.attachments());
+            EncodedApprovalBatch encoded = encodeApprovalBatch(log, completion.batch());
+            List<AttachmentRef> refs = mergeRefs(
+                    encoded.refs(), refsOf(completion.attachments()));
+            List<StoredAttachment> newAttachments = new ArrayList<>(encoded.newAttachments());
+            newAttachments.addAll(completion.attachments());
+            AttachmentWrite written = writeAttachments(path, newAttachments);
             try {
                 String line = approvalAppendLine(
-                        "approval-complete", snapshot, toolResultBatch.entries(), refs, updated, null);
+                        "approval-complete",
+                        completion.snapshot(),
+                        completion.entries(),
+                        refs,
+                        encoded.json(),
+                        completion.run());
                 writeLog(path, append(log.lines(), line));
             } catch (RuntimeException error) {
-                rollbackAttachments(written);
+                rollbackAttachments(written, error);
                 throw error;
             }
-            return snapshot;
+            return completion.snapshot();
         });
     }
 
@@ -743,14 +1357,18 @@ public final class JsonlSessionStore implements SessionStore {
             StoredRun run = log.state()
                     .findRun(updated.batch().continuation().runId())
                     .orElse(null);
-            String line = approvalAppendLine(
-                    "approval-cancel",
-                    snapshot,
-                    cancellationEntries,
-                    List.of(),
-                    updated,
-                    run);
-            writeLog(path, append(log.lines(), line));
+            EncodedApprovalBatch encoded = encodeApprovalBatch(log, updated);
+            writeLogWithEncodedAttachments(
+                    path,
+                    log,
+                    approvalAppendLine(
+                            "approval-cancel",
+                            snapshot,
+                            cancellationEntries,
+                            encoded.refs(),
+                            encoded.json(),
+                            run),
+                    encoded);
             return snapshot;
         });
     }
@@ -768,8 +1386,76 @@ public final class JsonlSessionStore implements SessionStore {
             if (before != null && before.equals(updated)) {
                 return null;
             }
-            writeLog(path, append(log.lines(), approvalUpdateLine(updated, null)));
+            EncodedApprovalBatch encoded = encodeApprovalBatch(log, updated);
+            writeLogWithEncodedAttachments(
+                    path,
+                    log,
+                    approvalUpdateLine(encoded.json(), null, null, encoded.refs()),
+                    encoded);
             return null;
+        });
+    }
+
+    /** Atomically transitions a still-expired executing claim to OUTCOME_UNKNOWN. */
+    @Override
+    public boolean markExpiredBatchOutcomeUnknown(
+            SessionKey key,
+            String batchId,
+            String claimId,
+            long expectedGeneration,
+            Instant now) {
+        Path path = fileFor(key);
+        return withLock(path, () -> {
+            Log log = readRequiredLog(path, key);
+            boolean transitioned = log.state()
+                    .markExpiredBatchOutcomeUnknown(batchId, claimId, expectedGeneration, now);
+            if (!transitioned) {
+                return false;
+            }
+            StoredApprovalBatch updated = log.state().findBatch(batchId).orElseThrow();
+            EncodedApprovalBatch encoded = encodeApprovalBatch(log, updated);
+            writeLogWithEncodedAttachments(
+                    path,
+                    log,
+                    approvalUpdateLine(encoded.json(), null, null, encoded.refs()),
+                    encoded);
+            return true;
+        });
+    }
+
+    /** Renews the executing batch lease and persists its absolute deadline for restart recovery. */
+    @Override
+    public void renewBatchClaimLease(
+            SessionKey key, String batchId, String claimId, Instant newLeaseExpiresAt) {
+        Path path = fileFor(key);
+        withLock(path, () -> {
+            Log log = readRequiredLog(path, key);
+            log.state().renewBatchClaimLease(batchId, claimId, newLeaseExpiresAt);
+            StoredApprovalBatch batch = log.state().findBatch(batchId).orElseThrow();
+            StoredRun run = log.state()
+                    .findRun(batch.batch().continuation().runId())
+                    .orElse(null);
+            writeLog(
+                    path,
+                    append(
+                            log.lines(),
+                            approvalLeaseLine(batchId, claimId, newLeaseExpiresAt, run)));
+            return null;
+        });
+    }
+
+    /** Returns the persisted renewable lease deadline for the executing batch when present. */
+    @Override
+    public Optional<Instant> findBatchClaimLeaseExpiresAt(SessionKey key, String batchId) {
+        Objects.requireNonNull(batchId, "batchId");
+        Path path = fileFor(key);
+        return withLock(path, () -> {
+            Log log = readLog(path);
+            if (log.state() == null) {
+                return Optional.empty();
+            }
+            verifyHeaderKey(log.state(), key, path);
+            return log.state().findBatchClaimLeaseExpiresAt(batchId);
         });
     }
 
@@ -860,10 +1546,12 @@ public final class JsonlSessionStore implements SessionStore {
                             SessionStoreJson.requiredString(object, "runId"));
                     case "approval-suspend" -> state = replayApprovalSuspend(state, object, path);
                     case "approval-update" -> state = replayApprovalUpdate(state, object, path);
+                    case "approval-lease" -> state = replayApprovalLease(state, object, path);
                     case "approval-complete", "approval-cancel" ->
                         state = replayApprovalAppend(state, object, path);
                     case "run-start" -> state = replayRunStart(state, object, path);
                     case "run-finish" -> state = replayRunFinish(state, object, path);
+                    case "run-ownership" -> state = replayRunOwnership(state, object, path);
                     default -> throw JaException.protocolError("Unknown JSONL record kind: " + kind);
                 }
             }
@@ -896,38 +1584,109 @@ public final class JsonlSessionStore implements SessionStore {
     }
 
     /** Replays one suspended approval batch record and its assistant entry append. */
-    private static SessionState replayApprovalSuspend(
+    private SessionState replayApprovalSuspend(
             SessionState state, JsonObject object, Path path) {
         SessionState current = requireReplayState(state, path);
         SessionSnapshot loggedSnapshot = SessionStoreJson.snapshotFromJson(object.get("snapshot"));
         List<SessionEntry> entries = entriesFromJson(object.get("entries"), path);
         if (entries.size() != 1) {
-            throw JaException.protocolError("Approval suspend record must contain one assistant entry in " + path);
+            throw JaException.protocolError(
+                    "Approval suspend record must contain one assistant entry in " + path);
         }
-        StoredApprovalBatch batch = StoreRecordCodec.storedApprovalBatchFromJson(object.get("batch"));
+        List<AttachmentRef> refs = attachmentsFromJson(object);
+        StoredApprovalBatch batch = StoreRecordCodec.storedApprovalBatchFromJson(
+                object.get("batch"), attachmentResolver(path));
         StoredRun run = optionalRunFromJson(object);
-        current.replayApprovalSuspend(loggedSnapshot, entries.getFirst(), batch, run);
+        current.replayApprovalSuspend(loggedSnapshot, entries.getFirst(), batch, run, refs);
         return current;
     }
 
+    /** Builds a resolver that verifies and materializes a session attachment file during replay. */
+    private AttachmentResolver attachmentResolver(Path sessionPath) {
+        return reference -> {
+            Path file = attachmentFile(sessionPath, reference.attachmentId());
+            try {
+                if (!Files.isRegularFile(file)) {
+                    throw new SessionStorageException(
+                            "Missing attachment payload '" + reference.attachmentId()
+                                    + "' for session file: " + sessionPath,
+                            null);
+                }
+                byte[] bytes = Files.readAllBytes(file);
+                StoredAttachment stored = new StoredAttachment(reference, bytes);
+                String base64 = Base64.getEncoder().encodeToString(stored.content());
+                return switch (reference.modality()) {
+                    case IMAGE -> new ImageContent(base64, reference.mimeType());
+                    case PDF, TEXT_DOCUMENT ->
+                            new DocumentContent(base64, reference.mimeType(), reference.fileName());
+                    case TEXT -> throw JaException.protocolError(
+                            "Unsupported persisted attachment modality: " + reference.modality());
+                };
+            } catch (IOException error) {
+                throw new SessionStorageException(
+                        "Cannot read attachment payload '" + reference.attachmentId()
+                                + "' for session file: " + sessionPath,
+                        error);
+            }
+        };
+    }
+
+    /** Computes a lowercase hexadecimal SHA-256 digest for raw attachment bytes. */
+    private static String sha256Bytes(byte[] bytes) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes);
+            return java.util.HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException error) {
+            throw new IllegalStateException("SHA-256 is required by the Java platform", error);
+        }
+    }
+
     /** Replays one approval batch state update that does not append entries. */
-    private static SessionState replayApprovalUpdate(
+    private SessionState replayApprovalUpdate(
             SessionState state, JsonObject object, Path path) {
         SessionState current = requireReplayState(state, path);
-        StoredApprovalBatch batch = StoreRecordCodec.storedApprovalBatchFromJson(object.get("batch"));
+        StoredApprovalBatch batch = StoreRecordCodec.storedApprovalBatchFromJson(
+                object.get("batch"), attachmentResolver(path));
         StoredRun run = optionalRunFromJson(object);
-        current.replayApprovalUpdate(batch, run);
+        List<AttachmentRef> refs = attachmentsFromJson(object);
+        List<io.github.kongweiguang.ja.agent.domain.approval.ApprovalResolution> claimResolutions = null;
+        JsonValue resolutionsJson = object.get("claimResolutions");
+        if (resolutionsJson instanceof JsonArray array) {
+            List<io.github.kongweiguang.ja.agent.domain.approval.ApprovalResolution> parsed =
+                    new ArrayList<>();
+            for (JsonValue item : array.values()) {
+                parsed.add(StoreRecordCodec.approvalResolutionFromJson(item));
+            }
+            claimResolutions = List.copyOf(parsed);
+        }
+        current.replayApprovalUpdate(batch, run, claimResolutions, refs);
+        return current;
+    }
+
+    /** Replays one persisted executing-lease renewal record. */
+    private static SessionState replayApprovalLease(
+            SessionState state, JsonObject object, Path path) {
+        SessionState current = requireReplayState(state, path);
+        String batchId = SessionStoreJson.requiredString(object, "batchId");
+        String claimId = SessionStoreJson.requiredString(object, "claimId");
+        Instant leaseExpiresAt = Instant.parse(SessionStoreJson.requiredString(object, "leaseExpiresAt"));
+        current.replayBatchLease(batchId, claimId, leaseExpiresAt);
+        StoredRun run = optionalRunFromJson(object);
+        if (run != null) {
+            current.replayRunOwnership(run);
+        }
         return current;
     }
 
     /** Replays one approval completion or cancellation transaction with entries and attachments. */
-    private static SessionState replayApprovalAppend(
+    private SessionState replayApprovalAppend(
             SessionState state, JsonObject object, Path path) {
         SessionState current = requireReplayState(state, path);
         SessionSnapshot loggedSnapshot = SessionStoreJson.snapshotFromJson(object.get("snapshot"));
         List<SessionEntry> entries = entriesFromJson(object.get("entries"), path);
         List<AttachmentRef> refs = attachmentsFromJson(object);
-        StoredApprovalBatch batch = StoreRecordCodec.storedApprovalBatchFromJson(object.get("batch"));
+        StoredApprovalBatch batch = StoreRecordCodec.storedApprovalBatchFromJson(
+                object.get("batch"), attachmentResolver(path));
         StoredRun run = optionalRunFromJson(object);
         current.replayApprovalAppend(loggedSnapshot, entries, refs, batch, run);
         return current;
@@ -956,6 +1715,14 @@ public final class JsonlSessionStore implements SessionStore {
         String runId = SessionStoreJson.requiredString(object, "runId");
         StoredRun run = StoreRecordCodec.runFromJson(object.get("run"));
         current.replayRunFinish(loggedSnapshot, entries, refs, completedKey, runId, run);
+        return current;
+    }
+
+    /** Replays one durable ownership-generation CAS. */
+    private static SessionState replayRunOwnership(
+            SessionState state, JsonObject object, Path path) {
+        SessionState current = requireReplayState(state, path);
+        current.replayRunOwnership(StoreRecordCodec.runFromJson(object.get("run")));
         return current;
     }
 
@@ -1030,28 +1797,145 @@ public final class JsonlSessionStore implements SessionStore {
                 null);
     }
 
-    /** Serializes one suspended approval transaction line. */
+    /**
+     * Encodes one approval batch while reusing existing session attachment refs by content digest and
+     * collecting only genuinely new queued payloads for the same transaction.
+     */
+    private EncodedApprovalBatch encodeApprovalBatch(Log log, StoredApprovalBatch batch) {
+        List<StoredAttachment> newAttachments = new ArrayList<>();
+        List<AttachmentRef> refs = new ArrayList<>();
+        AttachmentWriter writer = content -> {
+            byte[] bytes = decodeQueueAttachment(content);
+            String sha256 = sha256Bytes(bytes);
+            String fileName = content instanceof DocumentContent document
+                    ? document.fileName()
+                    : null;
+            AttachmentRef reference = log.state()
+                    .findAttachmentRefByContent(
+                            content.modality(),
+                            content.mimeType(),
+                            fileName,
+                            bytes.length,
+                            sha256)
+                    .orElseGet(() -> {
+                        AttachmentRef created = new AttachmentRef(
+                                "att-" + java.util.UUID.randomUUID(),
+                                content.modality(),
+                                content.mimeType(),
+                                fileName,
+                                bytes.length,
+                                sha256);
+                        newAttachments.add(new StoredAttachment(created, bytes));
+                        return created;
+                    });
+            if (refs.stream().noneMatch(existing -> existing.equals(reference))) {
+                refs.add(reference);
+            }
+            return reference;
+        };
+        JsonObject json = StoreRecordCodec.storedApprovalBatchToJson(batch, writer);
+        return new EncodedApprovalBatch(json, List.copyOf(newAttachments), List.copyOf(refs));
+    }
+
+    /** Decodes one queued attachment payload with a safe domain error on malformed Base64. */
+    private static byte[] decodeQueueAttachment(AttachmentContent content) {
+        try {
+            return Base64.getDecoder().decode(content.base64Data());
+        } catch (IllegalArgumentException error) {
+            throw JaException.invalidAttachment(
+                    "Pending queue attachment base64Data is not valid strict base64");
+        }
+    }
+
+    /** Writes one encoded approval line and rolls back newly created payloads on failure. */
+    private void writeLogWithEncodedAttachments(
+            Path path, Log log, String line, EncodedApprovalBatch encoded) {
+        AttachmentWrite written = writeAttachments(path, encoded.newAttachments());
+        try {
+            writeLog(path, append(log.lines(), line));
+        } catch (RuntimeException error) {
+            rollbackAttachments(written, error);
+            throw error;
+        }
+    }
+
+    /** Merges attachment references while preserving first-seen order and removing duplicates. */
+    private static List<AttachmentRef> mergeRefs(
+            List<AttachmentRef> first, List<AttachmentRef> second) {
+        List<AttachmentRef> merged = new ArrayList<>();
+        for (AttachmentRef reference : first) {
+            if (!merged.contains(reference)) {
+                merged.add(reference);
+            }
+        }
+        for (AttachmentRef reference : second) {
+            if (!merged.contains(reference)) {
+                merged.add(reference);
+            }
+        }
+        return List.copyOf(merged);
+    }
+
+    /** Encoded approval batch plus only the newly created payloads and all referenced metadata. */
+    private record EncodedApprovalBatch(
+            JsonObject json, List<StoredAttachment> newAttachments, List<AttachmentRef> refs) {
+    }
+
+    /** Serializes one suspended approval transaction line with optional queued attachment refs. */
     private static String approvalSuspendLine(
             SessionSnapshot snapshot,
             SessionEntry assistantEntry,
-            StoredApprovalBatch batch,
-            StoredRun run) {
+            JsonObject encodedBatch,
+            StoredRun run,
+            List<AttachmentRef> refs) {
         JsonObject.Builder builder = JsonObject.builder()
                 .put("kind", "approval-suspend")
                 .put("snapshot", SessionStoreJson.snapshotToJson(snapshot))
                 .put("entries", SessionStoreJson.entriesToJson(List.of(assistantEntry)))
-                .put("batch", StoreRecordCodec.storedApprovalBatchToJson(batch));
+                .put("batch", encodedBatch);
         if (run != null) {
             builder.put("run", StoreRecordCodec.runToJson(run));
+        }
+        if (!refs.isEmpty()) {
+            builder.put("attachments", SessionStoreJson.attachmentRefsToJson(refs));
         }
         return SessionStoreJson.toJson(builder.build());
     }
 
-    /** Serializes one approval batch update line with an optional updated run record. */
-    private static String approvalUpdateLine(StoredApprovalBatch batch, StoredRun run) {
+    /** Serializes one approval update including optional frozen claim-time resolutions. */
+    private static String approvalUpdateLine(
+            JsonObject encodedBatch,
+            StoredRun run,
+            List<io.github.kongweiguang.ja.agent.domain.approval.ApprovalResolution> claimResolutions,
+            List<AttachmentRef> refs) {
         JsonObject.Builder builder = JsonObject.builder()
                 .put("kind", "approval-update")
-                .put("batch", StoreRecordCodec.storedApprovalBatchToJson(batch));
+                .put("batch", encodedBatch);
+        if (run != null) {
+            builder.put("run", StoreRecordCodec.runToJson(run));
+        }
+        if (claimResolutions != null) {
+            List<JsonValue> encoded = new ArrayList<>();
+            for (io.github.kongweiguang.ja.agent.domain.approval.ApprovalResolution resolution :
+                    claimResolutions) {
+                encoded.add(StoreRecordCodec.approvalResolutionToJson(resolution));
+            }
+            builder.put("claimResolutions", JsonArray.of(encoded));
+        }
+        if (!refs.isEmpty()) {
+            builder.put("attachments", SessionStoreJson.attachmentRefsToJson(refs));
+        }
+        return SessionStoreJson.toJson(builder.build());
+    }
+
+    /** Serializes one renewable executing-lease record. */
+    private static String approvalLeaseLine(
+            String batchId, String claimId, Instant leaseExpiresAt, StoredRun run) {
+        JsonObject.Builder builder = JsonObject.builder()
+                .put("kind", "approval-lease")
+                .put("batchId", batchId)
+                .put("claimId", claimId)
+                .put("leaseExpiresAt", leaseExpiresAt.toString());
         if (run != null) {
             builder.put("run", StoreRecordCodec.runToJson(run));
         }
@@ -1064,13 +1948,13 @@ public final class JsonlSessionStore implements SessionStore {
             SessionSnapshot snapshot,
             List<SessionEntry> entries,
             List<AttachmentRef> refs,
-            StoredApprovalBatch batch,
+            JsonObject encodedBatch,
             StoredRun run) {
         JsonObject.Builder builder = JsonObject.builder()
                 .put("kind", kind)
                 .put("snapshot", SessionStoreJson.snapshotToJson(snapshot))
                 .put("entries", SessionStoreJson.entriesToJson(entries))
-                .put("batch", StoreRecordCodec.storedApprovalBatchToJson(batch));
+                .put("batch", encodedBatch);
         if (!refs.isEmpty()) {
             builder.put("attachments", SessionStoreJson.attachmentRefsToJson(refs));
         }
@@ -1120,6 +2004,14 @@ public final class JsonlSessionStore implements SessionStore {
             builder.put("attachments", SessionStoreJson.attachmentRefsToJson(refs));
         }
         return SessionStoreJson.toJson(builder.build());
+    }
+
+    /** Serializes one durable ownership-generation CAS. */
+    private static String runOwnershipLine(StoredRun run) {
+        return SessionStoreJson.toJson(JsonObject.builder()
+                .put("kind", "run-ownership")
+                .put("run", StoreRecordCodec.runToJson(run))
+                .build());
     }
 
     /** Extracts metadata references from stored attachments for log persistence. */
@@ -1174,11 +2066,7 @@ public final class JsonlSessionStore implements SessionStore {
                 Path temporary = null;
                 try {
                     temporary = Files.createTempFile(attachmentDir, "att-", ".tmp");
-                    Files.write(
-                            temporary,
-                            attachment.content(),
-                            StandardOpenOption.WRITE,
-                            StandardOpenOption.TRUNCATE_EXISTING);
+                    writeBytesDurably(temporary, attachment.content());
                     moveAtomically(temporary, target);
                 } finally {
                     if (temporary != null) {
@@ -1195,20 +2083,32 @@ public final class JsonlSessionStore implements SessionStore {
             }
             return new AttachmentWrite(attachmentDir, !directoryExisted, List.copyOf(createdFiles));
         } catch (IOException error) {
-            rollbackAttachments(new AttachmentWrite(
-                    attachmentDir, !directoryExisted, List.copyOf(createdFiles)));
+            rollbackAttachments(
+                    new AttachmentWrite(
+                            attachmentDir, !directoryExisted, List.copyOf(createdFiles)),
+                    error);
             throw new SessionStorageException(
                     "Cannot write attachment payload for session file: " + sessionPath, error);
         } catch (RuntimeException error) {
-            rollbackAttachments(new AttachmentWrite(
-                    attachmentDir, !directoryExisted, List.copyOf(createdFiles)));
+            rollbackAttachments(
+                    new AttachmentWrite(
+                            attachmentDir, !directoryExisted, List.copyOf(createdFiles)),
+                    error);
             throw error;
         }
     }
 
-    /** Removes newly created attachment files when the enclosing transaction fails. */
-    private void rollbackAttachments(AttachmentWrite written) {
-        if (written == null || written.directory() == null) {
+    /**
+     * Removes newly created attachment files only when failure precedes publication of the log.
+     *
+     * <p>Once an atomic rename has completed, a directory-sync failure leaves durability uncertain
+     * but the new log may already reference the attachment bodies. Deleting those bodies would
+     * corrupt published history, so post-rename failures deliberately preserve every new payload.
+     */
+    private void rollbackAttachments(AttachmentWrite written, Exception failure) {
+        if (written == null
+                || written.directory() == null
+                || causedByPostRenameFailure(failure)) {
             return;
         }
         for (Path file : written.createdFiles()) {
@@ -1306,14 +2206,14 @@ public final class JsonlSessionStore implements SessionStore {
         }
     }
 
-    /** Atomically replaces a log with its complete new line set. */
+    /** Atomically and durably replaces a log with its complete new line set. */
     private void writeLog(Path path, List<String> lines) {
         cleanupOrphanedLogTemps(path);
         cleanupAttachmentTemps(attachmentDirectory(path));
         Path temporary = null;
         try {
             temporary = Files.createTempFile(directory, path.getFileName().toString(), ".tmp");
-            Files.write(temporary, lines, StandardCharsets.UTF_8);
+            writeBytesDurably(temporary, encodeLines(lines));
             moveAtomically(temporary, path);
         } catch (IOException error) {
             throw new SessionStorageException("Cannot write session file: " + path, error);
@@ -1328,17 +2228,106 @@ public final class JsonlSessionStore implements SessionStore {
         }
     }
 
-    /** Uses an atomic same-directory move and reports unsupported filesystems explicitly. */
-    private static void moveAtomically(Path temporary, Path path) throws IOException {
+    /** Uses an atomic same-directory move and syncs the parent entry where supported. */
+    private void moveAtomically(Path temporary, Path path) throws IOException {
+        boolean renamed = false;
         try {
             Files.move(
                     temporary,
                     path,
                     StandardCopyOption.ATOMIC_MOVE,
                     StandardCopyOption.REPLACE_EXISTING);
+            renamed = true;
         } catch (AtomicMoveNotSupportedException error) {
             throw new SessionStorageException("Atomic move is not supported for " + path, error);
         }
+        if (renamed) {
+            try {
+                directorySyncer.force(path.getParent());
+            } catch (IOException error) {
+                throw new PostRenameDurabilityException(path, error);
+            }
+        }
+    }
+
+    /** Returns whether a failure chain proves that an atomic rename already published data. */
+    private static boolean causedByPostRenameFailure(Throwable failure) {
+        Throwable current = failure;
+        while (current != null) {
+            if (current instanceof PostRenameDurabilityException) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
+    }
+
+    /** Flushes bytes through a forced channel before a temporary file becomes visible. */
+    private static void writeBytesDurably(Path path, byte[] bytes) throws IOException {
+        try (FileChannel channel = FileChannel.open(
+                path, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            ByteBuffer buffer = ByteBuffer.wrap(bytes);
+            while (buffer.hasRemaining()) {
+                channel.write(buffer);
+            }
+            channel.force(true);
+        }
+    }
+
+    /** Encodes log lines exactly as line-terminated UTF-8 text. */
+    private static byte[] encodeLines(List<String> lines) {
+        String separator = System.lineSeparator();
+        StringBuilder encoded = new StringBuilder();
+        for (String line : lines) {
+            encoded.append(line).append(separator);
+        }
+        return encoded.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Flushes directory metadata to disk after an atomic rename.
+     *
+     * <p>Only genuinely unsupported platform operations are tolerated: an
+     * {@link UnsupportedOperationException} from the provider, or a Windows
+     * {@link AccessDeniedException} specifically while opening the directory handle. Every real
+     * I/O failure during {@link FileChannel#force(boolean)} (or opening a directory on a supported
+     * platform) propagates so disk/durability failures are never silently swallowed.
+     *
+     * @param directory directory whose entry table must be durable
+     * @throws IOException when the platform supports directory sync but the sync failed
+     */
+    private static void forceDirectory(Path directory) throws IOException {
+        if (directory == null) {
+            return;
+        }
+        FileChannel channel;
+        try {
+            channel = FileChannel.open(directory, StandardOpenOption.READ);
+        } catch (UnsupportedOperationException error) {
+            LOGGER.debug(
+                    "Directory durability sync is unsupported by the platform for {}: {}",
+                    directory,
+                    error.toString());
+            return;
+        } catch (AccessDeniedException error) {
+            if (isWindowsPlatform()) {
+                LOGGER.debug(
+                        "Directory durability sync is not openable on Windows for {}: {}",
+                        directory,
+                        error.toString());
+                return;
+            }
+            throw error;
+        }
+        try (channel) {
+            channel.force(true);
+        }
+    }
+
+    /** Returns whether the current platform is Windows for directory-handle semantics. */
+    private static boolean isWindowsPlatform() {
+        return System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT)
+                .contains("win");
     }
 
     /** Returns all session files in deterministic path order. */

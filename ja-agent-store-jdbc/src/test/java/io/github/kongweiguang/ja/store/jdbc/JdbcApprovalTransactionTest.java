@@ -150,15 +150,15 @@ class JdbcApprovalTransactionTest {
                         "claim-rollback",
                         JdbcApprovalTestFixtures.T0.plusSeconds(20))
                 .orElseThrow();
-        SessionEntry tool1 = JdbcApprovalTestFixtures.messageEntry(
+        SessionEntry tool1 = JdbcApprovalTestFixtures.toolResultEntry(
                 "tool-1",
                 key,
                 suspension.assistantEntry().id(),
                 3,
-                "result-1",
+                "call-batch-complete-rollback-0",
+                "refund_order",
+                false,
                 JdbcApprovalTestFixtures.T0.plusSeconds(30));
-        SessionEntry tool2 = JdbcApprovalTestFixtures.messageEntry(
-                "tool-2", key, "tool-1", 4, "result-2", JdbcApprovalTestFixtures.T0.plusSeconds(31));
         StoredAttachment toolAttachment = JdbcApprovalTestFixtures.imageAttachment(
                 "tool-att-rollback", JdbcApprovalTestFixtures.bytes(1024, 9));
 
@@ -168,7 +168,7 @@ class JdbcApprovalTransactionTest {
                 () -> store.completeBatch(
                         key,
                         claim,
-                        new EntryBatch(List.of(tool1, tool2), List.of(toolAttachment))));
+                        new EntryBatch(List.of(tool1), List.of(toolAttachment))));
         failMarker.set(null);
 
         SessionSnapshot snapshot = store.findSession(key).orElseThrow();

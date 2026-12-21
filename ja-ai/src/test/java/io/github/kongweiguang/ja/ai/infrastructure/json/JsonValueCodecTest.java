@@ -67,6 +67,43 @@ class JsonValueCodecTest {
         assertEquals(JaErrorCode.PROTOCOL_ERROR, wrongRoot.errorCode());
     }
 
+    /**
+     * Verifies the strict tool-argument boundary rejects duplicate keys, trailing tokens, and
+     * parser streams that exceed the configured nesting and numeric limits.
+     */
+    @Test
+    void strictObjectParsingRejectsDuplicateTrailingAndOversizedArguments() {
+        JsonObject valid = codec.parseStrictObject("{\"a\":1,\"nested\":{\"b\":true}}");
+        assertEquals(1, valid.getInt("a"));
+
+        JaException duplicate = assertThrows(
+                JaException.class,
+                () -> codec.parseStrictObject("{\"a\":1,\"a\":2}"));
+        assertEquals(JaErrorCode.PROTOCOL_ERROR, duplicate.errorCode());
+
+        JaException trailing = assertThrows(
+                JaException.class,
+                () -> codec.parseStrictObject("{\"a\":1} trailing"));
+        assertEquals(JaErrorCode.PROTOCOL_ERROR, trailing.errorCode());
+
+        JaException nestedDuplicate = assertThrows(
+                JaException.class,
+                () -> codec.parseStrictObject("{\"outer\":{\"x\":1,\"x\":2}}"));
+        assertEquals(JaErrorCode.PROTOCOL_ERROR, nestedDuplicate.errorCode());
+
+        String tooDeep = "{\"a\":".repeat(65) + "1" + "}".repeat(65);
+        assertEquals(
+                JaErrorCode.PROTOCOL_ERROR,
+                assertThrows(JaException.class, () -> codec.parseStrictObject(tooDeep))
+                        .errorCode());
+
+        String longNumber = "{\"n\":" + "1".repeat(300) + "}";
+        assertEquals(
+                JaErrorCode.PROTOCOL_ERROR,
+                assertThrows(JaException.class, () -> codec.parseStrictObject(longNumber))
+                        .errorCode());
+    }
+
     /** Verifies generic DTO serialization and domain subtype deserialization share the SPI. */
     @Test
     void serializesDtosAndDomainSubtypes() {

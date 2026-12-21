@@ -144,6 +144,12 @@ final class AgentSseTestSupport {
             pending.addAll(List.of(emitters));
         }
 
+        /** Creates a bridge with an explicit stream epoch and ordered recording emitters. */
+        TestSseBridge(Duration heartbeatInterval, String streamEpoch, RecordingEmitter... emitters) {
+            super(heartbeatInterval, streamEpoch);
+            pending.addAll(List.of(emitters));
+        }
+
         /** Returns the next queued recording transport for this test connection. */
         @Override
         protected SseEmitter createEmitter(Duration timeout) {
@@ -152,6 +158,15 @@ final class AgentSseTestSupport {
                 throw new IllegalStateException("No recording emitter queued for connection");
             }
             return next;
+        }
+
+        /** Waits briefly until every on-demand drain worker has exited. */
+        void awaitNoActiveWriters() throws InterruptedException {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (activeWriterThreadCount() != 0 && System.nanoTime() < deadline) {
+                Thread.sleep(5);
+            }
+            assertThat(activeWriterThreadCount()).as("active writer virtual threads").isZero();
         }
     }
 

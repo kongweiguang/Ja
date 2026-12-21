@@ -53,6 +53,7 @@ final class RunExecution {
     private String finalEntryId;
     private List<OutputViolation> pendingViolations = List.of();
     private StructuredOutputStrategy structuredStrategy;
+    private OutputStrategyMode restoredStrategy;
     private boolean nativeFallbackUsed;
     private Object structuredValue;
     private OutputStrategyMode strategyUsed;
@@ -162,6 +163,8 @@ final class RunExecution {
         execution.correctionAttempts = continuation.correctionAttempts();
         execution.finalMessage = latestAssistant(restoredMessages);
         execution.finalEntryId = latestAssistantEntryId;
+        execution.nativeFallbackUsed = continuation.nativeFallbackUsed();
+        execution.restoredStrategy = continuation.effectiveStrategy();
         restoreQueue(run.session().steeringQueue(), continuation.pendingSteering());
         restoreQueue(run.session().followUpQueue(), continuation.pendingFollowUps());
         return execution;
@@ -181,6 +184,7 @@ final class RunExecution {
     RunContinuation snapshot(
             String routeFingerprint, List<UserMessage> steering, List<UserMessage> followUps) {
         OutputContract<?> contract = run.outputContract();
+        OutputStrategyMode effectiveStrategy = resolveEffectiveStrategy(contract);
         return new RunContinuation(
                 run.runId(),
                 run.operationKey(),
@@ -195,7 +199,43 @@ final class RunExecution {
                 correctionAttempts,
                 run.depth(),
                 steering,
-                followUps);
+                followUps,
+                effectiveStrategy,
+                nativeFallbackUsed);
+    }
+
+    /**
+     * Resolves the effective structured-output strategy mode for the continuation snapshot.
+     *
+     * <p>When a strategy has already been selected (including an AUTO run that degraded to
+     * tool fallback), its mode is persisted so a restored run never retries native schema after
+     * suspension. Falls back to the contract's configured strategy when no selection exists yet.
+     */
+    private OutputStrategyMode resolveEffectiveStrategy(OutputContract<?> contract) {
+        if (structuredStrategy != null) {
+            return structuredStrategy.mode();
+        }
+        if (strategyUsed != null) {
+            return strategyUsed;
+        }
+        if (nativeFallbackUsed) {
+            return OutputStrategyMode.TOOL_FALLBACK;
+        }
+        if (restoredStrategy != null) {
+            return restoredStrategy;
+        }
+        return contract == null ? null : contract.strategy();
+    }
+
+    /**
+     * Advances accounting past already-committed tool results when resuming from a post-tool
+     * crash checkpoint, so the loop continues at the next model turn without replaying tools.
+     */
+    void recordPostToolCheckpointResume() {
+        // Atomic checkpoints store the next model turn (turnIndex + 1). The inner loop increments
+        // before its next request, so restore the prior boundary here to execute exactly that turn.
+        turns = Math.max(0, turns - 1);
+        pendingViolations = List.of();
     }
 
     /**
@@ -335,6 +375,11 @@ final class RunExecution {
     /** Returns the selected structured-output strategy, if one has been resolved. */
     StructuredOutputStrategy structuredStrategy() {
         return structuredStrategy;
+    }
+
+    /** Returns the persisted effective strategy mode restored from a continuation, if any. */
+    OutputStrategyMode restoredStrategy() {
+        return restoredStrategy;
     }
 
     /** Records the selected or degraded structured-output strategy for subsequent requests. */

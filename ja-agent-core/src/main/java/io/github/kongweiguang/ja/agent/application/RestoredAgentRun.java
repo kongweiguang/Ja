@@ -18,6 +18,7 @@ import io.github.kongweiguang.ja.agent.domain.session.SessionTree;
 import io.github.kongweiguang.ja.agent.domain.session.StoredRun;
 import java.time.Duration;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -48,17 +49,57 @@ final class RestoredAgentRun implements AgentRun {
         this(resolveLegacy(session, runId, completed));
     }
 
+    /**
+     * Private constructor for non-owning remote-status handles that reflect durable live state
+     * without creating a terminal {@link AgentResult} or completing the event stream.
+     */
+    private RestoredAgentRun(String sessionId, String runId, RunState state) {
+        this.sessionId = sessionId;
+        this.runId = runId;
+        this.state = state;
+        // Event stream intentionally left open and empty: the remote owner publishes the
+        // terminal result through its own handle. This non-owning handle never blocks local
+        // session activity and is never registered in the session's suspended-run cache.
+    }
+
     /** Assigns fields from one fully built terminal snapshot and completes the replay stream. */
     private RestoredAgentRun(Resolved resolved) {
         this.sessionId = resolved.result().sessionId();
         this.runId = resolved.result().runId();
         this.state = resolved.result().state();
-        events.complete(resolved.event(), resolved.result());
+        if (resolved.event() != null) {
+            events.complete(resolved.event(), resolved.result());
+        }
     }
 
     /** Creates an explicit B0400 unknown-outcome failure without guessing any completion state. */
     static RestoredAgentRun unknownOutcome(AgentSession session, String runId, String reason) {
         return new RestoredAgentRun(resolveUnknown(session.sessionId(), runId, reason));
+    }
+
+    /**
+     * Creates a lightweight, non-owning remote-status handle for a run actively executing on
+     * another runtime instance.
+     *
+     * <p>This handle is NEVER registered or cached as a local suspended run in {@link AgentSession}.
+     * It reflects the durable live status ({@link RunState#RUNNING} or the current durable
+     * {@link StoredRun#state()}), exposes an empty read-only event stream whose result future
+     * never completes locally, and does NOT hold local session slots or block later local session
+     * operations once the remote run finishes.
+     *
+     * <p>Used when a duplicate approval decision hits a remotely executing non-terminal batch:
+     * the caller gets a status reflection without acquiring any local execution ownership.
+     *
+     * @param session owning session facade (used only for identity resolution, never mutated)
+     * @param storedRun current durable run record reflecting remote execution state
+     * @return non-owning remote-status handle
+     */
+    static RestoredAgentRun remoteActive(AgentSession session, StoredRun storedRun) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(storedRun, "storedRun");
+        RunState durableState = storedRun.state();
+        RunState reflectedState = durableState.isTerminal() ? durableState : RunState.RUNNING;
+        return new RestoredAgentRun(session.sessionId(), storedRun.runId(), reflectedState);
     }
 
     /** Reconstructs a terminal run's result and terminal event from durable state. */

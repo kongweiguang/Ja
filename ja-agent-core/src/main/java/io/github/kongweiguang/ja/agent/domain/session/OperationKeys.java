@@ -39,6 +39,10 @@ public final class OperationKeys {
         if (operationKey.isBlank()) {
             throw JaException.invalidArgument("operationKey cannot be blank");
         }
+        if (!operationKey.equals(operationKey.trim())) {
+            throw JaException.invalidArgument(
+                    "operationKey cannot have leading or trailing whitespace");
+        }
         rejectNul(operationKey, "operationKey");
         if (operationKey.startsWith(COMPLETED_PREFIX)) {
             throw JaException.invalidArgument("operationKey uses a reserved prefix");
@@ -57,6 +61,9 @@ public final class OperationKeys {
         }
         if (runId.isBlank()) {
             throw JaException.invalidArgument("runId cannot be blank");
+        }
+        if (!runId.equals(runId.trim())) {
+            throw JaException.invalidArgument("runId cannot have leading or trailing whitespace");
         }
         rejectNul(runId, "runId");
         if (runId.length() > MAX_RUN_ID_LENGTH) {

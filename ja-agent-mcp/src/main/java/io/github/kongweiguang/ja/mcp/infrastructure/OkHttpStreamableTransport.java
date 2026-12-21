@@ -17,9 +17,13 @@ import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.infrastructure.http.OkHttpTransport;
 import io.github.kongweiguang.ja.mcp.domain.McpServerConfig;
 import java.io.BufferedReader;
+import java.io.FilterInputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.InterruptedIOException;
 import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -48,6 +52,7 @@ import org.slf4j.LoggerFactory;
 final class OkHttpStreamableTransport implements HttpTransport, AutoCloseable {
     private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
     private static final int MAX_ERROR_BODY_CHARS = 256;
+    private static final int MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
     private static final Logger LOGGER = LoggerFactory.getLogger(OkHttpStreamableTransport.class);
 
     private final OkHttpClient client;
@@ -129,7 +134,8 @@ final class OkHttpStreamableTransport implements HttpTransport, AutoCloseable {
         if (body == null) {
             throw JaException.protocolError("MCP SSE response has no body");
         }
-        try (BufferedReader reader = new BufferedReader(body.charStream())) {
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(new BoundedInputStream(body.byteStream()), StandardCharsets.UTF_8))) {
             McpSseParser parser = new McpSseParser();
             while (true) {
                 String line = reader.readLine();
@@ -229,9 +235,61 @@ final class OkHttpStreamableTransport implements HttpTransport, AutoCloseable {
         return headers;
     }
 
-    /** Reads a non-streaming or error body with the same null-body behavior as the shared transport. */
+    /** Reads a non-streaming or error body with a strict UTF-8 byte cap to prevent unbounded allocation. */
     private static String readBody(ResponseBody body) throws IOException {
-        return body == null ? "" : body.string();
+        if (body == null) {
+            return "";
+        }
+        try (InputStream input = new BoundedInputStream(body.byteStream())) {
+            return new String(input.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
+    /** Fails closed once a response body exceeds the configured maximum byte budget. */
+    private static JaException responseTooLarge() {
+        return JaException.protocolError(
+                "MCP HTTP response exceeds maximum allowed size of " + MAX_RESPONSE_BYTES + " bytes");
+    }
+
+    /** Stream wrapper that counts consumed bytes and rejects oversized JSON or SSE responses early. */
+    private static final class BoundedInputStream extends FilterInputStream {
+        private long count;
+
+        /** Wraps the underlying response stream with a hard byte budget. */
+        private BoundedInputStream(InputStream input) {
+            super(input);
+        }
+
+        /** Counts single-byte reads and rejects the first byte beyond the budget. */
+        @Override
+        public int read() throws IOException {
+            int value = super.read();
+            if (value >= 0) {
+                count++;
+                if (count > MAX_RESPONSE_BYTES) {
+                    throw responseTooLarge();
+                }
+            }
+            return value;
+        }
+
+        /** Caps bulk reads to the remaining budget so allocation stays bounded as well. */
+        @Override
+        public int read(byte[] buffer, int offset, int length) throws IOException {
+            if (length == 0) {
+                return 0;
+            }
+            long remaining = MAX_RESPONSE_BYTES - count;
+            int request = remaining <= 0L ? 1 : (int) Math.min(length, remaining + 1L);
+            int read = super.read(buffer, offset, request);
+            if (read > 0) {
+                count += read;
+                if (count > MAX_RESPONSE_BYTES) {
+                    throw responseTooLarge();
+                }
+            }
+            return read;
+        }
     }
 
     /** Returns whether a response Content-Type denotes an SSE stream, ignoring parameters and case. */

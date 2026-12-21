@@ -222,7 +222,9 @@ class AtomicOperationIdempotencyTest {
                             .orElseThrow();
                 }
                 List<String> lines = Files.readAllLines(dataFile, StandardCharsets.UTF_8);
-                assertEquals(2, lines.size());
+                // Header + run-start transaction + optional run-ownership line from the segment
+                // lease heartbeat's initial ACCEPTED->RUNNING renewal.
+                assertTrue(lines.size() >= 2, "Expected at least header + run-start transaction");
                 String transactionLine = lines.get(1);
                 assertTrue(transactionLine.contains("\"entries\""));
                 assertTrue(transactionLine.contains("\"first-message\""));

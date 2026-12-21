@@ -33,7 +33,7 @@ import org.slf4j.LoggerFactory;
  *
  * @author kongweiguang
  */
-public final class RunEventSubscriber implements EventSubscriber<AgentEvent> {
+public final class RunEventSubscriber implements EventSubscriber<AgentEvent>, AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(RunEventSubscriber.class);
 
     /** Per-run gauge lifecycle states. */
@@ -197,6 +197,26 @@ public final class RunEventSubscriber implements EventSubscriber<AgentEvent> {
         }
     }
 
+    /**
+     * Explicit detached-observer cleanup for shutdown paths that unsubscribe without a terminal event.
+     *
+     * <p>Releases whichever active/waiting gauge slot this subscriber still owns exactly once, so
+     * detaching a suspended or restored run during runtime shutdown never leaves elevated gauges.
+     */
+    public void detach() {
+        close();
+    }
+
+    /** Releases any gauge slot still owned by a detached subscription and closes open observations. */
+    @Override
+    public void close() {
+        try {
+            releaseOnDetach();
+        } catch (Throwable failure) {
+            LOGGER.debug("Failed to detach Ja observability run subscriber", failure);
+        }
+    }
+
     /** Transitions INIT -> ACTIVE once and records the active run start. */
     private void handleRunStarted() {
         if (!state.compareAndSet(LifecycleState.INIT, LifecycleState.ACTIVE)) {
@@ -235,20 +255,47 @@ public final class RunEventSubscriber implements EventSubscriber<AgentEvent> {
         }
     }
 
-    /** Transitions WAITING -> ACTIVE once, restoring the gauge and resuming active timing. */
+    /**
+     * Transitions into ACTIVE from WAITING (normal resume) or INIT (restored run after restart).
+     *
+     * <p>A restored run's new subscriber never saw RunStarted/RunSuspended, so RunResumed must
+     * acquire exactly one active slot without touching the waiting gauge; only a real WAITING state
+     * may decrement waitingRuns.
+     */
     private void handleRunResumed() {
-        if (state.get() == LifecycleState.TERMINAL) {
+        while (true) {
+            LifecycleState current = state.get();
+            if (current == LifecycleState.TERMINAL || current == LifecycleState.ACTIVE) {
+                return;
+            }
+            if (!state.compareAndSet(current, LifecycleState.ACTIVE)) {
+                continue;
+            }
+            if (current == LifecycleState.WAITING) {
+                if (metrics != null) {
+                    metrics.resumeRun();
+                }
+                resumeActiveTiming();
+                if (observationSession != null) {
+                    observationSession.onResumed();
+                }
+            } else {
+                try {
+                    long now = nanoClock.getAsLong();
+                    synchronized (timingLock) {
+                        runTiming = ActiveTiming.started(now);
+                    }
+                } catch (Throwable failure) {
+                    LOGGER.debug("Failed to start restored Ja run timing", failure);
+                }
+                if (metrics != null) {
+                    metrics.activateRun();
+                }
+                if (observationSession != null) {
+                    observationSession.onRunStarted();
+                }
+            }
             return;
-        }
-        if (!state.compareAndSet(LifecycleState.WAITING, LifecycleState.ACTIVE)) {
-            return;
-        }
-        if (metrics != null) {
-            metrics.resumeRun();
-        }
-        resumeActiveTiming();
-        if (observationSession != null) {
-            observationSession.onResumed();
         }
     }
 
@@ -450,6 +497,40 @@ public final class RunEventSubscriber implements EventSubscriber<AgentEvent> {
         }
         if (metrics != null) {
             metrics.recordSubRun(ended.outcome());
+        }
+    }
+
+    /**
+     * Performs the guarded detach transition into TERMINAL without recording a terminal run outcome.
+     *
+     * <p>Shutdown detaches a subscription rather than completing the logical run, so the active or
+     * waiting gauge increment owned by this subscriber is released while open observations are closed.
+     */
+    private void releaseOnDetach() {
+        LifecycleState previous;
+        while (true) {
+            LifecycleState current = state.get();
+            if (current == LifecycleState.TERMINAL) {
+                return;
+            }
+            if (state.compareAndSet(current, LifecycleState.TERMINAL)) {
+                previous = current;
+                break;
+            }
+        }
+        if (previous == LifecycleState.ACTIVE && metrics != null) {
+            metrics.completeActiveRun();
+        } else if (previous == LifecycleState.WAITING && metrics != null) {
+            metrics.completeWaitingRun();
+        }
+        synchronized (timingLock) {
+            turnTimings.clear();
+        }
+        toolStarts.clear();
+        modelCalls.clear();
+        approvalCreatedAt.clear();
+        if (observationSession != null) {
+            observationSession.onTerminal("other");
         }
     }
 

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.ai.infrastructure.provider;
 
+import io.github.kongweiguang.ja.ai.application.media.AttachmentPolicy;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
 import io.github.kongweiguang.ja.ai.domain.json.JsonBoolean;
@@ -112,6 +113,11 @@ final class ProviderRequestSupport {
                 }
             }
         }
+        // Direct provider calls bypass higher-level session validation, so every request must
+        // enforce complete encoded-length, count, cumulative-byte, magic-number, dimension, and
+        // container checks before credentials or any HTTP attempt are touched.
+        new AttachmentPolicy(capabilities.attachmentLimits())
+                .validate(request.messages(), capabilities);
     }
 
     /** Rejects any attachment whose modality or MIME type is outside the effective capability set. */
@@ -370,17 +376,21 @@ final class ProviderRequestSupport {
     static ToolCall parseToolCall(String id, String name, String rawArguments, JsonCodec codec) {
         String raw = rawArguments == null ? "" : rawArguments;
         try {
-            JsonValue parsed = codec.parse(raw);
-            if (parsed instanceof JsonObject object) {
-                return ToolCall.of(id, name, object);
-            }
-            return ToolCall.invalid(
-                    id,
-                    name,
-                    "Invalid tool arguments: expected a JSON object (raw length=" + raw.length() + ")");
+            return ToolCall.of(id, name, parseToolArguments(raw, codec));
         } catch (JaException error) {
             return ToolCall.invalid(id, name, malformedArgumentsMessage(error, raw.length()));
         }
+    }
+
+    /**
+     * Parses one raw tool-argument object through the strict object boundary.
+     *
+     * <p>Provider assembly must never canonicalize or re-serialize raw arguments through the
+     * lenient mapper first, because duplicate keys and trailing tokens would be silently erased.
+     */
+    static JsonObject parseToolArguments(String rawArguments, JsonCodec codec) {
+        String raw = rawArguments == null ? "" : rawArguments;
+        return codec.parseStrictObject(raw);
     }
 
     /** Builds a safe malformed-JSON summary from parser location metadata without echoing input text. */

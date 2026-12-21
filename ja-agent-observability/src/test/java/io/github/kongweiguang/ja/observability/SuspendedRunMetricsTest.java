@@ -212,6 +212,60 @@ class SuspendedRunMetricsTest {
         assertGauges(registry, middleware, 0, 0);
     }
 
+    /** Verifies a restored run receiving RunResumed from INIT acquires only one active slot. */
+    @Test
+    void runResumedFromInitAcquiresActiveSlotWithoutDecrementingWaiting() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        ObservabilityMiddleware middleware = newMiddleware(registry, new ManualNanos());
+        middleware.initializeWaitingRuns(2);
+        RunEventSubscriber restored = subscribe(middleware, "s-restored", "r-restored");
+
+        assertEquals("INIT", restored.lifecycleState());
+        assertGauges(registry, middleware, 0, 2);
+
+        feed(restored, new AgentEvent.RunResumed("s-restored", "r-restored", "batch-r", 1));
+        assertEquals("ACTIVE", restored.lifecycleState());
+        assertGauges(registry, middleware, 1, 2);
+
+        // Duplicate resume must not increment active again or decrement the seeded waiting baseline.
+        feed(restored, new AgentEvent.RunResumed("s-restored", "r-restored", "batch-r", 1));
+        assertGauges(registry, middleware, 1, 2);
+
+        feed(restored, new AgentEvent.RunCompleted("s-restored", "r-restored", completedResult()));
+        assertGauges(registry, middleware, 0, 2);
+    }
+
+    /** Verifies shutdown detach/close releases active and waiting gauge slots exactly once. */
+    @Test
+    void detachAndCloseReleaseOwnedGaugeSlotsExactlyOnce() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        ObservabilityMiddleware middleware = newMiddleware(registry, new ManualNanos());
+
+        RunEventSubscriber active = subscribe(middleware, "s-active-detach", "r-active-detach");
+        feed(active, new AgentEvent.RunStarted("s-active-detach", "r-active-detach"));
+        assertGauges(registry, middleware, 1, 0);
+        active.close();
+        assertEquals("TERMINAL", active.lifecycleState());
+        assertGauges(registry, middleware, 0, 0);
+        active.close();
+        active.detach();
+        feed(active, new AgentEvent.RunStarted("s-active-detach", "r-active-detach"));
+        assertGauges(registry, middleware, 0, 0);
+
+        RunEventSubscriber waiting = subscribe(middleware, "s-wait-detach", "r-wait-detach");
+        feed(
+                waiting,
+                new AgentEvent.RunStarted("s-wait-detach", "r-wait-detach"),
+                new AgentEvent.RunSuspended("s-wait-detach", "r-wait-detach", "batch-w", 1));
+        assertGauges(registry, middleware, 0, 1);
+        waiting.detach();
+        assertEquals("TERMINAL", waiting.lifecycleState());
+        assertGauges(registry, middleware, 0, 0);
+        waiting.close();
+        feed(waiting, new AgentEvent.RunResumed("s-wait-detach", "r-wait-detach", "batch-w", 1));
+        assertGauges(registry, middleware, 0, 0);
+    }
+
     /** Verifies restart seeding sets the waiting gauge and transitions preserve the snapshot baseline. */
     @Test
     void restartSnapshotBaselineIsPreservedAcrossNewRuns() {

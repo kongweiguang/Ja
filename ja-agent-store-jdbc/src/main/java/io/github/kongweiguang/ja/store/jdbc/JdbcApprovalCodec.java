@@ -6,6 +6,9 @@ import io.github.kongweiguang.ja.agent.domain.approval.FrozenCallDisposition;
 import io.github.kongweiguang.ja.agent.domain.approval.FrozenToolCall;
 import io.github.kongweiguang.ja.agent.domain.approval.RunContinuation;
 import io.github.kongweiguang.ja.agent.domain.approval.SuspendedToolBatch;
+import io.github.kongweiguang.ja.agent.domain.output.OutputStrategyMode;
+import io.github.kongweiguang.ja.agent.domain.session.AttachmentResolver;
+import io.github.kongweiguang.ja.agent.domain.session.AttachmentWriter;
 import io.github.kongweiguang.ja.agent.domain.session.MessageCodec;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
 import io.github.kongweiguang.ja.agent.domain.session.SessionStorageException;
@@ -109,13 +112,29 @@ final class JdbcApprovalCodec {
 
     /** Serializes one complete frozen suspended batch into the batch table's JSON column. */
     String writeSuspendedBatch(SuspendedToolBatch batch) {
-        return toJson(suspendedBatchToJson(Objects.requireNonNull(batch, "batch")));
+        return writeSuspendedBatch(batch, null);
     }
 
-    /** Deserializes a frozen suspended batch from persisted JSON. */
+    /**
+     * Serializes a frozen suspended batch, optionally externalizing pending queue attachments.
+     *
+     * <p>When a writer is supplied, every pending steering and follow-up attachment is persisted as
+     * an {@link AttachmentRef} inside the same transaction instead of inlining binary payloads.
+     */
+    String writeSuspendedBatch(SuspendedToolBatch batch, AttachmentWriter writer) {
+        return toJson(suspendedBatchToJson(
+                Objects.requireNonNull(batch, "batch"), writer));
+    }
+
+    /** Deserializes a frozen suspended batch from persisted JSON with inline payloads only. */
     SuspendedToolBatch readSuspendedBatch(String json) {
+        return readSuspendedBatch(json, null);
+    }
+
+    /** Deserializes a frozen suspended batch and resolves pending queue attachment references. */
+    SuspendedToolBatch readSuspendedBatch(String json, AttachmentResolver resolver) {
         try {
-            return suspendedBatchFromJson(parseObject(json));
+            return suspendedBatchFromJson(parseObject(json), resolver);
         } catch (SessionStorageException error) {
             throw error;
         } catch (RuntimeException error) {
@@ -125,13 +144,24 @@ final class JdbcApprovalCodec {
 
     /** Serializes the continuation checkpoint stored separately for recovery diagnostics and reads. */
     String writeContinuation(RunContinuation continuation) {
-        return toJson(continuationToJson(Objects.requireNonNull(continuation, "continuation")));
+        return writeContinuation(continuation, null);
     }
 
-    /** Deserializes one run continuation checkpoint. */
+    /** Serializes a continuation while optionally externalizing pending queue attachments. */
+    String writeContinuation(RunContinuation continuation, AttachmentWriter writer) {
+        return toJson(continuationToJson(
+                Objects.requireNonNull(continuation, "continuation"), writer));
+    }
+
+    /** Deserializes one run continuation checkpoint with inline payloads only. */
     RunContinuation readContinuation(String json) {
+        return readContinuation(json, null);
+    }
+
+    /** Deserializes one run continuation checkpoint, resolving pending queue attachment references. */
+    RunContinuation readContinuation(String json, AttachmentResolver resolver) {
         try {
-            return continuationFromJson(parseObject(json));
+            return continuationFromJson(parseObject(json), resolver);
         } catch (SessionStorageException error) {
             throw error;
         } catch (RuntimeException error) {
@@ -172,7 +202,8 @@ final class JdbcApprovalCodec {
     }
 
     /** Encodes a suspended batch as an immutable JSON object. */
-    private JsonObject suspendedBatchToJson(SuspendedToolBatch batch) {
+    private JsonObject suspendedBatchToJson(
+            SuspendedToolBatch batch, AttachmentWriter writer) {
         List<JsonValue> calls = new ArrayList<>();
         batch.calls().forEach(call -> calls.add(frozenCallToJson(call)));
         List<JsonValue> approvals = new ArrayList<>();
@@ -184,7 +215,7 @@ final class JdbcApprovalCodec {
                 .put("expectedSessionVersion", batch.expectedSessionVersion())
                 .put("expectedTipEntryId", batch.expectedTipEntryId())
                 .put("policyRevision", batch.policyRevision())
-                .put("continuation", continuationToJson(batch.continuation()))
+                .put("continuation", continuationToJson(batch.continuation(), writer))
                 .put("calls", JsonArray.of(calls))
                 .put("approvals", JsonArray.of(approvals))
                 .put("createdAt", batch.createdAt().toString())
@@ -192,7 +223,8 @@ final class JdbcApprovalCodec {
     }
 
     /** Decodes a suspended batch from its JSON object representation. */
-    private SuspendedToolBatch suspendedBatchFromJson(JsonObject object) {
+    private SuspendedToolBatch suspendedBatchFromJson(
+            JsonObject object, AttachmentResolver resolver) {
         List<FrozenToolCall> calls = new ArrayList<>();
         for (JsonValue value : requiredArray(object, "calls").values()) {
             calls.add(frozenCallFromJson(requireObjectValue(value, "frozen call")));
@@ -208,18 +240,21 @@ final class JdbcApprovalCodec {
                 requiredLong(object, "expectedSessionVersion"),
                 requiredString(object, "expectedTipEntryId"),
                 requiredString(object, "policyRevision"),
-                continuationFromJson(requiredObject(object, "continuation")),
+                continuationFromJson(requiredObject(object, "continuation"), resolver),
                 calls,
                 approvals,
                 requiredInstant(object, "createdAt"));
     }
 
     /** Encodes a run continuation including both pending user queues. */
-    private JsonObject continuationToJson(RunContinuation continuation) {
+    private JsonObject continuationToJson(
+            RunContinuation continuation, AttachmentWriter writer) {
         List<JsonValue> steering = new ArrayList<>();
-        continuation.pendingSteering().forEach(message -> steering.add(MessageCodec.toJson(message)));
+        continuation.pendingSteering()
+                .forEach(message -> steering.add(MessageCodec.toJson(message, writer)));
         List<JsonValue> followUps = new ArrayList<>();
-        continuation.pendingFollowUps().forEach(message -> followUps.add(MessageCodec.toJson(message)));
+        continuation.pendingFollowUps()
+                .forEach(message -> followUps.add(MessageCodec.toJson(message, writer)));
         return JsonObject.builder()
                 .put("runId", continuation.runId())
                 .put("operationKey", nullableString(continuation.operationKey()))
@@ -233,21 +268,33 @@ final class JdbcApprovalCodec {
                 .put("outputContractFingerprint", nullableString(continuation.outputContractFingerprint()))
                 .put("correctionAttempts", continuation.correctionAttempts())
                 .put("subRunDepth", continuation.subRunDepth())
+                .put("effectiveStrategy", continuation.effectiveStrategy() == null
+                        ? JsonNull.INSTANCE
+                        : new JsonString(continuation.effectiveStrategy().name()))
+                .put("nativeFallbackUsed", continuation.nativeFallbackUsed())
                 .put("pendingSteering", JsonArray.of(steering))
                 .put("pendingFollowUps", JsonArray.of(followUps))
                 .build();
     }
 
     /** Decodes a run continuation and validates pending queue message types. */
-    private RunContinuation continuationFromJson(JsonObject object) {
+    private RunContinuation continuationFromJson(
+            JsonObject object, AttachmentResolver resolver) {
         List<UserMessage> steering = new ArrayList<>();
         for (JsonValue value : requiredArray(object, "pendingSteering").values()) {
-            steering.add(userMessageFromJson(value));
+            steering.add(userMessageFromJson(value, resolver));
         }
         List<UserMessage> followUps = new ArrayList<>();
         for (JsonValue value : requiredArray(object, "pendingFollowUps").values()) {
-            followUps.add(userMessageFromJson(value));
+            followUps.add(userMessageFromJson(value, resolver));
         }
+        String effectiveStrategyText = nullableString(object, "effectiveStrategy");
+        OutputStrategyMode effectiveStrategy = effectiveStrategyText == null
+                ? null
+                : OutputStrategyMode.valueOf(effectiveStrategyText);
+        boolean nativeFallbackUsed = object.get("nativeFallbackUsed") instanceof JsonBoolean bool
+                ? bool.value()
+                : false;
         return new RunContinuation(
                 requiredString(object, "runId"),
                 nullableString(object, "operationKey"),
@@ -262,7 +309,9 @@ final class JdbcApprovalCodec {
                 requiredInt(object, "correctionAttempts"),
                 requiredInt(object, "subRunDepth"),
                 steering,
-                followUps);
+                followUps,
+                effectiveStrategy,
+                nativeFallbackUsed);
     }
 
     /** Encodes one frozen tool call including its original call and optional immediate result. */
@@ -477,8 +526,9 @@ final class JdbcApprovalCodec {
     }
 
     /** Decodes one persisted pending-queue message and requires a user message. */
-    private static UserMessage userMessageFromJson(JsonValue value) {
-        Message message = MessageCodec.fromJson(value);
+    private static UserMessage userMessageFromJson(
+            JsonValue value, AttachmentResolver resolver) {
+        Message message = MessageCodec.fromJson(value, resolver);
         if (message instanceof UserMessage user) {
             return user;
         }

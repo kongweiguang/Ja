@@ -14,6 +14,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
+import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
+import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
 import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
@@ -27,12 +29,18 @@ import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolUpdateSink;
+import io.github.kongweiguang.ja.mcp.domain.McpCallResult;
+import io.github.kongweiguang.ja.mcp.domain.McpClient;
 import io.github.kongweiguang.ja.mcp.domain.McpServerConfig;
+import io.github.kongweiguang.ja.mcp.domain.McpServerStatus;
 import io.github.kongweiguang.ja.mcp.domain.McpToolDescriptor;
 import io.github.kongweiguang.ja.mcp.infrastructure.StreamableHttpMcpClient;
 import io.github.kongweiguang.ja.mcp.support.McpTestSupport;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -96,6 +104,63 @@ class McpToolAdapterTest {
             assertTrue(result.isError());
             assertEquals("remote-error", ((TextContent) result.content().getFirst()).text());
         }
+    }
+
+    /** Verifies adapter details expose only bounded metadata and never raw Base64 image bodies. */
+    @Test
+    void adapterProjectsBoundedDetailsWithoutBase64() throws Exception {
+        String base64 = Base64.getEncoder().encodeToString(
+                "adapter-image-payload".repeat(64).getBytes(StandardCharsets.UTF_8));
+        JsonValue raw = JsonObject.builder().put("data", base64).build();
+        McpClient client = new McpClient() {
+            @Override
+            public void initialize(CancellationToken cancellation) {
+            }
+
+            @Override
+            public List<McpToolDescriptor> listTools(CancellationToken cancellation) {
+                return List.of();
+            }
+
+            @Override
+            public McpCallResult callTool(
+                    String toolName, JsonObject arguments, CancellationToken cancellation) {
+                return new McpCallResult(
+                        List.of(TextContent.of("ok"), new ImageContent(base64, "image/png")),
+                        false,
+                        raw);
+            }
+
+            @Override
+            public McpServerStatus probe(CancellationToken cancellation) {
+                return new McpServerStatus(
+                        "server", URI.create("http://localhost/mcp"), true, 1, null, Instant.now());
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        McpServerConfig config = new McpServerConfig(
+                "server", URI.create("http://localhost/mcp"), Map.of(), Duration.ofSeconds(1), false, null);
+        McpToolDescriptor descriptor = new McpToolDescriptor("capture", "Capture", JsonObject.empty());
+        McpToolAdapter adapter = new McpToolAdapter(config, descriptor, client);
+
+        ToolResult result = adapter.execute(
+                        new ToolCallContext("session", "run", "turn", "call", "mcp_server_capture"),
+                        JsonObject.empty(),
+                        CancellationToken.none(),
+                        ToolUpdateSink.noop())
+                .toCompletableFuture()
+                .get(5, TimeUnit.SECONDS);
+
+        JsonObject details = (JsonObject) result.details();
+        assertEquals("server", details.getString("mcpServerId"));
+        assertEquals("capture", details.getString("mcpToolName"));
+        assertEquals(2, details.getInt("contentCount"));
+        assertEquals(1, details.getInt("attachmentCount"));
+        String serialized = details.toString();
+        assertFalse(serialized.contains(base64));
     }
 
     /** Verifies a model-requested tool call travels through Runtime, adapter, HTTP, and persistence. */

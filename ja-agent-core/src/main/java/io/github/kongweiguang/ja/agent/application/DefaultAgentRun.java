@@ -16,6 +16,8 @@ import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
 import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
 import io.github.kongweiguang.ja.agent.domain.session.ApprovalClaim;
+import io.github.kongweiguang.ja.agent.domain.session.RunOwnership;
+import io.github.kongweiguang.ja.agent.domain.approval.RunContinuation;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -72,6 +74,9 @@ final class DefaultAgentRun implements AgentRun {
     private volatile AgentResult terminalResult;
     private volatile StructuredResult<?> structuredOutcome;
     private volatile String currentAssistantEntryId;
+    private volatile RunOwnership executionOwnership;
+    /** Active run-segment lease heartbeat handle; stopped before suspension commits. */
+    private final AtomicReference<AutoCloseable> segmentHeartbeat = new AtomicReference<>();
     private boolean observersRegistered;
     private boolean observersClosed;
 
@@ -173,19 +178,25 @@ final class DefaultAgentRun implements AgentRun {
     /**
      * Schedules one exclusive resume segment for a claimed approval batch; only one segment may be
      * active at any time, so a claim arriving during segment teardown is queued until release.
+     *
+     * @return {@code true} when this claim was accepted for execution scheduling; {@code false}
+     *     when the handle cannot schedule it so the caller must record an explicit recoverable
+     *     outcome instead of dropping an acquired claim silently
      */
-    void scheduleResume(ApprovalClaim claim) {
+    boolean scheduleResume(ApprovalClaim claim) {
         Objects.requireNonNull(claim, "claim");
         if (state.get() != RunState.WAITING_APPROVAL) {
-            return;
+            return false;
         }
         if (!started.get()) {
             registerObservers();
+            started.set(true);
         }
         if (!pendingResume.compareAndSet(null, claim)) {
-            return;
+            return false;
         }
         drainPendingResume();
+        return true;
     }
 
     /** Acquires the segment guard and schedules a queued resume only while still waiting. */
@@ -203,6 +214,31 @@ final class DefaultAgentRun implements AgentRun {
                 continue;
             }
             if (state.get() != RunState.WAITING_APPROVAL) {
+                // P1-03: Never silently drop an acquired claim. Cancellation wins by durably
+                // closing the batch and completing the cancelled handle; any other non-waiting
+                // state records an explicit unrecoverable outcome.
+                if (state.get() == RunState.CANCEL_REQUESTED
+                        || state.get() == RunState.CANCELLED
+                        || cancellation.isCancelled()) {
+                    String reason = cancellation.reason();
+                    session.runtime()
+                            .approvalCoordinator()
+                            .reconcileCancelledClaim(
+                                    session,
+                                    claim,
+                                    reason == null || reason.isBlank()
+                                            ? "Operation aborted"
+                                            : reason);
+                } else {
+                    try {
+                        session.runtime().approvalCoordinator().markOutcomeUnknown(session, claim);
+                    } catch (RuntimeException error) {
+                        LOGGER.warn(
+                                "Failed to mark abandoned claim {} outcome unknown: {}",
+                                claim.batchId(),
+                                SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(error), 256));
+                    }
+                }
                 segmentActive.set(false);
                 return;
             }
@@ -216,6 +252,19 @@ final class DefaultAgentRun implements AgentRun {
                 });
             } catch (RuntimeException error) {
                 segmentActive.set(false);
+                // P1-03: An acquired claim must never be abandoned when scheduling fails.
+                try {
+                    session.runtime()
+                            .approvalCoordinator()
+                            .reconcileAbandonedClaim(
+                                    session, claim, "Failed to schedule resumed tool execution");
+                } catch (RuntimeException reconcileError) {
+                    LOGGER.warn(
+                            "Failed to reconcile unscheduled claim {}: {}",
+                            claim.batchId(),
+                            SensitiveDataSanitizer.sanitizeDiagnostic(
+                                    safeMessage(reconcileError), 256));
+                }
                 loop.failBeforeStart(this, error);
             }
             return;
@@ -226,6 +275,40 @@ final class DefaultAgentRun implements AgentRun {
     private void onSegmentFinished() {
         segmentActive.set(false);
         drainPendingResume();
+    }
+
+    /**
+     * Schedules a post-tool crash-recovery resume that continues at the next model turn without
+     * re-executing any tool, using the restored continuation from the durable checkpoint.
+     *
+     * <p>Unlike {@link #scheduleResume(ApprovalClaim)} which replays a frozen approval batch, this
+     * path skips tool execution entirely because the tool results were already committed before
+     * the crash. The loop resumes directly at {@code turnIndex + 1}.
+     */
+    void schedulePostToolResume(RunContinuation continuation) {
+        Objects.requireNonNull(continuation, "continuation");
+        if (state.get() != RunState.WAITING_APPROVAL) {
+            transition(RunState.WAITING_APPROVAL);
+        }
+        if (!started.get()) {
+            registerObservers();
+            started.set(true);
+        }
+        if (!segmentActive.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            executor.execute(() -> {
+                try {
+                    loop.resumeFromPostToolCheckpoint(this, continuation);
+                } finally {
+                    onSegmentFinished();
+                }
+            });
+        } catch (RuntimeException error) {
+            segmentActive.set(false);
+            loop.failBeforeStart(this, error);
+        }
     }
 
     /** Registers fault-isolated middleware observers before the first lifecycle event is emitted. */
@@ -271,33 +354,15 @@ final class DefaultAgentRun implements AgentRun {
     }
 
     /**
-     * Delivers the terminal lifecycle event to registered observers before releasing their handles,
-     * so metrics and tracing middleware always observe completion even though stream dispatch is
-     * asynchronous. Subscriber failures remain isolated from terminal publication.
+     * Delivers the terminal lifecycle event to registered observers through the serialized event
+     * stream queue so terminal delivery never overtakes queued model, token, or tool events.
+     *
+     * <p>The stream enqueues the terminal event and completion callback in FIFO order behind all
+     * prior deliveries; each observer closes its own handle after receiving its completion callback.
      */
     private void completeObservers(AgentEvent terminalEvent) {
-        List<ObservedSubscription> subscriptions;
-        synchronized (observerLock) {
-            if (observersClosed) {
-                return;
-            }
-            observersClosed = true;
-            subscriptions = new ArrayList<>(observedSubscriptions);
-            observedSubscriptions.clear();
-        }
-        SequencedEvent<AgentEvent> terminalSequenced = null;
-        for (SequencedEvent<AgentEvent> event : events.historySince(0)) {
-            if (event.event() == terminalEvent) {
-                terminalSequenced = event;
-                break;
-            }
-        }
-        for (ObservedSubscription subscription : subscriptions) {
-            if (terminalSequenced != null) {
-                subscription.deliverTerminal(terminalSequenced);
-            }
-            subscription.close();
-        }
+        // Terminal observer delivery is handled by the event stream's serialized queue. Keeping no
+        // out-of-band direct callback avoids overtaking queued events or closing early.
     }
 
     /** Unsubscribes every retained middleware observer once, isolating broken close handles. */
@@ -399,6 +464,8 @@ final class DefaultAgentRun implements AgentRun {
                 LOGGER.warn(
                         "Failed middleware run observer completion callback: {}",
                         SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(callbackError), 256));
+            } finally {
+                close();
             }
         }
 
@@ -407,6 +474,17 @@ final class DefaultAgentRun implements AgentRun {
                 return;
             }
             closed = true;
+            // Release observer-owned gauges/resources even when the subscription handle is also
+            // closed, so shutdown detach never leaves waiting gauges elevated.
+            if (delegate instanceof AutoCloseable closeable) {
+                try {
+                    closeable.close();
+                } catch (Exception error) {
+                    LOGGER.warn(
+                            "Failed to close middleware run observer resource: {}",
+                            SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(error), 256));
+                }
+            }
             if (handle != null) {
                 closeObserverQuietly(handle);
             }
@@ -465,6 +543,17 @@ final class DefaultAgentRun implements AgentRun {
     @Override
     public void abort(String reason) {
         String effectiveReason = reason == null || reason.isBlank() ? "Cancelled" : reason;
+        // Route every public abort through the session's unified cancellation coordinator so a
+        // suspended handle with no executing segment still durably cancels its open approval batch.
+        session.abortRun(this, effectiveReason);
+    }
+
+    /**
+     * Requests cooperative cancellation on this run handle without making durable approval-batch
+     * decisions; used by the session coordinator when a segment is actively executing.
+     */
+    void requestCancellationOnly(String reason) {
+        String effectiveReason = reason == null || reason.isBlank() ? "Cancelled" : reason;
         while (true) {
             RunState current = state.get();
             if (current.isTerminal()) {
@@ -505,11 +594,61 @@ final class DefaultAgentRun implements AgentRun {
     }
 
     /**
+     * Registers the active run-segment lease heartbeat handle so suspension can stop it before
+     * committing the durable WAITING_APPROVAL transition.
+     */
+    void segmentHeartbeat(AutoCloseable heartbeat) {
+        segmentHeartbeat.set(heartbeat);
+    }
+
+    /**
+     * Stops the active run-segment lease heartbeat, if any, before the run transitions to
+     * WAITING_APPROVAL. Called inside {@code session.lifecycleLock()} before
+     * {@code store.suspendBatchOwned(...)} so a concurrent heartbeat tick cannot observe the
+     * post-suspension state and wrongly cancel the legitimately suspended run.
+     */
+    void stopSegmentHeartbeat() {
+        AutoCloseable heartbeat = segmentHeartbeat.getAndSet(null);
+        if (heartbeat != null) {
+            try {
+                heartbeat.close();
+            } catch (Exception error) {
+                LOGGER.warn(
+                        "Failed to stop segment heartbeat for run {}: {}",
+                        runId,
+                        SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(error), 256));
+            }
+        }
+    }
+
+    /**
+     * Clears the segment heartbeat reference only when it matches the supplied handle, preventing
+     * a stale close from clearing a newer segment's heartbeat.
+     */
+    void clearSegmentHeartbeat(AutoCloseable expected) {
+        segmentHeartbeat.compareAndSet(expected, null);
+    }
+
+    /**
      * Unsubscribes local middleware observers without cancelling the durable approval checkpoint;
      * used when runtime/session shutdown detaches a waiting handle for cross-process recovery.
      */
     void detachForShutdown() {
-        pendingResume.set(null);
+        ApprovalClaim pending = pendingResume.getAndSet(null);
+        if (pending != null) {
+            // P1-03: Shutdown must not silently discard an acquired claim.
+            try {
+                session.runtime()
+                        .approvalCoordinator()
+                        .reconcileAbandonedClaim(
+                                session, pending, "Session shutdown before resumed execution");
+            } catch (RuntimeException error) {
+                LOGGER.warn(
+                        "Failed to reconcile claim {} during shutdown: {}",
+                        pending.batchId(),
+                        SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(error), 256));
+            }
+        }
         closeObservers();
     }
 
@@ -573,6 +712,16 @@ final class DefaultAgentRun implements AgentRun {
     /** Returns the owning session for internal persistence coordination. */
     AgentSession session() {
         return session;
+    }
+
+    /** Returns the exact durable fencing token used by every run-originated store mutation. */
+    RunOwnership executionOwnership() {
+        return executionOwnership;
+    }
+
+    /** Advances the handle to a newly acquired durable execution generation. */
+    void executionOwnership(RunOwnership ownership) {
+        executionOwnership = Objects.requireNonNull(ownership, "ownership");
     }
 
     /** Returns the initial messages persisted by the session start transaction. */

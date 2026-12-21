@@ -86,6 +86,8 @@ class JdbcDialectSqlTest {
         assertTrue(batch.contains("continuation_json LONGTEXT NOT NULL"));
         assertTrue(request.contains("argument_summary_json LONGTEXT NOT NULL"));
         assertTrue(attachment.contains("content_data LONGBLOB NOT NULL"));
+        assertTrue(session.contains("DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"));
+        assertFalse(session.contains("COLLATE=utf8mb4_bin"));
         assertFalse(attachment.contains("BYTEA"));
         assertFalse(entry.contains("payload_json TEXT NOT NULL"));
     }

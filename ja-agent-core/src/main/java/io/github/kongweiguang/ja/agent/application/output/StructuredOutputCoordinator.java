@@ -130,9 +130,11 @@ public final class StructuredOutputCoordinator {
      * Returns whether a failure from a native-schema attempt permits one fallback to tool calling.
      *
      * <p>Only explicit {@code AUTO} contracts on tool-capable routes qualify, and only failures
-     * classified as client or protocol errors can indicate unsupported format fields or schema
-     * subsets. Authentication, rate limits, network failures, cancellation, unknown outcomes, and
-     * attachment errors never trigger format degradation.
+     * affirmatively classified as {@link JaErrorCode#UNSUPPORTED_RESPONSE_FORMAT} indicate the
+     * provider rejected structured output, {@code response_format}, or {@code json_schema}.
+     * Generic client/protocol errors, authentication, rate limits, network failures, cancellation,
+     * unknown outcomes, and attachment errors never trigger format degradation because they carry
+     * no affirmative evidence that the structured-output format itself was rejected.
      *
      * @param contract contract governing the run
      * @param capabilities selected model capabilities
@@ -150,8 +152,7 @@ public final class StructuredOutputCoordinator {
         if (!capabilities.tools()) {
             return false;
         }
-        JaErrorCode code = error.errorCode();
-        return code == JaErrorCode.CLIENT_ERROR || code == JaErrorCode.PROTOCOL_ERROR;
+        return error.errorCode() == JaErrorCode.UNSUPPORTED_RESPONSE_FORMAT;
     }
 
     /**

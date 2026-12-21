@@ -169,6 +169,186 @@ class AgentSseBridgeTest {
         run.close();
     }
 
+    /** Suspension-aware completion flushes run_suspended and finishes its writer virtual thread. */
+    @Test
+    void completeOnSuspendFlushesSuspendedFrameAndExitsWriter() throws Exception {
+        FakeRun run = new FakeRun();
+        try (TestBridge bridge = new TestBridge(Duration.ofSeconds(15))) {
+            RecordingEmitter emitter = bridge.emitter;
+            bridge.bridge(run, 0, Duration.ofSeconds(5), MAPPER, true);
+            run.emit(new AgentEvent.RunSuspended("session", "run", "batch-1", 1));
+
+            emitter.awaitFrames(1);
+            emitter.awaitCompletion();
+            assertThat(emitter.frames()).hasSize(1);
+            assertThat(emitter.frames().getFirst())
+                    .contains("event:run_suspended")
+                    .contains("\"streamEpoch\":\"" + bridge.streamEpoch() + "\"");
+            awaitWorkersExit(bridge);
+            assertThat(bridge.createdWriterThreadCount()).isEqualTo(1);
+            assertThat(bridge.finishedWriterThreadCount()).isEqualTo(1);
+            assertThat(bridge.activeWriterThreadCount()).isZero();
+        }
+        run.close();
+    }
+
+    /** Closing an idle stream creates no parked writer and finishes its replay thread cleanly. */
+    @Test
+    void closeIdleConnectionFinishesReplayThreadWithoutParkedWriter() throws Exception {
+        FakeRun run = new FakeRun();
+        TestBridge bridge = new TestBridge(Duration.ofSeconds(15));
+        try (bridge) {
+            bridge.bridge(run, 0, Duration.ofSeconds(5), MAPPER);
+            bridge.close();
+            awaitWorkersExit(bridge);
+            assertThat(bridge.createdWriterThreadCount()).isZero();
+            assertThat(bridge.finishedWriterThreadCount()).isZero();
+            assertThat(bridge.activeWriterThreadCount()).isZero();
+            assertThat(bridge.activeReplayThreadCount()).isZero();
+        }
+        run.close();
+    }
+
+    /** Default suspension policy completes the response and leaves no blocked writer thread. */
+    @Test
+    void defaultSuspensionPolicyCompletesCleanlyWithoutBlockedWriter() throws Exception {
+        FakeRun run = new FakeRun();
+        try (TestBridge bridge = new TestBridge(Duration.ofSeconds(15))) {
+            RecordingEmitter emitter = bridge.emitter;
+            bridge.bridge(run, 0, Duration.ofSeconds(5));
+            run.emit(new AgentEvent.RunSuspended("session", "run", "batch-1", 1));
+
+            emitter.awaitFrames(1);
+            emitter.awaitCompletion();
+            awaitWorkersExit(bridge);
+            assertThat(emitter.frames()).hasSize(1);
+            assertThat(emitter.frames().getFirst())
+                    .contains("event:run_suspended")
+                    .contains("\"streamEpoch\":\"" + bridge.streamEpoch() + "\"");
+            assertThat(bridge.activeWriterThreadCount()).isZero();
+            assertThat(bridge.finishedWriterThreadCount())
+                    .isEqualTo(bridge.createdWriterThreadCount());
+        }
+        run.close();
+    }
+
+    /** Explicit keep-open mode drains on demand and parks zero writer threads while suspended. */
+    @Test
+    void keepOpenSuspensionModeParksZeroWriterThreads() throws Exception {
+        FakeRun run = new FakeRun();
+        try (TestBridge bridge = new TestBridge(Duration.ofSeconds(15))) {
+            RecordingEmitter emitter = bridge.emitter;
+            bridge.bridge(run, 0, Duration.ofSeconds(5), MAPPER, false);
+            run.emit(new AgentEvent.RunSuspended("session", "run", "batch-1", 1));
+
+            emitter.awaitFrames(1);
+            assertThat(emitter.isCompleted()).isFalse();
+            awaitWorkersExit(bridge);
+            assertThat(bridge.activeWriterThreadCount()).isZero();
+            assertThat(bridge.finishedWriterThreadCount())
+                    .isEqualTo(bridge.createdWriterThreadCount());
+
+            run.emit(new AgentEvent.RunResumed("session", "run", "batch-1", 1));
+            emitter.awaitFrames(2);
+            assertThat(emitter.frames().get(1)).contains("event:run_resumed");
+            awaitWorkersExit(bridge);
+            assertThat(bridge.activeWriterThreadCount()).isZero();
+
+            run.completeSuccessfully();
+            emitter.awaitFrames(3);
+            emitter.awaitCompletion();
+            awaitWorkersExit(bridge);
+            assertThat(bridge.activeWriterThreadCount()).isZero();
+            assertThat(bridge.finishedWriterThreadCount())
+                    .isEqualTo(bridge.createdWriterThreadCount());
+        }
+        run.close();
+    }
+
+    /** Old-epoch cursor resets replay to sequence one instead of suppressing the new stream. */
+    @Test
+    void reconnectWithPreviousEpochResetsCursorAndReplaysAllNewStreamEvents() throws Exception {
+        FakeRun run = new FakeRun();
+        run.emit(new AgentEvent.RunStarted("session", "run"));
+        run.emit(new AgentEvent.TurnStarted("session", "run", 1));
+        run.emit(new AgentEvent.TurnStarted("session", "run", 2));
+        try (TestBridge bridge = new TestBridge(Duration.ofSeconds(15))) {
+            RecordingEmitter emitter = bridge.emitter;
+            bridge.bridge(run, 50, "previous-epoch", Duration.ofSeconds(5), MAPPER, false);
+            run.completeSuccessfully();
+
+            emitter.awaitFrames(4);
+            emitter.awaitCompletion();
+            assertThat(emitter.frames())
+                    .extracting(AgentSseBridgeTest::sequenceOf)
+                    .containsExactly(1L, 2L, 3L, 4L);
+            assertThat(emitter.frames())
+                    .extracting(AgentSseBridgeTest::eventNameOf)
+                    .containsExactly(
+                            "run_started", "turn_started", "turn_started", "run_completed");
+            JsonNode firstData = MAPPER.readTree(dataOf(emitter.frames().getFirst()));
+            assertThat(firstData.path("streamEpoch").asText()).isEqualTo(bridge.streamEpoch());
+            assertThat(firstData.path("streamReset").asBoolean()).isTrue();
+            assertThat(firstData.path("previousStreamEpoch").asText()).isEqualTo("previous-epoch");
+            assertThat(firstData.path("requestedAfterSequence").asLong()).isEqualTo(50L);
+            awaitWorkersExit(bridge);
+            assertThat(bridge.activeWriterThreadCount()).isZero();
+        }
+        run.close();
+    }
+
+    /** Last-Event-ID parser accepts epoch:sequence, legacy sequence, and the epoch header. */
+    @Test
+    void parsesEpochAwareAndLegacyLastEventIdCursors() {
+        AgentSseBridge.StreamCursor epochCursor =
+                AgentSseBridge.parseLastEventId("epoch-a:42", null);
+        assertThat(epochCursor.streamEpoch()).isEqualTo("epoch-a");
+        assertThat(epochCursor.afterSequence()).isEqualTo(42L);
+
+        AgentSseBridge.StreamCursor legacyCursor = AgentSseBridge.parseLastEventId("17", null);
+        assertThat(legacyCursor.streamEpoch()).isNull();
+        assertThat(legacyCursor.afterSequence()).isEqualTo(17L);
+
+        AgentSseBridge.StreamCursor headerCursor =
+                AgentSseBridge.parseLastEventId("17", "epoch-header");
+        assertThat(headerCursor.streamEpoch()).isEqualTo("epoch-header");
+        assertThat(headerCursor.afterSequence()).isEqualTo(17L);
+
+        AgentSseBridge.StreamCursor malformed =
+                AgentSseBridge.parseLastEventId("epoch-a:not-a-number", null);
+        assertThat(malformed.afterSequence()).isZero();
+    }
+
+    /** Same-epoch reconnect with evicted history surfaces an explicit stream_gap frame first. */
+    @Test
+    void sameEpochReconnectSurfacesEvictedHistoryGapBeforeReplay() throws Exception {
+        FakeRun run = new FakeRun(2);
+        run.emit(new AgentEvent.RunStarted("session", "run"));
+        run.emit(new AgentEvent.TurnStarted("session", "run", 1));
+        run.emit(new AgentEvent.TurnStarted("session", "run", 2));
+        run.emit(new AgentEvent.TurnStarted("session", "run", 3));
+        try (TestBridge bridge = new TestBridge(Duration.ofSeconds(15))) {
+            RecordingEmitter emitter = bridge.emitter;
+            bridge.bridge(run, 1, Duration.ofSeconds(5), MAPPER, false);
+            // Let the reconnect replay snapshot the bounded history before terminal appends evict it.
+            emitter.awaitFrames(3);
+            run.completeSuccessfully();
+
+            emitter.awaitFrames(4);
+            emitter.awaitCompletion();
+            List<String> frames = emitter.frames();
+            assertThat(AgentSseBridgeTest.eventNameOf(frames.getFirst())).isEqualTo("stream_gap");
+            JsonNode gap = MAPPER.readTree(dataOf(frames.getFirst()));
+            assertThat(gap.path("requestedAfterSequence").asLong()).isEqualTo(1L);
+            assertThat(gap.path("earliestAvailableSequence").asLong()).isEqualTo(3L);
+            assertThat(gap.path("streamEpoch").asText()).isEqualTo(bridge.streamEpoch());
+            assertThat(frames.subList(1, frames.size()))
+                    .extracting(AgentSseBridgeTest::sequenceOf)
+                    .containsExactly(3L, 4L, 5L);
+        }
+        run.close();
+    }
+
     /** A blocked client writer must not delay another connection's heartbeat, events, or timeout cleanup. */
     @Test
     void slowClientSendBlockDoesNotDelayOtherConnectionHeartbeatOrTimeout() throws Exception {
@@ -270,9 +450,9 @@ class AgentSseBridgeTest {
         assertThat(unexpectedFailures).hasValue(0);
     }
 
-    /** Redacts header-shaped structured keys while preserving harmless token accounting fields. */
+    /** Redacts structured header keys and denies non-allowlisted argument scalars by default. */
     @Test
-    void serializerRedactsStructuredHeaderKeysAndKeepsTokenCounts() throws Exception {
+    void serializerRedactsStructuredHeaderKeysAndDeniesUnknownScalars() throws Exception {
         AgentEventSerializer serializer = new AgentEventSerializer(MAPPER);
         JsonObject payload = JsonObject.builder()
                 .put("x-api-key", "plain-secret")
@@ -286,9 +466,11 @@ class AgentSseBridgeTest {
         JsonNode arguments = MAPPER.readTree(argumentsJson).get("arguments");
         assertThat(arguments.get("x-api-key").asText()).isEqualTo("[redacted]");
         assertThat(arguments.get("x-auth-token").asText()).isEqualTo("[redacted]");
-        assertThat(arguments.get("maxTokens").asLong()).isEqualTo(1024L);
-        assertThat(arguments.get("inputTokens").asLong()).isEqualTo(512L);
-        assertThat(argumentsJson).doesNotContain("plain-secret", "\"abc\"");
+        assertThat(arguments.get("maxTokens").path("redacted").asBoolean()).isTrue();
+        assertThat(arguments.get("maxTokens").path("type").asText()).isEqualTo("number");
+        assertThat(arguments.get("inputTokens").path("redacted").asBoolean()).isTrue();
+        assertThat(argumentsJson)
+                .doesNotContain("plain-secret", "\"abc\"", "1024", "512");
 
         ToolResult result = ToolResult.of(List.of(TextContent.of("ok")), payload, false);
         String detailsJson = serializer.serialize(new AgentEvent.ToolExecutionEnd(
@@ -363,12 +545,14 @@ class AgentSseBridgeTest {
                 JsonObject.builder()
                         .put("apiKey", "do-not-expose")
                         .put("nested", JsonObject.builder().put("password", "also-secret").build())
-                        .put("value", "visible")
+                        .put("status", "visible")
+                        .put("value", "hidden-value")
                         .build());
         String json = new AgentEventSerializer(MAPPER).serialize(event);
 
         assertThat(json).contains("\"type\":\"tool_start\"");
-        assertThat(json).contains("\"value\":\"visible\"");
+        assertThat(json).contains("\"status\":\"visible\"");
+        assertThat(json).doesNotContain("hidden-value");
         assertThat(json).contains("[redacted]");
         assertThat(json).doesNotContain("do-not-expose", "also-secret");
 
@@ -421,6 +605,23 @@ class AgentSseBridgeTest {
         Matcher matcher = SEQUENCE_PATTERN.matcher(frame);
         assertThat(matcher.find()).as("SSE frame contains an id: %s", frame).isTrue();
         return Long.parseLong(matcher.group(1));
+    }
+
+    /** Extracts the SSE event name from one serialized frame. */
+    private static String eventNameOf(String frame) {
+        Matcher matcher = Pattern.compile("event:([^\\r\\n]+)").matcher(frame);
+        assertThat(matcher.find()).as("SSE frame contains an event name: %s", frame).isTrue();
+        return matcher.group(1).trim();
+    }
+
+    /** Extracts the JSON data payload from one serialized SSE frame. */
+    private static String dataOf(String frame) {
+        return frame.lines()
+                .filter(line -> line.startsWith("data:"))
+                .findFirst()
+                .orElseThrow()
+                .substring(5)
+                .trim();
     }
 
     /** Bridge subclass supplying recording emitters without requiring a servlet container. */
@@ -585,8 +786,19 @@ class AgentSseBridgeTest {
 
     /** Controlled run whose abort method is observable and deliberately has no other side effect. */
     private static final class FakeRun implements AgentRun {
-        private final DefaultEventStream<AgentEvent, AgentResult> stream = new DefaultEventStream<>();
+        private final DefaultEventStream<AgentEvent, AgentResult> stream;
         private final AtomicInteger abortInvocations = new AtomicInteger();
+
+        /** Creates a fake run with the default retained-history capacity. */
+        FakeRun() {
+            this(DefaultEventStream.DEFAULT_HISTORY_CAPACITY);
+        }
+
+        /** Creates a fake run with a bounded replay history for gap-detection tests. */
+        FakeRun(int historyCapacity) {
+            stream = new DefaultEventStream<>(
+                    DefaultEventStream.DEFAULT_SUBSCRIBER_CAPACITY, historyCapacity);
+        }
 
         /** Returns the fixed test run id. */
         @Override

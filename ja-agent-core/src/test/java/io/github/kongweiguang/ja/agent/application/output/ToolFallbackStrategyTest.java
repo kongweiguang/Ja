@@ -18,6 +18,7 @@ import io.github.kongweiguang.ja.agent.domain.output.OutputViolation;
 import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
+import io.github.kongweiguang.ja.ai.domain.json.JsonNumber;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.json.JsonString;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
@@ -35,6 +36,7 @@ import io.github.kongweiguang.ja.ai.domain.model.ToolChoice;
 import io.github.kongweiguang.ja.ai.domain.model.ToolDefinition;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
+import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -229,6 +231,88 @@ class ToolFallbackStrategyTest {
         assertFalse(violation.message().contains("secret"));
         assertFalse(violation.message().contains("{"));
         assertTrue(violation.message().length() <= 256);
+    }
+
+    /**
+     * Verifies duplicate-key and trailing-token parse failures surface as clean invalid_arguments
+     * violations without crashing or leaking raw payloads, matching the strict raw-boundary parse.
+     */
+    @Test
+    void extractDuplicateKeyAndTrailingTokenSubmissionsSurfaceStrictParseErrors() {
+        ToolCall duplicateKeys = ToolCall.invalid(
+                "c-dup",
+                ToolFallbackStrategy.STRUCTURED_OUTPUT_TOOL,
+                "Duplicate key 'title' at position 42");
+        OutputCandidate.Invalid dupInvalid = assertInstanceOf(
+                OutputCandidate.Invalid.class,
+                strategy.extract(assistant(duplicateKeys), contract));
+        OutputViolation dupViolation = dupInvalid.violations().getFirst();
+        assertEquals("invalid_arguments", dupViolation.code());
+        assertEquals("/", dupViolation.path());
+        assertFalse(dupViolation.message().contains("Duplicate key"));
+        assertTrue(dupViolation.message().length() <= 256);
+
+        ToolCall trailingTokens = ToolCall.invalid(
+                "c-trail",
+                ToolFallbackStrategy.STRUCTURED_OUTPUT_TOOL,
+                "Trailing tokens after JSON object at position 27");
+        OutputCandidate.Invalid trailInvalid = assertInstanceOf(
+                OutputCandidate.Invalid.class,
+                strategy.extract(assistant(trailingTokens), contract));
+        assertEquals(
+                "invalid_arguments", trailInvalid.violations().getFirst().code());
+
+        ToolCall malformedJson = ToolCall.invalid(
+                "c-bad", ToolFallbackStrategy.STRUCTURED_OUTPUT_TOOL, "Unexpected character '{'");
+        OutputCandidate.Invalid badInvalid = assertInstanceOf(
+                OutputCandidate.Invalid.class,
+                strategy.extract(assistant(malformedJson), contract));
+        assertEquals(
+                "invalid_arguments", badInvalid.violations().getFirst().code());
+    }
+
+    /**
+     * Verifies canonical JSON serialization bounds BigDecimal expansion so hostile exponents like
+     * 1e10000000 cannot force multi-gigabyte toPlainString() allocations.
+     */
+    @Test
+    void canonicalJsonBoundsHugeExponentNumbers() {
+        JsonObject hugeExponent = JsonObject.builder()
+                .put("value", new JsonNumber(new BigDecimal("1e10000000")))
+                .build();
+        ToolCall submission = ToolCall.of(
+                "c-huge", ToolFallbackStrategy.STRUCTURED_OUTPUT_TOOL, hugeExponent);
+
+        OutputCandidate.Json json = assertInstanceOf(
+                OutputCandidate.Json.class,
+                strategy.extract(assistant(submission), contract));
+        // The canonical form must stay compact (scientific notation) rather than expanding to
+        // ten million digits; the exact representation depends on BigDecimal.toString().
+        assertTrue(json.content().length() < 256, "huge exponent must not expand: " + json.content());
+        assertTrue(json.content().contains("E+") || json.content().contains("e+"),
+                "expected scientific notation for huge exponent");
+
+        JsonObject hugeNegativeScale = JsonObject.builder()
+                .put("value", new JsonNumber(new BigDecimal("1e-10000000")))
+                .build();
+        ToolCall tinySubmission = ToolCall.of(
+                "c-tiny", ToolFallbackStrategy.STRUCTURED_OUTPUT_TOOL, hugeNegativeScale);
+        OutputCandidate.Json tinyJson = assertInstanceOf(
+                OutputCandidate.Json.class,
+                strategy.extract(assistant(tinySubmission), contract));
+        assertTrue(tinyJson.content().length() < 256,
+                "huge negative scale must not expand: " + tinyJson.content());
+
+        // Normal numbers within the safe budget still use plain decimal notation.
+        JsonObject normal = JsonObject.builder()
+                .put("value", new JsonNumber(new BigDecimal("123.456")))
+                .build();
+        ToolCall normalSubmission = ToolCall.of(
+                "c-normal", ToolFallbackStrategy.STRUCTURED_OUTPUT_TOOL, normal);
+        OutputCandidate.Json normalJson = assertInstanceOf(
+                OutputCandidate.Json.class,
+                strategy.extract(assistant(normalSubmission), contract));
+        assertEquals("{\"value\":123.456}", normalJson.content());
     }
 
     /** Creates a minimal assistant response fixture. */

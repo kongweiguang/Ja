@@ -14,11 +14,19 @@ import io.github.kongweiguang.ja.agent.domain.approval.SuspendedToolBatch;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
 import io.github.kongweiguang.ja.agent.domain.session.ApprovalClaim;
 import io.github.kongweiguang.ja.agent.domain.session.AttachmentRef;
+import io.github.kongweiguang.ja.agent.domain.session.ChildRunAdmission;
+import io.github.kongweiguang.ja.agent.domain.session.AttachmentResolver;
+import io.github.kongweiguang.ja.agent.domain.session.AttachmentWriter;
+import io.github.kongweiguang.ja.agent.domain.session.BatchClosureValidator;
 import io.github.kongweiguang.ja.agent.domain.session.DecisionWriteResult;
 import io.github.kongweiguang.ja.agent.domain.session.EntryBatch;
 import io.github.kongweiguang.ja.agent.domain.session.EntryType;
 import io.github.kongweiguang.ja.agent.domain.session.ExpiredApprovalRef;
+import io.github.kongweiguang.ja.agent.domain.session.MessageCodec;
 import io.github.kongweiguang.ja.agent.domain.session.OperationKeys;
+import io.github.kongweiguang.ja.agent.domain.session.PostToolCheckpoint;
+import io.github.kongweiguang.ja.agent.domain.session.RunOwnership;
+import io.github.kongweiguang.ja.agent.domain.session.SessionBusyException;
 import io.github.kongweiguang.ja.agent.domain.session.SessionConflictException;
 import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
@@ -37,6 +45,9 @@ import io.github.kongweiguang.ja.ai.domain.json.JsonNull;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.json.JsonString;
 import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
+import io.github.kongweiguang.ja.ai.domain.model.AttachmentContent;
+import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
+import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
 import io.github.kongweiguang.ja.ai.domain.model.MediaModality;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
@@ -49,12 +60,17 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -81,18 +97,20 @@ public final class JdbcSessionStore implements SessionStore {
             "id, tenant_id, user_id, version, tip_entry_id, title, metadata_json, "
                     + "created_at_ms, updated_at_ms";
     private static final String ENTRY_COLUMNS =
-            "id, session_id, parent_id, revision, entry_type, payload_json, created_at_ms";
+            "tenant_id, user_id, id, session_id, parent_id, revision, entry_type, payload_json, "
+                    + "created_at_ms";
     private static final String RUN_COLUMNS =
             "tenant_id, user_id, session_id, run_id, run_state, run_version, "
                     + "first_entry_id, final_entry_id, turn_count, usage_json, active_duration_ms, "
                     + "output_contract_id, output_contract_fingerprint, parent_session_id, "
                     + "parent_run_id, subrun_depth, error_code, error_message, created_at_ms, "
-                    + "updated_at_ms, completed_at_ms";
+                    + "updated_at_ms, completed_at_ms, execution_owner, execution_generation, "
+                    + "execution_lease_expires_at_ms";
     private static final String BATCH_COLUMNS =
             "tenant_id, user_id, session_id, batch_id, run_id, turn_index, assistant_entry_id, "
                     + "expected_session_version, expected_tip_entry_id, batch_state, batch_version, "
                     + "policy_revision, frozen_batch_json, continuation_json, claim_id, claimed_at_ms, "
-                    + "created_at_ms, updated_at_ms, completed_at_ms";
+                    + "created_at_ms, updated_at_ms, completed_at_ms, lease_expires_at_ms";
     private static final String REQUEST_COLUMNS =
             "tenant_id, user_id, session_id, approval_id, batch_id, call_index, tool_call_id, "
                     + "tool_name, expected_session_version, argument_summary_json, request_reason, "
@@ -117,8 +135,9 @@ public final class JdbcSessionStore implements SessionStore {
                     + "run_version, first_entry_id, final_entry_id, turn_count, usage_json, "
                     + "active_duration_ms, output_contract_id, output_contract_fingerprint, "
                     + "parent_session_id, parent_run_id, subrun_depth, error_code, error_message, "
-                    + "created_at_ms, updated_at_ms, completed_at_ms) "
-                    + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                    + "created_at_ms, updated_at_ms, completed_at_ms, execution_owner, "
+                    + "execution_generation, execution_lease_expires_at_ms) "
+                    + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
     private static final String SELECT_RUN =
             "SELECT " + RUN_COLUMNS
                     + " FROM ja_session_run WHERE tenant_id = ? AND user_id = ? "
@@ -128,12 +147,18 @@ public final class JdbcSessionStore implements SessionStore {
             "SELECT " + RUN_COLUMNS + " FROM ja_session_run "
                     + "WHERE tenant_id = ? AND user_id = ? AND parent_session_id = ? "
                     + "AND parent_run_id = ? ORDER BY created_at_ms ASC, run_id ASC";
+    private static final String SELECT_ACTIVE_RUN =
+            "SELECT run_id FROM ja_session_run "
+                    + "WHERE tenant_id = ? AND user_id = ? AND session_id = ? "
+                    + "AND run_state IN ('ACCEPTED', 'RUNNING', 'COMPACTING') LIMIT 1";
+    private static final long MAX_ATTACHMENT_BYTES = 25L * 1024 * 1024;
     private static final String INSERT_ATTACHMENT =
             "INSERT INTO ja_session_attachment (tenant_id, user_id, session_id, attachment_id, "
                     + "entry_id, block_index, modality, mime_type, file_name, size_bytes, sha256, "
                     + "content_data, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
     private static final String SELECT_ATTACHMENT =
-            "SELECT attachment_id, modality, mime_type, file_name, size_bytes, sha256, content_data "
+            "SELECT tenant_id, user_id, session_id, attachment_id, modality, mime_type, file_name, "
+                    + "size_bytes, sha256, content_data "
                     + "FROM ja_session_attachment WHERE tenant_id = ? AND user_id = ? "
                     + "AND session_id = ? AND attachment_id = ?";
     private static final String INSERT_BATCH =
@@ -141,8 +166,8 @@ public final class JdbcSessionStore implements SessionStore {
                     + "turn_index, assistant_entry_id, expected_session_version, "
                     + "expected_tip_entry_id, batch_state, batch_version, policy_revision, "
                     + "frozen_batch_json, continuation_json, claim_id, claimed_at_ms, "
-                    + "created_at_ms, updated_at_ms, completed_at_ms) "
-                    + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                    + "created_at_ms, updated_at_ms, completed_at_ms, lease_expires_at_ms) "
+                    + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
     private static final String SELECT_BATCH =
             "SELECT " + BATCH_COLUMNS + " FROM ja_approval_batch "
                     + "WHERE tenant_id = ? AND user_id = ? AND session_id = ? AND batch_id = ?";
@@ -172,7 +197,8 @@ public final class JdbcSessionStore implements SessionStore {
                     + "final_entry_id = ?, turn_count = ?, usage_json = ?, active_duration_ms = ?, "
                     + "output_contract_id = ?, output_contract_fingerprint = ?, "
                     + "parent_session_id = ?, parent_run_id = ?, subrun_depth = ?, error_code = ?, "
-                    + "error_message = ?, created_at_ms = ?, updated_at_ms = ?, completed_at_ms = ? "
+                    + "error_message = ?, created_at_ms = ?, updated_at_ms = ?, completed_at_ms = ?, "
+                    + "execution_owner = ?, execution_generation = ?, execution_lease_expires_at_ms = ? "
                     + "WHERE tenant_id = ? AND user_id = ? AND session_id = ? AND run_id = ?";
 
     private final DataSource dataSource;
@@ -249,7 +275,15 @@ public final class JdbcSessionStore implements SessionStore {
             try (ResultSet rows = statement.executeQuery()) {
                 List<SessionSnapshot> snapshots = new ArrayList<>();
                 while (rows.next()) {
-                    snapshots.add(codec.snapshotFrom(rows));
+                    SessionSnapshot snapshot = codec.snapshotFrom(rows);
+                    if (!snapshot.key().tenantId().equals(normalizedTenant)
+                            || !snapshot.key().userId().equals(normalizedUser)) {
+                        throw identityMismatch(
+                                "session listing",
+                                new SessionKey(normalizedTenant, normalizedUser, snapshot.sessionId()),
+                                snapshot.key());
+                    }
+                    snapshots.add(snapshot);
                 }
                 return List.copyOf(snapshots);
             }
@@ -296,10 +330,60 @@ public final class JdbcSessionStore implements SessionStore {
             long expectedVersion,
             String expectedTipEntryId,
             List<SessionEntry> entries) {
+        return appendEntriesInternal(
+                key, expectedVersion, expectedTipEntryId, entries, null, null, false);
+    }
+
+    /** Appends entries after resolving the current token for a legacy owner-id call. */
+    @Override
+    public SessionSnapshot appendEntriesOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            List<SessionEntry> entries,
+            String expectedRunId,
+            String ownerId) {
+        return appendEntriesInternal(
+                key,
+                expectedVersion,
+                expectedTipEntryId,
+                entries,
+                expectedRunId,
+                requireOwnership(key, expectedRunId, ownerId),
+                true);
+    }
+
+    /** Appends entries only under the exact current owner-and-generation fence. */
+    @Override
+    public SessionSnapshot appendEntriesOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            List<SessionEntry> entries,
+            String expectedRunId,
+            RunOwnership ownership) {
+        return appendEntriesInternal(
+                key, expectedVersion, expectedTipEntryId, entries, expectedRunId, ownership, true);
+    }
+
+    /** Commits one optionally fenced entry append while holding session and run row locks. */
+    private SessionSnapshot appendEntriesInternal(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            List<SessionEntry> entries,
+            String expectedRunId,
+            RunOwnership ownership,
+            boolean fenced) {
         Objects.requireNonNull(key, "key");
         try {
             return JdbcTransactions.execute(dataSource, "append session entries", connection -> {
                 SessionSnapshot current = requireSession(connection, key, true);
+                if (fenced) {
+                    lockOwnedRun(connection, key, expectedRunId);
+                    verifyRunOwnership(
+                            connection, key, findRunRow(connection, key, expectedRunId), ownership);
+                }
                 requireNoOpenBatch(connection, key);
                 Objects.requireNonNull(entries, "newEntries");
                 verifyVersion(current, expectedVersion);
@@ -465,7 +549,22 @@ public final class JdbcSessionStore implements SessionStore {
                 try (ResultSet rows = statement.executeQuery()) {
                     List<SessionEntry> entries = new ArrayList<>();
                     while (rows.next()) {
-                        entries.add(codec.entryFrom(rows));
+                        if (!key.tenantId().equals(rows.getString("tenant_id"))
+                                || !key.userId().equals(rows.getString("user_id"))
+                                || !key.sessionId().equals(rows.getString("session_id"))) {
+                            throw new SessionStorageException(
+                                    "Database identity mismatch while loading session entries for "
+                                            + key,
+                                    null);
+                        }
+                        SessionEntry entry = codec.entryFrom(rows);
+                        if (!key.sessionId().equals(entry.sessionId())) {
+                            throw new SessionStorageException(
+                                    "Database identity mismatch while loading session entry "
+                                            + entry.id(),
+                                    null);
+                        }
+                        entries.add(entry);
                     }
                     return List.copyOf(entries);
                 }
@@ -556,10 +655,59 @@ public final class JdbcSessionStore implements SessionStore {
             long expectedVersion,
             String expectedTipEntryId,
             EntryBatch batch) {
+        return appendBatchInternal(key, expectedVersion, expectedTipEntryId, batch, null, null, false);
+    }
+
+    /** Appends an attachment batch after resolving a legacy owner-id call. */
+    @Override
+    public SessionSnapshot appendBatchOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            EntryBatch batch,
+            String expectedRunId,
+            String ownerId) {
+        return appendBatchInternal(
+                key,
+                expectedVersion,
+                expectedTipEntryId,
+                batch,
+                expectedRunId,
+                requireOwnership(key, expectedRunId, ownerId),
+                true);
+    }
+
+    /** Appends an attachment batch only under the exact owner-and-generation fence. */
+    @Override
+    public SessionSnapshot appendBatchOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            EntryBatch batch,
+            String expectedRunId,
+            RunOwnership ownership) {
+        return appendBatchInternal(
+                key, expectedVersion, expectedTipEntryId, batch, expectedRunId, ownership, true);
+    }
+
+    /** Commits entries and attachment bodies under one optional execution fence. */
+    private SessionSnapshot appendBatchInternal(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            EntryBatch batch,
+            String expectedRunId,
+            RunOwnership ownership,
+            boolean fenced) {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(batch, "batch");
         return JdbcTransactions.execute(dataSource, "append session batch", connection -> {
             SessionSnapshot current = requireSession(connection, key, true);
+            if (fenced) {
+                lockOwnedRun(connection, key, expectedRunId);
+                verifyRunOwnership(
+                        connection, key, findRunRow(connection, key, expectedRunId), ownership);
+            }
             requireNoOpenBatch(connection, key);
             verifyVersion(current, expectedVersion);
             verifyTip(current, expectedTipEntryId, expectedVersion);
@@ -613,8 +761,17 @@ public final class JdbcSessionStore implements SessionStore {
     public Optional<StoredAttachment> findAttachment(SessionKey key, String attachmentId) {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(attachmentId, "attachmentId");
-        try (Connection connection = dataSource.getConnection();
-                PreparedStatement statement = connection.prepareStatement(SELECT_ATTACHMENT)) {
+        try (Connection connection = dataSource.getConnection()) {
+            return findAttachment(connection, key, attachmentId);
+        } catch (SQLException error) {
+            throw JdbcTransactions.storage("find attachment", error);
+        }
+    }
+
+    /** Reads one attachment through the caller's connection so pending queue refs resolve atomically. */
+    private Optional<StoredAttachment> findAttachment(
+            Connection connection, SessionKey key, String attachmentId) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(SELECT_ATTACHMENT)) {
             statement.setString(1, key.tenantId());
             statement.setString(2, key.userId());
             statement.setString(3, key.sessionId());
@@ -624,6 +781,15 @@ public final class JdbcSessionStore implements SessionStore {
                     return Optional.empty();
                 }
                 try {
+                    if (!key.tenantId().equals(row.getString("tenant_id"))
+                            || !key.userId().equals(row.getString("user_id"))
+                            || !key.sessionId().equals(row.getString("session_id"))
+                            || !attachmentId.equals(row.getString("attachment_id"))) {
+                        throw new SessionStorageException(
+                                "Database identity mismatch while loading attachment "
+                                        + attachmentId,
+                                null);
+                    }
                     long sizeBytes = row.getLong("size_bytes");
                     String fileName = row.getString("file_name");
                     AttachmentRef reference = new AttachmentRef(
@@ -634,6 +800,7 @@ public final class JdbcSessionStore implements SessionStore {
                             sizeBytes,
                             row.getString("sha256"));
                     byte[] content = readBoundedContent(row, sizeBytes);
+                    verifyAttachmentDigest(reference, content);
                     return Optional.of(new StoredAttachment(reference, content));
                 } catch (SessionStorageException error) {
                     throw error;
@@ -641,8 +808,6 @@ public final class JdbcSessionStore implements SessionStore {
                     throw new SessionStorageException("Cannot map attachment row", error);
                 }
             }
-        } catch (SQLException error) {
-            throw JdbcTransactions.storage("find attachment", error);
         }
     }
 
@@ -658,7 +823,12 @@ public final class JdbcSessionStore implements SessionStore {
             statement.setString(3, key.sessionId());
             statement.setString(4, runId);
             try (ResultSet row = statement.executeQuery()) {
-                return row.next() ? Optional.of(runFrom(row)) : Optional.empty();
+                if (!row.next()) {
+                    return Optional.empty();
+                }
+                StoredRun run = runFrom(row);
+                requireExactSessionKey(key, run.sessionKey(), "find run");
+                return Optional.of(run);
             }
         } catch (SQLException error) {
             throw JdbcTransactions.storage("find run", error);
@@ -679,7 +849,16 @@ public final class JdbcSessionStore implements SessionStore {
             try (ResultSet rows = statement.executeQuery()) {
                 List<StoredRun> runs = new ArrayList<>();
                 while (rows.next()) {
-                    runs.add(runFrom(rows));
+                    StoredRun run = runFrom(rows);
+                    if (!parentKey.tenantId().equals(run.sessionKey().tenantId())
+                            || !parentKey.userId().equals(run.sessionKey().userId())
+                            || !parentKey.sessionId().equals(run.parentSessionId())) {
+                        throw new SessionStorageException(
+                                "Database identity mismatch while listing child runs for "
+                                        + parentKey,
+                                null);
+                    }
+                    runs.add(run);
                 }
                 return List.copyOf(runs);
             }
@@ -697,17 +876,92 @@ public final class JdbcSessionStore implements SessionStore {
             EntryBatch initialBatch,
             StoredRun run,
             String operationKey) {
+        return startRunInternal(
+                key, expectedVersion, expectedTipEntryId, initialBatch, run, operationKey, null, null);
+    }
+
+    /** Starts a run with a durable owner and the store's default absolute lease. */
+    @Override
+    public OperationAppendResult startRunOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            EntryBatch initialBatch,
+            StoredRun run,
+            String operationKey,
+            String ownerId) {
+        Instant now = now();
+        return startRunInternal(
+                key,
+                expectedVersion,
+                expectedTipEntryId,
+                initialBatch,
+                run,
+                operationKey,
+                ownerId,
+                now.plus(RunOwnership.DEFAULT_LEASE));
+    }
+
+    /** Starts a run with an explicit absolute ownership lease deadline. */
+    @Override
+    public OperationAppendResult startRunOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            EntryBatch initialBatch,
+            StoredRun run,
+            String operationKey,
+            String ownerId,
+            Instant leaseExpiresAt) {
+        return startRunInternal(
+                key,
+                expectedVersion,
+                expectedTipEntryId,
+                initialBatch,
+                run,
+                operationKey,
+                ownerId,
+                leaseExpiresAt);
+    }
+
+    /** Commits initial entries, attachments, operation binding, run record, and ownership atomically. */
+    private OperationAppendResult startRunInternal(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            EntryBatch initialBatch,
+            StoredRun run,
+            String operationKey,
+            String ownerId,
+            Instant leaseExpiresAt) {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(initialBatch, "initialBatch");
         Objects.requireNonNull(run, "run");
         return JdbcTransactions.execute(dataSource, "start run", connection -> {
+            // Child runs lock the parent session first so durable child admission and parent
+            // lifecycle mutations serialize across independent runtimes.
+            String parentSessionId = run.parentSessionId();
+            if (parentSessionId != null
+                    && !parentSessionId.isBlank()
+                    && !parentSessionId.equals(key.sessionId())) {
+                findSession(
+                        connection,
+                        new SessionKey(key.tenantId(), key.userId(), parentSessionId),
+                        true);
+            }
             SessionSnapshot current = requireSession(connection, key, true);
             String validOperationKey = OperationKeys.requireValidOperationKey(operationKey);
             String runId = OperationKeys.requireValidRunId(run.runId());
             Optional<String> existing = findRunId(connection, key, validOperationKey);
             if (existing.isPresent()) {
-                return new OperationAppendResult(current, existing.get(), true);
+                StoredRun existingRun = findRunRow(connection, key, existing.get());
+                return new OperationAppendResult(
+                        current,
+                        existing.get(),
+                        true,
+                        existingRun == null ? null : existingRun.executionOwnership());
             }
+            requireNoActiveRun(connection, key);
             requireNoOpenBatch(connection, key);
             if (!key.equals(run.sessionKey())) {
                 throw JaException.invalidArgument("Run sessionKey must match the target session");
@@ -724,12 +978,16 @@ public final class JdbcSessionStore implements SessionStore {
                 insertEntries(connection, key, entries);
                 insertAttachments(connection, key, entries, initialBatch.attachments());
             }
-            insertRun(connection, key, run);
+            StoredRun ownedRun = ownerId == null
+                    ? run
+                    : run.withExecutionOwnership(RunOwnership.first(ownerId, leaseExpiresAt));
+            insertRun(connection, key, ownedRun);
             insertOperation(connection, key, validOperationKey, runId);
             SessionSnapshot updated = entries.isEmpty()
                     ? current
                     : commitAppendCas(connection, key, current, expectedVersion, entries);
-            return new OperationAppendResult(updated, runId, false);
+            return new OperationAppendResult(
+                    updated, runId, false, ownedRun.executionOwnership());
         });
     }
 
@@ -742,6 +1000,65 @@ public final class JdbcSessionStore implements SessionStore {
             EntryBatch finalBatch,
             StoredRun terminalRun,
             String operationKey) {
+        return finishRunInternal(
+                key,
+                expectedVersion,
+                expectedTipEntryId,
+                finalBatch,
+                terminalRun,
+                operationKey,
+                null);
+    }
+
+    /** Finishes a run after resolving the current token for a legacy owner-id call. */
+    @Override
+    public SessionSnapshot finishRunOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            EntryBatch finalBatch,
+            StoredRun terminalRun,
+            String operationKey,
+            String ownerId) {
+        return finishRunInternal(
+                key,
+                expectedVersion,
+                expectedTipEntryId,
+                finalBatch,
+                terminalRun,
+                operationKey,
+                requireOwnership(key, terminalRun.runId(), ownerId));
+    }
+
+    /** Finishes a run only under the exact current owner-and-generation fence. */
+    @Override
+    public SessionSnapshot finishRunOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            EntryBatch finalBatch,
+            StoredRun terminalRun,
+            String operationKey,
+            RunOwnership ownership) {
+        return finishRunInternal(
+                key,
+                expectedVersion,
+                expectedTipEntryId,
+                finalBatch,
+                terminalRun,
+                operationKey,
+                ownership);
+    }
+
+    /** Commits terminal entries, attachments, completion marker, run record, and fence atomically. */
+    private SessionSnapshot finishRunInternal(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            EntryBatch finalBatch,
+            StoredRun terminalRun,
+            String operationKey,
+            RunOwnership ownership) {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(finalBatch, "finalBatch");
         Objects.requireNonNull(terminalRun, "terminalRun");
@@ -750,6 +1067,12 @@ public final class JdbcSessionStore implements SessionStore {
             String validOperationKey = OperationKeys.requireValidOperationKey(operationKey);
             String completedKey = OperationKeys.completedKey(validOperationKey);
             String runId = OperationKeys.requireValidRunId(terminalRun.runId());
+            if (!lockRunRow(connection, key, runId)) {
+                throw new SessionConflictException(
+                        key.sessionId(),
+                        "Run id '" + runId + "' does not exist for this session");
+            }
+            StoredRun existingRun = findRunRow(connection, key, runId);
             Optional<String> completed = findRunId(connection, key, completedKey);
             if (completed.isPresent()) {
                 if (completed.get().equals(runId)) {
@@ -761,16 +1084,12 @@ public final class JdbcSessionStore implements SessionStore {
                                 + "' is bound to another run");
             }
             requireNoOpenBatch(connection, key);
+            verifyRunOwnership(connection, key, existingRun, ownership);
             if (!key.equals(terminalRun.sessionKey())) {
                 throw JaException.invalidArgument("Run sessionKey must match the target session");
             }
             if (!terminalRun.state().isTerminal()) {
                 throw JaException.invalidArgument("Terminal run record must be in a terminal state");
-            }
-            if (!lockRunRow(connection, key, runId)) {
-                throw new SessionConflictException(
-                        key.sessionId(),
-                        "Run id '" + runId + "' does not exist for this session");
             }
             Optional<String> existingPublic = findRunId(connection, key, validOperationKey);
             if (existingPublic.isPresent() && !existingPublic.get().equals(runId)) {
@@ -784,10 +1103,69 @@ public final class JdbcSessionStore implements SessionStore {
                 insertAttachments(connection, key, entries, finalBatch.attachments());
             }
             recordOperationBinding(connection, key, completedKey, runId);
-            updateRunFull(connection, key, terminalRun);
+            updateRunFull(
+                    connection,
+                    key,
+                    terminalRun.withExecutionOwnership(existingRun.executionOwnership()));
             return entries.isEmpty()
                     ? current
                     : commitAppendCas(connection, key, current, current.version(), entries);
+        });
+    }
+
+    /**
+     * Atomically admits a child under the parent row lock and publishes its complete prepared aggregate.
+     *
+     * <p>The active-count predicate is evaluated after {@code SELECT ... FOR UPDATE} on the parent
+     * session. Independent stores therefore cannot both observe the final free slot, and the child
+     * header, entries, attachments, initial run, operation binding, and ownership commit or roll back
+     * together.
+     */
+    @Override
+    public Optional<OperationAppendResult> admitChildRun(ChildRunAdmission admission) {
+        Objects.requireNonNull(admission, "admission");
+        return JdbcTransactions.execute(dataSource, "admit child run", connection -> {
+            SessionKey parentKey = admission.parentKey();
+            requireSession(connection, parentKey, true);
+            String countSql = "SELECT COUNT(*) FROM ja_session_run "
+                    + "WHERE tenant_id = ? AND user_id = ? AND parent_session_id = ? "
+                    + "AND parent_run_id = ? AND run_state IN "
+                    + "('ACCEPTED', 'RUNNING', 'WAITING_APPROVAL', 'CANCEL_REQUESTED')";
+            long active;
+            try (PreparedStatement statement = connection.prepareStatement(countSql)) {
+                statement.setString(1, parentKey.tenantId());
+                statement.setString(2, parentKey.userId());
+                statement.setString(3, parentKey.sessionId());
+                statement.setString(4, admission.parentRunId());
+                try (ResultSet row = statement.executeQuery()) {
+                    row.next();
+                    active = row.getLong(1);
+                }
+            }
+            if (active >= admission.maxConcurrentChildren()) {
+                return Optional.empty();
+            }
+            SessionKey childKey = admission.childKey();
+            SessionSnapshot existing = findSession(connection, childKey, false);
+            if (existing != null) {
+                throw new SessionConflictException(
+                        childKey.sessionId(), 0L, existing.version());
+            }
+            insertSessionHeader(connection, admission.snapshot());
+            insertEntries(connection, childKey, admission.entries());
+            insertAttachments(
+                    connection, childKey, admission.entries(), admission.attachments());
+            insertRun(connection, childKey, admission.initialRun());
+            insertOperation(
+                    connection,
+                    childKey,
+                    admission.operationKey(),
+                    admission.initialRun().runId());
+            return Optional.of(new OperationAppendResult(
+                    admission.snapshot(),
+                    admission.initialRun().runId(),
+                    false,
+                    admission.initialRun().executionOwnership()));
         });
     }
 
@@ -807,22 +1185,45 @@ public final class JdbcSessionStore implements SessionStore {
         List<StoredAttachment> attachmentCopies = List.copyOf(attachments);
         try {
             return JdbcTransactions.execute(dataSource, "create seeded session", connection -> {
+                // Serialize child admission against the durable parent session row when the parent
+                // exists; seeds derived from historical metadata remain valid without a parent row.
+                if (!seed.sourceSessionKey().equals(childKey)) {
+                    findSession(connection, seed.sourceSessionKey(), true);
+                }
                 SessionSnapshot existing = findSession(connection, childKey, false);
                 if (existing != null) {
                     throw new SessionConflictException(
                             childKey.sessionId(), 0L, existing.version());
                 }
                 Instant now = now();
-                long nowMillis = now.toEpochMilli();
                 List<SessionEntry> entries = new ArrayList<>();
+                List<StoredAttachment> effectiveAttachments = new ArrayList<>(attachmentCopies);
+                Map<String, AttachmentLocation> attachmentLocations = new LinkedHashMap<>();
+                Set<String> consumedAttachmentIds = new HashSet<>();
                 String parentId = null;
                 long revision = 0L;
                 Instant entryTime = seed.capturedAt();
                 for (Message message : seed.messages()) {
                     revision++;
                     String id = "seed-" + UUID.randomUUID();
-                    entries.add(SessionEntry.message(
-                            id, childKey.sessionId(), parentId, revision, message, entryTime));
+                    JsonObject payload = MessageCodec.toJson(message, content -> {
+                        StoredAttachment matched = matchSeedAttachment(
+                                content,
+                                attachmentCopies,
+                                consumedAttachmentIds,
+                                effectiveAttachments);
+                        consumedAttachmentIds.add(matched.reference().attachmentId());
+                        return matched.reference();
+                    });
+                    recordAttachmentLocations(id, payload, attachmentLocations);
+                    entries.add(new SessionEntry(
+                            id,
+                            childKey.sessionId(),
+                            parentId,
+                            revision,
+                            EntryType.MESSAGE,
+                            payload,
+                            entryTime));
                     parentId = id;
                 }
                 revision++;
@@ -848,11 +1249,19 @@ public final class JdbcSessionStore implements SessionStore {
                         EntryType.CUSTOM,
                         sourceRecord,
                         entryTime));
+                for (StoredAttachment attachment : attachmentCopies) {
+                    if (!attachmentLocations.containsKey(attachment.reference().attachmentId())) {
+                        throw JaException.invalidAttachment(
+                                "Passed attachment is not referenced by seeded entries: "
+                                        + attachment.reference().attachmentId());
+                    }
+                }
                 SessionSnapshot snapshot = new SessionSnapshot(
                         childKey, revision, sourceId, title, metadata, now, now);
                 insertSessionHeader(connection, snapshot);
                 insertEntries(connection, childKey, entries);
-                insertAttachments(connection, childKey, entries, attachmentCopies);
+                insertSeededAttachments(
+                        connection, childKey, effectiveAttachments, attachmentLocations);
                 return snapshot;
             });
         } catch (SessionStorageException error) {
@@ -880,7 +1289,7 @@ public final class JdbcSessionStore implements SessionStore {
                 if (!row.next()) {
                     return Optional.empty();
                 }
-                BatchRecord batch = batchRecordFrom(row);
+                BatchRecord batch = batchRecordFrom(row, key);
                 return Optional.of(storedBatchFrom(connection, key, batch));
             }
         } catch (SQLException error) {
@@ -903,7 +1312,7 @@ public final class JdbcSessionStore implements SessionStore {
                 if (!row.next()) {
                     return Optional.empty();
                 }
-                BatchRecord batch = batchRecordFrom(row);
+                BatchRecord batch = batchRecordFrom(row, key);
                 return Optional.of(storedBatchFrom(connection, key, batch));
             }
         } catch (SQLException error) {
@@ -919,11 +1328,63 @@ public final class JdbcSessionStore implements SessionStore {
             String expectedTipEntryId,
             SessionEntry assistantEntry,
             SuspendedToolBatch batch) {
+        return suspendBatchInternal(
+                key, expectedVersion, expectedTipEntryId, assistantEntry, batch, null, false);
+    }
+
+    /** Suspends a batch after resolving the current token for a legacy owner-id call. */
+    @Override
+    public SessionSnapshot suspendBatchOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            SessionEntry assistantEntry,
+            SuspendedToolBatch batch,
+            String ownerId) {
+        String runId = batch.continuation().runId();
+        return suspendBatchInternal(
+                key,
+                expectedVersion,
+                expectedTipEntryId,
+                assistantEntry,
+                batch,
+                requireOwnership(key, runId, ownerId),
+                true);
+    }
+
+    /** Suspends a batch only under the exact current owner-and-generation fence. */
+    @Override
+    public SessionSnapshot suspendBatchOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            SessionEntry assistantEntry,
+            SuspendedToolBatch batch,
+            RunOwnership ownership) {
+        return suspendBatchInternal(
+                key, expectedVersion, expectedTipEntryId, assistantEntry, batch, ownership, true);
+    }
+
+    /** Commits the assistant entry and frozen batch under one optional execution fence. */
+    private SessionSnapshot suspendBatchInternal(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            SessionEntry assistantEntry,
+            SuspendedToolBatch batch,
+            RunOwnership ownership,
+            boolean fenced) {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(assistantEntry, "assistantEntry");
         Objects.requireNonNull(batch, "batch");
         return JdbcTransactions.execute(dataSource, "suspend approval batch", connection -> {
             SessionSnapshot current = requireSession(connection, key, true);
+            if (fenced) {
+                String runId = batch.continuation().runId();
+                lockOwnedRun(connection, key, runId);
+                verifyRunOwnership(
+                        connection, key, findRunRow(connection, key, runId), ownership);
+            }
             requireNoOpenBatch(connection, key);
             if (!batch.sessionKey().equals(key)) {
                 throw JaException.invalidArgument(
@@ -944,10 +1405,15 @@ public final class JdbcSessionStore implements SessionStore {
             verifyVersion(current, expectedVersion);
             verifyTip(current, expectedTipEntryId, expectedVersion);
             List<SessionEntry> entries = validateBatch(connection, key, current, List.of(assistantEntry));
+            QueueAttachmentCollector queueAttachments = new QueueAttachmentCollector();
+            String frozenBatchJson = approvalCodec.writeSuspendedBatch(batch, queueAttachments);
+            String continuationJson = approvalCodec.writeContinuation(
+                    batch.continuation(), queueAttachments);
             long nowMillis = System.currentTimeMillis();
             insertEntries(connection, key, entries);
+            insertAttachments(connection, key, entries, queueAttachments.attachments());
             ensureRunForSuspend(connection, key, batch, assistantEntry, nowMillis);
-            insertApprovalBatch(connection, key, batch);
+            insertApprovalBatch(connection, key, batch, frozenBatchJson, continuationJson);
             insertApprovalRequests(connection, key, batch);
             return commitAppendCas(connection, key, current, expectedVersion, entries);
         });
@@ -980,10 +1446,9 @@ public final class JdbcSessionStore implements SessionStore {
             if (batch == null) {
                 throw JaException.approvalConflict("Approval batch not found: " + batchId);
             }
-            if (batch.state() != ApprovalBatchStatus.WAITING
-                    && batch.state() != ApprovalBatchStatus.READY) {
+            if (batch.state() == ApprovalBatchStatus.CANCELLED) {
                 throw JaException.approvalConflict(
-                        "Approval batch '" + batchId + "' is not open for decisions");
+                        "Approval batch '" + batchId + "' is cancelled");
             }
             if (submission.expectedSessionVersion() != batch.expectedSessionVersion()) {
                 throw JaException.approvalConflict(
@@ -1017,6 +1482,11 @@ public final class JdbcSessionStore implements SessionStore {
                 throw JaException.approvalConflict(
                         "Approval '" + submission.approvalId()
                                 + "' already has a different decision");
+            }
+            if (batch.state() != ApprovalBatchStatus.WAITING
+                    && batch.state() != ApprovalBatchStatus.READY) {
+                throw JaException.approvalConflict(
+                        "Approval batch '" + batchId + "' is not open for decisions");
             }
             if (submission.decision() != ApprovalDecision.EXPIRED
                     && !nowMillis.isBefore(target.request().expiresAt())) {
@@ -1113,13 +1583,28 @@ public final class JdbcSessionStore implements SessionStore {
                     || batch.batchVersion() != expectedBatchVersion) {
                 return Optional.empty();
             }
+            String claimOwner = claimOwner(validClaimId);
+            Instant leaseExpiresAt = claimOwner == null
+                    ? null
+                    : nowMillis.plus(RunOwnership.DEFAULT_LEASE);
+            StoredRun existingRun = findRunRow(connection, key, batch.runId());
+            if (existingRun != null && claimOwner != null) {
+                RunOwnership current = existingRun.executionOwnership();
+                long generation = current == null ? 1L : current.executionGeneration() + 1L;
+                updateRunFull(
+                        connection,
+                        key,
+                        existingRun.withExecutionOwnership(
+                                new RunOwnership(claimOwner, generation, leaseExpiresAt)));
+            }
             int updated = casClaimBatch(
                     connection,
                     key,
                     validBatchId,
                     expectedBatchVersion,
                     validClaimId,
-                    nowMillis.toEpochMilli());
+                    nowMillis.toEpochMilli(),
+                    leaseExpiresAt);
             if (updated != 1) {
                 return Optional.empty();
             }
@@ -1131,24 +1616,17 @@ public final class JdbcSessionStore implements SessionStore {
                     nowMillis.toEpochMilli(),
                     null);
             SuspendedToolBatch suspended =
-                    approvalCodec.readSuspendedBatch(batch.frozenBatchJson());
-            List<RequestRecord> requests = loadRequestRecords(connection, key, batch, false);
-            List<ApprovalResolution> resolutions = new ArrayList<>();
-            for (RequestRecord record : requests) {
-                if (record.resolution() == null) {
-                    throw new SessionStorageException(
-                            "READY approval batch contains an unresolved approval: "
-                                    + record.request().approvalId(),
-                            null);
-                }
-                resolutions.add(record.resolution());
-            }
+                    readSuspendedBatch(connection, key, batch);
+            List<RequestRecord> requests = loadRequestRecords(connection, key, batch, true);
+            List<ApprovalResolution> resolutions = authoritativeResolutions(requests, nowMillis);
+            StoredRun claimedRun = findRunRow(connection, key, batch.runId());
             return Optional.of(new ApprovalClaim(
                     validBatchId,
                     validClaimId,
                     expectedBatchVersion + 1,
                     suspended,
-                    resolutions));
+                    resolutions,
+                    claimedRun == null ? null : claimedRun.executionOwnership()));
         });
     }
 
@@ -1158,6 +1636,16 @@ public final class JdbcSessionStore implements SessionStore {
             SessionKey key,
             ApprovalClaim claim,
             EntryBatch toolResultBatch) {
+        return completeBatch(key, claim, toolResultBatch, null);
+    }
+
+    /** Commits tool results, batch completion, and the advanced post-tool checkpoint atomically. */
+    @Override
+    public SessionSnapshot completeBatch(
+            SessionKey key,
+            ApprovalClaim claim,
+            EntryBatch toolResultBatch,
+            RunContinuation postToolContinuation) {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(claim, "claim");
         Objects.requireNonNull(toolResultBatch, "toolResultBatch");
@@ -1174,16 +1662,32 @@ public final class JdbcSessionStore implements SessionStore {
                 throw JaException.approvalConflict(
                         "Approval batch not found: " + claim.batchId());
             }
-            if (batch.state() == ApprovalBatchStatus.COMPLETED
-                    && Objects.equals(batch.claimId(), claim.claimId())) {
-                return current;
-            }
-            if (batch.state() != ApprovalBatchStatus.EXECUTING
-                    || !Objects.equals(batch.claimId(), claim.claimId())
-                    || batch.batchVersion() != claim.batchVersion()) {
+            boolean completedSameClaim = batch.state() == ApprovalBatchStatus.COMPLETED
+                    && Objects.equals(batch.claimId(), claim.claimId());
+            if (!completedSameClaim
+                    && (batch.state() != ApprovalBatchStatus.EXECUTING
+                            || !Objects.equals(batch.claimId(), claim.claimId())
+                            || batch.batchVersion() != claim.batchVersion())) {
                 throw JaException.approvalConflict(
                         "Invalid or conflicting approval claim for batch " + claim.batchId());
             }
+            List<RequestRecord> requestRecords =
+                    loadRequestRecords(connection, key, batch, true);
+            List<ApprovalResolution> authoritative = authoritativeResolutions(
+                    requestRecords, claimedAt(batch));
+            if (!authoritative.equals(claim.resolutions())) {
+                throw JaException.invalidArgument(
+                        "Approval resolutions do not match durable approval records for batch "
+                                + claim.batchId());
+            }
+            if (completedSameClaim) {
+                return current;
+            }
+            verifyRunOwnership(
+                    connection,
+                    key,
+                    findRunRow(connection, key, batch.runId()),
+                    claim.executionOwnership());
             if (current.version() != batch.expectedSessionVersion()) {
                 throw JaException.approvalConflict(
                         "Session version does not match the frozen approval batch");
@@ -1192,13 +1696,41 @@ public final class JdbcSessionStore implements SessionStore {
                 throw JaException.approvalConflict(
                         "Session tip does not match the frozen approval batch");
             }
+            SuspendedToolBatch suspended = readSuspendedBatch(connection, key, batch);
+            BatchClosureValidator.validateCompletion(
+                    suspended, authoritative, toolResultBatch.entries(), null);
+            long nowMillis = System.currentTimeMillis();
+            List<SessionEntry> transactionEntries =
+                    new ArrayList<>(toolResultBatch.entries());
+            List<StoredAttachment> transactionAttachments =
+                    new ArrayList<>(toolResultBatch.attachments());
+            if (postToolContinuation != null) {
+                if (!batch.runId().equals(postToolContinuation.runId())) {
+                    throw JaException.invalidArgument(
+                            "Post-tool checkpoint runId does not match the completed batch");
+                }
+                QueueAttachmentCollector checkpointAttachments = new QueueAttachmentCollector();
+                String parentId = transactionEntries.isEmpty()
+                        ? batch.expectedTipEntryId()
+                        : transactionEntries.getLast().id();
+                long revision = current.version() + transactionEntries.size() + 1L;
+                transactionEntries.add(PostToolCheckpoint.create(
+                        key,
+                        postToolContinuation,
+                        parentId,
+                        revision,
+                        Instant.ofEpochMilli(nowMillis),
+                        checkpointAttachments));
+                transactionAttachments.addAll(checkpointAttachments.attachments());
+            }
+            EntryBatch transactionBatch =
+                    new EntryBatch(transactionEntries, transactionAttachments);
             List<SessionEntry> entries =
-                    prepareBatchEntries(connection, key, current, toolResultBatch);
+                    prepareBatchEntries(connection, key, current, transactionBatch);
             if (!entries.isEmpty()) {
                 insertEntries(connection, key, entries);
-                insertAttachments(connection, key, entries, toolResultBatch.attachments());
+                insertAttachments(connection, key, entries, transactionAttachments);
             }
-            long nowMillis = System.currentTimeMillis();
             int batchUpdated = completeBatchRow(
                     connection,
                     key,
@@ -1257,9 +1789,10 @@ public final class JdbcSessionStore implements SessionStore {
                 throw JaException.approvalConflict(
                         "Session state does not match the frozen approval batch");
             }
-            List<SessionEntry> entries = cancellationEntries.isEmpty()
-                    ? List.of()
-                    : validateBatch(connection, key, current, cancellationEntries);
+            SuspendedToolBatch suspended = readSuspendedBatch(connection, key, batch);
+            BatchClosureValidator.validateCancellation(suspended, cancellationEntries);
+            List<SessionEntry> entries = validateBatch(
+                    connection, key, current, cancellationEntries);
             cancelPendingRequests(
                     connection, key, validBatchId, nowMillis.toEpochMilli());
             if (!entries.isEmpty()) {
@@ -1339,6 +1872,383 @@ public final class JdbcSessionStore implements SessionStore {
             }
             return null;
         });
+    }
+
+    /**
+     * Atomically transitions a still-expired executing batch claim to OUTCOME_UNKNOWN.
+     *
+     * <p>Inside one JDBC {@code FOR UPDATE} transaction, re-verifies that the claim lease is
+     * STILL expired at {@code now}. If a concurrent heartbeat renewed the lease past {@code now},
+     * returns {@code false} and leaves the batch EXECUTING. Only when still expired under the lock
+     * does the batch transition to OUTCOME_UNKNOWN and return {@code true}.
+     */
+    @Override
+    public boolean markExpiredBatchOutcomeUnknown(
+            SessionKey key,
+            String batchId,
+            String claimId,
+            long expectedGeneration,
+            Instant now) {
+        Objects.requireNonNull(key, "key");
+        Objects.requireNonNull(batchId, "batchId");
+        Objects.requireNonNull(claimId, "claimId");
+        Objects.requireNonNull(now, "now");
+        Instant nowMillis = now.truncatedTo(ChronoUnit.MILLIS);
+        return JdbcTransactions.execute(dataSource, "mark expired approval outcome unknown", connection -> {
+            requireSession(connection, key, true);
+            BatchRecord unlocked = loadBatchRow(connection, key, batchId, false);
+            if (unlocked == null) {
+                return false;
+            }
+            lockRunRow(connection, key, unlocked.runId());
+            BatchRecord batch = loadBatchRow(connection, key, batchId, true);
+            if (batch == null
+                    || batch.state() != ApprovalBatchStatus.EXECUTING
+                    || !Objects.equals(batch.claimId(), claimId)) {
+                return false;
+            }
+            if (expectedGeneration > 0L) {
+                StoredRun run = findRunRow(connection, key, batch.runId());
+                RunOwnership ownership = run == null ? null : run.executionOwnership();
+                if (ownership == null || ownership.executionGeneration() != expectedGeneration) {
+                    return false;
+                }
+            }
+            Long leaseExpiresAtMs = batch.leaseExpiresAtMs();
+            if (leaseExpiresAtMs == null || nowMillis.toEpochMilli() < leaseExpiresAtMs) {
+                // Lease was renewed past now (or never set); do NOT mark unknown.
+                return false;
+            }
+            int updated = markOutcomeUnknownRow(
+                    connection,
+                    key,
+                    batchId,
+                    claimId,
+                    batch.batchVersion(),
+                    nowMillis.toEpochMilli());
+            return updated == 1;
+        });
+    }
+
+    /**
+     * Discovers every durable tenant/user partition containing a WAITING approval batch.
+     *
+     * <p>Partition pagination happens in SQL before one representative session header is loaded per
+     * partition. This lets the expiry scheduler reach uncached non-default tenants without scanning
+     * or materializing every session tree.
+     */
+    @Override
+    public List<SessionSnapshot> listAllSessions(int limit, int offset) {
+        if (limit < 0 || offset < 0) {
+            throw JaException.invalidArgument("limit and offset cannot be negative");
+        }
+        if (limit == 0) {
+            return List.of();
+        }
+        String partitionSql = "SELECT DISTINCT tenant_id, user_id FROM ja_approval_batch "
+                + "WHERE batch_state = 'WAITING' ORDER BY tenant_id, user_id LIMIT ? OFFSET ?";
+        String sessionSql = "SELECT " + SESSION_COLUMNS + " FROM ja_session "
+                + "WHERE tenant_id = ? AND user_id = ? "
+                + "ORDER BY updated_at_ms DESC, id ASC LIMIT 1";
+        try (Connection connection = dataSource.getConnection();
+                PreparedStatement partitions = connection.prepareStatement(partitionSql)) {
+            partitions.setInt(1, limit);
+            partitions.setInt(2, offset);
+            List<SessionSnapshot> snapshots = new ArrayList<>();
+            try (ResultSet rows = partitions.executeQuery()) {
+                while (rows.next()) {
+                    String tenantId = rows.getString("tenant_id");
+                    String userId = rows.getString("user_id");
+                    try (PreparedStatement session = connection.prepareStatement(sessionSql)) {
+                        session.setString(1, tenantId);
+                        session.setString(2, userId);
+                        try (ResultSet row = session.executeQuery()) {
+                            if (row.next()) {
+                                snapshots.add(codec.snapshotFrom(row));
+                            }
+                        }
+                    }
+                }
+            }
+            return List.copyOf(snapshots);
+        } catch (SQLException error) {
+            throw JdbcTransactions.storage("discover approval partitions", error);
+        }
+    }
+
+    /** Claims durable execution ownership using the store's default lease. */
+    @Override
+    public boolean claimRunExecutionOwner(SessionKey key, String runId, String ownerId) {
+        Instant now = now();
+        return claimRunExecutionOwner(
+                key, runId, ownerId, now, now.plus(RunOwnership.DEFAULT_LEASE));
+    }
+
+    /** Claims the next execution generation inside one session/run row-lock transaction. */
+    @Override
+    public boolean claimRunExecutionOwner(
+            SessionKey key,
+            String runId,
+            String ownerId,
+            Instant now,
+            Instant leaseExpiresAt) {
+        return claimRecovery(key, runId, ownerId, now, leaseExpiresAt, false);
+    }
+
+    /** Claims a committed post-tool checkpoint using the store's default lease. */
+    @Override
+    public boolean claimPostToolRecovery(
+            SessionKey key, String runId, String ownerId, Instant now) {
+        return claimPostToolRecovery(
+                key, runId, ownerId, now, now.plus(RunOwnership.DEFAULT_LEASE));
+    }
+
+    /** Atomically combines post-tool checkpoint validation and execution ownership acquisition. */
+    @Override
+    public boolean claimPostToolRecovery(
+            SessionKey key,
+            String runId,
+            String ownerId,
+            Instant now,
+            Instant leaseExpiresAt) {
+        return claimRecovery(key, runId, ownerId, now, leaseExpiresAt, true);
+    }
+
+    /** Performs the single durable recovery CAS under the session -> run lock order. */
+    private boolean claimRecovery(
+            SessionKey key,
+            String runId,
+            String ownerId,
+            Instant now,
+            Instant leaseExpiresAt,
+            boolean postTool) {
+        Objects.requireNonNull(key, "key");
+        Objects.requireNonNull(runId, "runId");
+        Objects.requireNonNull(ownerId, "ownerId");
+        Objects.requireNonNull(now, "now");
+        Objects.requireNonNull(leaseExpiresAt, "leaseExpiresAt");
+        return JdbcTransactions.execute(dataSource, "claim run recovery", connection -> {
+            requireSession(connection, key, true);
+            if (!lockRunRow(connection, key, runId)) {
+                return false;
+            }
+            StoredRun existing = findRunRow(connection, key, runId);
+            if (existing == null
+                    || existing.state().isTerminal()
+                    || (postTool && existing.state() != RunState.RUNNING)
+                    || (postTool && hasOpenBatch(connection, key))
+                    || (postTool && !hasPostToolCheckpoint(connection, key, runId))) {
+                return false;
+            }
+            RunOwnership current = existing.executionOwnership();
+            if (current != null) {
+                // P1-04: For post-tool recovery, require the persisted execution lease to have
+                // ACTUALLY expired before allowing takeover. A continuously-renewed lease must
+                // never be stolen by a second runtime.
+                if (postTool) {
+                    boolean leaseExpired = current.leaseExpiresAt() != null
+                            && !now.isBefore(current.leaseExpiresAt());
+                    if (!leaseExpired) {
+                        return false;
+                    }
+                } else if (!current.isExpiredAt(now)) {
+                    return false;
+                }
+            }
+            long generation = current == null ? 1L : current.executionGeneration() + 1L;
+            StoredRun claimed = existing.withExecutionOwnership(
+                    new RunOwnership(ownerId, generation, leaseExpiresAt), now);
+            updateRunFull(connection, key, claimed);
+            return true;
+        });
+    }
+
+    /**
+     * Renews a non-terminal run's execution lease under the owner-and-generation fence.
+     *
+     * <p>Accepts both {@code ACCEPTED} and {@code RUNNING} persisted states. When the persisted
+     * state is {@code ACCEPTED}, atomically transitions it to {@code RUNNING} under the same
+     * owner+generation predicate — closing the gap where a fresh run is persisted as ACCEPTED but
+     * the local handle has already transitioned to RUNNING.
+     */
+    @Override
+    public boolean renewRunExecutionLease(
+            SessionKey key,
+            String runId,
+            String ownerId,
+            long generation,
+            Instant newLeaseExpiresAt) {
+        Objects.requireNonNull(key, "key");
+        Objects.requireNonNull(runId, "runId");
+        Objects.requireNonNull(ownerId, "ownerId");
+        Objects.requireNonNull(newLeaseExpiresAt, "newLeaseExpiresAt");
+        return JdbcTransactions.execute(dataSource, "renew run execution lease", connection -> {
+            requireSession(connection, key, true);
+            if (!lockRunRow(connection, key, runId)) {
+                return false;
+            }
+            StoredRun existing = findRunRow(connection, key, runId);
+            if (existing == null || existing.state().isTerminal()) {
+                return false;
+            }
+            if (existing.state() != RunState.ACCEPTED && existing.state() != RunState.RUNNING) {
+                return false;
+            }
+            RunOwnership current = existing.executionOwnership();
+            if (current == null
+                    || !current.executionOwner().equals(ownerId)
+                    || current.executionGeneration() != generation) {
+                return false;
+            }
+            boolean wasAccepted = existing.state() == RunState.ACCEPTED;
+            String sql = wasAccepted
+                    ? "UPDATE ja_session_run SET run_state = 'RUNNING', run_version = run_version + 1, "
+                            + "execution_lease_expires_at_ms = ?, updated_at_ms = ? "
+                            + "WHERE tenant_id = ? AND user_id = ? AND session_id = ? AND run_id = ? "
+                            + "AND execution_owner = ? AND execution_generation = ? "
+                            + "AND run_state = 'ACCEPTED'"
+                    : "UPDATE ja_session_run SET execution_lease_expires_at_ms = ?, "
+                            + "updated_at_ms = ? "
+                            + "WHERE tenant_id = ? AND user_id = ? AND session_id = ? AND run_id = ? "
+                            + "AND execution_owner = ? AND execution_generation = ? "
+                            + "AND run_state = 'RUNNING'";
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setLong(1, newLeaseExpiresAt.toEpochMilli());
+                statement.setLong(2, System.currentTimeMillis());
+                statement.setString(3, key.tenantId());
+                statement.setString(4, key.userId());
+                statement.setString(5, key.sessionId());
+                statement.setString(6, runId);
+                statement.setString(7, ownerId);
+                statement.setLong(8, generation);
+                return statement.executeUpdate() == 1;
+            }
+        });
+    }
+
+    /** Returns whether the locked session currently owns an open approval batch. */
+    private static boolean hasOpenBatch(Connection connection, SessionKey key) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(SELECT_OPEN_BATCH)) {
+            statement.setString(1, key.tenantId());
+            statement.setString(2, key.userId());
+            statement.setString(3, key.sessionId());
+            try (ResultSet row = statement.executeQuery()) {
+                return row.next();
+            }
+        }
+    }
+
+    /** Finds the exact durable post-tool marker without materializing attachment bodies. */
+    private boolean hasPostToolCheckpoint(Connection connection, SessionKey key, String runId)
+            throws SQLException {
+        String sql = "SELECT payload_json FROM ja_session_entry "
+                + "WHERE tenant_id = ? AND user_id = ? AND session_id = ? AND entry_type = 'CUSTOM'";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, key.tenantId());
+            statement.setString(2, key.userId());
+            statement.setString(3, key.sessionId());
+            try (ResultSet rows = statement.executeQuery()) {
+                while (rows.next()) {
+                    if (!(codec.payloadFromJson(rows.getString("payload_json"))
+                            instanceof JsonObject object)) {
+                        continue;
+                    }
+                    JsonValue kind = object.get("kind");
+                    JsonValue markerRunId = object.get("runId");
+                    if (kind instanceof JsonString kindString
+                            && PostToolCheckpoint.KIND.equals(kindString.value())
+                            && markerRunId instanceof JsonString runIdString
+                            && runId.equals(runIdString.value())) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Renews a batch lease and its matching run-generation lease in one transaction. */
+    @Override
+    public void renewBatchClaimLease(
+            SessionKey key, String batchId, String claimId, Instant newLeaseExpiresAt) {
+        Objects.requireNonNull(key, "key");
+        Objects.requireNonNull(batchId, "batchId");
+        Objects.requireNonNull(claimId, "claimId");
+        Objects.requireNonNull(newLeaseExpiresAt, "newLeaseExpiresAt");
+        JdbcTransactions.execute(dataSource, "renew approval lease", connection -> {
+            requireSession(connection, key, true);
+            BatchRecord unlocked = loadBatchRow(connection, key, batchId, false);
+            if (unlocked == null) {
+                throw JaException.approvalConflict("Approval batch not found: " + batchId);
+            }
+            lockRunRow(connection, key, unlocked.runId());
+            BatchRecord batch = loadBatchRow(connection, key, batchId, true);
+            if (batch == null) {
+                throw JaException.approvalConflict("Approval batch not found: " + batchId);
+            }
+            if (batch.state() == ApprovalBatchStatus.COMPLETED
+                    && Objects.equals(batch.claimId(), claimId)) {
+                return null;
+            }
+            if (batch.state() != ApprovalBatchStatus.EXECUTING
+                    || !Objects.equals(batch.claimId(), claimId)) {
+                throw JaException.approvalConflict(
+                        "Approval batch '" + batchId + "' is not executing under claim " + claimId);
+            }
+            String sql = "UPDATE ja_approval_batch SET lease_expires_at_ms = ?, updated_at_ms = ? "
+                    + "WHERE tenant_id = ? AND user_id = ? AND session_id = ? AND batch_id = ? "
+                    + "AND batch_state = 'EXECUTING' AND claim_id = ?";
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setLong(1, newLeaseExpiresAt.toEpochMilli());
+                statement.setLong(2, System.currentTimeMillis());
+                statement.setString(3, key.tenantId());
+                statement.setString(4, key.userId());
+                statement.setString(5, key.sessionId());
+                statement.setString(6, batchId);
+                statement.setString(7, claimId);
+                if (statement.executeUpdate() != 1) {
+                    throw JaException.approvalConflict("Approval lease changed concurrently");
+                }
+            }
+            String owner = claimOwner(claimId);
+            StoredRun run = findRunRow(connection, key, batch.runId());
+            RunOwnership ownership = run == null ? null : run.executionOwnership();
+            if (ownership != null && ownership.executionOwner().equals(owner)) {
+                updateRunLease(connection, key, run.runId(), ownership, newLeaseExpiresAt);
+            }
+            return null;
+        });
+    }
+
+    /** Updates only the lease field while predicates fence the exact owner and generation. */
+    private static void updateRunLease(
+            Connection connection,
+            SessionKey key,
+            String runId,
+            RunOwnership ownership,
+            Instant leaseExpiresAt) throws SQLException {
+        String sql = "UPDATE ja_session_run SET execution_lease_expires_at_ms = ? "
+                + "WHERE tenant_id = ? AND user_id = ? AND session_id = ? AND run_id = ? "
+                + "AND execution_owner = ? AND execution_generation = ?";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, leaseExpiresAt.toEpochMilli());
+            statement.setString(2, key.tenantId());
+            statement.setString(3, key.userId());
+            statement.setString(4, key.sessionId());
+            statement.setString(5, runId);
+            statement.setString(6, ownership.executionOwner());
+            statement.setLong(7, ownership.executionGeneration());
+            if (statement.executeUpdate() != 1) {
+                throw new SessionConflictException(
+                        key.sessionId(), "Run ownership changed during lease renewal");
+            }
+        }
+    }
+
+    /** Returns the durable batch lease deadline rather than an in-memory heartbeat value. */
+    @Override
+    public Optional<Instant> findBatchClaimLeaseExpiresAt(SessionKey key, String batchId) {
+        return findBatch(key, batchId).map(StoredApprovalBatch::leaseExpiresAt);
     }
 
     /** Returns due pending approvals in deterministic expiry/session/batch/approval order. */
@@ -1480,6 +2390,85 @@ public final class JdbcSessionStore implements SessionStore {
         }
     }
 
+    /**
+     * Derives authoritative effective resolutions from locked durable approval rows.
+     *
+     * <p>Callers never supply authoritative decisions: the durable request status and resolution
+     * are the only source of truth. An approval that was human-approved but already expired at the
+     * recorded claim instant remains audited as APPROVED in its row while execution derives the
+     * safe EXPIRED disposition, exactly matching the single-winner claim result.
+     */
+    private static List<ApprovalResolution> authoritativeResolutions(
+            List<RequestRecord> requests, Instant evaluatedAt) {
+        List<ApprovalResolution> resolutions = new ArrayList<>(requests.size());
+        for (RequestRecord record : requests) {
+            ApprovalResolution stored = record.resolution();
+            if (stored == null) {
+                throw new SessionStorageException(
+                        "Approval request is missing a terminal resolution: "
+                                + record.request().approvalId(),
+                        null);
+            }
+            if (record.status() == ApprovalStatus.APPROVED
+                    && evaluatedAt != null
+                    && !evaluatedAt.isBefore(record.request().expiresAt())) {
+                resolutions.add(new ApprovalResolution(
+                        stored.approvalId(),
+                        ApprovalDecision.EXPIRED,
+                        "system:expiry",
+                        "Approval expired before execution",
+                        evaluatedAt));
+            } else {
+                resolutions.add(stored);
+            }
+        }
+        return List.copyOf(resolutions);
+    }
+
+    /** Converts a stored nullable claim timestamp into the evaluation instant for resolutions. */
+    private static Instant claimedAt(BatchRecord batch) {
+        return batch.claimedAtMs() == null
+                ? null
+                : Instant.ofEpochMilli(batch.claimedAtMs());
+    }
+
+    /** Reads a frozen batch and resolves any externalized pending queue attachment references. */
+    private SuspendedToolBatch readSuspendedBatch(
+            Connection connection, SessionKey key, BatchRecord batch) {
+        return approvalCodec.readSuspendedBatch(
+                batch.frozenBatchJson(), attachmentResolver(connection, key));
+    }
+
+    /** Builds a session-scoped resolver which verifies metadata and digest before materialization. */
+    private AttachmentResolver attachmentResolver(Connection connection, SessionKey key) {
+        return reference -> {
+            try {
+                StoredAttachment stored = findAttachment(
+                                connection, key, reference.attachmentId())
+                        .orElseThrow(() -> JaException.invalidAttachment(
+                                "Attachment not found for session: "
+                                        + reference.attachmentId()));
+                if (!stored.reference().equals(reference)) {
+                    throw new SessionStorageException(
+                            "Attachment metadata mismatch for attachment: "
+                                    + reference.attachmentId(),
+                            null);
+                }
+                String base64 = Base64.getEncoder().encodeToString(stored.content());
+                if (reference.modality() == MediaModality.IMAGE) {
+                    return new ImageContent(base64, reference.mimeType());
+                }
+                String fileName = reference.fileName() == null
+                                || reference.fileName().isBlank()
+                        ? "attachment"
+                        : reference.fileName();
+                return new DocumentContent(base64, reference.mimeType(), fileName);
+            } catch (SQLException error) {
+                throw JdbcTransactions.storage("resolve attachment", error);
+            }
+        };
+    }
+
     /** Inserts all entry rows with one reusable parameterized statement scoped to the tenant session. */
     private void insertEntries(Connection connection, SessionKey key, List<SessionEntry> entries)
             throws SQLException {
@@ -1613,6 +2602,145 @@ public final class JdbcSessionStore implements SessionStore {
         }
     }
 
+    /**
+     * Matches one seeded message attachment to an unused supplied payload or derives a child-scoped
+     * stored attachment when the seed references content not present in the explicit copy list.
+     */
+    private static StoredAttachment matchSeedAttachment(
+            AttachmentContent content,
+            List<StoredAttachment> supplied,
+            Set<String> consumedAttachmentIds,
+            List<StoredAttachment> effectiveAttachments) {
+        byte[] bytes;
+        try {
+            bytes = Base64.getDecoder().decode(content.base64Data());
+        } catch (IllegalArgumentException error) {
+            throw JaException.invalidAttachment(
+                    "Cannot encode seeded attachment with invalid base64 payload", error);
+        }
+        String digest = sha256Hex(bytes);
+        String fileName = content instanceof DocumentContent document
+                ? document.fileName()
+                : null;
+        for (StoredAttachment candidate : supplied) {
+            AttachmentRef reference = candidate.reference();
+            boolean sameFile = !(content instanceof DocumentContent document)
+                    || Objects.equals(reference.fileName(), document.fileName());
+            if (consumedAttachmentIds.contains(reference.attachmentId())
+                    || reference.modality() != content.modality()
+                    || !reference.mimeType().equals(content.mimeType())
+                    || !sameFile
+                    || reference.sizeBytes() != bytes.length
+                    || !reference.sha256().equalsIgnoreCase(digest)
+                    || !Arrays.equals(candidate.content(), bytes)) {
+                continue;
+            }
+            return candidate;
+        }
+        AttachmentRef reference = new AttachmentRef(
+                "att-" + UUID.randomUUID(),
+                content.modality(),
+                content.mimeType(),
+                fileName,
+                bytes.length,
+                digest);
+        StoredAttachment derived = new StoredAttachment(reference, bytes);
+        effectiveAttachments.add(derived);
+        return derived;
+    }
+
+    /** Records exact entry/block ownership for every attachment reference encoded into an entry. */
+    private static void recordAttachmentLocations(
+            String entryId,
+            JsonObject payload,
+            Map<String, AttachmentLocation> locations) {
+        if (!(payload.get("content") instanceof JsonArray content)) {
+            return;
+        }
+        for (int blockIndex = 0; blockIndex < content.size(); blockIndex++) {
+            if (!(content.get(blockIndex) instanceof JsonObject block)
+                    || !(block.get("type") instanceof JsonString type)
+                    || !"attachment".equals(type.value())
+                    || !(block.get("attachmentId") instanceof JsonString attachmentId)) {
+                continue;
+            }
+            locations.putIfAbsent(
+                    attachmentId.value(), new AttachmentLocation(entryId, blockIndex));
+        }
+    }
+
+    /** Inserts seeded attachments using only exact encoded entry/block ownership, never a fallback. */
+    private void insertSeededAttachments(
+            Connection connection,
+            SessionKey key,
+            List<StoredAttachment> attachments,
+            Map<String, AttachmentLocation> locations) throws SQLException {
+        if (attachments.isEmpty()) {
+            return;
+        }
+        Map<String, StoredAttachment> toInsert = new LinkedHashMap<>();
+        for (StoredAttachment attachment : attachments) {
+            Objects.requireNonNull(attachment, "attachment");
+            AttachmentRef reference = attachment.reference();
+            StoredAttachment prior = toInsert.putIfAbsent(reference.attachmentId(), attachment);
+            if (prior != null) {
+                if (!prior.reference().equals(reference)) {
+                    throw JaException.invalidArgument(
+                            "Attachment '" + reference.attachmentId()
+                                    + "' appears with conflicting metadata in seeded session");
+                }
+                continue;
+            }
+            if (!locations.containsKey(reference.attachmentId())) {
+                throw JaException.invalidAttachment(
+                        "Passed attachment is not referenced by seeded entries: "
+                                + reference.attachmentId());
+            }
+        }
+        long createdAt = System.currentTimeMillis();
+        try (PreparedStatement statement = connection.prepareStatement(INSERT_ATTACHMENT)) {
+            for (StoredAttachment attachment : toInsert.values()) {
+                AttachmentRef ref = attachment.reference();
+                AttachmentLocation location = locations.get(ref.attachmentId());
+                if (location == null) {
+                    throw JaException.invalidAttachment(
+                            "Passed attachment is not referenced by seeded entries: "
+                                    + ref.attachmentId());
+                }
+                statement.setString(1, key.tenantId());
+                statement.setString(2, key.userId());
+                statement.setString(3, key.sessionId());
+                statement.setString(4, ref.attachmentId());
+                statement.setString(5, location.entryId());
+                statement.setInt(6, location.blockIndex());
+                statement.setString(7, ref.modality().name());
+                statement.setString(8, ref.mimeType());
+                statement.setString(9, ref.fileName());
+                statement.setLong(10, ref.sizeBytes());
+                statement.setString(11, ref.sha256());
+                statement.setBytes(12, attachment.content());
+                statement.setLong(13, createdAt);
+                statement.addBatch();
+            }
+            int[] counts = statement.executeBatch();
+            for (int count : counts) {
+                if (count != 1 && count != Statement.SUCCESS_NO_INFO) {
+                    throw new SQLException(
+                            "Seeded attachment batch insert did not affect exactly one row");
+                }
+            }
+        }
+    }
+
+    /** Computes the lowercase SHA-256 hex digest used for attachment integrity checks. */
+    private static String sha256Hex(byte[] content) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(content));
+        } catch (NoSuchAlgorithmException error) {
+            throw new SessionStorageException("SHA-256 is unavailable", error);
+        }
+    }
+
     /** Inserts one operation-to-run binding scoped to the tenant session. */
     private static void insertOperation(
             Connection connection, SessionKey key, String operationKey, String runId)
@@ -1702,6 +2830,13 @@ public final class JdbcSessionStore implements SessionStore {
         } else {
             statement.setLong(21, run.completedAt().toEpochMilli());
         }
+        statement.setString(22, run.executionOwner());
+        statement.setLong(23, run.executionGeneration());
+        if (run.executionLeaseExpiresAt() == null) {
+            statement.setNull(24, Types.BIGINT);
+        } else {
+            statement.setLong(24, run.executionLeaseExpiresAt().toEpochMilli());
+        }
     }
 
     /** Updates every persisted field of one run row to the supplied terminal representation. */
@@ -1729,10 +2864,17 @@ public final class JdbcSessionStore implements SessionStore {
             } else {
                 statement.setLong(17, run.completedAt().toEpochMilli());
             }
-            statement.setString(18, key.tenantId());
-            statement.setString(19, key.userId());
-            statement.setString(20, key.sessionId());
-            statement.setString(21, run.runId());
+            statement.setString(18, run.executionOwner());
+            statement.setLong(19, run.executionGeneration());
+            if (run.executionLeaseExpiresAt() == null) {
+                statement.setNull(20, Types.BIGINT);
+            } else {
+                statement.setLong(20, run.executionLeaseExpiresAt().toEpochMilli());
+            }
+            statement.setString(21, key.tenantId());
+            statement.setString(22, key.userId());
+            statement.setString(23, key.sessionId());
+            statement.setString(24, run.runId());
             if (statement.executeUpdate() != 1) {
                 throw new SQLException("Run update did not affect exactly one row");
             }
@@ -1767,6 +2909,15 @@ public final class JdbcSessionStore implements SessionStore {
             try (ResultSet row = statement.executeQuery()) {
                 return row.next();
             }
+        }
+    }
+
+    /** Locks the run named by an owned mutation or fails with a domain conflict. */
+    private static void lockOwnedRun(Connection connection, SessionKey key, String runId)
+            throws SQLException {
+        if (runId == null || !lockRunRow(connection, key, runId)) {
+            throw new SessionConflictException(
+                    key.sessionId(), "Run id '" + runId + "' does not exist for this session");
         }
     }
 
@@ -1874,7 +3025,10 @@ public final class JdbcSessionStore implements SessionStore {
                     row.getString("error_message"),
                     Instant.ofEpochMilli(row.getLong("created_at_ms")),
                     Instant.ofEpochMilli(row.getLong("updated_at_ms")),
-                    completedAt == null ? null : Instant.ofEpochMilli(completedAt));
+                    completedAt == null ? null : Instant.ofEpochMilli(completedAt),
+                    row.getString("execution_owner"),
+                    row.getLong("execution_generation"),
+                    nullableInstant(row, "execution_lease_expires_at_ms"));
         } catch (SessionStorageException error) {
             throw error;
         } catch (RuntimeException error) {
@@ -1882,9 +3036,13 @@ public final class JdbcSessionStore implements SessionStore {
         }
     }
 
-    /** Inserts one approval batch row in WAITING state with version zero. */
+    /** Inserts one approval batch row in WAITING state with pre-encoded JSON payloads. */
     private void insertApprovalBatch(
-            Connection connection, SessionKey key, SuspendedToolBatch batch)
+            Connection connection,
+            SessionKey key,
+            SuspendedToolBatch batch,
+            String frozenBatchJson,
+            String continuationJson)
             throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(INSERT_BATCH)) {
             int turnIndex = batch.approvals().isEmpty()
@@ -1903,13 +3061,14 @@ public final class JdbcSessionStore implements SessionStore {
             statement.setString(10, ApprovalBatchStatus.WAITING.name());
             statement.setLong(11, 0L);
             statement.setString(12, batch.policyRevision());
-            statement.setString(13, approvalCodec.writeSuspendedBatch(batch));
-            statement.setString(14, approvalCodec.writeContinuation(batch.continuation()));
+            statement.setString(13, frozenBatchJson);
+            statement.setString(14, continuationJson);
             statement.setNull(15, Types.VARCHAR);
             statement.setNull(16, Types.BIGINT);
             statement.setLong(17, createdAt);
             statement.setLong(18, createdAt);
             statement.setNull(19, Types.BIGINT);
+            statement.setNull(20, Types.BIGINT);
             if (statement.executeUpdate() != 1) {
                 throw new SQLException("Approval batch insert did not affect exactly one row");
             }
@@ -1950,9 +3109,16 @@ public final class JdbcSessionStore implements SessionStore {
         }
     }
 
-    /** Reads one batch row from the explicit column projection without loading its JSON payload. */
-    private static BatchRecord batchRecordFrom(ResultSet row) throws SQLException {
+    /** Reads one batch row from the explicit column projection and verifies exact session identity. */
+    private static BatchRecord batchRecordFrom(ResultSet row, SessionKey expectedKey)
+            throws SQLException {
         try {
+            if (!expectedKey.tenantId().equals(row.getString("tenant_id"))
+                    || !expectedKey.userId().equals(row.getString("user_id"))
+                    || !expectedKey.sessionId().equals(row.getString("session_id"))) {
+                throw new SessionStorageException(
+                        "Database identity mismatch while loading approval batch", null);
+            }
             return new BatchRecord(
                     row.getString("batch_id"),
                     row.getString("run_id"),
@@ -1969,7 +3135,8 @@ public final class JdbcSessionStore implements SessionStore {
                     nullableLong(row, "claimed_at_ms"),
                     row.getLong("created_at_ms"),
                     row.getLong("updated_at_ms"),
-                    nullableLong(row, "completed_at_ms"));
+                    nullableLong(row, "completed_at_ms"),
+                    nullableLong(row, "lease_expires_at_ms"));
         } catch (RuntimeException error) {
             throw new SessionStorageException("Cannot map approval batch row", error);
         }
@@ -1986,7 +3153,7 @@ public final class JdbcSessionStore implements SessionStore {
             statement.setString(3, key.sessionId());
             statement.setString(4, batchId);
             try (ResultSet row = statement.executeQuery()) {
-                return row.next() ? batchRecordFrom(row) : null;
+                return row.next() ? batchRecordFrom(row, key) : null;
             }
         }
     }
@@ -1994,13 +3161,20 @@ public final class JdbcSessionStore implements SessionStore {
     /** Builds the complete stored batch with frozen plan and approval views. */
     private StoredApprovalBatch storedBatchFrom(
             Connection connection, SessionKey key, BatchRecord batch) throws SQLException {
-        SuspendedToolBatch suspended =
-                approvalCodec.readSuspendedBatch(batch.frozenBatchJson());
+        SuspendedToolBatch suspended = readSuspendedBatch(connection, key, batch);
         List<ApprovalView> views = loadRequestRecords(connection, key, batch, false).stream()
                 .map(RequestRecord::view)
                 .toList();
+        Instant leaseExpiresAt = batch.leaseExpiresAtMs() == null
+                ? null
+                : Instant.ofEpochMilli(batch.leaseExpiresAtMs());
         return new StoredApprovalBatch(
-                suspended, batch.state(), batch.batchVersion(), views, batch.claimId());
+                suspended,
+                batch.state(),
+                batch.batchVersion(),
+                views,
+                batch.claimId(),
+                leaseExpiresAt);
     }
 
     /** Loads approval request rows ordered by call_index, optionally locking them in that order. */
@@ -2018,7 +3192,7 @@ public final class JdbcSessionStore implements SessionStore {
             try (ResultSet rows = statement.executeQuery()) {
                 List<RequestRecord> records = new ArrayList<>();
                 while (rows.next()) {
-                    records.add(requestRecordFrom(rows, batch));
+                    records.add(requestRecordFrom(rows, batch, key));
                 }
                 return List.copyOf(records);
             }
@@ -2026,8 +3200,15 @@ public final class JdbcSessionStore implements SessionStore {
     }
 
     /** Maps one approval request row together with its status and optional resolution. */
-    private RequestRecord requestRecordFrom(ResultSet row, BatchRecord batch) {
+    private RequestRecord requestRecordFrom(
+            ResultSet row, BatchRecord batch, SessionKey expectedKey) {
         try {
+            if (!expectedKey.tenantId().equals(row.getString("tenant_id"))
+                    || !expectedKey.userId().equals(row.getString("user_id"))
+                    || !expectedKey.sessionId().equals(row.getString("session_id"))) {
+                throw new SessionStorageException(
+                        "Database identity mismatch while loading approval request", null);
+            }
             String approvalId = row.getString("approval_id");
             String batchId = row.getString("batch_id");
             ApprovalRequest request = new ApprovalRequest(
@@ -2208,22 +3389,40 @@ public final class JdbcSessionStore implements SessionStore {
             String batchId,
             long expectedVersion,
             String claimId,
-            long nowMillis) throws SQLException {
+            long nowMillis,
+            Instant leaseExpiresAt) throws SQLException {
         String sql = "UPDATE ja_approval_batch SET batch_state = 'EXECUTING', claim_id = ?, "
-                + "claimed_at_ms = ?, batch_version = batch_version + 1, updated_at_ms = ? "
+                + "claimed_at_ms = ?, lease_expires_at_ms = ?, "
+                + "batch_version = batch_version + 1, updated_at_ms = ? "
                 + "WHERE tenant_id = ? AND user_id = ? AND session_id = ? AND batch_id = ? "
                 + "AND batch_state = 'READY' AND batch_version = ?";
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, claimId);
             statement.setLong(2, nowMillis);
-            statement.setLong(3, nowMillis);
-            statement.setString(4, key.tenantId());
-            statement.setString(5, key.userId());
-            statement.setString(6, key.sessionId());
-            statement.setString(7, batchId);
-            statement.setLong(8, expectedVersion);
+            if (leaseExpiresAt == null) {
+                statement.setNull(3, Types.BIGINT);
+            } else {
+                statement.setLong(3, leaseExpiresAt.toEpochMilli());
+            }
+            statement.setLong(4, nowMillis);
+            statement.setString(5, key.tenantId());
+            statement.setString(6, key.userId());
+            statement.setString(7, key.sessionId());
+            statement.setString(8, batchId);
+            statement.setLong(9, expectedVersion);
             return statement.executeUpdate();
         }
+    }
+
+    /** Extracts a runtime owner from structured claim ids, returning null for legacy synthetic ids. */
+    private static String claimOwner(String claimId) {
+        if (claimId == null || !claimId.startsWith("claim:")) {
+            return null;
+        }
+        int separator = claimId.indexOf(':', "claim:".length());
+        return separator > "claim:".length()
+                ? claimId.substring("claim:".length(), separator)
+                : null;
     }
 
     /** Marks an owned EXECUTING batch COMPLETED while preserving claim identity and bumping version. */
@@ -2336,36 +3535,87 @@ public final class JdbcSessionStore implements SessionStore {
         }
     }
 
-    /** Reads at most the declared content length from a bounded binary stream. */
+    /** Reads at most the declared content length with a strict 25 MiB allocation and stream ceiling. */
     private static byte[] readBoundedContent(ResultSet row, long expectedSize) throws SQLException {
-        if (expectedSize < 0 || expectedSize > Integer.MAX_VALUE - 8) {
-            throw new SQLException("Attachment size is outside supported range: " + expectedSize);
+        if (expectedSize < 0 || expectedSize > MAX_ATTACHMENT_BYTES) {
+            throw new SessionStorageException(
+                    "Attachment size is outside supported range: " + expectedSize, null);
         }
+        long readLimit = Math.min(expectedSize, MAX_ATTACHMENT_BYTES) + 1;
         try (InputStream stream = row.getBinaryStream("content_data")) {
             if (stream == null) {
-                throw new SQLException("Attachment content stream is null");
+                throw new SessionStorageException("Attachment content stream is null", null);
             }
             ByteArrayOutputStream content = new ByteArrayOutputStream(
                     (int) Math.min(expectedSize, 8192L));
             byte[] buffer = new byte[8192];
             long total = 0;
-            int read;
-            while ((read = stream.read(buffer)) != -1) {
+            while (total < readLimit) {
+                int remaining = (int) Math.min(buffer.length, readLimit - total);
+                int read = stream.read(buffer, 0, remaining);
+                if (read == -1) {
+                    break;
+                }
                 total += read;
                 if (total > expectedSize) {
-                    throw new SQLException("Attachment content exceeds declared size");
+                    throw new SessionStorageException(
+                            "Attachment content exceeds declared size: " + expectedSize, null);
                 }
                 content.write(buffer, 0, read);
             }
             if (total != expectedSize) {
-                throw new SQLException(
+                throw new SessionStorageException(
                         "Attachment content size mismatch: expected " + expectedSize
-                                + " but was " + total);
+                                + " but was " + total,
+                        null);
             }
             return content.toByteArray();
         } catch (java.io.IOException error) {
-            throw new SQLException("Cannot read attachment content stream", error);
+            throw new SessionStorageException("Cannot read attachment content stream", error);
         }
+    }
+
+    /** Verifies materialized attachment bytes match the stored digest before returning them. */
+    private static void verifyAttachmentDigest(AttachmentRef reference, byte[] content) {
+        String actualDigest = sha256Hex(content);
+        if (!actualDigest.equalsIgnoreCase(reference.sha256())) {
+            throw new SessionStorageException(
+                    "Attachment '" + reference.attachmentId()
+                            + "' failed SHA-256 integrity verification",
+                    null);
+        }
+    }
+
+    /** Rejects a new run start while this session already owns a durable active run. */
+    private static void requireNoActiveRun(Connection connection, SessionKey key)
+            throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(SELECT_ACTIVE_RUN)) {
+            statement.setString(1, key.tenantId());
+            statement.setString(2, key.userId());
+            statement.setString(3, key.sessionId());
+            try (ResultSet row = statement.executeQuery()) {
+                if (row.next()) {
+                    throw new SessionBusyException(key.sessionId());
+                }
+            }
+        }
+    }
+
+    /** Enforces exact domain-key equality on a fetched row as defense against collation collapse. */
+    private static void requireExactSessionKey(
+            SessionKey expected, SessionKey actual, String action) {
+        if (!expected.equals(actual)) {
+            throw identityMismatch(action, expected, actual);
+        }
+    }
+
+    /** Builds a consistent storage diagnostic when a database row violates exact identity semantics. */
+    private static SessionStorageException identityMismatch(
+            String action, SessionKey expected, SessionKey actual) {
+        return new SessionStorageException(
+                "Database identity mismatch during " + action + ": expected " + expected
+                        + " but found " + actual,
+                null);
     }
 
     /** Validates a non-null, non-blank persisted identifier. */
@@ -2400,7 +3650,12 @@ public final class JdbcSessionStore implements SessionStore {
             statement.setString(2, key.userId());
             statement.setString(3, key.sessionId());
             try (ResultSet row = statement.executeQuery()) {
-                return row.next() ? codec.snapshotFrom(row) : null;
+                if (!row.next()) {
+                    return null;
+                }
+                SessionSnapshot snapshot = codec.snapshotFrom(row);
+                requireExactSessionKey(key, snapshot.key(), "find session");
+                return snapshot;
             }
         }
     }
@@ -2443,7 +3698,7 @@ public final class JdbcSessionStore implements SessionStore {
     private static Optional<String> findRunId(
             Connection connection, SessionKey key, String operationKey) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT run_id FROM ja_session_operation "
+                "SELECT operation_key, run_id FROM ja_session_operation "
                         + "WHERE tenant_id = ? AND user_id = ? AND session_id = ? "
                         + "AND operation_key = ?")) {
             statement.setString(1, key.tenantId());
@@ -2451,7 +3706,14 @@ public final class JdbcSessionStore implements SessionStore {
             statement.setString(3, key.sessionId());
             statement.setString(4, operationKey);
             try (ResultSet row = statement.executeQuery()) {
-                return row.next() ? Optional.of(row.getString("run_id")) : Optional.empty();
+                if (!row.next()) {
+                    return Optional.empty();
+                }
+                if (!operationKey.equals(row.getString("operation_key"))) {
+                    throw new SessionStorageException(
+                            "Database identity mismatch while loading operation key", null);
+                }
+                return Optional.of(row.getString("run_id"));
             }
         }
     }
@@ -2491,6 +3753,64 @@ public final class JdbcSessionStore implements SessionStore {
             statement.setString(2, key.userId());
             statement.setString(3, thirdIdentity);
             statement.executeUpdate();
+        }
+    }
+
+    /** Resolves a current token for legacy owner-id calls; the transaction revalidates its generation. */
+    private RunOwnership requireOwnership(SessionKey key, String runId, String ownerId) {
+        Objects.requireNonNull(ownerId, "ownerId");
+        StoredRun run = findRun(key, runId)
+                .orElseThrow(() -> new SessionConflictException(
+                        key.sessionId(), "Run id '" + runId + "' does not exist for this session"));
+        RunOwnership current = run.executionOwnership();
+        if (current == null || !current.executionOwner().equals(ownerId)) {
+            throw new SessionConflictException(
+                    key.sessionId(), "Run '" + runId + "' is not owned by runtime " + ownerId);
+        }
+        return current;
+    }
+
+    /**
+     * Verifies owner, generation, lifecycle, and active-run fencing while the run row is locked.
+     *
+     * <p>Lease expiration controls acquisition of the next generation; every mutation still checks
+     * the exact generation so a stale runtime cannot write even after another owner has taken over.
+     */
+    private static void verifyRunOwnership(
+            Connection connection,
+            SessionKey key,
+            StoredRun existing,
+            RunOwnership ownership) throws SQLException {
+        if (existing == null) {
+            throw new SessionConflictException(
+                    key.sessionId(), "Run record does not exist for ownership fencing");
+        }
+        if (existing.state().isTerminal()) {
+            throw new SessionConflictException(
+                    key.sessionId(), "Run '" + existing.runId() + "' is already terminal");
+        }
+        RunOwnership recorded = existing.executionOwnership();
+        if (recorded == null) {
+            if (ownership != null) {
+                throw new SessionConflictException(
+                        key.sessionId(), "Run '" + existing.runId() + "' has no execution owner");
+            }
+        } else if (ownership == null || !recorded.matches(ownership)) {
+            throw new SessionConflictException(
+                    key.sessionId(),
+                    "Run '" + existing.runId() + "' is fenced by a different execution generation");
+        }
+        try (PreparedStatement statement = connection.prepareStatement(SELECT_ACTIVE_RUN)) {
+            statement.setString(1, key.tenantId());
+            statement.setString(2, key.userId());
+            statement.setString(3, key.sessionId());
+            try (ResultSet row = statement.executeQuery()) {
+                if (row.next() && !existing.runId().equals(row.getString("run_id"))) {
+                    throw new SessionConflictException(
+                            key.sessionId(),
+                            "Run '" + existing.runId() + "' is not the active durable run");
+                }
+            }
         }
     }
 
@@ -2544,6 +3864,12 @@ public final class JdbcSessionStore implements SessionStore {
                 "Operation key '" + operationKey + "' is already bound to run '" + existingRunId + "'");
     }
 
+    /** Reads a nullable millisecond timestamp column. */
+    private static Instant nullableInstant(ResultSet row, String column) throws SQLException {
+        Long value = nullableLong(row, column);
+        return value == null ? null : Instant.ofEpochMilli(value);
+    }
+
     /** Reads a nullable BIGINT column using wasNull to distinguish SQL null from zero. */
     private static Long nullableLong(ResultSet row, String column) throws SQLException {
         long value = row.getLong(column);
@@ -2558,6 +3884,65 @@ public final class JdbcSessionStore implements SessionStore {
     /** Normalizes nullable partition values exactly like {@link SessionKey}. */
     private static String normalize(String value, String defaultValue) {
         return value == null || value.isBlank() ? defaultValue : value;
+    }
+
+    /**
+     * Attachment writer which collects pending queue attachment bodies for the suspension transaction.
+     *
+     * <p>The same batch is encoded into both the frozen batch JSON and the continuation JSON using
+     * one collector, so identical queue payloads reuse one durable reference and one stored row
+     * instead of duplicating binary columns or losing the link between both stored representations.
+     */
+    private static final class QueueAttachmentCollector implements AttachmentWriter {
+        private final Map<String, AttachmentRef> references = new LinkedHashMap<>();
+        private final Map<String, StoredAttachment> attachments = new LinkedHashMap<>();
+
+        @Override
+        public AttachmentRef write(AttachmentContent content) {
+            Objects.requireNonNull(content, "content");
+            byte[] bytes;
+            try {
+                bytes = Base64.getDecoder().decode(content.base64Data());
+            } catch (IllegalArgumentException error) {
+                throw JaException.invalidAttachment(
+                        "Cannot encode pending queue attachment with invalid base64 payload",
+                        error);
+            }
+            if (bytes.length > MAX_ATTACHMENT_BYTES) {
+                throw JaException.invalidAttachment(
+                        "Pending queue attachment exceeds supported size: " + bytes.length);
+            }
+            String digest = sha256Hex(bytes);
+            String fileName = content instanceof DocumentContent document
+                    ? document.fileName()
+                    : null;
+            String key = content.modality().name()
+                    + "|" + content.mimeType()
+                    + "|" + (fileName == null ? "" : fileName)
+                    + "|" + bytes.length
+                    + "|" + digest;
+            AttachmentRef existing = references.get(key);
+            if (existing != null) {
+                return existing;
+            }
+            AttachmentRef reference = new AttachmentRef(
+                    "att-" + UUID.randomUUID(),
+                    content.modality(),
+                    content.mimeType(),
+                    fileName,
+                    bytes.length,
+                    digest);
+            references.put(key, reference);
+            attachments.put(
+                    reference.attachmentId(),
+                    new StoredAttachment(reference, bytes));
+            return reference;
+        }
+
+        /** Returns every distinct pending queue attachment collected so far. */
+        List<StoredAttachment> attachments() {
+            return List.copyOf(attachments.values());
+        }
     }
 
     /** Attachment entry/block location derived from message payload references or batch fallback. */
@@ -2581,7 +3966,8 @@ public final class JdbcSessionStore implements SessionStore {
             Long claimedAtMs,
             long createdAtMs,
             long updatedAtMs,
-            Long completedAtMs) {
+            Long completedAtMs,
+            Long leaseExpiresAtMs) {
     }
 
     /** Approval request row paired with its current safe view. */

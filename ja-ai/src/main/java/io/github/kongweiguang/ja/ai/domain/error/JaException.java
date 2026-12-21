@@ -164,6 +164,22 @@ public class JaException extends RuntimeException {
         return new JaException(JaErrorCode.OUTPUT_VALIDATION_FAILED, false, 422, null, message, cause);
     }
 
+    /**
+     * Creates an explicit unsupported structured-response-format failure for an upstream rejection.
+     *
+     * <p>The default 400 status reflects a provider refusing the requested response format before
+     * accepting the request; callers preserving an upstream status use the overload below.
+     */
+    public static JaException unsupportedResponseFormat(String message) {
+        return unsupportedResponseFormat(400, message);
+    }
+
+    /** Creates an unsupported response-format failure while retaining the upstream HTTP status. */
+    public static JaException unsupportedResponseFormat(int status, String message) {
+        return new JaException(
+                JaErrorCode.UNSUPPORTED_RESPONSE_FORMAT, false, status, null, message, null);
+    }
+
     /** Creates an approval state conflict failure mapped to HTTP 409. */
     public static JaException approvalConflict(String message) {
         return new JaException(JaErrorCode.APPROVAL_CONFLICT, false, 409, null, message, null);

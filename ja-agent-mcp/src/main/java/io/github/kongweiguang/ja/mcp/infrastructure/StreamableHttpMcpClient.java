@@ -225,7 +225,8 @@ public final class StreamableHttpMcpClient implements McpClient {
                 .put("arguments", arguments)
                 .build();
         JsonObject response = requestEnvelope("tools/call", params, cancellation, true);
-        return decoder.callResult(decoder.resultObject(response, "tools/call"));
+        return decoder.callResult(
+                decoder.resultObject(response, "tools/call"), config.id(), toolName);
     }
 
     /** Probes initialization and discovery, converting ordinary server failures into a status snapshot. */

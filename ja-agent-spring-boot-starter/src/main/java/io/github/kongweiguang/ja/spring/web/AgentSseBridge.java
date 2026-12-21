@@ -12,6 +12,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
@@ -32,9 +33,16 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
  *
  * <p>A disconnected response owns only its subscription and scheduled callbacks. It never aborts or
  * cancels the underlying run, so a later request can replay retained history using Last-Event-ID.
- * Every connection has its own bounded outbound queue and dedicated virtual-thread writer, while the
- * shared scheduler only performs non-blocking queue offers and lifecycle callbacks. A slow or blocked
- * client therefore cannot stall heartbeat, timeout, or cleanup for any other connection.
+ * Each connection has a bounded outbound queue and schedules an on-demand drain virtual thread only
+ * while frames are waiting; an idle or suspended connection therefore parks no writer thread. The
+ * shared scheduler only performs non-blocking queue offers and lifecycle callbacks, so a slow or
+ * blocked client cannot stall heartbeat, timeout, or cleanup for any other connection.
+ *
+ * <p>Reconnect cursors are epoch-aware. A client cursor may be a legacy sequence number or an
+ * {@code <epoch>:<sequence>} Last-Event-ID, optionally combined with the
+ * {@code X-Ja-Stream-Epoch} header. An epoch mismatch resets replay to sequence zero for the new
+ * stream, while an evicted same-epoch history gap emits an explicit {@code stream_gap} frame before
+ * the retained events.
  *
  * @author kongweiguang
  */
@@ -43,9 +51,12 @@ public class AgentSseBridge implements AutoCloseable {
     private static final Duration DEFAULT_HEARTBEAT_INTERVAL = Duration.ofSeconds(15);
     private static final int SEND_QUEUE_CAPACITY = 128;
     private static final AtomicLong CONNECTION_IDS = new AtomicLong();
+    /** Default policy: finish the response right after delivering a suspension event. */
+    public static final boolean DEFAULT_COMPLETE_ON_SUSPEND = true;
 
     private final ObjectMapper defaultObjectMapper;
     private final Duration heartbeatInterval;
+    private final String streamEpoch;
     private final ScheduledExecutorService scheduler;
     private final Set<Bridge> bridges = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean ownerClosed = new AtomicBoolean();
@@ -54,25 +65,57 @@ public class AgentSseBridge implements AutoCloseable {
     private final AtomicInteger createdReplayThreads = new AtomicInteger();
     private final AtomicInteger finishedReplayThreads = new AtomicInteger();
 
-    /** Creates a bridge with a clean mapper and a fifteen-second heartbeat. */
+    /**
+     * Parsed SSE reconnect cursor containing an optional epoch and a non-negative sequence.
+     *
+     * @param streamEpoch previous stream epoch, or {@code null} for legacy sequence-only cursors
+     * @param afterSequence last sequence already received by the client, or zero for a new stream
+     * @author kongweiguang
+     */
+    public record StreamCursor(String streamEpoch, long afterSequence) {
+        /** Normalizes blank epochs to {@code null} and negative sequences to zero. */
+        public StreamCursor {
+            streamEpoch = streamEpoch == null || streamEpoch.isBlank() ? null : streamEpoch;
+            afterSequence = Math.max(0L, afterSequence);
+        }
+    }
+
+    /** Creates a bridge with a clean mapper, a fifteen-second heartbeat, and a fresh stream epoch. */
     public AgentSseBridge() {
-        this(new ObjectMapper(), DEFAULT_HEARTBEAT_INTERVAL);
+        this(new ObjectMapper(), DEFAULT_HEARTBEAT_INTERVAL, freshEpoch());
     }
 
     /** Creates a bridge using the application's mapper for convenience overloads. */
     public AgentSseBridge(ObjectMapper defaultObjectMapper) {
-        this(defaultObjectMapper, DEFAULT_HEARTBEAT_INTERVAL);
+        this(defaultObjectMapper, DEFAULT_HEARTBEAT_INTERVAL, freshEpoch());
     }
 
     /** Creates a bridge with a custom heartbeat interval, useful for proxies and focused tests. */
     public AgentSseBridge(Duration heartbeatInterval) {
-        this(new ObjectMapper(), heartbeatInterval);
+        this(new ObjectMapper(), heartbeatInterval, freshEpoch());
     }
 
-    /** Creates a bridge with explicit mapper and heartbeat settings. */
+    /** Creates a bridge with an explicit stream epoch and a fifteen-second heartbeat. */
+    public AgentSseBridge(String streamEpoch) {
+        this(new ObjectMapper(), DEFAULT_HEARTBEAT_INTERVAL, streamEpoch);
+    }
+
+    /** Creates a bridge with an explicit heartbeat interval and stream epoch. */
+    public AgentSseBridge(Duration heartbeatInterval, String streamEpoch) {
+        this(new ObjectMapper(), heartbeatInterval, streamEpoch);
+    }
+
+    /** Creates a bridge with explicit mapper and heartbeat settings and a fresh stream epoch. */
     public AgentSseBridge(ObjectMapper defaultObjectMapper, Duration heartbeatInterval) {
+        this(defaultObjectMapper, heartbeatInterval, freshEpoch());
+    }
+
+    /** Creates a bridge with explicit mapper, heartbeat settings, and stream epoch metadata. */
+    public AgentSseBridge(
+            ObjectMapper defaultObjectMapper, Duration heartbeatInterval, String streamEpoch) {
         this.defaultObjectMapper = Objects.requireNonNull(defaultObjectMapper, "defaultObjectMapper");
         this.heartbeatInterval = requirePositive(heartbeatInterval, "heartbeatInterval");
+        this.streamEpoch = requireEpoch(streamEpoch);
         scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "ja-sse-bridge-scheduler");
             thread.setDaemon(true);
@@ -80,21 +123,113 @@ public class AgentSseBridge implements AutoCloseable {
         });
     }
 
-    /** Bridges a run using this bridge's default mapper without closing on suspension. */
+    /** Returns the stream epoch attached to every serialized frame emitted by this bridge. */
+    public String streamEpoch() {
+        return streamEpoch;
+    }
+
+    /** Generates a fresh process-local epoch used to distinguish reconnect cursors across restarts. */
+    private static String freshEpoch() {
+        return UUID.randomUUID().toString();
+    }
+
+    /** Validates a non-blank explicit stream epoch before publishing it in SSE payloads. */
+    private static String requireEpoch(String value) {
+        Objects.requireNonNull(value, "streamEpoch");
+        if (value.isBlank()) {
+            throw new IllegalArgumentException("streamEpoch cannot be blank");
+        }
+        return value;
+    }
+
+    /**
+     * Parses a Last-Event-ID and optional {@code X-Ja-Stream-Epoch} header into a reconnect cursor.
+     *
+     * <p>Both {@code <epoch>:<sequence>} and legacy {@code <sequence>} ids are accepted. A non-blank
+     * explicit epoch header takes precedence over an epoch embedded in the Last-Event-ID value.
+     * Malformed ids fail closed to sequence zero so a client replays rather than silently skipping
+     * history.
+     */
+    public static StreamCursor parseLastEventId(String lastEventId, String streamEpochHeader) {
+        String headerEpoch = streamEpochHeader == null ? null : streamEpochHeader.trim();
+        String epochFromId = null;
+        long sequence = 0L;
+        String raw = lastEventId == null ? "" : lastEventId.trim();
+        if (!raw.isEmpty()) {
+            int separator = raw.lastIndexOf(':');
+            if (separator >= 0) {
+                String epochPart = raw.substring(0, separator).trim();
+                Long parsed = parseSequence(raw.substring(separator + 1).trim());
+                if (!epochPart.isEmpty() && parsed != null) {
+                    epochFromId = epochPart;
+                    sequence = parsed;
+                } else {
+                    Long legacy = parseSequence(raw);
+                    sequence = legacy == null ? 0L : legacy;
+                }
+            } else {
+                Long parsed = parseSequence(raw);
+                sequence = parsed == null ? 0L : parsed;
+            }
+        }
+        String epoch = headerEpoch == null || headerEpoch.isEmpty() ? epochFromId : headerEpoch;
+        return new StreamCursor(epoch, sequence);
+    }
+
+    /** Parses a Last-Event-ID without a separate epoch header. */
+    public static StreamCursor parseLastEventId(String lastEventId) {
+        return parseLastEventId(lastEventId, null);
+    }
+
+    /** Parses a non-negative sequence, returning {@code null} for malformed or negative input. */
+    private static Long parseSequence(String value) {
+        try {
+            long parsed = Long.parseLong(value);
+            return parsed >= 0L ? parsed : null;
+        } catch (NumberFormatException invalid) {
+            return null;
+        }
+    }
+
+    /**
+     * Bridges a run using the default mapper and default suspension completion policy.
+     *
+     * <p>Suspension completes the HTTP response by default so no long-lived suspended connection
+     * keeps any writer resource; callers that intentionally follow a resumed run over one response
+     * can pass {@code completeOnSuspend=false} to the explicit overload.
+     */
     public SseEmitter bridge(AgentRun run, long afterSequence, Duration timeout) {
-        return bridge(run, afterSequence, timeout, defaultObjectMapper, false);
+        return bridge(
+                run,
+                afterSequence,
+                null,
+                timeout,
+                defaultObjectMapper,
+                DEFAULT_COMPLETE_ON_SUSPEND);
     }
 
     /** Bridges a run with the default mapper and an explicit suspension completion policy. */
     public SseEmitter bridge(
             AgentRun run, long afterSequence, Duration timeout, boolean completeOnSuspend) {
-        return bridge(run, afterSequence, timeout, defaultObjectMapper, completeOnSuspend);
+        return bridge(
+                run,
+                afterSequence,
+                null,
+                timeout,
+                defaultObjectMapper,
+                completeOnSuspend);
     }
 
-    /** Bridges a run using an explicit mapper without closing on suspension. */
+    /** Bridges a run using an explicit mapper and the default suspension completion policy. */
     public SseEmitter bridge(
             AgentRun run, long afterSequence, Duration timeout, ObjectMapper objectMapper) {
-        return bridge(run, afterSequence, timeout, objectMapper, false);
+        return bridge(
+                run,
+                afterSequence,
+                null,
+                timeout,
+                objectMapper,
+                DEFAULT_COMPLETE_ON_SUSPEND);
     }
 
     /**
@@ -102,10 +237,11 @@ public class AgentSseBridge implements AutoCloseable {
      *
      * <p>The subscription replays retained history itself; the sequence high-water mark removes the
      * resulting duplicates while the connection ingest monitor closes the history/subscribe race. All
-     * writes happen on the connection's own virtual thread so one blocked client never blocks another.
-     * When {@code completeOnSuspend} is enabled, a delivered {@code run_suspended} event is followed
-     * by an orderly response completion, releasing the HTTP connection while the suspended run keeps
-     * its durable identity so a later request can reconnect from the suspension sequence.
+     * writes happen on an on-demand drain virtual thread that exits immediately when the outbound
+     * queue empties, so one blocked client never blocks another and idle connections retain no parked
+     * writer. When {@code completeOnSuspend} is enabled, a delivered {@code run_suspended} event is
+     * followed by an orderly response completion, releasing the HTTP connection while the suspended
+     * run keeps its durable identity so a later request can reconnect from the suspension sequence.
      *
      * @param run background run to observe, never owned or cancelled by this connection
      * @param afterSequence last sequence received by the client, or zero for a new subscription
@@ -117,6 +253,75 @@ public class AgentSseBridge implements AutoCloseable {
     public SseEmitter bridge(
             AgentRun run,
             long afterSequence,
+            Duration timeout,
+            ObjectMapper objectMapper,
+            boolean completeOnSuspend) {
+        return bridge(run, afterSequence, null, timeout, objectMapper, completeOnSuspend);
+    }
+
+    /** Bridges a run with an explicit previous stream epoch for epoch-aware replay filtering. */
+    public SseEmitter bridge(
+            AgentRun run, long afterSequence, String afterEpoch, Duration timeout) {
+        return bridge(
+                run,
+                afterSequence,
+                afterEpoch,
+                timeout,
+                defaultObjectMapper,
+                DEFAULT_COMPLETE_ON_SUSPEND);
+    }
+
+    /** Bridges a run with an explicit previous epoch and suspension completion policy. */
+    public SseEmitter bridge(
+            AgentRun run,
+            long afterSequence,
+            String afterEpoch,
+            Duration timeout,
+            boolean completeOnSuspend) {
+        return bridge(
+                run,
+                afterSequence,
+                afterEpoch,
+                timeout,
+                defaultObjectMapper,
+                completeOnSuspend);
+    }
+
+    /** Bridges a run with an explicit previous epoch and mapper. */
+    public SseEmitter bridge(
+            AgentRun run,
+            long afterSequence,
+            String afterEpoch,
+            Duration timeout,
+            ObjectMapper objectMapper) {
+        return bridge(
+                run,
+                afterSequence,
+                afterEpoch,
+                timeout,
+                objectMapper,
+                DEFAULT_COMPLETE_ON_SUSPEND);
+    }
+
+    /** Alternate argument order for callers that place the epoch before the sequence. */
+    public SseEmitter bridge(
+            AgentRun run, String afterEpoch, long afterSequence, Duration timeout) {
+        return bridge(run, afterSequence, afterEpoch, timeout);
+    }
+
+    /**
+     * Creates an epoch-aware SSE response for one background run.
+     *
+     * <p>When {@code afterEpoch} is non-null and differs from this bridge's current stream epoch,
+     * the supplied sequence belongs to an older stream and is ignored: replay resets to sequence
+     * zero and the first replayed frame carries explicit stream-reset metadata. For matching or
+     * legacy cursors, evicted history is reported through a {@code stream_gap} frame before
+     * retained events are replayed.
+     */
+    public SseEmitter bridge(
+            AgentRun run,
+            long afterSequence,
+            String afterEpoch,
             Duration timeout,
             ObjectMapper objectMapper,
             boolean completeOnSuspend) {
@@ -135,6 +340,7 @@ public class AgentSseBridge implements AutoCloseable {
                 run,
                 emitter,
                 Math.max(0L, afterSequence),
+                afterEpoch,
                 timeout,
                 new AgentEventSerializer(objectMapper),
                 completeOnSuspend);
@@ -150,6 +356,80 @@ public class AgentSseBridge implements AutoCloseable {
         return emitter;
     }
 
+    /** Bridges a run using a raw Last-Event-ID value with the default mapper and suspension policy. */
+    public SseEmitter bridge(AgentRun run, String lastEventId, Duration timeout) {
+        return bridgeFromLastEventId(
+                run,
+                lastEventId,
+                null,
+                timeout,
+                defaultObjectMapper,
+                DEFAULT_COMPLETE_ON_SUSPEND);
+    }
+
+    /** Bridges a run using Last-Event-ID plus an optional X-Ja-Stream-Epoch header. */
+    public SseEmitter bridge(
+            AgentRun run, String lastEventId, String streamEpochHeader, Duration timeout) {
+        return bridgeFromLastEventId(
+                run,
+                lastEventId,
+                streamEpochHeader,
+                timeout,
+                defaultObjectMapper,
+                DEFAULT_COMPLETE_ON_SUSPEND);
+    }
+
+    /** Bridges a run using Last-Event-ID, epoch header, and an explicit mapper. */
+    public SseEmitter bridge(
+            AgentRun run,
+            String lastEventId,
+            String streamEpochHeader,
+            Duration timeout,
+            ObjectMapper objectMapper) {
+        return bridgeFromLastEventId(
+                run,
+                lastEventId,
+                streamEpochHeader,
+                timeout,
+                objectMapper,
+                DEFAULT_COMPLETE_ON_SUSPEND);
+    }
+
+    /** Bridges a run using Last-Event-ID, epoch header, mapper, and suspension policy. */
+    public SseEmitter bridge(
+            AgentRun run,
+            String lastEventId,
+            String streamEpochHeader,
+            Duration timeout,
+            ObjectMapper objectMapper,
+            boolean completeOnSuspend) {
+        return bridgeFromLastEventId(
+                run,
+                lastEventId,
+                streamEpochHeader,
+                timeout,
+                objectMapper,
+                completeOnSuspend);
+    }
+
+    /** Parses the raw reconnect headers and delegates to the epoch-aware bridge overload. */
+    private SseEmitter bridgeFromLastEventId(
+            AgentRun run,
+            String lastEventId,
+            String streamEpochHeader,
+            Duration timeout,
+            ObjectMapper objectMapper,
+            boolean completeOnSuspend) {
+        StreamCursor cursor = parseLastEventId(lastEventId, streamEpochHeader);
+        return bridge(
+                run,
+                cursor.afterSequence(),
+                cursor.streamEpoch(),
+                timeout,
+                objectMapper,
+                completeOnSuspend);
+    }
+
     /** Creates the emitter; subclasses can supply a recording emitter for transport-level tests. */
     protected SseEmitter createEmitter(Duration timeout) {
         return new SseEmitter(saturatedMillis(timeout));
@@ -160,14 +440,24 @@ public class AgentSseBridge implements AutoCloseable {
         return bridges.size();
     }
 
-    /** Returns how many writer virtual threads have not finished yet, for lifecycle tests. */
+    /** Returns how many drain virtual threads have not finished yet, for lifecycle tests. */
     int activeWriterThreadCount() {
         return createdWriterThreads.get() - finishedWriterThreads.get();
     }
 
-    /** Returns how many writer virtual threads were created so tests can assert zero creation. */
+    /** Returns how many drain virtual threads were created so tests can assert on-demand draining. */
     int createdWriterThreadCount() {
         return createdWriterThreads.get();
+    }
+
+    /** Returns how many drain virtual threads have finished so tests can assert cleanup. */
+    int finishedWriterThreadCount() {
+        return finishedWriterThreads.get();
+    }
+
+    /** Returns how many replay virtual threads have finished so tests can assert cleanup. */
+    int finishedReplayThreadCount() {
+        return finishedReplayThreads.get();
     }
 
     /** Returns how many replay virtual threads have not finished yet, for lifecycle tests. */
@@ -240,13 +530,21 @@ public class AgentSseBridge implements AutoCloseable {
         return value;
     }
 
-    /** Outbound frames serialized by one connection's dedicated writer loop. */
+    /** Outbound frames serialized on demand by one connection's drain worker. */
     private sealed interface OutboundFrame
-            permits EventFrame, HeartbeatFrame, CompleteFrame, CloseFrame {
+            permits EventFrame, StreamGapFrame, HeartbeatFrame, CompleteFrame {
     }
 
-    /** One sequenced event waiting for the connection writer. */
+    /** One sequenced event waiting for the connection drain worker. */
     private record EventFrame(SequencedEvent<AgentEvent> event) implements OutboundFrame {
+    }
+
+    /** Explicit same-epoch history-gap notice emitted before retained replay events. */
+    private record StreamGapFrame(
+            long requestedAfterSequence,
+            long earliestAvailableSequence,
+            String streamEpoch,
+            String reason) implements OutboundFrame {
     }
 
     /** Marker requesting an SSE keep-alive comment without changing the event sequence. */
@@ -259,11 +557,6 @@ public class AgentSseBridge implements AutoCloseable {
         INSTANCE
     }
 
-    /** Marker waking a blocked writer after its connection closes, even if the queue was empty. */
-    private enum CloseFrame implements OutboundFrame {
-        INSTANCE
-    }
-
     /**
      * One connection's subscription, sequence high-water mark, bounded outbound queue, and resources.
      *
@@ -273,7 +566,9 @@ public class AgentSseBridge implements AutoCloseable {
         private final long connectionId;
         private final AgentRun run;
         private final SseEmitter emitter;
-        private final long afterSequence;
+        private final long requestedAfterSequence;
+        private final String requestedAfterEpoch;
+        private final boolean epochReset;
         private final Duration timeout;
         private final AgentEventSerializer serializer;
         private final boolean completeOnSuspend;
@@ -281,39 +576,47 @@ public class AgentSseBridge implements AutoCloseable {
         private final Object lifecycleLock = new Object();
         private final BlockingQueue<OutboundFrame> outbound = new ArrayBlockingQueue<>(SEND_QUEUE_CAPACITY);
         private final AtomicBoolean closed = new AtomicBoolean();
+        private final AtomicBoolean draining = new AtomicBoolean();
+        private final AtomicReference<Thread> drainThread = new AtomicReference<>();
         private final AtomicReference<AutoCloseable> subscription = new AtomicReference<>();
 
         private volatile ScheduledFuture<?> heartbeatFuture;
         private volatile ScheduledFuture<?> timeoutFuture;
-        private volatile Thread writerThread;
         private volatile Thread replayThread;
         private volatile boolean terminalEvent;
         private long lastSequence;
+        private boolean streamResetNoticePending;
 
         /** Captures only connection state; the run remains independently owned by its session. */
         private Bridge(
                 AgentRun run,
                 SseEmitter emitter,
                 long afterSequence,
+                String afterEpoch,
                 Duration timeout,
                 AgentEventSerializer serializer,
                 boolean completeOnSuspend) {
             connectionId = CONNECTION_IDS.incrementAndGet();
             this.run = run;
             this.emitter = emitter;
-            this.afterSequence = afterSequence;
+            this.requestedAfterSequence = afterSequence;
+            this.requestedAfterEpoch =
+                    afterEpoch == null || afterEpoch.isBlank() ? null : afterEpoch;
+            this.epochReset = requestedAfterEpoch != null
+                    && !requestedAfterEpoch.equals(streamEpoch);
             this.timeout = timeout;
             this.serializer = serializer;
             this.completeOnSuspend = completeOnSuspend;
-            lastSequence = afterSequence;
+            this.lastSequence = epochReset ? 0L : requestedAfterSequence;
+            this.streamResetNoticePending = epochReset;
         }
 
         /**
-         * Starts this connection's writer, lightweight timers, and asynchronous replay thread.
+         * Starts lightweight timers and asynchronous replay for this connection.
          *
-         * <p>All creation happens under the same lifecycle lock used by {@link #closeConnection()},
-         * so a close either wins first and prevents every worker from being created, or waits until
-         * the references are published and then cancels, interrupts, and wakes them deterministically.
+         * <p>No persistent writer is started here. Drain workers are created on demand when a frame
+         * is queued and exit as soon as the queue empties, so idle and suspended connections keep
+         * zero parked writer threads.
          */
         private void start() {
             AutoCloseable danglingSubscription = null;
@@ -323,11 +626,6 @@ public class AgentSseBridge implements AutoCloseable {
                     return;
                 }
                 try {
-                    writerThread = startTrackedVirtualThread(
-                            "ja-sse-writer-" + connectionId,
-                            createdWriterThreads,
-                            finishedWriterThreads,
-                            this::writeLoop);
                     scheduleLocked();
                     replayThread = startTrackedVirtualThread(
                             "ja-sse-replay-" + connectionId,
@@ -355,18 +653,41 @@ public class AgentSseBridge implements AutoCloseable {
                     this::timeout, Math.max(0L, saturatedMillis(timeout)), TimeUnit.MILLISECONDS);
         }
 
-        /** Replays a stable history snapshot and subscribes while holding the connection ingest lock. */
+        /**
+         * Replays a stable history snapshot and subscribes while holding the connection ingest lock.
+         *
+         * <p>Epoch mismatch is evaluated before sequence filtering so an old cursor sequence can
+         * never suppress events of a restarted stream. A same-epoch cursor older than the earliest
+         * retained event queues an explicit gap notice ahead of the retained replay events.
+         */
         private void startSubscription() {
             try {
                 synchronized (ingestLock) {
                     if (closed.get()) {
                         return;
                     }
-                    List<SequencedEvent<AgentEvent>> history = run.events().historySince(afterSequence)
+                    List<SequencedEvent<AgentEvent>> retained = run.events().historySince(0L)
                             .stream()
                             .sorted(Comparator.comparingLong(SequencedEvent::sequence))
                             .toList();
-                    for (SequencedEvent<AgentEvent> event : history) {
+                    if (!epochReset
+                            && requestedAfterSequence > 0L
+                            && !retained.isEmpty()) {
+                        long earliestAvailable = retained.getFirst().sequence();
+                        if (requestedAfterSequence < earliestAvailable - 1L) {
+                            if (!enqueueReplayGapLocked(
+                                    requestedAfterSequence,
+                                    earliestAvailable,
+                                    "history_evicted")) {
+                                return;
+                            }
+                        }
+                    }
+                    long effectiveAfterSequence = epochReset ? 0L : requestedAfterSequence;
+                    for (SequencedEvent<AgentEvent> event : retained) {
+                        if (event.sequence() <= effectiveAfterSequence) {
+                            continue;
+                        }
                         if (!enqueueReplayEventLocked(event)) {
                             return;
                         }
@@ -400,6 +721,25 @@ public class AgentSseBridge implements AutoCloseable {
             }
         }
 
+        /** Queues an explicit history-gap frame ahead of retained replay events. */
+        private boolean enqueueReplayGapLocked(
+                long requested, long earliestAvailable, String reason) {
+            OutboundFrame frame = new StreamGapFrame(
+                    requested, earliestAvailable, streamEpoch, reason);
+            while (!closed.get()) {
+                try {
+                    if (outbound.offer(frame, 100L, TimeUnit.MILLISECONDS)) {
+                        scheduleDrain();
+                        return true;
+                    }
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            return false;
+        }
+
         /** Applies backpressure only to the replay thread while preserving deduplication and ordering. */
         private boolean enqueueReplayEventLocked(SequencedEvent<AgentEvent> event) {
             if (isTerminal(event.event())) {
@@ -416,6 +756,7 @@ public class AgentSseBridge implements AutoCloseable {
                         if (shouldCompleteOnSuspend(event.event())) {
                             return enqueueReplayCompletionLocked();
                         }
+                        scheduleDrain();
                         return true;
                     }
                 } catch (InterruptedException interrupted) {
@@ -431,6 +772,7 @@ public class AgentSseBridge implements AutoCloseable {
             while (!closed.get()) {
                 try {
                     if (outbound.offer(CompleteFrame.INSTANCE, 100L, TimeUnit.MILLISECONDS)) {
+                        scheduleDrain();
                         return false;
                     }
                 } catch (InterruptedException interrupted) {
@@ -444,7 +786,7 @@ public class AgentSseBridge implements AutoCloseable {
         /** Enqueues one live event without ever blocking the run's publisher thread. */
         private void onEvent(SequencedEvent<AgentEvent> event) {
             boolean slowConsumer = false;
-            boolean completeAfterEvent = false;
+            boolean needsDrain = false;
             synchronized (ingestLock) {
                 if (closed.get()) {
                     return;
@@ -457,15 +799,23 @@ public class AgentSseBridge implements AutoCloseable {
                 }
                 if (outbound.offer(new EventFrame(event))) {
                     lastSequence = event.sequence();
-                    completeAfterEvent = shouldCompleteOnSuspend(event.event());
+                    if (shouldCompleteOnSuspend(event.event())) {
+                        if (outbound.offer(CompleteFrame.INSTANCE)) {
+                            needsDrain = true;
+                        } else {
+                            slowConsumer = true;
+                        }
+                    } else {
+                        needsDrain = true;
+                    }
                 } else {
                     slowConsumer = true;
                 }
             }
             if (slowConsumer) {
                 closeForSlowConsumer();
-            } else if (completeAfterEvent) {
-                requestStreamCompletion();
+            } else if (needsDrain) {
+                scheduleDrain();
             }
         }
 
@@ -479,21 +829,82 @@ public class AgentSseBridge implements AutoCloseable {
             if (closed.get()) {
                 return;
             }
-            if (!outbound.offer(CompleteFrame.INSTANCE)) {
+            if (outbound.offer(CompleteFrame.INSTANCE)) {
+                scheduleDrain();
+            } else {
                 closeForSlowConsumer();
             }
         }
 
-        /** Serializes every frame on this connection's single writer virtual thread. */
-        private void writeLoop() {
+        /**
+         * Schedules one non-blocking drain worker when this connection has queued frames.
+         *
+         * <p>The atomic draining flag guarantees at most one writer per connection and exits as soon
+         * as the queue empties, so no dedicated thread remains blocked in {@code take()}. Creation is
+         * serialized with close under the lifecycle lock to avoid starting a worker after cleanup.
+         */
+        private void scheduleDrain() {
+            if (closed.get()) {
+                return;
+            }
+            Throwable startFailure = null;
+            synchronized (lifecycleLock) {
+                if (closed.get() || !draining.compareAndSet(false, true)) {
+                    return;
+                }
+                try {
+                    startTrackedVirtualThread(
+                            "ja-sse-writer-" + connectionId,
+                            createdWriterThreads,
+                            finishedWriterThreads,
+                            this::drainLoop);
+                } catch (RuntimeException | Error error) {
+                    draining.set(false);
+                    startFailure = error;
+                }
+            }
+            if (startFailure != null) {
+                fail(startFailure);
+            }
+        }
+
+        /**
+         * Drains queued frames until the queue is empty, the connection closes, or completion wins.
+         *
+         * <p>The drain worker never waits on an empty queue. It releases ownership and exits
+         * immediately so suspended or idle connections retain zero blocked writer threads; a final
+         * queue recheck closes the lost-wakeup window against a concurrent enqueue.
+         */
+        private void drainLoop() {
+            Thread current = Thread.currentThread();
+            drainThread.set(current);
+            boolean ownsDrain = true;
             try {
-                while (!closed.get() && !Thread.currentThread().isInterrupted()) {
-                    OutboundFrame frame = outbound.take();
-                    if (closed.get() || frame == CloseFrame.INSTANCE) {
+                if (closed.get()) {
+                    return;
+                }
+                while (!closed.get() && !current.isInterrupted()) {
+                    OutboundFrame frame = outbound.poll();
+                    if (frame == null) {
+                        drainThread.compareAndSet(current, null);
+                        draining.set(false);
+                        ownsDrain = false;
+                        if (!closed.get()
+                                && !outbound.isEmpty()
+                                && draining.compareAndSet(false, true)) {
+                            drainThread.set(current);
+                            ownsDrain = true;
+                            continue;
+                        }
+                        return;
+                    }
+                    if (closed.get()) {
                         return;
                     }
                     if (frame instanceof EventFrame eventFrame) {
                         sendEvent(eventFrame.event());
+                    } else if (frame instanceof StreamGapFrame gapFrame) {
+                        sendStreamGap(gapFrame);
                     } else if (frame == HeartbeatFrame.INSTANCE) {
                         emitter.send(SseEmitter.event().comment("keep-alive"));
                     } else if (frame == CompleteFrame.INSTANCE) {
@@ -505,15 +916,39 @@ public class AgentSseBridge implements AutoCloseable {
                 Thread.currentThread().interrupt();
             } catch (Throwable error) {
                 fail(error);
+            } finally {
+                drainThread.compareAndSet(current, null);
+                if (ownsDrain) {
+                    draining.set(false);
+                }
             }
         }
 
-        /** Serializes and sends one event on the connection writer after all prior frames. */
+        /** Serializes and sends one event with the bridge stream epoch after all prior frames. */
         private void sendEvent(SequencedEvent<AgentEvent> event) throws Exception {
-            String json = serializer.serialize(event);
+            String json;
+            if (streamResetNoticePending) {
+                json = serializer.serializeStreamReset(
+                        event, streamEpoch, requestedAfterEpoch, requestedAfterSequence);
+                streamResetNoticePending = false;
+            } else {
+                json = serializer.serialize(event, streamEpoch);
+            }
             emitter.send(SseEmitter.event()
                     .id(Long.toString(event.sequence()))
                     .name(AgentEventSerializer.eventName(event.event()))
+                    .data(json, MediaType.APPLICATION_JSON));
+        }
+
+        /** Sends an explicit history-gap notice without advancing the client's event sequence. */
+        private void sendStreamGap(StreamGapFrame gap) throws Exception {
+            String json = serializer.serializeStreamGap(
+                    gap.requestedAfterSequence(),
+                    gap.earliestAvailableSequence(),
+                    gap.streamEpoch(),
+                    gap.reason());
+            emitter.send(SseEmitter.event()
+                    .name("stream_gap")
                     .data(json, MediaType.APPLICATION_JSON));
         }
 
@@ -531,7 +966,9 @@ public class AgentSseBridge implements AutoCloseable {
             if (closed.get()) {
                 return;
             }
-            if (!outbound.offer(HeartbeatFrame.INSTANCE)) {
+            if (outbound.offer(HeartbeatFrame.INSTANCE)) {
+                scheduleDrain();
+            } else {
                 closeForSlowConsumer();
             }
         }
@@ -553,7 +990,7 @@ public class AgentSseBridge implements AutoCloseable {
             clientDisconnected();
         }
 
-        /** Finishes normally on the writer only after all queued frames have been written. */
+        /** Finishes normally on the drain worker only after all queued frames have been written. */
         private void finishNormally() {
             if (closeConnection()) {
                 completeEmitter();
@@ -602,10 +1039,10 @@ public class AgentSseBridge implements AutoCloseable {
         }
 
         /**
-         * Cancels scheduled work, interrupts and wakes both workers, and unregisters the connection.
+         * Cancels scheduled work, interrupts any active workers, and unregisters the connection.
          *
-         * <p>Callers must hold {@link #lifecycleLock}. A close sentinel is inserted after clearing
-         * the queue so a writer blocked in {@code take()} always wakes even when no frames remain.
+         * <p>Callers must hold {@link #lifecycleLock}. The outbound queue is cleared without a
+         * blocking sentinel because drain workers poll on demand and never park on the queue.
          */
         private AutoCloseable releaseResourcesLocked() {
             ScheduledFuture<?> heartbeat = heartbeatFuture;
@@ -618,15 +1055,13 @@ public class AgentSseBridge implements AutoCloseable {
             if (timeoutTask != null) {
                 timeoutTask.cancel(false);
             }
-            Thread writer = writerThread;
-            writerThread = null;
+            Thread writer = drainThread.getAndSet(null);
+            if (writer != null && writer != Thread.currentThread()) {
+                writer.interrupt();
+            }
             Thread replay = replayThread;
             replayThread = null;
             outbound.clear();
-            outbound.offer(CloseFrame.INSTANCE);
-            if (writer != null) {
-                writer.interrupt();
-            }
             if (replay != null) {
                 replay.interrupt();
             }

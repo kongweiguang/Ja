@@ -24,6 +24,7 @@ import io.github.kongweiguang.ja.ai.domain.stream.CancellationTokenSource;
 import io.github.kongweiguang.ja.ai.domain.stream.EventStream;
 import io.github.kongweiguang.ja.ai.domain.stream.EventSubscriber;
 import io.github.kongweiguang.ja.ai.domain.stream.SequencedEvent;
+import io.github.kongweiguang.ja.agent.application.output.NativeJsonSchemaStrategy;
 import io.github.kongweiguang.ja.agent.application.output.StructuredOutputCoordinator;
 import io.github.kongweiguang.ja.agent.application.output.StructuredOutputDiagnostics;
 import io.github.kongweiguang.ja.agent.application.output.StructuredOutputValidator;
@@ -52,6 +53,7 @@ import io.github.kongweiguang.ja.agent.domain.session.ApprovalClaim;
 import io.github.kongweiguang.ja.agent.domain.session.EntryBatch;
 import io.github.kongweiguang.ja.agent.domain.session.MessageCodec;
 import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
+import io.github.kongweiguang.ja.agent.domain.session.SessionConflictException;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
 import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.domain.session.SessionTree;
@@ -194,22 +196,30 @@ public final class AgentLoop {
 
     /** Executes the complete outer/inner loop and always publishes one explicit terminal result. */
     void execute(DefaultAgentRun run, List<Message> initialMessages) {
-        RunExecution execution = RunExecution.start(
-                run, initialMessages, runtime.thinkingLevel(), runtime.clock().instant());
-        try {
-            run.transition(RunState.RUNNING);
-            run.emit(new AgentEvent.RunStarted(run.sessionId(), run.runId()));
-            for (Message message : initialMessages) {
-                run.emit(new AgentEvent.MessageStart(run.sessionId(), run.runId(), message));
-                run.emit(new AgentEvent.MessageEnd(run.sessionId(), run.runId(), message));
+        // P1-04: Start ONE run-segment lease heartbeat covering the ENTIRE active execution
+        // segment — initial start through all model calls and tool executions — so a second
+        // runtime cannot take over while this segment is legitimately still running.
+        try (AutoCloseable segmentLease = runtime.approvalCoordinator()
+                .startRunSegmentLeaseRenewal(run.session(), run, null)) {
+            RunExecution execution = RunExecution.start(
+                    run, initialMessages, runtime.thinkingLevel(), runtime.clock().instant());
+            try {
+                run.transition(RunState.RUNNING);
+                run.emit(new AgentEvent.RunStarted(run.sessionId(), run.runId()));
+                for (Message message : initialMessages) {
+                    run.emit(new AgentEvent.MessageStart(run.sessionId(), run.runId(), message));
+                    run.emit(new AgentEvent.MessageEnd(run.sessionId(), run.runId(), message));
+                }
+                ExecutionOutcome outcome = executeOuterLoop(execution);
+                if (outcome == ExecutionOutcome.SUSPENDED) {
+                    return;
+                }
+                completeRunSuccessfully(run, execution);
+            } catch (Throwable error) {
+                handleRunFailure(run, execution, error);
             }
-            ExecutionOutcome outcome = executeOuterLoop(execution);
-            if (outcome == ExecutionOutcome.SUSPENDED) {
-                return;
-            }
-            completeRunSuccessfully(run, execution);
-        } catch (Throwable error) {
-            handleRunFailure(run, execution, error);
+        } catch (Exception leaseError) {
+            throw JaException.internalError("Failed to close run-segment lease heartbeat", leaseError);
         }
     }
 
@@ -224,6 +234,61 @@ public final class AgentLoop {
     }
 
     /**
+     * Resumes a run from a durable post-tool checkpoint after a crash that occurred between
+     * {@code completeBatch} committing tool results and the next model turn.
+     *
+     * <p>The tool results are already committed in history; this path rebuilds execution state
+     * from the checkpoint and continues directly at {@code turnIndex + 1} without re-executing
+     * any tool, preserving the no-replay invariant for completed side effects.
+     */
+    void resumeFromPostToolCheckpoint(DefaultAgentRun run, RunContinuation continuation) {
+        Objects.requireNonNull(run, "run");
+        Objects.requireNonNull(continuation, "continuation");
+        // P1-04: Continuous run-segment lease heartbeat across the ENTIRE recovered segment.
+        try (AutoCloseable segmentLease = runtime.approvalCoordinator()
+                .startRunSegmentLeaseRenewal(run.session(), run, null)) {
+            RunExecution execution = null;
+            try {
+                run.transition(RunState.RUNNING);
+                run.emit(new AgentEvent.RunResumed(
+                        run.sessionId(), run.runId(), "post-tool-checkpoint", continuation.turnIndex()));
+                SessionTree tree = run.session().tree();
+                // P1-10: Preflight historical attachment references before materializing any bodies.
+                run.session().preflightRecoveryAttachments(tree);
+                execution = RunExecution.restore(
+                        run,
+                        continuation,
+                        tree,
+                        run.session().attachmentResolver(),
+                        runtime.clock().instant());
+                // Advance past the committed tool results: the next action is a fresh model turn.
+                execution.recordPostToolCheckpointResume();
+                ExecutionOutcome inner = executeInnerLoop(execution);
+                if (inner == ExecutionOutcome.SUSPENDED) {
+                    return;
+                }
+                if (execution.runCompleteRequested()) {
+                    completeRunSuccessfully(run, execution);
+                    return;
+                }
+                ExecutionOutcome outer = executeOuterLoopFromCompletedInner(execution);
+                if (outer == ExecutionOutcome.SUSPENDED) {
+                    return;
+                }
+                completeRunSuccessfully(run, execution);
+            } catch (Throwable error) {
+                RunExecution failureExecution = execution != null
+                        ? execution
+                        : RunExecution.start(
+                                run, List.of(), runtime.thinkingLevel(), runtime.clock().instant());
+                handleRunFailure(run, failureExecution, error);
+            }
+        } catch (Exception leaseError) {
+            throw JaException.internalError("Failed to close run-segment lease heartbeat", leaseError);
+        }
+    }
+
+    /**
      * Resumes one suspended run from its exclusive approval claim without re-issuing the original
      * model request, executes the frozen batch once, commits results atomically, and continues the
      * normal loop from the completed turn boundary.
@@ -232,57 +297,84 @@ public final class AgentLoop {
         Objects.requireNonNull(run, "run");
         Objects.requireNonNull(claim, "claim");
         RunContinuation continuation = claim.batch().continuation();
-        RunExecution execution = null;
-        try {
-            run.transition(RunState.RUNNING);
-            run.emit(new AgentEvent.RunResumed(
-                    run.sessionId(), run.runId(), claim.batchId(), continuation.turnIndex()));
-            SessionTree tree = run.session().tree();
-            execution = RunExecution.restore(
-                    run,
-                    continuation,
-                    tree,
-                    run.session().attachmentResolver(),
-                    runtime.clock().instant());
-            execution.noteAssistantEntry(claim.batch().assistantEntryId());
-            AssistantMessage assistant = execution.finalMessage();
-            if (assistant == null) {
-                SessionEntry entry = tree.findEntry(claim.batch().assistantEntryId())
-                        .orElseThrow(() -> JaException.internalError(
-                                "Suspended run '" + run.runId()
-                                        + "' assistant entry is missing: "
-                                        + claim.batch().assistantEntryId(),
-                                null));
-                Message decoded = MessageCodec.fromJson(
-                        entry.payload(), run.session().attachmentResolver());
-                if (!(decoded instanceof AssistantMessage restoredAssistant)) {
-                    throw JaException.internalError(
-                            "Suspended run '" + run.runId()
-                                    + "' assistant entry is not an assistant message",
-                            null);
-                }
-                assistant = restoredAssistant;
-                execution.setFinalMessage(assistant);
-            }
-            int turnIndex = continuation.turnIndex();
-            ModelRef effectiveModel = runtime.model();
-            RunContext toolContext = new RunContext(
-                    run.sessionId(),
-                    run.runId(),
-                    turnIndex,
-                    effectiveModel,
-                    execution.thinkingLevel(),
-                    execution.totalUsage());
-            ToolBatchExecutor.BatchResult batch;
-            run.setCurrentAssistantEntryId(claim.batch().assistantEntryId());
+        // P1-04: Start ONE run-segment lease heartbeat covering the ENTIRE active execution
+        // segment — approval-tool execution AND all subsequent model calls — so a second runtime
+        // cannot take over while this segment is legitimately still running. The heartbeat also
+        // renews the active EXECUTING batch claim lease while executing the batch.
+        try (AutoCloseable segmentLease = runtime.approvalCoordinator()
+                .startRunSegmentLeaseRenewal(run.session(), run, claim)) {
+            RunExecution execution = null;
+            boolean toolExecutionBegun = false;
+            boolean batchClosed = false;
             try {
+                // Cancellation wins cleanly before dispatch; the outer guard reconciles the claim.
+                run.cancellation().throwIfCancelled();
+                run.transition(RunState.RUNNING);
+                run.emit(new AgentEvent.RunResumed(
+                        run.sessionId(), run.runId(), claim.batchId(), continuation.turnIndex()));
+                SessionTree tree = run.session().tree();
+                // P1-10: Preflight historical attachment references before materializing any bodies.
+                run.session().preflightRecoveryAttachments(tree);
+                execution = RunExecution.restore(
+                        run,
+                        continuation,
+                        tree,
+                        run.session().attachmentResolver(),
+                        runtime.clock().instant());
+                execution.noteAssistantEntry(claim.batch().assistantEntryId());
+                AssistantMessage assistant = execution.finalMessage();
+                if (assistant == null) {
+                    SessionEntry entry = tree.findEntry(claim.batch().assistantEntryId())
+                            .orElseThrow(() -> JaException.internalError(
+                                    "Suspended run '" + run.runId()
+                                            + "' assistant entry is missing: "
+                                            + claim.batch().assistantEntryId(),
+                                    null));
+                    Message decoded = MessageCodec.fromJson(
+                            entry.payload(), run.session().attachmentResolver());
+                    if (!(decoded instanceof AssistantMessage restoredAssistant)) {
+                        throw JaException.internalError(
+                                "Suspended run '" + run.runId()
+                                        + "' assistant entry is not an assistant message",
+                                null);
+                    }
+                    assistant = restoredAssistant;
+                    execution.setFinalMessage(assistant);
+                }
+                int turnIndex = continuation.turnIndex();
+                ModelRef effectiveModel = runtime.model();
+                RunContext toolContext = new RunContext(
+                        run.sessionId(),
+                        run.runId(),
+                        turnIndex,
+                        effectiveModel,
+                        execution.thinkingLevel(),
+                        execution.totalUsage());
+                ToolBatchExecutor.BatchResult batch;
+                run.setCurrentAssistantEntryId(claim.batch().assistantEntryId());
                 try {
+                    toolExecutionBegun = true;
                     batch = toolBatchExecutor.executeApproved(
                             run,
                             toolContext,
                             claim.batch(),
                             claim.resolutions(),
                             run.cancellation());
+                    try {
+                        RunContinuation advanced = advancedPostToolContinuation(run, execution);
+                        runtime.approvalCoordinator()
+                                .completeBatch(run, claim, batch.messages(), advanced);
+                        batchClosed = true;
+                    } catch (RuntimeException commitError) {
+                        LOGGER.error(
+                                "Failed to persist tool results for resumed run {} batch {}; side-effect outcome may be unknown: {}",
+                                run.runId(),
+                                claim.batchId(),
+                                SensitiveDataSanitizer.sanitizeDiagnostic(
+                                        safeMessage(commitError), 256));
+                        markOutcomeUnknownQuietly(run, claim);
+                        throw commitError;
+                    }
                 } catch (RuntimeException executionError) {
                     LOGGER.error(
                             "Resumed tool execution failed for run {} batch {}; side-effect outcome may be unknown: {}",
@@ -292,59 +384,64 @@ public final class AgentLoop {
                                     safeMessage(executionError), 256));
                     markOutcomeUnknownQuietly(run, claim);
                     throw executionError;
+                } finally {
+                    run.setCurrentAssistantEntryId(null);
                 }
-                try {
-                    runtime.approvalCoordinator().completeBatch(run, claim, batch.messages());
-                } catch (RuntimeException commitError) {
-                    LOGGER.error(
-                            "Failed to persist tool results for resumed run {} batch {}; side-effect outcome may be unknown: {}",
-                            run.runId(),
-                            claim.batchId(),
-                            SensitiveDataSanitizer.sanitizeDiagnostic(
-                                    safeMessage(commitError), 256));
-                    markOutcomeUnknownQuietly(run, claim);
-                    throw commitError;
-                }
-            } finally {
-                run.setCurrentAssistantEntryId(null);
-            }
-            execution.addToolResults(batch.messages());
-            InnerFlow flow = completeTurn(
-                    execution, assistant, batch, turnIndex, effectiveModel);
-            switch (flow) {
-                case CONTINUE -> {
-                    ExecutionOutcome inner = executeInnerLoop(execution);
-                    if (inner == ExecutionOutcome.SUSPENDED) {
-                        return;
-                    }
-                    if (execution.runCompleteRequested()) {
+                execution.addToolResults(batch.messages());
+                InnerFlow flow = completeTurn(
+                        execution, assistant, batch, turnIndex, effectiveModel);
+                switch (flow) {
+                    case CONTINUE -> {
+                        ExecutionOutcome inner = executeInnerLoop(execution);
+                        if (inner == ExecutionOutcome.SUSPENDED) {
+                            return;
+                        }
+                        if (execution.runCompleteRequested()) {
+                            completeRunSuccessfully(run, execution);
+                            return;
+                        }
+                        ExecutionOutcome outer = executeOuterLoopFromCompletedInner(execution);
+                        if (outer == ExecutionOutcome.SUSPENDED) {
+                            return;
+                        }
                         completeRunSuccessfully(run, execution);
-                        return;
                     }
-                    ExecutionOutcome outer = executeOuterLoopFromCompletedInner(execution);
-                    if (outer == ExecutionOutcome.SUSPENDED) {
-                        return;
+                    case RUN_COMPLETE -> completeRunSuccessfully(run, execution);
+                    case STOP -> {
+                        ExecutionOutcome outer = executeOuterLoopFromCompletedInner(execution);
+                        if (outer == ExecutionOutcome.SUSPENDED) {
+                            return;
+                        }
+                        completeRunSuccessfully(run, execution);
                     }
-                    completeRunSuccessfully(run, execution);
-                }
-                case RUN_COMPLETE -> completeRunSuccessfully(run, execution);
-                case STOP -> {
-                    ExecutionOutcome outer = executeOuterLoopFromCompletedInner(execution);
-                    if (outer == ExecutionOutcome.SUSPENDED) {
-                        return;
+                    case SUSPENDED -> {
+                        // completeTurn never suspends directly; a later segment returns above.
                     }
-                    completeRunSuccessfully(run, execution);
                 }
-                case SUSPENDED -> {
-                    // completeTurn never suspends directly; a later segment returns above.
+            } catch (Throwable error) {
+                if (!batchClosed) {
+                    if (toolExecutionBegun) {
+                        markOutcomeUnknownQuietly(run, claim);
+                    } else {
+                        // No tool side effect began: close every frozen call with a durable cancellation
+                        // result rather than abandoning the acquired claim after worker scheduling.
+                        runtime.approvalCoordinator()
+                                .reconcileAbandonedClaim(
+                                        run.session(),
+                                        claim,
+                                        run.cancellation().isCancelled()
+                                                ? run.cancellation().reason()
+                                                : "Resumed execution failed before tool dispatch");
+                    }
                 }
+                RunExecution failureExecution = execution != null
+                        ? execution
+                        : RunExecution.start(
+                                run, List.of(), runtime.thinkingLevel(), runtime.clock().instant());
+                handleRunFailure(run, failureExecution, error);
             }
-        } catch (Throwable error) {
-            RunExecution failureExecution = execution != null
-                    ? execution
-                    : RunExecution.start(
-                            run, List.of(), runtime.thinkingLevel(), runtime.clock().instant());
-            handleRunFailure(run, failureExecution, error);
+        } catch (Exception leaseError) {
+            throw JaException.internalError("Failed to close run-segment lease heartbeat", leaseError);
         }
     }
 
@@ -397,6 +494,12 @@ public final class AgentLoop {
             run.cancellation().throwIfCancelled();
 
             RunContext runContext = execution.context(turnIndex, runtime.model());
+            // P1-10: Preflight historical attachment references before loading any bytes.
+            ModelRef preModel = runtime.model();
+            ModelCapabilities preCapabilities = runtime.providerRegistry()
+                    .resolve(preModel)
+                    .capabilities(preModel);
+            run.session().preflightHistoricalAttachments(run.session().tree(), preCapabilities);
             List<Message> messages = contextProjection.project(
                     run.session().tree(), run.session().attachmentResolver());
             for (AgentMiddleware middleware : runtime.middlewares()) {
@@ -404,7 +507,7 @@ public final class AgentLoop {
                         middleware.transformContext(runContext, messages),
                         "transformContext result"));
             }
-            CompletionRequest baseRequest = assembleRequest(runContext, messages);
+            CompletionRequest baseRequest = assembleRequest(runContext, messages, run.depth());
             ModelRef effectiveModel = baseRequest.model();
             ModelProvider provider = runtime.providerRegistry().resolve(effectiveModel);
             ModelCapabilities capabilities = provider.capabilities(effectiveModel);
@@ -414,8 +517,15 @@ public final class AgentLoop {
             if (contract != null) {
                 structuredStrategy = execution.structuredStrategy();
                 if (structuredStrategy == null) {
-                    structuredStrategy = structuredOutputCoordinator.select(
-                            contract, capabilities, hasBusinessTools);
+                    // P1-09: Reuse the recovered effective strategy instead of reselecting from
+                    // scratch after approval suspension or post-tool recovery.
+                    structuredStrategy = execution.nativeFallbackUsed()
+                            ? structuredOutputFallback
+                            : strategyForRestoredMode(execution.restoredStrategy());
+                    if (structuredStrategy == null) {
+                        structuredStrategy = structuredOutputCoordinator.select(
+                                contract, capabilities, hasBusinessTools);
+                    }
                     execution.setStructuredStrategy(structuredStrategy);
                 }
             }
@@ -479,6 +589,30 @@ public final class AgentLoop {
                 }
                 boolean normalStopReason = assistant.stopReason() == StopReason.STOP
                         || assistant.stopReason() == StopReason.TOOL_USE;
+                // P1-07: Classify truncated or malformed synthetic structured submissions BEFORE
+                // the abnormal StopReason.LENGTH tool-turn branch so they consume correction budget
+                // instead of leaking invalid candidates into durable history.
+                ToolCall truncatedSynthetic = findSyntheticCall(assistant);
+                boolean brokenSynthetic = truncatedSynthetic != null
+                        && (assistant.stopReason() == StopReason.LENGTH
+                                || truncatedSynthetic.hasArgumentsError());
+                if (brokenSynthetic) {
+                    boolean truncated = assistant.stopReason() == StopReason.LENGTH;
+                    List<OutputViolation> violations = List.of(new OutputViolation(
+                            "/",
+                            truncated ? "truncated" : "invalid_arguments",
+                            truncated
+                                    ? "Structured output submission was truncated by the output token limit"
+                                    : "Structured output submission arguments could not be parsed"));
+                    rejectStructuredCandidate(
+                            execution,
+                            contract,
+                            structuredStrategy,
+                            assistant,
+                            turnIndex,
+                            violations);
+                    continue;
+                }
                 if (!assistant.hasToolCalls() || normalStopReason) {
                     OutputCandidate candidate =
                             structuredStrategy.extract(assistant, contract);
@@ -499,7 +633,7 @@ public final class AgentLoop {
                         }
                         syntheticCallsPresent = containsSyntheticCalls(assistant);
                         persistedAssistant = syntheticCallsPresent
-                                ? sanitizeSyntheticCalls(assistant)
+                                ? sanitizeMixedSyntheticTurn(assistant)
                                 : assistant;
                     } else {
                         ValidationOutcome<?> outcome =
@@ -526,7 +660,7 @@ public final class AgentLoop {
                 } else {
                     syntheticCallsPresent = containsSyntheticCalls(assistant);
                     persistedAssistant = syntheticCallsPresent
-                            ? sanitizeSyntheticCalls(assistant)
+                            ? sanitizeMixedSyntheticTurn(assistant)
                             : assistant;
                 }
             }
@@ -580,7 +714,11 @@ public final class AgentLoop {
                         persistedAssistant,
                         before.version() + 1L,
                         expectedTip,
-                        run.cancellation());
+                        run.cancellation(),
+                        run.depth(),
+                        structured
+                                && structuredStrategy != null
+                                && structuredStrategy.mode() == OutputStrategyMode.TOOL_FALLBACK);
                 if (structured && syntheticCallsPresent) {
                     prepared = overrideSyntheticCalls(prepared);
                 }
@@ -846,12 +984,33 @@ public final class AgentLoop {
         if (strategy != null) {
             return strategy;
         }
+        if (execution.nativeFallbackUsed()) {
+            strategy = structuredOutputFallback;
+            execution.setStructuredStrategy(strategy);
+            return strategy;
+        }
+        strategy = strategyForRestoredMode(execution.restoredStrategy());
+        if (strategy != null) {
+            execution.setStructuredStrategy(strategy);
+            return strategy;
+        }
         ModelProvider provider = runtime.providerRegistry().resolve(model);
         ModelCapabilities capabilities = provider.capabilities(model);
         strategy = structuredOutputCoordinator.select(
                 contract, capabilities, !runtime.tools().definitions().isEmpty());
         execution.setStructuredStrategy(strategy);
         return strategy;
+    }
+
+    /** Maps a recovered effective strategy mode to its stateless strategy, or null for AUTO/absent. */
+    private StructuredOutputStrategy strategyForRestoredMode(OutputStrategyMode mode) {
+        if (mode == OutputStrategyMode.TOOL_FALLBACK) {
+            return structuredOutputFallback;
+        }
+        if (mode == OutputStrategyMode.NATIVE_JSON_SCHEMA) {
+            return new NativeJsonSchemaStrategy();
+        }
+        return null;
     }
 
     /** Validates one extracted structured candidate through the strict pipeline. */
@@ -933,6 +1092,54 @@ public final class AgentLoop {
     }
 
     /**
+     * Builds a dedicated safe assistant projection for mixed business+synthetic turns: keeps only
+     * the required business tool calls plus the sanitized synthetic pairing stub, stripping all
+     * accompanying text/thinking so an invalid structured candidate embedded in assistant text
+     * never leaks into durable history, message events, or {@link AgentResult#newMessages()}.
+     */
+    private static AssistantMessage sanitizeMixedSyntheticTurn(AssistantMessage assistant) {
+        List<ContentBlock> sanitized = new ArrayList<>(assistant.content().size());
+        boolean changed = false;
+        for (ContentBlock block : assistant.content()) {
+            if (block instanceof ToolCall call) {
+                if (ToolFallbackStrategy.isSyntheticTool(call.name())) {
+                    sanitized.add(ToolCall.of(call.id(), call.name(), JsonObject.empty()));
+                    changed = true;
+                } else {
+                    sanitized.add(block);
+                }
+            } else {
+                // Drop accompanying assistant text/thinking from mixed structured turns.
+                changed = true;
+            }
+        }
+        if (!changed) {
+            return assistant;
+        }
+        return new AssistantMessage(
+                sanitized,
+                assistant.api(),
+                assistant.provider(),
+                assistant.model(),
+                assistant.responseId(),
+                assistant.usage(),
+                assistant.stopReason(),
+                assistant.errorMessage(),
+                assistant.timestamp(),
+                assistant.duration());
+    }
+
+    /** Returns the first synthetic structured-output tool call, or null when none is present. */
+    private static ToolCall findSyntheticCall(AssistantMessage assistant) {
+        for (ToolCall call : assistant.toolCalls()) {
+            if (ToolFallbackStrategy.isSyntheticTool(call.name())) {
+                return call;
+            }
+        }
+        return null;
+    }
+
+    /**
      * Replaces every frozen synthetic call with an explicit non-executed immediate error while
      * preserving all business frozen calls, approval requests, indices, and policy revision.
      */
@@ -998,7 +1205,6 @@ public final class AgentLoop {
             throw JaException.outputValidationFailed(
                     "Structured run completed without a validated structured output");
         }
-        run.transition(RunState.COMPLETED);
         completeRun(run, execution, RunState.COMPLETED, null);
     }
 
@@ -1015,7 +1221,6 @@ public final class AgentLoop {
         boolean cancelled = run.cancellation().isCancelled()
                 || failure.errorCode() == JaErrorCode.CANCELLED;
         RunState terminalState = cancelled ? RunState.CANCELLED : RunState.FAILED;
-        transitionTerminal(run, terminalState);
         completeRun(run, execution, terminalState, failure);
         if (!cancelled) {
             LOGGER.warn(
@@ -1033,9 +1238,37 @@ public final class AgentLoop {
             RunState terminalState,
             JaException failure) {
         String errorMessage = failure == null ? null : failure.getMessage();
-        AgentResult result = execution.result(terminalState, errorMessage);
+        RunState finalState = terminalState;
+        AgentResult result = execution.result(finalState, errorMessage);
         if (run.outputContract() != null) {
-            StructuredResult<?> structured = terminalState == RunState.COMPLETED
+            // Persist structured accounting in session metadata rather than appending a history
+            // entry, so entry counts and tip/finalEntryId semantics remain untouched.
+            OutputStrategyMode effectiveStrategy = execution.structuredStrategy() != null
+                    ? execution.structuredStrategy().mode()
+                    : execution.restoredStrategy() != null
+                            ? execution.restoredStrategy()
+                            : execution.strategyUsed();
+            run.session().persistStructuredAccounting(
+                    run.runId(),
+                    effectiveStrategy,
+                    execution.strategyUsed(),
+                    execution.correctionAttempts(),
+                    execution.nativeFallbackUsed());
+        }
+        JaException persistFailure = null;
+        try {
+            persistTerminalRun(run, execution, result, failure);
+        } catch (RuntimeException persistenceError) {
+            // P1-04B: Never swallow terminal persistence failures into a fake COMPLETED state.
+            persistFailure = JaException.internalError(
+                    "Failed to persist terminal run state: " + safeMessage(persistenceError),
+                    persistenceError);
+            finalState = RunState.FAILED;
+            failure = persistFailure;
+            result = execution.result(RunState.FAILED, persistFailure.getMessage());
+        }
+        if (run.outputContract() != null) {
+            StructuredResult<?> structured = finalState == RunState.COMPLETED
                     ? structuredResult(
                             result,
                             execution.structuredValue(),
@@ -1048,15 +1281,15 @@ public final class AgentLoop {
                             execution.strategyUsed());
             run.setStructuredOutcome(structured);
         }
-        persistTerminalRun(run, execution, result, failure);
+        transitionTerminal(run, finalState);
         AgentEvent terminalEvent;
-        if (terminalState == RunState.COMPLETED) {
+        if (finalState == RunState.COMPLETED) {
             terminalEvent = new AgentEvent.RunCompleted(run.sessionId(), run.runId(), result);
         } else {
             JaException eventFailure;
             if (failure != null) {
                 eventFailure = failure;
-            } else if (terminalState == RunState.CANCELLED) {
+            } else if (finalState == RunState.CANCELLED) {
                 eventFailure = JaException.cancelled(
                         defaultMessage(result.errorMessage(), "Agent run was cancelled"));
             } else {
@@ -1064,7 +1297,7 @@ public final class AgentLoop {
                         defaultMessage(result.errorMessage(), "Agent run failed"), null);
             }
             terminalEvent = new AgentEvent.RunFailed(
-                    run.sessionId(), run.runId(), eventFailure, terminalState);
+                    run.sessionId(), run.runId(), eventFailure, finalState);
         }
         run.complete(result, terminalEvent);
     }
@@ -1088,71 +1321,68 @@ public final class AgentLoop {
             RunExecution execution,
             AgentResult result,
             JaException failure) {
-        try {
-            SessionKey key = run.session().key();
-            Optional<StoredRun> existingOpt =
-                    run.session().store().findRun(key, run.runId());
-            if (existingOpt.isEmpty()) {
-                return;
-            }
-            StoredRun existing = existingOpt.get();
-            Instant now = runtime.clock().instant();
-            String finalEntryId = execution.finalEntryId() != null
-                    ? execution.finalEntryId()
-                    : existing.finalEntryId();
-            OutputContract<?> contract = run.outputContract();
-            String contractId = existing.outputContractId() != null
-                    ? existing.outputContractId()
-                    : contract == null ? null : contract.id();
-            String contractFingerprint = existing.outputContractFingerprint() != null
-                    ? existing.outputContractFingerprint()
-                    : contract == null ? null : contract.fingerprint();
-            String parentSessionId = existing.parentSessionId() != null
-                    ? existing.parentSessionId()
-                    : run.parentSessionId();
-            String parentRunId = existing.parentRunId() != null
-                    ? existing.parentRunId()
-                    : run.parentRunId();
-            String errorCode = failure == null ? null : failure.errorCode().code();
-            StoredRun terminalRun = new StoredRun(
-                    existing.sessionKey(),
-                    run.runId(),
-                    result.state(),
-                    existing.version() + 1L,
-                    existing.firstEntryId() != null
-                            ? existing.firstEntryId()
-                            : run.firstEntryId(),
-                    finalEntryId,
-                    result.turns(),
-                    result.totalUsage(),
-                    result.duration(),
-                    contractId,
-                    contractFingerprint,
-                    parentSessionId,
-                    parentRunId,
-                    existing.depth(),
-                    errorCode,
-                    result.errorMessage(),
-                    existing.createdAt(),
-                    now,
-                    now);
-            SessionSnapshot snapshot = run.session().snapshot();
-            String operationKey = run.operationKey() != null
-                    ? run.operationKey()
-                    : SYNTHETIC_OPERATION_PREFIX + run.runId();
-            run.session().store().finishRun(
-                    key,
-                    snapshot.version(),
-                    snapshot.tipEntryId(),
-                    EntryBatch.of(List.of()),
-                    terminalRun,
-                    operationKey);
-        } catch (RuntimeException error) {
-            LOGGER.warn(
-                    "Failed to persist terminal durable record for run {}: {}",
-                    run.runId(),
-                    SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(error), 256));
+        SessionKey key = run.session().key();
+        Optional<StoredRun> existingOpt =
+                run.session().store().findRun(key, run.runId());
+        if (existingOpt.isEmpty()) {
+            throw new SessionConflictException(
+                    run.sessionId(),
+                    "Run id '" + run.runId() + "' does not exist for this session");
         }
+        StoredRun existing = existingOpt.get();
+        Instant now = runtime.clock().instant();
+        String finalEntryId = execution.finalEntryId() != null
+                ? execution.finalEntryId()
+                : existing.finalEntryId();
+        OutputContract<?> contract = run.outputContract();
+        String contractId = existing.outputContractId() != null
+                ? existing.outputContractId()
+                : contract == null ? null : contract.id();
+        String contractFingerprint = existing.outputContractFingerprint() != null
+                ? existing.outputContractFingerprint()
+                : contract == null ? null : contract.fingerprint();
+        String parentSessionId = existing.parentSessionId() != null
+                ? existing.parentSessionId()
+                : run.parentSessionId();
+        String parentRunId = existing.parentRunId() != null
+                ? existing.parentRunId()
+                : run.parentRunId();
+        String errorCode = failure == null ? null : failure.errorCode().code();
+        StoredRun terminalRun = new StoredRun(
+                existing.sessionKey(),
+                run.runId(),
+                result.state(),
+                existing.version() + 1L,
+                existing.firstEntryId() != null
+                        ? existing.firstEntryId()
+                        : run.firstEntryId(),
+                finalEntryId,
+                result.turns(),
+                result.totalUsage(),
+                result.duration(),
+                contractId,
+                contractFingerprint,
+                parentSessionId,
+                parentRunId,
+                existing.depth(),
+                errorCode,
+                result.errorMessage(),
+                existing.createdAt(),
+                now,
+                now);
+        SessionSnapshot snapshot = run.session().snapshot();
+        String operationKey = run.operationKey() != null
+                ? run.operationKey()
+                : SYNTHETIC_OPERATION_PREFIX + run.runId();
+        // Terminal publication uses the same owner-and-generation fence as every earlier write.
+        run.session().store().finishRunOwned(
+                key,
+                snapshot.version(),
+                snapshot.tipEntryId(),
+                EntryBatch.of(List.of()),
+                terminalRun,
+                operationKey,
+                run.executionOwnership());
     }
 
     /** Marks a claimed batch outcome unknown without masking the original fatal failure. */
@@ -1166,6 +1396,23 @@ public final class AgentLoop {
                     run.runId(),
                     SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(error), 256));
         }
+    }
+
+    /**
+     * Captures the exact advanced continuation which the store commits with tool completion.
+     *
+     * <p>Strategy selection, correction count, native-fallback consumption, usage, active time,
+     * and both pending queues are snapshotted before the single atomic store call. Advancing one
+     * turn here lets recovery continue at the next model request without inferring lost accounting.
+     */
+    private RunContinuation advancedPostToolContinuation(
+            DefaultAgentRun run, RunExecution execution) {
+        String routeFingerprint = ApprovalRecovery.computeRouteFingerprint(runtime.model());
+        return execution.snapshot(
+                        routeFingerprint,
+                        RunExecution.snapshotQueue(run.session().steeringQueue()),
+                        RunExecution.snapshotQueue(run.session().followUpQueue()))
+                .nextPostToolTurn();
     }
 
     /** Runs the inner loop to a natural stop, then polls only the outer follow-up queue. */
@@ -1213,7 +1460,7 @@ public final class AgentLoop {
     }
 
     /** Assembles base and named system prompts, projected messages, tools, and run metadata. */
-    private CompletionRequest assembleRequest(RunContext context, List<Message> messages) {
+    private CompletionRequest assembleRequest(RunContext context, List<Message> messages, int depth) {
         List<Message> requestMessages = new ArrayList<>(messages);
         if (!runtime.promptSections().isEmpty()) {
             Map<String, String> sections = new LinkedHashMap<>();
@@ -1222,11 +1469,12 @@ public final class AgentLoop {
             }
             requestMessages.add(0, new SystemMessage("", sections, Instant.now()));
         }
+        // P0-01: Child runs only see tools permitted by the sub-run allowlist.
         CompletionRequest.Builder builder = CompletionRequest.builder()
                 .model(context.model())
                 .systemPrompt(runtime.systemPrompt().isBlank() ? null : runtime.systemPrompt())
                 .messages(requestMessages)
-                .tools(runtime.tools().definitions())
+                .tools(runtime.effectiveToolDefinitions(depth))
                 .thinkingLevel(context.thinkingLevel())
                 .metadata("sessionId", context.sessionId())
                 .metadata("runId", context.runId())

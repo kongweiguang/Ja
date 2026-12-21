@@ -424,6 +424,38 @@ class OpenAiCompletionsProviderTest {
         collector.close();
     }
 
+    /** Verifies duplicate keys and trailing tokens are preserved as explicit argument errors. */
+    @Test
+    void rejectsDuplicateAndTrailingToolArgumentTokensAsInvalidCalls() throws Exception {
+        String duplicate = "{\"city\":\"Paris\",\"city\":\"London\"}";
+        String trailing = "{\"city\":\"Paris\"} trailing";
+        String encodedDuplicate = duplicate.replace("\\", "\\\\").replace("\"", "\\\"");
+        String encodedTrailing = trailing.replace("\\", "\\\\").replace("\"", "\\\"");
+        enqueueSse(200, ""
+                + sse("{\"choices\":[{\"delta\":{\"tool_calls\":["
+                        + "{\"index\":0,\"id\":\"dup\",\"function\":{\"name\":\"weather\","
+                        + "\"arguments\":\"" + encodedDuplicate + "\"}},"
+                        + "{\"index\":1,\"id\":\"trail\",\"function\":{\"name\":\"weather\","
+                        + "\"arguments\":\"" + encodedTrailing + "\"}}]}}]}")
+                + sse("{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}")
+                + "data: [DONE]\n\n");
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(completions(server)), io.github.kongweiguang.ja.ai.domain.stream.CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        AssistantMessage message = stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        collector.awaitTerminal();
+
+        assertEquals(2, message.toolCalls().size());
+        for (ToolCall call : message.toolCalls()) {
+            assertTrue(call.hasArgumentsError());
+            assertTrue(call.argumentsError().contains("Malformed JSON object"));
+            assertFalse(call.argumentsError().contains("Paris"));
+            assertFalse(call.argumentsError().contains("London"));
+        }
+        collector.close();
+    }
+
     /** Enqueues one successful SSE response. */
     private void enqueueSse(int status, String body) {
         server.enqueue(new MockResponse()

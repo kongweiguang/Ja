@@ -2,9 +2,11 @@
 package io.github.kongweiguang.ja.agent.domain.session;
 
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalSubmission;
+import io.github.kongweiguang.ja.agent.domain.approval.RunContinuation;
 import io.github.kongweiguang.ja.agent.domain.approval.SuspendedToolBatch;
 import java.time.Instant;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -62,6 +64,24 @@ public interface ApprovalStore {
             String expectedTipEntryId,
             SessionEntry assistantEntry,
             SuspendedToolBatch batch);
+
+    /** Suspends a batch while fencing the run that owns the safe suspension boundary. */
+    SessionSnapshot suspendBatchOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            SessionEntry assistantEntry,
+            SuspendedToolBatch batch,
+            String ownerId);
+
+    /** Suspends a batch only under the exact current owner-and-generation fence. */
+    SessionSnapshot suspendBatchOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            SessionEntry assistantEntry,
+            SuspendedToolBatch batch,
+            RunOwnership ownership);
 
     /**
      * Records one approval decision atomically and advances the batch version on first write.
@@ -129,6 +149,19 @@ public interface ApprovalStore {
             EntryBatch toolResultBatch);
 
     /**
+     * Atomically commits tool results, batch completion, and the advanced post-tool checkpoint.
+     *
+     * <p>The continuation is encoded through the store's session-scoped attachment writer in the
+     * same transaction. No caller needs a second checkpoint append, and a crash cannot expose a
+     * completed batch without its recovery accounting.
+     */
+    SessionSnapshot completeBatch(
+            SessionKey key,
+            ApprovalClaim claim,
+            EntryBatch toolResultBatch,
+            RunContinuation postToolContinuation);
+
+    /**
      * Convenience overload for tool-result completion without attachment payloads.
      *
      * @param key full tenant-scoped session identity
@@ -185,6 +218,35 @@ public interface ApprovalStore {
             Instant now);
 
     /**
+     * Atomically transitions a still-expired executing batch claim to {@code OUTCOME_UNKNOWN}.
+     *
+     * <p>Unlike {@link #markBatchOutcomeUnknown}, this method re-verifies inside the same store
+     * lock / JDBC {@code FOR UPDATE} transaction that the claim lease is STILL expired at
+     * {@code now}. If a concurrent heartbeat renewed {@code claimLeaseExpiresAt} past {@code now}
+     * between the caller's read and this call, the method returns {@code false} and leaves the
+     * batch in {@code EXECUTING}, preventing a live owner from being falsely marked unknown.
+     *
+     * <p>Only when the lease is still expired under the lock does the batch transition to
+     * {@code OUTCOME_UNKNOWN} and the method return {@code true}. Claim identity, execution state,
+     * and (when {@code expectedGeneration > 0}) the run's persisted execution generation must all
+     * match; otherwise the method returns {@code false} without mutating state.
+     *
+     * @param key full tenant-scoped session identity
+     * @param batchId approval batch identity
+     * @param claimId execution owner identity observed as expired by the caller
+     * @param expectedGeneration expected run execution generation, or {@code 0} to skip the check
+     * @param now server evaluation time used for the expiry re-check
+     * @return {@code true} when the batch was transitioned to {@code OUTCOME_UNKNOWN},
+     *     {@code false} when the lease was renewed, the claim changed, or state diverged
+     */
+    boolean markExpiredBatchOutcomeUnknown(
+            SessionKey key,
+            String batchId,
+            String claimId,
+            long expectedGeneration,
+            Instant now);
+
+    /**
      * Finds pending approvals whose fixed expiration deadline is at or before {@code now}.
      *
      * <p>Search is restricted to the full tenant/user partition and only includes pending approvals
@@ -202,4 +264,27 @@ public interface ApprovalStore {
             String userId,
             Instant now,
             int limit);
+
+    /**
+     * Renews the durable execution lease of an {@code EXECUTING} batch owned by {@code claimId}.
+     *
+     * <p>Every store persists the new absolute deadline atomically and rejects a stale claim;
+     * long-running tools therefore remain protected across independent runtimes and restarts.
+     *
+     * @param key full tenant-scoped session identity
+     * @param batchId approval batch identity
+     * @param claimId execution owner identity
+     * @param newLeaseExpiresAt new absolute lease deadline
+     */
+    void renewBatchClaimLease(
+            SessionKey key, String batchId, String claimId, Instant newLeaseExpiresAt);
+
+    /**
+     * Returns the persisted renewable lease deadline for an executing batch when available.
+     *
+     * @param key full tenant-scoped session identity
+     * @param batchId approval batch identity
+     * @return absolute lease deadline, or empty for legacy claims without a lease
+     */
+    Optional<Instant> findBatchClaimLeaseExpiresAt(SessionKey key, String batchId);
 }

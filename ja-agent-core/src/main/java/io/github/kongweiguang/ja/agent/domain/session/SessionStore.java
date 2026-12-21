@@ -2,6 +2,7 @@
 package io.github.kongweiguang.ja.agent.domain.session;
 
 import io.github.kongweiguang.ja.agent.domain.subrun.InitialContextSeed;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -33,6 +34,159 @@ public interface SessionStore extends ApprovalStore {
 
     /** Lists headers in one tenant/user partition using zero-based offset and a bounded limit. */
     List<SessionSnapshot> listSessions(String tenantId, String userId, int limit, int offset);
+
+    /**
+     * Lists headers across all persisted tenant/user partitions using bounded pagination.
+     *
+     * <p>Used by durable approval expiry scanning to discover partitions that were never opened in
+     * the current runtime. Legacy adapters may return an empty page; core stores enumerate every
+     * session deterministically.
+     *
+     * @param limit maximum entries to return
+     * @param offset zero-based offset
+     * @return immutable page of session headers across all partitions
+     */
+    List<SessionSnapshot> listAllSessions(int limit, int offset);
+
+    /**
+     * Atomically checks durable child capacity and publishes the prepared child session and initial run.
+     *
+     * <p>Implementations must hold their parent store boundary throughout counting and publication:
+     * a monitor for memory, the shared root file lock for JSONL, and the parent row {@code FOR UPDATE}
+     * lock for JDBC. Empty means the durable active-child count already reached the configured limit.
+     */
+    Optional<OperationAppendResult> admitChildRun(ChildRunAdmission admission);
+
+    /** Appends entries on behalf of a run with durable active-run ownership fencing. */
+    SessionSnapshot appendEntriesOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            List<SessionEntry> entries,
+            String expectedRunId,
+            String ownerId);
+
+    /** Appends entries only under the exact durable owner-and-generation fence. */
+    SessionSnapshot appendEntriesOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            List<SessionEntry> entries,
+            String expectedRunId,
+            RunOwnership ownership);
+
+    /** Appends an attachment-bearing batch with durable active-run ownership fencing. */
+    SessionSnapshot appendBatchOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            EntryBatch batch,
+            String expectedRunId,
+            String ownerId);
+
+    /** Appends an attachment batch only under the exact owner-and-generation fence. */
+    SessionSnapshot appendBatchOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            EntryBatch batch,
+            String expectedRunId,
+            RunOwnership ownership);
+
+    /** Starts a run bound to one execution owner token. */
+    OperationAppendResult startRunOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            EntryBatch initialBatch,
+            StoredRun run,
+            String operationKey,
+            String ownerId);
+
+    /** Starts a run with an explicit absolute ownership lease deadline. */
+    OperationAppendResult startRunOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            EntryBatch initialBatch,
+            StoredRun run,
+            String operationKey,
+            String ownerId,
+            Instant leaseExpiresAt);
+
+    /** Claims durable execution ownership for a recoverable nonterminal run after a recovery CAS. */
+    boolean claimRunExecutionOwner(SessionKey key, String runId, String ownerId);
+
+    /** Claims the next generation with an explicit evaluation time and absolute lease deadline. */
+    boolean claimRunExecutionOwner(
+            SessionKey key,
+            String runId,
+            String ownerId,
+            Instant now,
+            Instant leaseExpiresAt);
+
+    /** Atomically claims a committed post-tool checkpoint and its next execution generation. */
+    boolean claimPostToolRecovery(SessionKey key, String runId, String ownerId, Instant now);
+
+    /** Atomically claims post-tool recovery with the runtime's configured absolute lease deadline. */
+    boolean claimPostToolRecovery(
+            SessionKey key,
+            String runId,
+            String ownerId,
+            Instant now,
+            Instant leaseExpiresAt);
+
+    /**
+     * Renews the durable execution lease of a non-terminal run owned by {@code ownerId} at
+     * {@code generation}.
+     *
+     * <p>Every store persists the new absolute deadline atomically under the session/run lock and
+     * rejects a stale owner or generation. The run's {@code execution_lease_expires_at_ms} is
+     * updated ONLY when the supplied {@code ownerId} and {@code generation} match the persisted
+     * fencing token AND the run state is non-terminal ({@code ACCEPTED} or {@code RUNNING}).
+     * When the persisted state is {@code ACCEPTED}, the method atomically transitions it to
+     * {@code RUNNING} under the same owner+generation predicate — closing the gap where a fresh
+     * run is persisted as ACCEPTED but the local handle has already begun its active execution
+     * segment. Returns {@code true} when the lease was renewed, {@code false} when the run is
+     * terminal, missing, or fenced by a different owner/generation.
+     *
+     * <p>This enables a continuous run-segment heartbeat that keeps execution ownership alive
+     * across the ENTIRE active segment — tool execution AND all subsequent model calls — so a
+     * second runtime cannot take over a legitimately long-running post-tool model turn.
+     *
+     * @param key full tenant-scoped session identity
+     * @param runId run identity within the session
+     * @param ownerId execution owner identity proposing the renewal
+     * @param generation expected execution generation fencing the renewal
+     * @param newLeaseExpiresAt new absolute lease deadline
+     * @return {@code true} when the lease was renewed, {@code false} when fencing diverged
+     */
+    boolean renewRunExecutionLease(
+            SessionKey key,
+            String runId,
+            String ownerId,
+            long generation,
+            Instant newLeaseExpiresAt);
+
+    /** Finishes a run while fencing terminal publication to its execution owner. */
+    SessionSnapshot finishRunOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            EntryBatch finalBatch,
+            StoredRun terminalRun,
+            String operationKey,
+            String ownerId);
+
+    /** Finishes a run only under the exact current owner-and-generation fence. */
+    SessionSnapshot finishRunOwned(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTipEntryId,
+            EntryBatch finalBatch,
+            StoredRun terminalRun,
+            String operationKey,
+            RunOwnership ownership);
 
     /**
      * Deletes a session and all of its entries; repeated deletion has no additional effect.
@@ -277,7 +431,11 @@ public interface SessionStore extends ApprovalStore {
      * @param existingOperation whether the operation key was already bound before this call
      * @author kongweiguang
      */
-    record OperationAppendResult(SessionSnapshot snapshot, String runId, boolean existingOperation) {
+    record OperationAppendResult(
+            SessionSnapshot snapshot,
+            String runId,
+            boolean existingOperation,
+            RunOwnership executionOwnership) {
         /** Validates that every outcome field is present. */
         public OperationAppendResult {
             Objects.requireNonNull(snapshot, "snapshot");
@@ -285,6 +443,12 @@ public interface SessionStore extends ApprovalStore {
             if (runId.isBlank()) {
                 throw new IllegalArgumentException("runId cannot be blank");
             }
+        }
+
+        /** Retains the original result shape for legacy unowned direct-store operations. */
+        public OperationAppendResult(
+                SessionSnapshot snapshot, String runId, boolean existingOperation) {
+            this(snapshot, runId, existingOperation, null);
         }
     }
 }

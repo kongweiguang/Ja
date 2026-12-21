@@ -10,9 +10,13 @@ import io.github.kongweiguang.ja.agent.domain.approval.ApprovalView;
 import io.github.kongweiguang.ja.agent.domain.approval.FrozenCallDisposition;
 import io.github.kongweiguang.ja.agent.domain.approval.FrozenToolCall;
 import io.github.kongweiguang.ja.agent.domain.approval.RunContinuation;
+import io.github.kongweiguang.ja.agent.domain.approval.RunContinuationCodec;
 import io.github.kongweiguang.ja.agent.domain.approval.SuspendedToolBatch;
+import io.github.kongweiguang.ja.agent.domain.output.OutputStrategyMode;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
 import io.github.kongweiguang.ja.agent.domain.session.AttachmentRef;
+import io.github.kongweiguang.ja.agent.domain.session.AttachmentResolver;
+import io.github.kongweiguang.ja.agent.domain.session.AttachmentWriter;
 import io.github.kongweiguang.ja.agent.domain.session.MessageCodec;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
 import io.github.kongweiguang.ja.agent.domain.session.StoredApprovalBatch;
@@ -50,7 +54,7 @@ import java.util.Objects;
  *
  * @author kongweiguang
  */
-final class StoreRecordCodec {
+public final class StoreRecordCodec {
     /** Prevents instantiation of this stateless codec holder. */
     private StoreRecordCodec() {
     }
@@ -116,6 +120,9 @@ final class StoreRecordCodec {
                 .put("createdAt", run.createdAt().toString())
                 .put("updatedAt", run.updatedAt().toString())
                 .put("completedAt", nullableInstant(run.completedAt()))
+                .put("executionOwner", nullable(run.executionOwner()))
+                .put("executionGeneration", run.executionGeneration())
+                .put("executionLeaseExpiresAt", nullableInstant(run.executionLeaseExpiresAt()))
                 .build();
     }
 
@@ -142,7 +149,10 @@ final class StoreRecordCodec {
                     nullableString(object, "errorMessage"),
                     Instant.parse(requiredString(object, "createdAt")),
                     Instant.parse(requiredString(object, "updatedAt")),
-                    nullableInstant(object, "completedAt"));
+                    nullableInstant(object, "completedAt"),
+                    nullableString(object, "executionOwner"),
+                    optionalLong(object, "executionGeneration", 0L),
+                    nullableInstant(object, "executionLeaseExpiresAt"));
         } catch (JaException error) {
             throw error;
         } catch (RuntimeException error) {
@@ -152,6 +162,11 @@ final class StoreRecordCodec {
 
     /** Encodes one frozen suspended tool batch including its continuation checkpoint. */
     static JsonObject suspendedToolBatchToJson(SuspendedToolBatch batch) {
+        return suspendedToolBatchToJson(batch, null);
+    }
+
+    /** Encodes a suspended batch while externalizing continuation queue attachments through a writer. */
+    static JsonObject suspendedToolBatchToJson(SuspendedToolBatch batch, AttachmentWriter writer) {
         Objects.requireNonNull(batch, "batch");
         List<JsonValue> calls = new ArrayList<>();
         batch.calls().forEach(call -> calls.add(frozenToolCallToJson(call)));
@@ -164,7 +179,7 @@ final class StoreRecordCodec {
                 .put("expectedSessionVersion", batch.expectedSessionVersion())
                 .put("expectedTipEntryId", batch.expectedTipEntryId())
                 .put("policyRevision", batch.policyRevision())
-                .put("continuation", runContinuationToJson(batch.continuation()))
+                .put("continuation", runContinuationToJson(batch.continuation(), writer))
                 .put("calls", JsonArray.of(calls))
                 .put("approvals", JsonArray.of(approvals))
                 .put("createdAt", batch.createdAt().toString())
@@ -173,6 +188,12 @@ final class StoreRecordCodec {
 
     /** Decodes one frozen suspended tool batch. */
     static SuspendedToolBatch suspendedToolBatchFromJson(JsonValue value) {
+        return suspendedToolBatchFromJson(value, null);
+    }
+
+    /** Decodes a suspended batch resolving optional queue attachment references. */
+    static SuspendedToolBatch suspendedToolBatchFromJson(
+            JsonValue value, AttachmentResolver resolver) {
         JsonObject object = requireObject(value, "suspendedToolBatch");
         try {
             List<FrozenToolCall> calls = new ArrayList<>();
@@ -190,7 +211,7 @@ final class StoreRecordCodec {
                     requiredLong(object, "expectedSessionVersion"),
                     requiredString(object, "expectedTipEntryId"),
                     requiredString(object, "policyRevision"),
-                    runContinuationFromJson(object.get("continuation")),
+                    runContinuationFromJson(object.get("continuation"), resolver),
                     calls,
                     approvals,
                     Instant.parse(requiredString(object, "createdAt")));
@@ -202,54 +223,28 @@ final class StoreRecordCodec {
     }
 
     /** Encodes one immutable run continuation checkpoint. */
-    static JsonObject runContinuationToJson(RunContinuation continuation) {
-        Objects.requireNonNull(continuation, "continuation");
-        List<JsonValue> steering = new ArrayList<>();
-        continuation.pendingSteering().forEach(message -> steering.add(MessageCodec.toJson(message)));
-        List<JsonValue> followUps = new ArrayList<>();
-        continuation.pendingFollowUps().forEach(message -> followUps.add(MessageCodec.toJson(message)));
-        return JsonObject.builder()
-                .put("runId", continuation.runId())
-                .put("operationKey", nullable(continuation.operationKey()))
-                .put("firstEntryId", nullable(continuation.firstEntryId()))
-                .put("turnIndex", continuation.turnIndex())
-                .put("totalUsage", MessageCodec.usageToJson(continuation.totalUsage()))
-                .put("activeDuration", continuation.activeDuration().toString())
-                .put("routeFingerprint", continuation.routeFingerprint())
-                .put("thinkingLevel", continuation.thinkingLevel().name())
-                .put("outputContractId", nullable(continuation.outputContractId()))
-                .put("outputContractFingerprint", nullable(continuation.outputContractFingerprint()))
-                .put("correctionAttempts", continuation.correctionAttempts())
-                .put("subRunDepth", continuation.subRunDepth())
-                .put("pendingSteering", JsonArray.of(steering))
-                .put("pendingFollowUps", JsonArray.of(followUps))
-                .build();
+    public static JsonObject runContinuationToJson(RunContinuation continuation) {
+        return runContinuationToJson(continuation, null);
+    }
+
+    /**
+     * Encodes one continuation checkpoint, optionally externalizing pending queue attachments through
+     * the supplied session-scoped writer instead of inlining Base64 payloads.
+     */
+    public static JsonObject runContinuationToJson(
+            RunContinuation continuation, AttachmentWriter writer) {
+        return RunContinuationCodec.toJson(continuation, writer);
     }
 
     /** Decodes one immutable run continuation checkpoint. */
-    static RunContinuation runContinuationFromJson(JsonValue value) {
-        JsonObject object = requireObject(value, "runContinuation");
-        try {
-            return new RunContinuation(
-                    requiredString(object, "runId"),
-                    nullableString(object, "operationKey"),
-                    nullableString(object, "firstEntryId"),
-                    requiredInt(object, "turnIndex"),
-                    MessageCodec.usageFromJson(requireObject(object.get("totalUsage"), "totalUsage")),
-                    Duration.parse(requiredString(object, "activeDuration")),
-                    requiredString(object, "routeFingerprint"),
-                    ThinkingLevel.valueOf(requiredString(object, "thinkingLevel")),
-                    nullableString(object, "outputContractId"),
-                    nullableString(object, "outputContractFingerprint"),
-                    requiredInt(object, "correctionAttempts"),
-                    requiredInt(object, "subRunDepth"),
-                    userMessagesFromJson(requireArray(object.get("pendingSteering"), "pendingSteering")),
-                    userMessagesFromJson(requireArray(object.get("pendingFollowUps"), "pendingFollowUps")));
-        } catch (JaException error) {
-            throw error;
-        } catch (RuntimeException error) {
-            throw JaException.protocolError("Invalid run continuation", error);
-        }
+    public static RunContinuation runContinuationFromJson(JsonValue value) {
+        return runContinuationFromJson(value, null);
+    }
+
+    /** Decodes a continuation checkpoint resolving optional pending queue attachment references. */
+    public static RunContinuation runContinuationFromJson(
+            JsonValue value, AttachmentResolver resolver) {
+        return RunContinuationCodec.fromJson(value, resolver);
     }
 
     /** Encodes one frozen tool call plan preserving disposition-specific nullable fields. */
@@ -401,20 +396,33 @@ final class StoreRecordCodec {
 
     /** Encodes one durable approval batch with its lifecycle state and views. */
     static JsonObject storedApprovalBatchToJson(StoredApprovalBatch batch) {
+        return storedApprovalBatchToJson(batch, null);
+    }
+
+    /** Encodes a durable approval batch while externalizing queued attachment payloads. */
+    static JsonObject storedApprovalBatchToJson(
+            StoredApprovalBatch batch, AttachmentWriter writer) {
         Objects.requireNonNull(batch, "batch");
         List<JsonValue> approvals = new ArrayList<>();
         batch.approvals().forEach(view -> approvals.add(approvalViewToJson(view)));
         return JsonObject.builder()
-                .put("batch", suspendedToolBatchToJson(batch.batch()))
+                .put("batch", suspendedToolBatchToJson(batch.batch(), writer))
                 .put("state", batch.state().name())
                 .put("batchVersion", batch.batchVersion())
                 .put("approvals", JsonArray.of(approvals))
                 .put("claimId", nullable(batch.claimId()))
+                .put("leaseExpiresAt", nullableInstant(batch.leaseExpiresAt()))
                 .build();
     }
 
     /** Decodes one durable approval batch. */
     static StoredApprovalBatch storedApprovalBatchFromJson(JsonValue value) {
+        return storedApprovalBatchFromJson(value, null);
+    }
+
+    /** Decodes one durable approval batch resolving optional queued attachment references. */
+    static StoredApprovalBatch storedApprovalBatchFromJson(
+            JsonValue value, AttachmentResolver resolver) {
         JsonObject object = requireObject(value, "storedApprovalBatch");
         try {
             List<ApprovalView> approvals = new ArrayList<>();
@@ -422,11 +430,12 @@ final class StoreRecordCodec {
                     .values()
                     .forEach(item -> approvals.add(approvalViewFromJson(item)));
             return new StoredApprovalBatch(
-                    suspendedToolBatchFromJson(object.get("batch")),
+                    suspendedToolBatchFromJson(object.get("batch"), resolver),
                     ApprovalBatchStatus.valueOf(requiredString(object, "state")),
                     requiredLong(object, "batchVersion"),
                     approvals,
-                    nullableString(object, "claimId"));
+                    nullableString(object, "claimId"),
+                    nullableInstant(object, "leaseExpiresAt"));
         } catch (JaException error) {
             throw error;
         } catch (RuntimeException error) {
@@ -576,10 +585,11 @@ final class StoreRecordCodec {
     }
 
     /** Decodes pending queue user messages while rejecting non-user message payloads. */
-    private static List<UserMessage> userMessagesFromJson(JsonArray array) {
+    private static List<UserMessage> userMessagesFromJson(
+            JsonArray array, AttachmentResolver resolver) {
         List<UserMessage> messages = new ArrayList<>();
         for (JsonValue value : array.values()) {
-            Message message = MessageCodec.fromJson(value);
+            Message message = MessageCodec.fromJson(value, resolver);
             if (!(message instanceof UserMessage user)) {
                 throw JaException.protocolError("Pending continuation queue must contain user messages");
             }
@@ -645,6 +655,12 @@ final class StoreRecordCodec {
         } catch (ArithmeticException error) {
             throw JaException.protocolError("Numeric field is not an exact long: " + name, error);
         }
+    }
+
+    /** Reads an optional long field, defaulting records written before the field existed. */
+    private static long optionalLong(JsonObject object, String name, long defaultValue) {
+        JsonValue value = object.get(name);
+        return value == null || value instanceof JsonNull ? defaultValue : requiredLong(object, name);
     }
 
     /** Reads an exact int field. */

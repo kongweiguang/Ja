@@ -56,6 +56,22 @@ enum JdbcDialect {
         };
     }
 
+    /**
+     * Returns dialect-specific table options appended to generated DDL.
+     *
+     * <p>MySQL identity columns participate in primary keys, foreign keys, and operation-key lookups,
+     * so every table explicitly uses the MySQL 8 {@code utf8mb4_0900_bin} collation. That UCA 9.0
+     * binary collation has {@code NO PAD} comparison semantics, unlike the legacy
+     * {@code utf8mb4_bin} collation whose {@code PAD SPACE} semantics make distinct Java identifiers
+     * such as {@code "TenantA"} and {@code "TenantA "} compare equal in SQL. Column defaults inherit
+     * the table collation.
+     *
+     * @return SQL table option suffix or an empty string for non-MySQL dialects
+     */
+    String tableOptions() {
+        return this == MYSQL ? " DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin" : "";
+    }
+
     /** Returns the binary attachment column type, accounting for H2 PostgreSQL compatibility mode. */
     String binaryType(boolean h2PostgresMode) {
         return switch (this) {

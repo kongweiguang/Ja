@@ -18,13 +18,21 @@ import java.util.Objects;
  * Deterministic JSON writer shared by structured-output strategies, diagnostics, and the strict decoder.
  *
  * <p>Object keys are sorted so canonical output is stable across key insertion orders, and numbers are
- * normalized to their plain decimal form so equal decimals never produce different text. The writer
- * stays dependency-free so application-layer diagnostics never need a Jackson mapper.
+ * normalized to their plain decimal form when that expansion stays within a bounded digit budget
+ * (huge magnitudes fall back to compact scientific notation) so equal decimals never produce
+ * different text and hostile exponents cannot force excessive allocations. The writer stays
+ * dependency-free so application-layer diagnostics never need a Jackson mapper.
  *
  * @author kongweiguang
  */
 public final class StructuredOutputJson {
     private static final char[] HEX = "0123456789abcdef".toCharArray();
+    /**
+     * Maximum absolute decimal scale or integer-digit count permitted before falling back to
+     * scientific notation. Prevents {@link BigDecimal#toPlainString()} from allocating gigabytes
+     * for hostile inputs such as {@code 1e10000000}.
+     */
+    private static final int MAX_PLAIN_DECIMAL_DIGITS = 1_024;
 
     /** Prevents instantiation of this stateless utility. */
     private StructuredOutputJson() {
@@ -92,13 +100,42 @@ public final class StructuredOutputJson {
         }
     }
 
-    /** Removes insignificant decimal zeros and avoids scientific notation for stable canonical text. */
-    private static void appendCanonicalNumber(StringBuilder output, BigDecimal value) {
+    /**
+     * Formats one decimal with bounded allocation so hostile exponents cannot exhaust memory.
+     *
+     * <p>Removes insignificant decimal zeros and avoids scientific notation when the plain
+     * representation stays within a safe digit budget; otherwise keeps the compact scientific
+     * form. This is the single bounded numeric formatter shared by structured output and tool
+     * fingerprint canonicalization.
+     *
+     * @param value decimal to format
+     * @return deterministic bounded decimal text
+     */
+    public static String formatNumber(BigDecimal value) {
+        Objects.requireNonNull(value, "value");
         if (value.signum() == 0) {
-            output.append('0');
-            return;
+            return "0";
         }
-        output.append(value.stripTrailingZeros().toPlainString());
+        BigDecimal stripped = value.stripTrailingZeros();
+        int scale = stripped.scale();
+        int precision = stripped.precision();
+        // toPlainString() allocates precision - scale digits for the integer part plus scale
+        // fractional digits. Reject any representation whose total plain digit count would
+        // exceed the cap, keeping BigDecimal.toString() (scientific) as the safe fallback.
+        long integerDigits = (long) precision - scale;
+        long fractionalDigits = Math.max(0, scale);
+        if (Math.abs((long) scale) > MAX_PLAIN_DECIMAL_DIGITS
+                || integerDigits > MAX_PLAIN_DECIMAL_DIGITS
+                || fractionalDigits > MAX_PLAIN_DECIMAL_DIGITS
+                || integerDigits + fractionalDigits > MAX_PLAIN_DECIMAL_DIGITS) {
+            return stripped.toString();
+        }
+        return stripped.toPlainString();
+    }
+
+    /** Appends one bounded canonical decimal number to the shared output buffer. */
+    private static void appendCanonicalNumber(StringBuilder output, BigDecimal value) {
+        output.append(formatNumber(value));
     }
 
     /** Escapes strings according to JSON syntax while keeping printable Unicode text readable. */

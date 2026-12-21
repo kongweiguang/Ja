@@ -8,6 +8,7 @@ import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
 import io.github.kongweiguang.ja.agent.domain.session.AttachmentRef;
 import io.github.kongweiguang.ja.agent.domain.session.AttachmentResolver;
+import io.github.kongweiguang.ja.agent.domain.session.ChildRunAdmission;
 import io.github.kongweiguang.ja.agent.domain.session.MessageCodec;
 import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
@@ -19,6 +20,7 @@ import io.github.kongweiguang.ja.agent.domain.subrun.ChildRunRequest;
 import io.github.kongweiguang.ja.agent.domain.subrun.ChildRunResult;
 import io.github.kongweiguang.ja.agent.domain.subrun.InitialContextSeed;
 import io.github.kongweiguang.ja.agent.domain.subrun.SubRunPolicy;
+import io.github.kongweiguang.ja.ai.application.media.ValidatedAttachment;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
@@ -34,16 +36,16 @@ import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationTokenSource;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.HexFormat;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
@@ -117,13 +119,13 @@ final class DefaultSubRunExecutor implements SubRunExecutor {
             }
 
             int childDepth = parentDepth + 1;
-            int activeChildren = parentSession.activeChildren(parentRunId).size();
-            // Policy validation runs before any child session or seed write so rejected spawns leave no orphan.
-            policy.validateSpawn(childDepth, activeChildren);
-
             SessionKey parentKey = parentSession.key();
+            // Local policy checks are only an early diagnostic; the store remains the final authority.
+            int activeChildren = countActiveChildren(parentSession, parentKey, parentRunId);
+            policy.validateSpawn(childDepth, activeChildren);
             SessionTree parentTree = parentSession.tree();
-            String stopBeforeEntryId = liveParent == null ? null : liveParent.currentAssistantEntryId();
+            String stopBeforeEntryId =
+                    liveParent == null ? null : liveParent.currentAssistantEntryId();
             List<Message> frozenMessages = request.inheritContext()
                     ? new ContextProjection().projectBeforeEntry(
                             parentTree,
@@ -131,12 +133,10 @@ final class DefaultSubRunExecutor implements SubRunExecutor {
                             parentSession.attachmentResolver(),
                             policy.inheritAttachments())
                     : List.of();
-            List<StoredAttachment> copiedAttachments = policy.inheritAttachments()
-                    ? copyAttachments(frozenMessages)
-                    : List.of();
-
+            List<StoredAttachment> copiedAttachments = List.of();
             SessionKey childKey = new SessionKey(
                     parentKey.tenantId(), parentKey.userId(), "sub-" + UUID.randomUUID());
+            Instant now = runtime.clock().instant();
             InitialContextSeed seed = new InitialContextSeed(
                     parentKey,
                     parentRunId,
@@ -145,42 +145,104 @@ final class DefaultSubRunExecutor implements SubRunExecutor {
                     frozenMessages,
                     request.backgroundSummary(),
                     childDepth,
-                    runtime.clock().instant());
+                    now);
             Map<String, String> childMetadata = Map.of(
                     "parentSessionId", parentKey.sessionId(),
                     "parentRunId", parentRunId);
-            runtime.sessionStore().createSeededSession(
+            UserMessage taskMessage = composeTaskMessage(request);
+            String childRunId = UUID.randomUUID().toString();
+            StoredRun initialRun = new StoredRun(
+                    childKey,
+                    childRunId,
+                    RunState.ACCEPTED,
+                    0L,
+                    null,
+                    null,
+                    0,
+                    Usage.ZERO,
+                    Duration.ZERO,
+                    null,
+                    null,
+                    parentKey.sessionId(),
+                    parentRunId,
+                    childDepth,
+                    null,
+                    null,
+                    now,
+                    now,
+                    null);
+            var model = runtime.model();
+            var capabilities = runtime.providerRegistry().resolve(model).capabilities(model);
+            Map<AttachmentContent, ValidatedAttachment> validated =
+                    runtime.attachmentPolicy().validateAndDecode(List.of(taskMessage), capabilities);
+            ChildRunAdmission admission = ChildRunAdmission.prepare(
+                    parentKey,
+                    parentRunId,
+                    policy.maxConcurrentChildren(),
                     childKey,
                     childTitle(request.task()),
                     childMetadata,
                     seed,
-                    copiedAttachments);
-            AgentSession childSession = runtime.getSession(childKey);
+                    copiedAttachments,
+                    List.of(taskMessage),
+                    initialRun,
+                    "ja-auto-run:" + childRunId,
+                    runtime.instanceId(),
+                    now.plus(runtime.executingClaimLease()),
+                    now,
+                    content -> {
+                        ValidatedAttachment validatedAttachment = validated.get(content);
+                        return validatedAttachment != null
+                                ? new ChildRunAdmission.DecodedPayload(
+                                        validatedAttachment.decodedBytes(),
+                                        validatedAttachment.sha256Hex())
+                                : ChildRunAdmission.decodeBase64(content);
+                    });
+            var admitted = runtime.sessionStore().admitChildRun(admission);
+            if (admitted.isEmpty()) {
+                throw JaException.invalidArgument(
+                        "Active child runs reached maxConcurrentChildren "
+                                + policy.maxConcurrentChildren());
+            }
 
+            AgentSession childSession = null;
             CancellationTokenSource childCancellation = liveParent != null
                     ? liveParent.cancellation().createLinkedChild()
                     : new CancellationTokenSource();
-            UserMessage taskMessage = composeTaskMessage(request);
             AgentRun childRun;
             try {
-                childRun = childSession.startChildRun(
-                        taskMessage, childCancellation, childDepth, parentKey, parentRunId);
+                childSession = runtime.getSession(childKey);
+                childRun = childSession.startCommittedChildRun(
+                        admission, taskMessage, childCancellation);
             } catch (RuntimeException error) {
                 closeCancellation(childCancellation);
-                cleanupFailedSpawn(childSession, childKey);
+                if (childSession != null) {
+                    cleanupFailedSpawn(childSession, childKey);
+                } else {
+                    try {
+                        runtime.deleteSession(childKey);
+                    } catch (RuntimeException cleanupError) {
+                        LOGGER.debug(
+                                "Failed to delete unopened child admission {}: {}",
+                                childKey.sessionId(),
+                                SensitiveDataSanitizer.sanitizeDiagnostic(
+                                        safeMessage(cleanupError), 256));
+                    }
+                }
                 throw error;
             }
+            AgentSession committedSession = Objects.requireNonNull(childSession);
             AutoCloseable parentAbortRegistration = null;
             if (liveParent != null) {
                 parentAbortRegistration = liveParent.cancellation().onCancel(
-                        () -> abortChildSession(childSession));
+                        () -> abortChildSession(committedSession));
             }
             DefaultChildRunHandle handle = new DefaultChildRunHandle(
                     parentSession,
                     parentKey,
                     parentRunId,
                     childKey,
-                    childSession,
+                    committedSession,
                     childRun,
                     childCancellation,
                     parentAbortRegistration);
@@ -287,55 +349,24 @@ final class DefaultSubRunExecutor implements SubRunExecutor {
         return "Subtask";
     }
 
-    /** Copies inline attachments from frozen messages into fresh child-scoped stored payloads. */
-    private static List<StoredAttachment> copyAttachments(List<Message> messages) {
-        List<StoredAttachment> copies = new ArrayList<>();
-        for (Message message : messages) {
-            for (ContentBlock block : contentBlocks(message)) {
-                if (!(block instanceof AttachmentContent attachment)) {
-                    continue;
-                }
-                byte[] content;
-                try {
-                    content = Base64.getDecoder().decode(attachment.base64Data());
-                } catch (IllegalArgumentException error) {
-                    throw JaException.invalidAttachment(
-                            "Cannot inherit attachment with invalid base64 payload", error);
-                }
-                String fileName = attachment instanceof DocumentContent document
-                        ? document.fileName()
-                        : null;
-                AttachmentRef reference = new AttachmentRef(
-                        "sub-" + UUID.randomUUID(),
-                        attachment.modality(),
-                        attachment.mimeType(),
-                        fileName,
-                        content.length,
-                        sha256Hex(content));
-                copies.add(new StoredAttachment(reference, content));
+    /** Counts active (non-terminal) children durably and from still-live local handles. */
+    private int countActiveChildren(
+            AgentSession parentSession, SessionKey parentKey, String parentRunId) {
+        Set<String> counted = new HashSet<>();
+        int count = 0;
+        for (StoredRun child : runtime.sessionStore().findChildRuns(parentKey, parentRunId)) {
+            if (!child.state().isTerminal()) {
+                counted.add(child.runId());
+                count++;
             }
         }
-        return List.copyOf(copies);
-    }
-
-    /** Extracts content blocks from each sealed message variant; system messages carry none. */
-    private static List<ContentBlock> contentBlocks(Message message) {
-        return switch (message) {
-            case SystemMessage ignored -> List.of();
-            case UserMessage user -> user.content();
-            case AssistantMessage assistant -> assistant.content();
-            case ToolResultMessage result -> result.content();
-        };
-    }
-
-    /** Computes the lowercase SHA-256 digest required by durable attachment metadata. */
-    private static String sha256Hex(byte[] content) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            return HexFormat.of().formatHex(digest.digest(content));
-        } catch (NoSuchAlgorithmException error) {
-            throw JaException.internalError("SHA-256 is unavailable", error);
+        for (ChildRunHandle handle : parentSession.activeChildren(parentRunId)) {
+            String runId = handle.run().runId();
+            if (!handle.run().state().isTerminal() && counted.add(runId)) {
+                count++;
+            }
         }
+        return count;
     }
 
     /** Aborts the child session from a linked parent cancellation callback without propagating failures. */

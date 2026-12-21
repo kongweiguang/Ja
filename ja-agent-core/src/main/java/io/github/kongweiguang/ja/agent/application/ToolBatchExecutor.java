@@ -9,6 +9,7 @@ import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
 import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalPolicy;
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalRequest;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalResolution;
 import io.github.kongweiguang.ja.agent.domain.approval.FrozenCallDisposition;
 import io.github.kongweiguang.ja.agent.domain.approval.FrozenToolCall;
@@ -28,11 +29,13 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -97,7 +100,9 @@ final class ToolBatchExecutor {
                 assistantMessage,
                 snapshot.version(),
                 expectedTipEntryId,
-                cancellation);
+                cancellation,
+                run.depth(),
+                false);
         if (prepared.requiresApproval()) {
             throw JaException.internalError(
                     "Approval-requiring batch must be suspended by AgentLoop", null);
@@ -128,10 +133,9 @@ final class ToolBatchExecutor {
             ToolCallContext callContext = ToolBatchPreflight.toolCallContext(sessionKey, context, call);
             ToolResult immediateResult = ToolResult.error(safeError(
                     "Tool call '" + call.name() + "': " + reason));
-            run.emit(new AgentEvent.ToolExecutionStart(
-                    context.sessionId(), context.runId(), call.id(), call.name(), call.arguments()));
             AgentTool tool = runtime.tools().find(call.name()).orElse(null);
-            plans.add(new Plan(callContext, call, call.arguments(), tool, immediateResult, true));
+            plans.add(new Plan(
+                    callContext, call, call.arguments(), tool, immediateResult, true, null, run.depth()));
         }
         List<CompletedCall> completed = new ArrayList<>();
         for (Plan plan : plans) {
@@ -170,7 +174,7 @@ final class ToolBatchExecutor {
         ordered.sort(Comparator.comparingInt(FrozenToolCall::callIndex));
         List<Plan> plans = new ArrayList<>(ordered.size());
         for (FrozenToolCall frozen : ordered) {
-            plans.add(planForPrepared(sessionKey, context, frozen));
+            plans.add(planForPrepared(sessionKey, context, frozen, run.depth()));
         }
         List<CompletedCall> completed = executePlans(run, plans, cancellation, true);
         return batchResult(completed, true);
@@ -199,14 +203,22 @@ final class ToolBatchExecutor {
         Objects.requireNonNull(resolutions, "resolutions");
         Objects.requireNonNull(cancellation, "cancellation");
         Map<String, ApprovalResolution> resolutionsById = indexResolutions(resolutions);
+        Map<String, ApprovalRequest> requestsById = indexRequests(batch);
         boolean policyMatches = Objects.equals(batch.policyRevision(), approvalPolicy.policyRevision());
+        int subRunDepth = batch.continuation().subRunDepth();
         List<FrozenToolCall> ordered = new ArrayList<>(batch.calls());
         ordered.sort(Comparator.comparingInt(FrozenToolCall::callIndex));
         List<Plan> plans = new ArrayList<>(ordered.size());
         for (FrozenToolCall frozen : ordered) {
             try {
                 plans.add(planForApproved(
-                        batch.sessionKey(), context, frozen, policyMatches, resolutionsById));
+                        batch.sessionKey(),
+                        context,
+                        frozen,
+                        policyMatches,
+                        resolutionsById,
+                        requestsById,
+                        subRunDepth));
             } catch (RuntimeException error) {
                 ToolCall call = frozen.originalCall();
                 ToolCallContext callContext =
@@ -220,12 +232,16 @@ final class ToolBatchExecutor {
                         "Tool approval verification failed: " + safeMessage(error)));
             }
         }
+        // P0-01: re-check the child allowlist before dispatch; per-call expiry is enforced again
+        // inside the actual invocation worker immediately before ToolExecutionStart/tool.execute.
+        plans = revalidateDispatchPlans(plans, requestsById, subRunDepth, clock.instant());
         List<CompletedCall> completed = executePlans(run, plans, cancellation, false);
         return batchResult(completed, true);
     }
 
     /** Builds one execution plan from a non-suspended preflight decision. */
-    private Plan planForPrepared(SessionKey sessionKey, RunContext context, FrozenToolCall frozen) {
+    private Plan planForPrepared(
+            SessionKey sessionKey, RunContext context, FrozenToolCall frozen, int subRunDepth) {
         ToolCall call = frozen.originalCall();
         ToolCallContext callContext = ToolBatchPreflight.toolCallContext(sessionKey, context, call);
         AgentTool tool = runtime.tools().find(call.name()).orElse(null);
@@ -236,7 +252,18 @@ final class ToolBatchExecutor {
                     frozen.effectiveArguments(),
                     tool,
                     frozen.immediateResult(),
-                    true);
+                    true,
+                    null,
+                    subRunDepth);
+        }
+        if (subRunDepth > 0
+                && !runtime.isToolAllowedForDepth(call.name(), subRunDepth)) {
+            return rejectedPlan(
+                    callContext,
+                    call,
+                    frozen.effectiveArguments(),
+                    tool,
+                    "Tool '" + call.name() + "' is not allowed for this sub-run");
         }
         if (frozen.disposition() == FrozenCallDisposition.REQUIRE_APPROVAL) {
             return rejectedPlan(
@@ -265,7 +292,15 @@ final class ToolBatchExecutor {
                     tool,
                     "Tool definition changed since preflight; tool not executed");
         }
-        return new Plan(callContext, call, frozen.effectiveArguments(), tool, null, false);
+        return new Plan(
+                callContext,
+                call,
+                frozen.effectiveArguments(),
+                tool,
+                null,
+                false,
+                null,
+                subRunDepth);
     }
 
     /** Builds one resume execution plan honoring policy revision, decisions, and tool freshness. */
@@ -274,7 +309,9 @@ final class ToolBatchExecutor {
             RunContext context,
             FrozenToolCall frozen,
             boolean policyMatches,
-            Map<String, ApprovalResolution> resolutionsById) {
+            Map<String, ApprovalResolution> resolutionsById,
+            Map<String, ApprovalRequest> requestsById,
+            int subRunDepth) {
         ToolCall call = frozen.originalCall();
         ToolCallContext callContext = ToolBatchPreflight.toolCallContext(sessionKey, context, call);
         AgentTool registeredTool = runtime.tools().find(call.name()).orElse(null);
@@ -285,7 +322,18 @@ final class ToolBatchExecutor {
                     frozen.effectiveArguments(),
                     registeredTool,
                     frozen.immediateResult(),
-                    true);
+                    true,
+                    null,
+                    subRunDepth);
+        }
+        if (subRunDepth > 0
+                && !runtime.isToolAllowedForDepth(call.name(), subRunDepth)) {
+            return rejectedPlan(
+                    callContext,
+                    call,
+                    frozen.effectiveArguments(),
+                    registeredTool,
+                    "Tool '" + call.name() + "' is not allowed for this sub-run");
         }
         if (!policyMatches) {
             return rejectedPlan(
@@ -317,33 +365,49 @@ final class ToolBatchExecutor {
                             frozen.effectiveArguments(),
                             registeredTool,
                             ToolResult.error(safeError(message)),
-                            true);
+                            true,
+                            null,
+                            subRunDepth);
                 }
                 case EXPIRED -> rejectedPlan(
                         callContext,
                         call,
                         frozen.effectiveArguments(),
                         registeredTool,
-                        "Tool call approval expired; tool not executed");
-                case APPROVE -> planApprovedExecution(callContext, call, frozen, registeredTool);
+                        "Tool call approval expired; tool not executed",
+                        subRunDepth);
+                case APPROVE -> planApprovedExecution(
+                        callContext,
+                        call,
+                        frozen,
+                        registeredTool,
+                        requestsById.get(frozen.approvalId()),
+                        subRunDepth);
             };
         }
-        return planApprovedExecution(callContext, call, frozen, registeredTool);
+        return planApprovedExecution(
+                callContext, call, frozen, registeredTool, null, subRunDepth);
     }
 
-    /** Verifies tool freshness and frozen arguments before allowing an approved/allowed resume call. */
+    /**
+     * Verifies tool freshness and frozen arguments before allowing resume execution and carries the
+     * exact approval deadline into the executable plan for worker-level revalidation.
+     */
     private Plan planApprovedExecution(
             ToolCallContext callContext,
             ToolCall call,
             FrozenToolCall frozen,
-            AgentTool tool) {
+            AgentTool tool,
+            ApprovalRequest approvalRequest,
+            int subRunDepth) {
         if (tool == null) {
             return rejectedPlan(
                     callContext,
                     call,
                     frozen.effectiveArguments(),
                     null,
-                    "Tool is no longer registered; tool not executed");
+                    "Tool is no longer registered; tool not executed",
+                    subRunDepth);
         }
         String currentFingerprint = ToolBatchPreflight.computeToolFingerprint(tool);
         if (!Objects.equals(frozen.toolDefinitionFingerprint(), currentFingerprint)) {
@@ -352,7 +416,8 @@ final class ToolBatchExecutor {
                     call,
                     frozen.effectiveArguments(),
                     tool,
-                    "Tool definition changed since approval; tool not executed");
+                    "Tool definition changed since approval; tool not executed",
+                    subRunDepth);
         }
         List<String> errors = validate(tool, frozen.effectiveArguments());
         if (!errors.isEmpty()) {
@@ -361,9 +426,19 @@ final class ToolBatchExecutor {
                     call,
                     frozen.effectiveArguments(),
                     tool,
-                    "Tool arguments failed Schema validation: " + String.join("; ", errors));
+                    "Tool arguments failed Schema validation: " + String.join("; ", errors),
+                    subRunDepth);
         }
-        return new Plan(callContext, call, frozen.effectiveArguments(), tool, null, false);
+        Instant approvalExpiresAt = approvalRequest == null ? null : approvalRequest.expiresAt();
+        return new Plan(
+                callContext,
+                call,
+                frozen.effectiveArguments(),
+                tool,
+                null,
+                false,
+                approvalExpiresAt,
+                subRunDepth);
     }
 
     /** Validates frozen arguments through the replaceable Schema port. */
@@ -379,13 +454,26 @@ final class ToolBatchExecutor {
             JsonObject arguments,
             AgentTool tool,
             String message) {
+        return rejectedPlan(context, call, arguments, tool, message, 0);
+    }
+
+    /** Creates an explicit locked error plan carrying the sub-run depth for dispatch guards. */
+    private static Plan rejectedPlan(
+            ToolCallContext context,
+            ToolCall call,
+            JsonObject arguments,
+            AgentTool tool,
+            String message,
+            int subRunDepth) {
         return new Plan(
                 context,
                 call,
                 arguments,
                 tool,
                 ToolResult.error(safeError(message)),
-                true);
+                true,
+                null,
+                subRunDepth);
     }
 
     /** Indexes decisions by approval identity and rejects ambiguous duplicate decisions. */
@@ -400,6 +488,57 @@ final class ToolBatchExecutor {
             }
         }
         return indexed;
+    }
+
+    /** Indexes frozen approval requests by approval identity for expiry verification. */
+    private static Map<String, ApprovalRequest> indexRequests(SuspendedToolBatch batch) {
+        Map<String, ApprovalRequest> indexed = new LinkedHashMap<>();
+        for (ApprovalRequest request : batch.approvals()) {
+            indexed.put(request.approvalId(), request);
+        }
+        return indexed;
+    }
+
+    /**
+     * Re-checks sub-run allowlist and approval expiry immediately before dispatch so a call cannot
+     * execute on stale authorization even if planning happened slightly earlier.
+     */
+    private List<Plan> revalidateDispatchPlans(
+            List<Plan> plans,
+            Map<String, ApprovalRequest> requestsById,
+            int subRunDepth,
+            Instant dispatchNow) {
+        List<Plan> guarded = new ArrayList<>(plans.size());
+        for (Plan plan : plans) {
+            if (!plan.isExecutable()) {
+                guarded.add(plan);
+                continue;
+            }
+            ToolCall call = plan.call();
+            if (subRunDepth > 0 && !runtime.isToolAllowedForDepth(call.name(), subRunDepth)) {
+                guarded.add(rejectedPlan(
+                        plan.context(),
+                        call,
+                        plan.arguments(),
+                        plan.tool(),
+                        "Tool '" + call.name() + "' is not allowed for this sub-run",
+                        subRunDepth));
+                continue;
+            }
+            guarded.add(plan);
+        }
+        return guarded;
+    }
+
+    /** Finds the approval request matching one model tool-call identity. */
+    private static ApprovalRequest findRequestByToolCall(
+            Map<String, ApprovalRequest> requestsById, String toolCallId) {
+        for (ApprovalRequest request : requestsById.values()) {
+            if (Objects.equals(request.toolCallId(), toolCallId)) {
+                return request;
+            }
+        }
+        return null;
     }
 
     /** Selects parallel or sequential dispatch while preserving original-order finalization. */
@@ -435,16 +574,27 @@ final class ToolBatchExecutor {
             List<Plan> toDispatch = new ArrayList<>();
             for (Plan plan : plans) {
                 if (!plan.isExecutable()) {
-                    if (startRejectedCalls) {
-                        emitStart(run, plan);
-                    }
-                } else if (startRejectedCalls || !cancellation.isCancelled()) {
-                    emitStart(run, plan);
+                    continue;
+                }
+                if (!cancellation.isCancelled()) {
                     toDispatch.add(plan);
                 }
             }
+            StartGate startGate = new StartGate();
+            int dispatchIndex = 0;
             for (Plan plan : toDispatch) {
-                futures.put(plan, executor.submit(() -> executeRaw(run, plan, cancellation)));
+                // Execution-start is emitted inside the invocation worker only after all guards pass;
+                // the gate preserves original assistant order across parallel workers.
+                int startIndex = dispatchIndex++;
+                try {
+                    futures.put(
+                            plan,
+                            executor.submit(
+                                    () -> executeRaw(run, plan, cancellation, startGate, startIndex)));
+                } catch (RuntimeException error) {
+                    startGate.skip(startIndex);
+                    throw error;
+                }
             }
             List<CompletedCall> completed = new ArrayList<>();
             for (Plan plan : plans) {
@@ -473,25 +623,18 @@ final class ToolBatchExecutor {
         for (Plan plan : plans) {
             RawResult raw;
             if (!plan.isExecutable()) {
-                if (startRejectedCalls) {
-                    emitStart(run, plan);
-                }
                 raw = new RawResult(plan.immediateResult(), plan.lockedError());
             } else if (cancellation.isCancelled()) {
-                if (startRejectedCalls) {
-                    emitStart(run, plan);
-                }
                 raw = new RawResult(ToolResult.error(ABORTED_MESSAGE), true);
             } else {
-                emitStart(run, plan);
-                raw = executeRaw(run, plan, cancellation);
+                raw = executeRaw(run, plan, cancellation, null, -1);
             }
             completed.add(finalize(run, plan, raw));
         }
         return completed;
     }
 
-    /** Publishes one execution-start boundary for a call that is beginning execution or finalization. */
+    /** Publishes one execution-start boundary only when a call is actually dispatched. */
     private static void emitStart(DefaultAgentRun run, Plan plan) {
         run.emit(new AgentEvent.ToolExecutionStart(
                 plan.context().sessionId(),
@@ -502,9 +645,15 @@ final class ToolBatchExecutor {
     }
 
     /** Executes one tool and races its asynchronous result against explicit cooperative cancellation. */
-    private RawResult executeRaw(DefaultAgentRun run, Plan plan, CancellationToken cancellation) {
+    private RawResult executeRaw(
+            DefaultAgentRun run,
+            Plan plan,
+            CancellationToken cancellation,
+            StartGate startGate,
+            int startIndex) {
         long startedAt = System.nanoTime();
         AtomicBoolean terminated = new AtomicBoolean();
+        AtomicBoolean lockedError = new AtomicBoolean(plan.lockedError());
         CompletableFuture<ToolResult> outcome = new CompletableFuture<>();
         ToolUpdateSink updates = partial -> publishUpdate(run, plan, partial, terminated);
         AutoCloseable registration = cancellation.onCancel(() -> {
@@ -513,11 +662,20 @@ final class ToolBatchExecutor {
         });
         try {
             cancellation.throwIfCancelled();
-            runtime.toolExecutor().execute(
-                    () -> invokeTool(plan, cancellation, updates, outcome, terminated));
+            runtime.toolExecutor().execute(() -> invokeTool(
+                    run,
+                    plan,
+                    cancellation,
+                    updates,
+                    outcome,
+                    terminated,
+                    lockedError,
+                    startGate,
+                    startIndex));
             ToolResult result = outcome.join();
-            return new RawResult(result.withDuration(elapsedSince(startedAt)));
+            return new RawResult(result.withDuration(elapsedSince(startedAt)), lockedError.get());
         } catch (Throwable error) {
+            skipStart(startGate, startIndex);
             Duration duration = elapsedSince(startedAt);
             if (cancellation.isCancelled()) {
                 return new RawResult(
@@ -538,15 +696,49 @@ final class ToolBatchExecutor {
     /**
      * Invokes user code on the separate tool executor so a synchronous blocking call cannot prevent the
      * waiting run thread from observing cancellation and closing the remaining batch.
+     *
+     * <p>All authorization and timing guards run here, in the actual invocation worker, after any
+     * queueing delay and immediately before emitting {@code ToolExecutionStart} or calling
+     * {@code tool.execute}. A rejected or expired call produces a locked error with zero execution
+     * and no start event while the original human decision remains preserved for audit.
      */
-    private static void invokeTool(
+    private void invokeTool(
+            DefaultAgentRun run,
             Plan plan,
             CancellationToken cancellation,
             ToolUpdateSink updates,
             CompletableFuture<ToolResult> outcome,
-            AtomicBoolean terminated) {
-        if (terminated.get() || cancellation.isCancelled()) {
+            AtomicBoolean terminated,
+            AtomicBoolean lockedError,
+            StartGate startGate,
+            int startIndex) {
+        if (terminated.get()) {
+            skipStart(startGate, startIndex);
             return;
+        }
+        if (!invocationAllowed(plan, cancellation, outcome, terminated, lockedError)) {
+            skipStart(startGate, startIndex);
+            return;
+        }
+        if (startGate == null) {
+            emitStart(run, plan);
+        } else {
+            AtomicBoolean rejectedAtStart = new AtomicBoolean();
+            startGate.emit(
+                    startIndex,
+                    () -> {
+                        // Recheck after any ordered-start wait so the guard is immediately before
+                        // ToolExecutionStart and tool.execute, never before a queueing delay.
+                        if (!invocationAllowed(
+                                plan, cancellation, outcome, terminated, lockedError)) {
+                            rejectedAtStart.set(true);
+                            return;
+                        }
+                        emitStart(run, plan);
+                    });
+            if (rejectedAtStart.get()) {
+                return;
+            }
         }
         try {
             CompletionStage<ToolResult> stage = plan.tool().execute(
@@ -568,6 +760,103 @@ final class ToolBatchExecutor {
         } catch (Throwable error) {
             terminated.set(true);
             outcome.completeExceptionally(error);
+        }
+    }
+
+    /**
+     * Checks cancellation, child allowlist, and per-call approval expiry, completing a locked error
+     * outcome without execution-start when any guard fails.
+     */
+    private boolean invocationAllowed(
+            Plan plan,
+            CancellationToken cancellation,
+            CompletableFuture<ToolResult> outcome,
+            AtomicBoolean terminated,
+            AtomicBoolean lockedError) {
+        if (terminated.get()) {
+            return false;
+        }
+        if (cancellation.isCancelled()) {
+            terminated.set(true);
+            lockedError.set(true);
+            outcome.completeExceptionally(JaException.cancelled(cancellation.reason()));
+            return false;
+        }
+        if (plan.subRunDepth() > 0
+                && !runtime.isToolAllowedForDepth(plan.call().name(), plan.subRunDepth())) {
+            terminated.set(true);
+            lockedError.set(true);
+            outcome.complete(ToolResult.error(safeError(
+                    "Tool '" + plan.call().name() + "' is not allowed for this sub-run")));
+            return false;
+        }
+        Instant approvalExpiresAt = plan.approvalExpiresAt();
+        if (approvalExpiresAt != null && !clock.instant().isBefore(approvalExpiresAt)) {
+            terminated.set(true);
+            lockedError.set(true);
+            outcome.complete(ToolResult.error(safeError("Approval expired before execution")));
+            return false;
+        }
+        return true;
+    }
+
+    /** Skips one ordered start slot when its worker is rejected before execution-start. */
+    private static void skipStart(StartGate startGate, int startIndex) {
+        if (startGate != null && startIndex >= 0) {
+            startGate.skip(startIndex);
+        }
+    }
+
+    /**
+     * Serializes parallel execution-start publication in original assistant order while each worker
+     * still performs cancellation, allowlist, and expiry checks inside its own invocation worker.
+     */
+    private static final class StartGate {
+        private final Object monitor = new Object();
+        private final Set<Integer> completed = new HashSet<>();
+        private int next;
+
+        /** Emits one start event only when all earlier dispatch slots have completed or skipped. */
+        void emit(int index, Runnable emission) {
+            synchronized (monitor) {
+                boolean interrupted = false;
+                while (index != next) {
+                    try {
+                        monitor.wait();
+                    } catch (InterruptedException error) {
+                        interrupted = true;
+                        break;
+                    }
+                }
+                if (index == next) {
+                    emission.run();
+                }
+                completed.add(index);
+                advanceLocked();
+                monitor.notifyAll();
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+
+        /** Marks one dispatch slot complete without emitting a start event. */
+        void skip(int index) {
+            synchronized (monitor) {
+                if (index < next) {
+                    return;
+                }
+                completed.add(index);
+                advanceLocked();
+                monitor.notifyAll();
+            }
+        }
+
+        /** Advances past consecutive completed slots. */
+        private void advanceLocked() {
+            while (completed.remove(next)) {
+                next++;
+            }
         }
     }
 
@@ -614,7 +903,8 @@ final class ToolBatchExecutor {
             }
         }
         // Rejection, expiry, cancellation, and preflight errors cannot be rewritten into success.
-        if (plan.lockedError() && !result.isError()) {
+        boolean lockedError = plan.lockedError() || raw.lockedError();
+        if (lockedError && !result.isError()) {
             result = raw.result();
         }
         result = result.withDuration(raw.result().duration());
@@ -712,7 +1002,9 @@ final class ToolBatchExecutor {
             JsonObject arguments,
             AgentTool tool,
             ToolResult immediateResult,
-            boolean lockedError) {
+            boolean lockedError,
+            Instant approvalExpiresAt,
+            int subRunDepth) {
         /** Returns whether the plan must invoke a registered tool. */
         private boolean isExecutable() {
             return immediateResult == null && tool != null;

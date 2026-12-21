@@ -193,22 +193,24 @@ class AgentApprovalSseBridgeTest {
         }
     }
 
-    /** The default bridge behavior keeps following the same response after run_suspended. */
+    /** Explicit keep-open mode still follows the same response after run_suspended on demand. */
     @Test
-    void defaultBridgeStaysOpenAcrossSuspensionAndResume() throws Exception {
+    void explicitKeepOpenModeStaysOpenAcrossSuspensionAndResume() throws Exception {
         FakeRun run = new FakeRun(SESSION_ID, RUN_ID);
         RecordingEmitter emitter = new RecordingEmitter();
         try (TestSseBridge bridge = new TestSseBridge(Duration.ofSeconds(15), emitter)) {
-            bridge.bridge(run, 0, Duration.ofSeconds(5));
+            bridge.bridge(run, 0, Duration.ofSeconds(5), MAPPER, false);
             run.emit(new AgentEvent.RunSuspended(SESSION_ID, RUN_ID, "batch-1", 1));
             emitter.awaitFrames(1);
             assertThat(emitter.isCompleted()).isFalse();
             assertThat(emitter.frames().get(0)).contains("event:run_suspended");
+            bridge.awaitNoActiveWriters();
 
             run.emit(new AgentEvent.RunResumed(SESSION_ID, RUN_ID, "batch-1", 1));
             emitter.awaitFrames(2);
             assertThat(emitter.isCompleted()).isFalse();
             assertThat(emitter.frames().get(1)).contains("event:run_resumed");
+            bridge.awaitNoActiveWriters();
 
             run.completeSuccessfully();
             emitter.awaitFrames(3);
@@ -216,6 +218,66 @@ class AgentApprovalSseBridgeTest {
             assertThat(emitter.frames()).extracting(AgentSseTestSupport::eventNameOf)
                     .containsExactly("run_suspended", "run_resumed", "run_completed");
             assertThat(run.abortInvocations).hasValue(0);
+        } finally {
+            run.close();
+        }
+    }
+
+    /** Verifies every SSE frame emitted by the bridge carries the same stream epoch. */
+    @Test
+    void everySseFrameCarriesStableStreamEpoch() throws Exception {
+        FakeRun run = new FakeRun(SESSION_ID, RUN_ID);
+        RecordingEmitter emitter = new RecordingEmitter();
+        try (TestSseBridge bridge = new TestSseBridge(Duration.ofSeconds(15), emitter)) {
+            bridge.bridge(run, 0, Duration.ofSeconds(5), MAPPER, false);
+            run.emit(new AgentEvent.RunStarted(SESSION_ID, RUN_ID));
+            run.emit(new AgentEvent.RunSuspended(SESSION_ID, RUN_ID, "batch-1", 1));
+            run.completeSuccessfully();
+
+            emitter.awaitFrames(3);
+            emitter.awaitCompletion();
+            assertThat(emitter.frames()).hasSize(3);
+            String epoch = bridge.streamEpoch();
+            assertThat(epoch).isNotBlank();
+            for (String frame : emitter.frames()) {
+                String data = frame.lines()
+                        .filter(line -> line.startsWith("data:"))
+                        .findFirst()
+                        .orElseThrow()
+                        .substring(5)
+                        .trim();
+                JsonNode node = MAPPER.readTree(data);
+                assertThat(node.path("streamEpoch").asText()).isEqualTo(epoch);
+            }
+        } finally {
+            run.close();
+        }
+    }
+
+    /** Verifies an explicitly configured stream epoch is emitted on every connection frame. */
+    @Test
+    void explicitStreamEpochIsEmittedOnStreamEvents() throws Exception {
+        FakeRun run = new FakeRun(SESSION_ID, RUN_ID);
+        RecordingEmitter emitter = new RecordingEmitter();
+        try (TestSseBridge bridge =
+                new TestSseBridge(Duration.ofSeconds(15), "epoch-explicit-1", emitter)) {
+            assertThat(bridge.streamEpoch()).isEqualTo("epoch-explicit-1");
+            bridge.bridge(run, 0, Duration.ofSeconds(5));
+            run.emit(new AgentEvent.RunStarted(SESSION_ID, RUN_ID));
+            run.completeSuccessfully();
+
+            emitter.awaitFrames(2);
+            emitter.awaitCompletion();
+            for (String frame : emitter.frames()) {
+                String data = frame.lines()
+                        .filter(line -> line.startsWith("data:"))
+                        .findFirst()
+                        .orElseThrow()
+                        .substring(5)
+                        .trim();
+                assertThat(MAPPER.readTree(data).path("streamEpoch").asText())
+                        .isEqualTo("epoch-explicit-1");
+            }
         } finally {
             run.close();
         }

@@ -268,7 +268,7 @@ class AgentLoopStructuredOutputTest {
             public EventStream<AssistantMessageEvent, AssistantMessage> stream(
                     CompletionRequest request, CancellationToken cancellation) {
                 if (calls.incrementAndGet() == 1) {
-                    throw JaException.clientError("response_format is not supported", 400);
+                    throw JaException.unsupportedResponseFormat(400, "response_format is not supported");
                 }
                 return fallbackScript.stream(request, cancellation);
             }

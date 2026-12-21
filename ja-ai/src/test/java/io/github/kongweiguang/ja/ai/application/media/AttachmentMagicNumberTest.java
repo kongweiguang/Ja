@@ -7,6 +7,8 @@ import static io.github.kongweiguang.ja.ai.application.media.MediaTestFixtures.g
 import static io.github.kongweiguang.ja.ai.application.media.MediaTestFixtures.jpeg;
 import static io.github.kongweiguang.ja.ai.application.media.MediaTestFixtures.minimalPdf;
 import static io.github.kongweiguang.ja.ai.application.media.MediaTestFixtures.png;
+import static io.github.kongweiguang.ja.ai.application.media.MediaTestFixtures.webpExtended;
+import static io.github.kongweiguang.ja.ai.application.media.MediaTestFixtures.webpLossless;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -131,6 +133,52 @@ class AttachmentMagicNumberTest {
         DocumentContent disguisedJson = document(Arrays.copyOf(
                 minimalPdf(), 20), "application/json", "data.json");
         assertInvalid(() -> policy.validate(disguisedJson));
+    }
+
+    /**
+     * Proves header-only PNG/GIF and VP8X-only WebP fakes no longer pass container validation,
+     * while an extended WebP carrying a real VP8L bitstream remains accepted.
+     */
+    @Test
+    void rejectsHeaderOnlyAndBitstreamlessImageContainers() {
+        byte[] validPng = png(2, 2);
+        assertInvalid(() -> reader.readImage(
+                new ByteArrayInputStream(Arrays.copyOf(validPng, 29)), "image/png"));
+        byte[] missingIdat = new byte[validPng.length - 13];
+        System.arraycopy(validPng, 0, missingIdat, 0, 33);
+        System.arraycopy(validPng, 46, missingIdat, 33, validPng.length - 46);
+        assertInvalid(() -> reader.readImage(
+                new ByteArrayInputStream(missingIdat), "image/png"));
+        assertInvalid(() -> reader.readImage(
+                new ByteArrayInputStream(Arrays.copyOf(validPng, validPng.length - 12)),
+                "image/png"));
+
+        byte[] validGif = gif(2, 2);
+        assertInvalid(() -> reader.readImage(
+                new ByteArrayInputStream(Arrays.copyOf(validGif, 10)), "image/gif"));
+        byte[] framelessGif = Arrays.copyOf(validGif, 14);
+        framelessGif[13] = 0x3B;
+        assertInvalid(() -> reader.readImage(
+                new ByteArrayInputStream(framelessGif), "image/gif"));
+        assertInvalid(() -> reader.readImage(
+                new ByteArrayInputStream(Arrays.copyOf(validGif, validGif.length - 1)),
+                "image/gif"));
+
+        byte[] vp8xOnly = new byte[30];
+        System.arraycopy("RIFF".getBytes(StandardCharsets.US_ASCII), 0, vp8xOnly, 0, 4);
+        vp8xOnly[4] = 22;
+        System.arraycopy("WEBP".getBytes(StandardCharsets.US_ASCII), 0, vp8xOnly, 8, 4);
+        System.arraycopy("VP8X".getBytes(StandardCharsets.US_ASCII), 0, vp8xOnly, 12, 4);
+        vp8xOnly[16] = 10;
+        vp8xOnly[24] = 1;
+        vp8xOnly[27] = 1;
+        assertInvalid(() -> reader.readImage(
+                new ByteArrayInputStream(vp8xOnly), "image/webp"));
+
+        reader.readImage(
+                new ByteArrayInputStream(webpExtended(2, 2)), "image/webp");
+        reader.readImage(
+                new ByteArrayInputStream(webpLossless(2, 2)), "image/webp");
     }
 
     /** Asserts the supplied action fails with INVALID_ATTACHMENT / A0701. */

@@ -2,12 +2,14 @@
 package io.github.kongweiguang.ja.store.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchStatus;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalDecision;
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalStatus;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalSubmission;
 import io.github.kongweiguang.ja.agent.domain.session.ApprovalClaim;
 import io.github.kongweiguang.ja.agent.domain.session.DecisionWriteResult;
@@ -148,17 +150,29 @@ class JdbcApprovalConcurrencyTest {
         assertEquals(claim.claimId(), executing.claimId());
         assertTrue(store.findOpenBatch(key).isPresent());
 
-        assertThrows(
+        ApprovalStatus targetStatus = executing.approvals().getFirst().status();
+        ApprovalDecision sameDecision = targetStatus == ApprovalStatus.APPROVED
+                ? ApprovalDecision.APPROVE
+                : ApprovalDecision.DENY;
+        DecisionWriteResult duplicateAfterClaim = store.recordDecision(
+                key,
+                new ApprovalSubmission(approvalId, 2L, sameDecision, "late duplicate"),
+                "user-late",
+                JdbcApprovalTestFixtures.T0.plusSeconds(40));
+        assertTrue(duplicateAfterClaim.duplicate());
+        assertFalse(duplicateAfterClaim.ready());
+
+        ApprovalDecision conflictingDecision = sameDecision == ApprovalDecision.APPROVE
+                ? ApprovalDecision.DENY
+                : ApprovalDecision.APPROVE;
+        JaException lateConflict = assertThrows(
                 JaException.class,
                 () -> store.recordDecision(
                         key,
-                        new ApprovalSubmission(
-                                approvalId,
-                                2L,
-                                ApprovalDecision.APPROVE,
-                                "late"),
+                        new ApprovalSubmission(approvalId, 2L, conflictingDecision, "late conflict"),
                         "user-late",
-                        JdbcApprovalTestFixtures.T0.plusSeconds(40)));
+                        JdbcApprovalTestFixtures.T0.plusSeconds(41)));
+        assertEquals(JaErrorCode.APPROVAL_CONFLICT, lateConflict.errorCode());
     }
 
     /** Waits for a coordination latch while preserving interruption as test failure. */

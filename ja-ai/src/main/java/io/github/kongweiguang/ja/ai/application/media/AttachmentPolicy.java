@@ -15,8 +15,13 @@ import io.github.kongweiguang.ja.ai.domain.model.SystemMessage;
 import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
 import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
 import io.github.kongweiguang.ja.ai.infrastructure.media.MediaFormatInspector;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.Base64;
+import java.util.HexFormat;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -56,7 +61,7 @@ public final class AttachmentPolicy {
             throw JaException.invalidAttachment("attachment must not be null");
         }
         String mimeType = MediaFormatInspector.normalizeMimeType(attachment.mimeType());
-        validateAttachment(attachment, limits, mimeType);
+        validateAttachment(attachment, limits, mimeType, false);
     }
 
     /**
@@ -71,6 +76,38 @@ public final class AttachmentPolicy {
      * @return cumulative attachment count, decoded bytes, and encoded bytes
      */
     public AttachmentUsage validate(List<Message> messages, ModelCapabilities capabilities) {
+        return validateInternal(messages, capabilities, null);
+    }
+
+    /**
+     * Validates every attachment and returns the already-decoded bytes and digests for reuse.
+     *
+     * <p>The returned map is an {@link IdentityHashMap} keyed by the exact {@code AttachmentContent}
+     * instance found in the messages. Returning the bytes produced during this single validation
+     * pass lets session persistence compute stored attachment metadata without decoding base64 a
+     * second time or keeping a long-lived byte cache.
+     *
+     * @param messages conversation history containing possible attachments
+     * @param capabilities target model capabilities
+     * @return validated attachment contents keyed by attachment instance
+     */
+    public Map<AttachmentContent, ValidatedAttachment> validateAndDecode(
+            List<Message> messages, ModelCapabilities capabilities) {
+        IdentityHashMap<AttachmentContent, ValidatedAttachment> validated = new IdentityHashMap<>();
+        validateInternal(messages, capabilities, validated);
+        return validated;
+    }
+
+    /**
+     * Shared validation walk that enforces the same budgets and optionally collects decoded bytes.
+     *
+     * <p>Deduplicating this loop keeps {@link #validate} and {@link #validateAndDecode} aligned on
+     * capability precedence, count budgets, and cumulative decoded-size overflow handling.
+     */
+    private AttachmentUsage validateInternal(
+            List<Message> messages,
+            ModelCapabilities capabilities,
+            IdentityHashMap<AttachmentContent, ValidatedAttachment> validatedCollector) {
         if (messages == null) {
             throw JaException.invalidArgument("messages must not be null");
         }
@@ -125,24 +162,34 @@ public final class AttachmentPolicy {
                             "Request exceeds the maximum attachment count of "
                                     + effectiveLimits.maxAttachmentsPerRequest());
                 }
-                MeasuredAttachment measured =
-                        validateAttachment(attachment, effectiveLimits, mimeType);
-                totalDecodedBytes = checkedAdd(totalDecodedBytes, measured.decodedBytes());
-                totalEncodedBytes = checkedAdd(totalEncodedBytes, measured.encodedBytes());
+                boolean collectDecoded = validatedCollector != null;
+                DecodedAttachment decoded =
+                        validateAttachment(attachment, effectiveLimits, mimeType, collectDecoded);
+                totalDecodedBytes = checkedAdd(totalDecodedBytes, decoded.decodedBytes().length);
+                totalEncodedBytes = checkedAdd(totalEncodedBytes, attachment.base64Data().length());
                 if (totalDecodedBytes > effectiveLimits.maxRequestBytes()) {
                     throw JaException.attachmentTooLarge(
                             "Request attachment decoded bytes exceed the maximum allowed size of "
                                     + effectiveLimits.maxRequestBytes()
                                     + " bytes");
                 }
+                if (collectDecoded) {
+                    validatedCollector.put(
+                            attachment,
+                            new ValidatedAttachment(
+                                    attachment, decoded.decodedBytes(), decoded.sha256Hex()));
+                }
             }
         }
         return new AttachmentUsage(totalCount, totalDecodedBytes, totalEncodedBytes);
     }
 
-    /** Validates one attachment against the supplied effective limits and returns measured sizes. */
-    private static MeasuredAttachment validateAttachment(
-            AttachmentContent attachment, AttachmentLimits effectiveLimits, String mimeType) {
+    /** Validates one attachment against the supplied effective limits and returns decoded data. */
+    private static DecodedAttachment validateAttachment(
+            AttachmentContent attachment,
+            AttachmentLimits effectiveLimits,
+            String mimeType,
+            boolean computeDigest) {
         MediaModality expectedModality = MediaFormatInspector.modalityOf(mimeType);
         if (expectedModality == null) {
             throw JaException.unsupportedMedia(
@@ -174,7 +221,18 @@ public final class AttachmentPolicy {
                             + " bytes");
         }
         MediaFormatInspector.validate(mimeType, decodedBytes);
-        return new MeasuredAttachment(decodedBytes.length, attachment.base64Data().length());
+        String digest = computeDigest ? sha256Hex(decodedBytes) : null;
+        return new DecodedAttachment(decodedBytes, digest);
+    }
+
+    /** Computes the lowercase SHA-256 hex digest of already-validated decoded bytes. */
+    private static String sha256Hex(byte[] decodedBytes) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            return HexFormat.of().formatHex(digest.digest(decodedBytes));
+        } catch (NoSuchAlgorithmException error) {
+            throw new IllegalStateException("SHA-256 is unavailable in this runtime", error);
+        }
     }
 
     /**
@@ -322,7 +380,7 @@ public final class AttachmentPolicy {
         }
     }
 
-    /** Measured decoded and encoded sizes for one validated attachment. */
-    private record MeasuredAttachment(long decodedBytes, long encodedBytes) {
+    /** Decoded bytes and optional digest produced by one validation pass. */
+    private record DecodedAttachment(byte[] decodedBytes, String sha256Hex) {
     }
 }

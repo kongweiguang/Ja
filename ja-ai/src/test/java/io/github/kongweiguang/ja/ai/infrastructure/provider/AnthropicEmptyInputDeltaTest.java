@@ -9,6 +9,7 @@ import static io.github.kongweiguang.ja.ai.support.ProviderTestSupport.sse;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
@@ -125,6 +126,30 @@ class AnthropicEmptyInputDeltaTest {
         assertFalse(call.hasArgumentsError());
         assertEquals(0, call.arguments().size());
         assertEquals(List.of("{}"), deltas(collector));
+        collector.close();
+    }
+
+    /** Verifies duplicate keys in an initial tool_use.input object invalidate only that tool call. */
+    @Test
+    void duplicateKeysInInitialToolInputBecomeBoundedArgumentsError() throws Exception {
+        enqueueSse(""
+                + sse("{\"type\":\"message_start\",\"message\":{\"id\":\"msg-5\",\"usage\":{}}}")
+                + sse("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{"
+                        + "\"type\":\"tool_use\",\"id\":\"call-5\",\"name\":\"submit\","
+                        + "\"input\":{\"city\":\"Paris\",\"city\":\"London\"}}}")
+                + sse("{\"type\":\"content_block_stop\",\"index\":0}")
+                + sse("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},"
+                        + "\"usage\":{}}")
+                + sse("{\"type\":\"message_stop\"}"));
+        Collector collector = new Collector();
+        AssistantMessage message = await(collector);
+
+        ToolCall call = message.toolCalls().get(0);
+        assertTrue(call.hasArgumentsError());
+        assertTrue(call.arguments().fields().isEmpty());
+        assertTrue(call.argumentsError().contains("raw length="));
+        assertFalse(call.argumentsError().contains("Paris"));
+        assertFalse(call.argumentsError().contains("London"));
         collector.close();
     }
 

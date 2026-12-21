@@ -97,6 +97,22 @@ class AttachmentImageDimensionTest {
                 new ByteArrayInputStream(Arrays.copyOf(webpBytes, 16)), "image/webp"));
     }
 
+    /** Proves JPEG fakes without a complete frame, scan header, or EOI are rejected. */
+    @Test
+    void rejectsJpegFakesWithoutCompleteScanAndEndMarker() {
+        byte[] valid = jpeg(2, 2);
+        assertInvalid(() -> reader.readImage(
+                new ByteArrayInputStream(Arrays.copyOf(valid, 15)), "image/jpeg"));
+        assertInvalid(() -> reader.readImage(
+                new ByteArrayInputStream(Arrays.copyOf(valid, valid.length - 2)),
+                "image/jpeg"));
+        assertInvalid(() -> reader.readImage(
+                new ByteArrayInputStream(new byte[] {
+                    (byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xD9
+                }),
+                "image/jpeg"));
+    }
+
     /** Asserts the action fails with INVALID_ATTACHMENT / A0701. */
     private static void assertInvalid(org.junit.jupiter.api.function.Executable action) {
         JaException error = assertThrows(JaException.class, action);

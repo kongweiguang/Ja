@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchStatus;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchView;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalDecision;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalResolution;
@@ -30,10 +31,16 @@ import io.github.kongweiguang.ja.agent.domain.session.StoredApprovalBatch;
 import io.github.kongweiguang.ja.agent.domain.session.StoredAttachment;
 import io.github.kongweiguang.ja.agent.domain.session.StoredRun;
 import io.github.kongweiguang.ja.agent.domain.subrun.InitialContextSeed;
+import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
+import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
 import io.github.kongweiguang.ja.ai.domain.model.MediaModality;
+import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
+import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
+import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -49,6 +56,117 @@ import org.junit.jupiter.api.io.TempDir;
  */
 class JsonlApprovalRestartTest {
     private static final Instant T0 = StoreTestFixtures.T0;
+
+    /** Regression #12: queued attachments persist as scoped refs, never inline Base64 in JSONL. */
+    @Test
+    void suspendedQueueAttachmentsPersistAsScopedReferences(@TempDir Path directory) throws Exception {
+        Path root = directory.resolve("queue-attachments");
+        JsonlSessionStore store = new JsonlSessionStore(root);
+        SessionKey key = new SessionKey("tenant-a", "user-a", "queue-attachments");
+        store.createSession(key, "queue", java.util.Map.of());
+        SessionEntry userEntry = StoreTestFixtures.messageEntry("user-1", key, null, 1L, "hello", T0);
+        store.appendEntries(key, 0L, null, List.of(userEntry));
+        String assistantId = "assistant-1";
+        SessionEntry assistantEntry = StoreTestFixtures.messageEntry(
+                assistantId, key, userEntry.id(), 2L, "calling tool", T0.plusSeconds(1));
+        String png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        RunContinuation continuation = new RunContinuation(
+                "run-queue",
+                "op-queue",
+                userEntry.id(),
+                1,
+                Usage.ZERO,
+                Duration.ZERO,
+                "route-fp",
+                ThinkingLevel.OFF,
+                null,
+                null,
+                0,
+                0,
+                List.of(new UserMessage(
+                        List.of(TextContent.of("look"), new ImageContent(png, "image/png")),
+                        T0.plusSeconds(2))),
+                List.of());
+        SuspendedToolBatch batch = StoreTestFixtures.suspendedBatch(
+                key,
+                "batch-queue",
+                assistantId,
+                2L,
+                assistantId,
+                "run-queue",
+                1,
+                T0.plusSeconds(3600),
+                continuation);
+        store.suspendBatch(key, 1L, userEntry.id(), assistantEntry, batch);
+
+        Path sessionFile;
+        try (var files = Files.walk(root)) {
+            sessionFile = files.filter(Files::isRegularFile)
+                    .filter(path -> path.getFileName().toString().endsWith(".jsonl"))
+                    .findFirst()
+                    .orElseThrow();
+        }
+        String jsonl = Files.readString(sessionFile);
+        assertFalse(jsonl.contains("base64Data"));
+        assertTrue(jsonl.contains("\"type\":\"attachment\""));
+
+        JsonlSessionStore reopened = new JsonlSessionStore(root);
+        StoredApprovalBatch restored = reopened.findOpenBatch(key).orElseThrow();
+        UserMessage restoredSteering =
+                restored.batch().continuation().pendingSteering().getFirst();
+        ImageContent restoredImage = restoredSteering.content().stream()
+                .filter(ImageContent.class::isInstance)
+                .map(ImageContent.class::cast)
+                .findFirst()
+                .orElseThrow();
+        assertEquals(png, restoredImage.base64Data());
+        try (var files = Files.walk(root)) {
+            assertEquals(1, files.filter(Files::isRegularFile)
+                    .filter(path -> path.getFileName().toString().endsWith(".bin"))
+                    .count());
+        }
+
+        // Subsequent decision/claim/completion lines must keep refs externalized and reuse payloads.
+        String approvalId = StoreTestFixtures.approvalId("batch-queue", 0);
+        reopened.recordDecision(
+                key,
+                new ApprovalSubmission(approvalId, 2L, ApprovalDecision.APPROVE, "ok"),
+                "alice",
+                T0.plusSeconds(10));
+        StoredApprovalBatch ready = reopened.findBatch(key, "batch-queue").orElseThrow();
+        ApprovalClaim claim = reopened.claimReadyBatch(
+                        key, "batch-queue", ready.batchVersion(), "claim-queue", T0.plusSeconds(20))
+                .orElseThrow();
+        SessionEntry toolResult = toolResultEntry(
+                "tool-queue",
+                key,
+                assistantId,
+                3L,
+                "call-batch-queue-1",
+                "refund_order",
+                "ok",
+                false,
+                T0.plusSeconds(30));
+        reopened.completeBatch(key, claim, EntryBatch.single(toolResult));
+
+        String jsonlAfterCompletion = Files.readString(sessionFile);
+        assertFalse(jsonlAfterCompletion.contains("base64Data"));
+        JsonlSessionStore finalReopen = new JsonlSessionStore(root);
+        StoredApprovalBatch completed = finalReopen.findBatch(key, "batch-queue").orElseThrow();
+        assertEquals(ApprovalBatchStatus.COMPLETED, completed.state());
+        ImageContent completedImage = completed.batch().continuation().pendingSteering().getFirst()
+                .content().stream()
+                .filter(ImageContent.class::isInstance)
+                .map(ImageContent.class::cast)
+                .findFirst()
+                .orElseThrow();
+        assertEquals(png, completedImage.base64Data());
+        try (var files = Files.walk(root)) {
+            assertEquals(1, files.filter(Files::isRegularFile)
+                    .filter(path -> path.getFileName().toString().endsWith(".bin"))
+                    .count());
+        }
+    }
 
     /** Suspends a two-approval batch, restarts after one decision, and resumes to tool completion. */
     @Test
@@ -190,10 +308,26 @@ class JsonlApprovalRestartTest {
         assertEquals("claim-restart", executing.claimId());
         assertEquals(continuation, executing.batch().continuation());
 
-        SessionEntry tool1 = StoreTestFixtures.messageEntry(
-                "tool-1", key, assistantId, 3L, "tool-result-1", T0.plusSeconds(40));
-        SessionEntry tool2 = StoreTestFixtures.messageEntry(
-                "tool-2", key, "tool-1", 4L, "tool-result-2", T0.plusSeconds(41));
+        SessionEntry tool1 = toolResultEntry(
+                "tool-1",
+                key,
+                assistantId,
+                3L,
+                "call-batch-restart-1",
+                "refund_order",
+                "tool-result-1",
+                false,
+                T0.plusSeconds(40));
+        SessionEntry tool2 = toolResultEntry(
+                "tool-2",
+                key,
+                "tool-1",
+                4L,
+                "call-batch-restart-2",
+                "refund_order",
+                "tool-result-2",
+                true,
+                T0.plusSeconds(41));
         byte[] resultBytes = "tool-result-attachment".getBytes(java.nio.charset.StandardCharsets.UTF_8);
         StoredAttachment toolAttachment = StoreTestFixtures.attachment(
                 "tool-att",
@@ -308,16 +442,21 @@ class JsonlApprovalRestartTest {
                         key, 1L, "e1", EntryBatch.single(finalEntry), terminalRun, "op-run"));
 
         SessionKey childKey = new SessionKey("tenant-a", "user-a", "seeded-restart");
+        byte[] seededBytes = "seeded-attachment".getBytes(StandardCharsets.UTF_8);
+        DocumentContent inheritedAttachment = new DocumentContent(
+                java.util.Base64.getEncoder().encodeToString(seededBytes),
+                "application/pdf",
+                "seed.pdf");
         InitialContextSeed seed = new InitialContextSeed(
                 key,
                 "run-1",
                 2L,
                 "e2",
-                List.of(StoreTestFixtures.textMessage("inherited", T0)),
+                List.of(new UserMessage(
+                        List.of(TextContent.of("inherited"), inheritedAttachment), T0)),
                 null,
                 1,
                 T0.plusSeconds(3));
-        byte[] seededBytes = "seeded-attachment".getBytes(StandardCharsets.UTF_8);
         StoredAttachment seededAttachment = StoreTestFixtures.attachment(
                 "seed-att", MediaModality.PDF, "application/pdf", "seed.pdf", seededBytes);
         SessionSnapshot seeded = afterFinish.createSeededSession(
@@ -329,6 +468,27 @@ class JsonlApprovalRestartTest {
         assertArrayEquals(
                 seededBytes,
                 afterSeed.findAttachment(childKey, "seed-att").orElseThrow().content());
+    }
+
+    /** Builds one canonical tool-result message entry in original call order. */
+    private static SessionEntry toolResultEntry(
+            String id,
+            SessionKey key,
+            String parentId,
+            long revision,
+            String toolCallId,
+            String toolName,
+            String text,
+            boolean isError,
+            Instant createdAt) {
+        ToolResultMessage message = new ToolResultMessage(
+                toolCallId,
+                toolName,
+                List.of(TextContent.of(text)),
+                isError,
+                createdAt,
+                Duration.ZERO);
+        return SessionEntry.message(id, key.sessionId(), parentId, revision, message, createdAt);
     }
 
     /** Asserts every approval view in a freshly suspended batch starts pending without resolution. */

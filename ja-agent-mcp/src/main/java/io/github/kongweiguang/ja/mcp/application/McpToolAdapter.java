@@ -128,13 +128,15 @@ public final class McpToolAdapter implements AgentTool {
         return name.substring(0, prefixLength) + "_" + hash;
     }
 
-    /** Invokes the remote client and maps its content, raw payload, and tool-level error flag directly. */
+    /** Invokes the remote client and projects only bounded metadata into ToolResult details. */
     private ToolResult invoke(JsonObject arguments, CancellationToken cancellation) {
         McpCallResult result = client.callTool(descriptor.name(), arguments, cancellation);
         if (result == null) {
             throw JaException.internalError("MCP client returned a null tool result", null);
         }
-        return ToolResult.of(result.content(), result.rawPayload(), result.isError());
+        JsonObject details = McpCallResult.safeDetails(
+                config.id(), descriptor.name(), result.isError(), result.content());
+        return ToolResult.of(result.content(), details, result.isError());
     }
 
     /** Normalizes a custom prefix to exactly one separating underscore before the remote name. */
