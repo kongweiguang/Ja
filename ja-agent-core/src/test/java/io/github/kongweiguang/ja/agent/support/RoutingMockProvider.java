@@ -1,0 +1,51 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+package io.github.kongweiguang.ja.agent.support;
+
+import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
+import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
+import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
+import io.github.kongweiguang.ja.ai.domain.spi.ModelProvider;
+import io.github.kongweiguang.ja.ai.domain.stream.AssistantMessageEvent;
+import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
+import io.github.kongweiguang.ja.ai.domain.stream.EventStream;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * Routes one shared runtime's mock scripts by explicit session metadata for concurrency isolation tests.
+ *
+ * @author kongweiguang
+ */
+public final class RoutingMockProvider implements ModelProvider {
+    private final Map<String, ScriptedMockProvider> providers = new ConcurrentHashMap<>();
+
+    /** Creates an empty session router. */
+    public RoutingMockProvider() {
+    }
+
+    /** Registers the independent request scripts for one known session id. */
+    public RoutingMockProvider register(String sessionId, ScriptedMockProvider provider) {
+        providers.put(sessionId, Objects.requireNonNull(provider, "provider"));
+        return this;
+    }
+
+    /** Returns the shared mock protocol identifier. */
+    @Override
+    public String api() {
+        return ModelApi.MOCK;
+    }
+
+    /** Selects scripts using request metadata assembled by AgentLoop, never thread-local state. */
+    @Override
+    public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+            CompletionRequest request, CancellationToken cancellation) {
+        Object sessionId = request.metadata().get("sessionId");
+        ScriptedMockProvider provider = providers.get(sessionId);
+        if (provider == null) {
+            throw JaException.invalidArgument("No mock script registered for session: " + sessionId);
+        }
+        return provider.stream(request, cancellation);
+    }
+}
