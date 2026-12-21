@@ -6,6 +6,7 @@ import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.json.JsonString;
 import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
+import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.SystemMessage;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
@@ -209,7 +210,62 @@ public final class ContextProjection {
                 messages.add(decodePersistedMessage(entry.payload(), resolver, includeAttachments));
             }
         }
-        return messages;
+        return sanitizeInvalidToolCallsForReplay(messages);
+    }
+
+    /**
+     * Replaces historical invalid tool calls with protocol-valid empty-argument calls for replay.
+     *
+     * <p>Durable history keeps the original {@link ToolCall#invalid} diagnostic for audit fidelity,
+     * but every provider serializer rejects {@code hasArgumentsError()} calls at the request boundary.
+     * Without this projection-time sanitization, one malformed tool-call JSON would permanently
+     * poison every subsequent turn in the session: the provider would throw
+     * "Cannot replay invalid tool call arguments" before the model ever receives the corrective
+     * {@link ToolResultMessage} error.
+     *
+     * <p>The sanitized call preserves the original {@code id} and {@code name} so the paired
+     * historical {@link ToolResultMessage} still correlates cleanly. Arguments become
+     * {@link JsonObject#empty()} and the error marker is cleared, making the call protocol-valid
+     * for all three provider serializers (OpenAI Completions, OpenAI Responses, Anthropic Messages).
+     * The model sees the empty-argument call alongside the error result and can self-correct.
+     *
+     * @param messages decoded historical messages
+     * @return messages with invalid tool calls replaced by protocol-valid replay calls
+     */
+    private static List<Message> sanitizeInvalidToolCallsForReplay(List<Message> messages) {
+        List<Message> sanitized = new ArrayList<>(messages.size());
+        boolean changed = false;
+        for (Message message : messages) {
+            if (message instanceof AssistantMessage assistant && assistant.hasToolCalls()) {
+                List<ContentBlock> content = new ArrayList<>(assistant.content().size());
+                boolean assistantChanged = false;
+                for (ContentBlock block : assistant.content()) {
+                    if (block instanceof ToolCall call && call.hasArgumentsError()) {
+                        content.add(ToolCall.of(call.id(), call.name(), JsonObject.empty()));
+                        assistantChanged = true;
+                    } else {
+                        content.add(block);
+                    }
+                }
+                if (assistantChanged) {
+                    sanitized.add(new AssistantMessage(
+                            content,
+                            assistant.api(),
+                            assistant.provider(),
+                            assistant.model(),
+                            assistant.responseId(),
+                            assistant.usage(),
+                            assistant.stopReason(),
+                            assistant.errorMessage(),
+                            assistant.timestamp(),
+                            assistant.duration()));
+                    changed = true;
+                    continue;
+                }
+            }
+            sanitized.add(message);
+        }
+        return changed ? List.copyOf(sanitized) : messages;
     }
 
     /**

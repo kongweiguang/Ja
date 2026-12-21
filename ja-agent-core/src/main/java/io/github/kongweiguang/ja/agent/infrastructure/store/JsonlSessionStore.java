@@ -719,6 +719,23 @@ public final class JsonlSessionStore implements SessionStore {
         });
     }
 
+    /** Lists all durable runs owned by one session, ordered by creation time then run identity. */
+    @Override
+    public List<StoredRun> listRuns(SessionKey key) {
+        Objects.requireNonNull(key, "key");
+        Path path = fileFor(key);
+        return withLock(path, () -> {
+            Log log = readLog(path);
+            if (log.state() == null) {
+                return List.<StoredRun>of();
+            }
+            verifyHeaderKey(log.state(), key, path);
+            return log.state().runs().stream()
+                    .sorted(Comparator.comparing(StoredRun::createdAt).thenComparing(StoredRun::runId))
+                    .toList();
+        });
+    }
+
     /** Scans every session in the parent tenant/user partition for matching child runs. */
     @Override
     public List<StoredRun> findChildRuns(SessionKey parentKey, String parentRunId) {

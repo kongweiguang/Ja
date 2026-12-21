@@ -15,11 +15,24 @@ import java.util.Objects;
  */
 public record ToolCall(String id, String name, JsonObject arguments, String argumentsError)
         implements ContentBlock {
-    /** Enforces the safety invariant that failed parses never expose partial arguments as valid. */
+    /**
+     * Enforces the safety invariant that failed parses never expose partial arguments as valid,
+     * and that provider correlation identities are never blank.
+     *
+     * <p>Blank {@code id} or {@code name} values would break tool-call/result correlation and
+     * produce ambiguous provider wire payloads, so they are rejected at the domain boundary
+     * rather than surfacing later as subtle protocol failures.
+     */
     public ToolCall {
         Objects.requireNonNull(id, "id");
         Objects.requireNonNull(name, "name");
         Objects.requireNonNull(arguments, "arguments");
+        if (id.isBlank()) {
+            throw new IllegalArgumentException("Tool call id must not be blank");
+        }
+        if (name.isBlank()) {
+            throw new IllegalArgumentException("Tool call name must not be blank");
+        }
         if (argumentsError != null) {
             arguments = JsonObject.empty();
         }

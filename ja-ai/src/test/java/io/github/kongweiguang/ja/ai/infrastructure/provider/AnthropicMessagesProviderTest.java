@@ -268,4 +268,65 @@ class AnthropicMessagesProviderTest {
                 .setHeader("Content-Type", "text/event-stream")
                 .setBody(body));
     }
+
+    /**
+     * P1-05B: duplicate content_block_start at the same index is rejected with a protocol
+     * error BEFORE creating a second assembly or emitting events.
+     */
+    @Test
+    void duplicateContentBlockStartIsRejected() throws Exception {
+        enqueueSse(""
+                + sse("{\"type\":\"message_start\",\"message\":{\"id\":\"msg-1\"}}")
+                + sse("{\"type\":\"content_block_start\",\"index\":0,"
+                        + "\"content_block\":{\"type\":\"text\",\"text\":\"\"}}")
+                + sse("{\"type\":\"content_block_start\",\"index\":0,"
+                        + "\"content_block\":{\"type\":\"text\",\"text\":\"\"}}")
+                + sse("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}")
+                + sse("{\"type\":\"message_stop\"}"));
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(anthropic(server)), CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        ExecutionException failure = assertThrows(ExecutionException.class,
+                () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        collector.awaitTerminal();
+
+        JaException error = (JaException) failure.getCause();
+        assertEquals(JaErrorCode.PROTOCOL_ERROR, error.errorCode());
+        assertTrue(error.getMessage().contains("Duplicate"),
+                "Error must mention the duplicate: " + error.getMessage());
+        collector.close();
+    }
+
+    /**
+     * P1-05B: content_block_delta targeting an already-stopped block is rejected with a
+     * protocol error.
+     */
+    @Test
+    void contentBlockDeltaAfterStopIsRejected() throws Exception {
+        enqueueSse(""
+                + sse("{\"type\":\"message_start\",\"message\":{\"id\":\"msg-1\"}}")
+                + sse("{\"type\":\"content_block_start\",\"index\":0,"
+                        + "\"content_block\":{\"type\":\"text\",\"text\":\"\"}}")
+                + sse("{\"type\":\"content_block_delta\",\"index\":0,"
+                        + "\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}")
+                + sse("{\"type\":\"content_block_stop\",\"index\":0}")
+                + sse("{\"type\":\"content_block_delta\",\"index\":0,"
+                        + "\"delta\":{\"type\":\"text_delta\",\"text\":\"world\"}}")
+                + sse("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}")
+                + sse("{\"type\":\"message_stop\"}"));
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(anthropic(server)), CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        ExecutionException failure = assertThrows(ExecutionException.class,
+                () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        collector.awaitTerminal();
+
+        JaException error = (JaException) failure.getCause();
+        assertEquals(JaErrorCode.PROTOCOL_ERROR, error.errorCode());
+        assertTrue(error.getMessage().contains("already-stopped"),
+                "Error must mention the stopped block: " + error.getMessage());
+        collector.close();
+    }
 }

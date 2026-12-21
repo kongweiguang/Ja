@@ -64,6 +64,30 @@ class DomainModelTest {
         assertEquals(0, call.arguments().size());
     }
 
+    /**
+     * Verifies P1-05: blank tool-call identities are rejected at the domain boundary so
+     * provider correlation never silently breaks.
+     */
+    @Test
+    void rejectsBlankToolCallIdentities() {
+        assertThrows(IllegalArgumentException.class,
+                () -> ToolCall.of("", "weather", JsonObject.empty()));
+        assertThrows(IllegalArgumentException.class,
+                () -> ToolCall.of("   ", "weather", JsonObject.empty()));
+        assertThrows(IllegalArgumentException.class,
+                () -> ToolCall.of("call-1", "", JsonObject.empty()));
+        assertThrows(IllegalArgumentException.class,
+                () -> ToolCall.of("call-1", "  ", JsonObject.empty()));
+        assertThrows(IllegalArgumentException.class,
+                () -> ToolCall.invalid("", "weather", "bad json"));
+        assertThrows(IllegalArgumentException.class,
+                () -> ToolCall.invalid("call-1", "", "bad json"));
+        assertThrows(NullPointerException.class,
+                () -> ToolCall.of(null, "weather", JsonObject.empty()));
+        assertThrows(NullPointerException.class,
+                () -> ToolCall.of("call-1", null, JsonObject.empty()));
+    }
+
     /** Verifies request snapshots and provider-independent argument boundaries. */
     @Test
     void completionRequestIsDefensiveAndValidated() {

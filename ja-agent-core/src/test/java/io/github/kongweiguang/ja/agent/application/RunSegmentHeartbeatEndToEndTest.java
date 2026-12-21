@@ -8,6 +8,14 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
+import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
+import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
+import io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities;
+import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
+import io.github.kongweiguang.ja.ai.domain.spi.ModelProvider;
+import io.github.kongweiguang.ja.ai.domain.stream.AssistantMessageEvent;
+import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
+import io.github.kongweiguang.ja.ai.domain.stream.EventStream;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchView;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalDecision;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalPolicy;
@@ -17,7 +25,6 @@ import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
 import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
-import io.github.kongweiguang.ja.agent.domain.session.SessionStore;
 import io.github.kongweiguang.ja.agent.domain.session.StoredRun;
 import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolFlags;
@@ -35,6 +42,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -44,23 +52,25 @@ import org.junit.jupiter.api.io.TempDir;
  * taken over by a second runtime's {@code resumeReady()} — even after the original lease deadline
  * has genuinely passed.
  *
- * <p>Unlike a fixed-clock test (which could pass without any renewal), this test:
+ * <p>P2-02: This test is fully deterministic. The slow post-tool model turn is gated by
+ * {@link CountDownLatch}es rather than fixed {@code Thread.sleep} delays:
  * <ol>
- *   <li>Uses {@link Clock#systemUTC()} with a short lease (300ms).</li>
- *   <li>Records the initial lease deadline after the post-tool checkpoint commits.</li>
- *   <li>Waits PAST the initial lease deadline (>2x the lease) while Runtime A's slow turn runs.</li>
- *   <li>Asserts the durable {@code executionLeaseExpiresAt} has genuinely advanced past the
- *       initial deadline (proving the heartbeat is actively renewing).</li>
- *   <li>Asserts Runtime B's {@code resumeReady()} is rejected after the initial deadline passed.</li>
+ *   <li>{@code postToolTurnStarted} fires when the post-tool model request begins.</li>
+ *   <li>The test polls with a bounded deadline until the durable post-tool checkpoint exists
+ *       AND {@code postToolTurnStarted} has fired.</li>
+ *   <li>{@code releasePostToolTurn} holds the model turn open while the test verifies the
+ *       heartbeat advanced the lease and Runtime B's takeover is rejected.</li>
  * </ol>
  *
  * @author kongweiguang
  */
 class RunSegmentHeartbeatEndToEndTest {
+    private static final long AWAIT_TIMEOUT_SECONDS = 10;
 
     /**
      * JSONL E2E with real advancing clock: heartbeat genuinely advances the lease past the
-     * initial deadline, preventing Runtime B's takeover.
+     * initial deadline, preventing Runtime B's takeover. The slow post-tool turn is gated by
+     * latches, eliminating all fixed-delay assumptions.
      */
     @Test
     void jsonlAdvancingClockHeartbeatProtectsSlowPostToolTurn(@TempDir Path directory)
@@ -68,8 +78,9 @@ class RunSegmentHeartbeatEndToEndTest {
         Path root = directory.resolve("e2e-advancing-clock");
         SessionKey key = SessionKey.of("e2e-advancing-clock");
         Duration shortLease = Duration.ofMillis(300);
-        Duration slowTurnDelay = Duration.ofMillis(2_000);
         AtomicInteger toolExecutions = new AtomicInteger();
+        CountDownLatch postToolTurnStarted = new CountDownLatch(1);
+        CountDownLatch releasePostToolTurn = new CountDownLatch(1);
 
         AgentTool tool = Tools.define(
                 "refund_order",
@@ -88,13 +99,16 @@ class RunSegmentHeartbeatEndToEndTest {
         ApprovalPolicy policy = new ApprovalPolicy(
                 Duration.ofHours(1), DefaultApprovalArgumentProjector.strictDefault(), "rev-adv");
 
-        ScriptedMockProvider providerA = new ScriptedMockProvider()
+        // Turn 1 returns the tool call immediately. Turn 2 (post-tool) signals
+        // postToolTurnStarted then blocks on releasePostToolTurn before returning text.
+        ScriptedMockProvider scripted = new ScriptedMockProvider()
                 .enqueueToolCall(
                         "call-1",
                         "refund_order",
                         JsonObject.builder().put("orderId", "O-adv").build())
-                .enqueueDelay(slowTurnDelay)
                 .enqueueText("final answer");
+        ModelProvider providerA = new LatchGatedProvider(
+                scripted, 2, postToolTurnStarted, releasePostToolTurn);
 
         String runId;
         Instant initialLeaseDeadline;
@@ -113,7 +127,7 @@ class RunSegmentHeartbeatEndToEndTest {
             awaitWaiting(runA);
 
             // Approve through Runtime A. This triggers: claim -> tool exec -> completeBatch
-            // (post-tool checkpoint) -> slow next model turn.
+            // (post-tool checkpoint) -> gated post-tool model turn.
             sessionA.resume(
                     new ApprovalSubmission(
                             view.approvals().getFirst().request().approvalId(),
@@ -122,16 +136,22 @@ class RunSegmentHeartbeatEndToEndTest {
                             "approved"),
                     "alice");
 
-            // Wait for the tool to execute and the post-tool checkpoint to commit.
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-            while (System.nanoTime() < deadline && toolExecutions.get() < 1) {
-                Thread.sleep(10);
-            }
+            // Poll with a bounded deadline until the tool has executed exactly once.
+            awaitCondition(
+                    () -> toolExecutions.get() >= 1,
+                    "tool execution");
             assertEquals(1, toolExecutions.get(), "Tool must execute exactly once");
 
-            // Wait for the post-tool checkpoint and the start of the slow model turn.
-            // The heartbeat should now be actively renewing the lease.
-            Thread.sleep(150);
+            // Poll until the durable post-tool checkpoint exists AND the gated post-tool model
+            // turn has actually started. This replaces the brittle Thread.sleep(150) that
+            // assumed both events completed within a fixed window.
+            awaitCondition(
+                    () -> postToolTurnStarted.getCount() == 0
+                            && runtimeA.sessionStore()
+                                    .findRun(key, runId)
+                                    .map(stored -> stored.executionLeaseExpiresAt() != null)
+                                    .orElse(false),
+                    "durable post-tool checkpoint and post-tool turn start");
 
             // Record the current durable lease deadline as the "initial" deadline.
             StoredRun storedAfterCheckpoint = runtimeA.sessionStore()
@@ -141,16 +161,24 @@ class RunSegmentHeartbeatEndToEndTest {
                     "Run must have a durable execution lease");
             initialLeaseDeadline = storedAfterCheckpoint.executionLeaseExpiresAt();
 
-            // Wait PAST the initial lease deadline (>2x the 300ms lease = 650ms+).
-            // During this time, Runtime A's slow model turn (2s) is still executing and the
-            // heartbeat must keep renewing the lease.
-            long waitMillis = Math.max(650L,
-                    initialLeaseDeadline.toEpochMilli() - System.currentTimeMillis() + 350L);
-            Thread.sleep(waitMillis);
+            // Poll with a bounded deadline until the real clock has genuinely passed the initial
+            // lease deadline AND the durable lease has advanced past it. This proves the
+            // heartbeat is actively renewing — no fixed sleep is involved.
+            awaitCondition(
+                    () -> {
+                        if (!Clock.systemUTC().instant().isAfter(initialLeaseDeadline)) {
+                            return false;
+                        }
+                        return runtimeA.sessionStore()
+                                .findRun(key, runId)
+                                .map(stored -> stored.executionLeaseExpiresAt() != null
+                                        && stored.executionLeaseExpiresAt()
+                                                .isAfter(initialLeaseDeadline))
+                                .orElse(false);
+                    },
+                    "heartbeat lease renewal past initial deadline");
 
-            // Assert the durable lease has GENUINELY advanced past the initial deadline.
-            // This proves the heartbeat is actively renewing — a fixed-clock test could not
-            // distinguish renewal from an unelapsed clock.
+            // Verify the durable lease genuinely advanced past the initial deadline.
             StoredRun storedAfterWait = runtimeA.sessionStore()
                     .findRun(key, runId)
                     .orElseThrow();
@@ -190,10 +218,14 @@ class RunSegmentHeartbeatEndToEndTest {
                         "Runtime B must not trigger duplicate tool execution");
             }
 
-            // Let Runtime A's slow turn complete.
+            // Release the gated post-tool turn and assert clean completion.
+            releasePostToolTurn.countDown();
             AgentResult resultA = runA.result().toCompletableFuture().get(15, TimeUnit.SECONDS);
             assertEquals(RunState.COMPLETED, resultA.state());
             assertEquals(1, toolExecutions.get(), "Tool must execute exactly once total");
+        } finally {
+            // Ensure the gated turn is released even on failure so virtual threads do not leak.
+            releasePostToolTurn.countDown();
         }
     }
 
@@ -228,7 +260,6 @@ class RunSegmentHeartbeatEndToEndTest {
         ApprovalPolicy policy = new ApprovalPolicy(
                 Duration.ofHours(1), DefaultApprovalArgumentProjector.strictDefault(), "rev-susp");
 
-        // Provider that returns a tool call requiring approval, then would continue if resumed.
         ScriptedMockProvider provider = new ScriptedMockProvider()
                 .enqueueToolCall(
                         "call-1",
@@ -250,11 +281,20 @@ class RunSegmentHeartbeatEndToEndTest {
             awaitWaiting(run);
 
             // The run is now WAITING_APPROVAL. The segment heartbeat was stopped by the suspend
-            // path before commitBatch. Wait longer than the lease to give any stray heartbeat
-            // tick a chance to fire and wrongly cancel.
-            Thread.sleep(500);
+            // path before commitBatch. Poll past the lease duration with a bounded deadline,
+            // continuously verifying the run remains WAITING_APPROVAL — a stray heartbeat tick
+            // must never cancel it. This replaces the fixed Thread.sleep(500).
+            Instant leaseBoundary = Clock.systemUTC().instant().plus(shortLease.multipliedBy(3));
+            awaitCondition(
+                    () -> {
+                        if (run.state() != RunState.WAITING_APPROVAL) {
+                            return false;
+                        }
+                        return Clock.systemUTC().instant().isAfter(leaseBoundary);
+                    },
+                    "suspended run to remain WAITING_APPROVAL past the lease boundary");
 
-            // The run must still be WAITING_APPROVAL — NOT cancelled.
+            // Final assertions: the run must still be WAITING_APPROVAL — NOT cancelled.
             assertEquals(RunState.WAITING_APPROVAL, run.state(),
                     "Suspended run must NOT be cancelled by a stray heartbeat tick");
 
@@ -306,5 +346,86 @@ class RunSegmentHeartbeatEndToEndTest {
             }
         }
         fail("Timed out waiting for WAITING_APPROVAL, state=" + run.state());
+    }
+
+    /**
+     * Polls a condition with a bounded deadline, replacing fixed-delay assumptions.
+     *
+     * <p>Every scheduling assumption in this test goes through this helper: the condition itself
+     * encodes the real invariant (durable checkpoint exists, latch fired, clock passed deadline,
+     * lease advanced), and the bounded deadline only guards against infinite hangs.
+     */
+    private static void awaitCondition(BooleanSupplier condition, String description)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(AWAIT_TIMEOUT_SECONDS);
+        while (System.nanoTime() < deadline) {
+            if (condition.getAsBoolean()) {
+                return;
+            }
+            Thread.sleep(10);
+        }
+        fail("Timed out waiting for: " + description);
+    }
+
+    /**
+     * Decorates a {@link ModelProvider} so that one specific request index is gated by latches.
+     *
+     * <p>When the gated request arrives, {@code started} is counted down and the delegate call
+     * blocks until {@code release} is counted down. This lets the test hold a model turn open
+     * across lease-boundary assertions without any fixed sleep, then release it deterministically.
+     * All other requests delegate immediately.
+     */
+    private static final class LatchGatedProvider implements ModelProvider {
+        private final ModelProvider delegate;
+        private final int gatedRequestIndex;
+        private final CountDownLatch started;
+        private final CountDownLatch release;
+        private final AtomicInteger requestCount = new AtomicInteger();
+
+        private LatchGatedProvider(
+                ModelProvider delegate,
+                int gatedRequestIndex,
+                CountDownLatch started,
+                CountDownLatch release) {
+            this.delegate = delegate;
+            this.gatedRequestIndex = gatedRequestIndex;
+            this.started = started;
+            this.release = release;
+        }
+
+        @Override
+        public String api() {
+            return delegate.api();
+        }
+
+        @Override
+        public boolean supports(ModelRef model) {
+            return delegate.supports(model);
+        }
+
+        @Override
+        public ModelCapabilities capabilities(ModelRef model) {
+            return delegate.capabilities(model);
+        }
+
+        @Override
+        public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                CompletionRequest request, CancellationToken cancellation) {
+            int index = requestCount.incrementAndGet();
+            if (index == gatedRequestIndex) {
+                started.countDown();
+                try {
+                    if (!release.await(AWAIT_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                        throw JaException.providerError(
+                                "Timed out waiting for test to release gated model turn",
+                                false, null, null);
+                    }
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                    throw JaException.cancelled("Gated model turn was interrupted", error);
+                }
+            }
+            return delegate.stream(request, cancellation);
+        }
     }
 }

@@ -143,6 +143,10 @@ public final class JdbcSessionStore implements SessionStore {
                     + " FROM ja_session_run WHERE tenant_id = ? AND user_id = ? "
                     + "AND session_id = ? AND run_id = ?";
     private static final String SELECT_RUN_FOR_UPDATE = SELECT_RUN + " FOR UPDATE";
+    private static final String SELECT_SESSION_RUNS =
+            "SELECT " + RUN_COLUMNS + " FROM ja_session_run "
+                    + "WHERE tenant_id = ? AND user_id = ? AND session_id = ? "
+                    + "ORDER BY created_at_ms ASC, run_id ASC";
     private static final String SELECT_CHILD_RUNS =
             "SELECT " + RUN_COLUMNS + " FROM ja_session_run "
                     + "WHERE tenant_id = ? AND user_id = ? AND parent_session_id = ? "
@@ -832,6 +836,29 @@ public final class JdbcSessionStore implements SessionStore {
             }
         } catch (SQLException error) {
             throw JdbcTransactions.storage("find run", error);
+        }
+    }
+
+    /** Lists all durable runs owned by one session, ordered by creation time then run identity. */
+    @Override
+    public List<StoredRun> listRuns(SessionKey key) {
+        Objects.requireNonNull(key, "key");
+        try (Connection connection = dataSource.getConnection();
+                PreparedStatement statement = connection.prepareStatement(SELECT_SESSION_RUNS)) {
+            statement.setString(1, key.tenantId());
+            statement.setString(2, key.userId());
+            statement.setString(3, key.sessionId());
+            try (ResultSet rows = statement.executeQuery()) {
+                List<StoredRun> runs = new ArrayList<>();
+                while (rows.next()) {
+                    StoredRun run = runFrom(rows);
+                    requireExactSessionKey(key, run.sessionKey(), "list runs");
+                    runs.add(run);
+                }
+                return List.copyOf(runs);
+            }
+        } catch (SQLException error) {
+            throw JdbcTransactions.storage("list runs", error);
         }
     }
 

@@ -473,14 +473,35 @@ public final class OpenAiCompletionsProvider extends AbstractStreamingProvider {
                     toolsByProviderIndex.put(providerIndex, assembly);
                     toolOrder.add(assembly);
                 }
+                // P1-05: Ignore blank identity placeholders in subsequent deltas once a non-blank
+                // value is set, and reject conflicting non-blank identities as protocol errors.
+                // A compatible gateway emitting empty "" placeholders must not erase a valid
+                // identity assembled from earlier chunks.
                 String id = ProviderRequestSupport.string(call, "id");
-                if (id != null) {
+                if (id != null && !id.isBlank()) {
+                    if (assembly.id != null && !assembly.id.isBlank() && !assembly.id.equals(id)) {
+                        throw JaException.protocolError(
+                                "Conflicting OpenAI tool call id for index " + providerIndex
+                                        + ": already '" + assembly.id + "' but delta supplies '" + id + "'");
+                    }
                     assembly.id = id;
+                    // P1-05C: Synchronize the resolved identity into the accumulator immediately
+                    // so an interrupted stream never exposes pending placeholder sentinels.
+                    accumulator.updateToolCallIdentity(assembly.contentIndex, id, null);
                 }
                 if (function != null) {
                     String name = ProviderRequestSupport.string(function, "name");
-                    if (name != null) {
+                    if (name != null && !name.isBlank()) {
+                        if (assembly.name != null && !assembly.name.isBlank()
+                                && !assembly.name.equals(name)) {
+                            throw JaException.protocolError(
+                                    "Conflicting OpenAI tool call name for index " + providerIndex
+                                            + ": already '" + assembly.name
+                                            + "' but delta supplies '" + name + "'");
+                        }
                         assembly.name = name;
+                        // P1-05C: Synchronize the resolved identity into the accumulator.
+                        accumulator.updateToolCallIdentity(assembly.contentIndex, null, name);
                     }
                     String fragment = ProviderRequestSupport.string(function, "arguments");
                     if (fragment != null && !fragment.isEmpty()) {
@@ -504,10 +525,26 @@ public final class OpenAiCompletionsProvider extends AbstractStreamingProvider {
             }
         }
 
-        /** Parses and emits one complete tool call exactly once. */
+        /**
+         * Parses and emits one complete tool call exactly once.
+         *
+         * <p>P1-05: Finalized calls must carry a non-blank {@code id} and {@code name}; a stream
+         * that never delivered a real identity is a protocol failure rather than a silent
+         * blank-identifier call that would break tool-result correlation.
+         */
         private void finishToolCall(ToolAssembly assembly) {
             if (assembly.ended) {
                 return;
+            }
+            if (assembly.id == null || assembly.id.isBlank()) {
+                throw JaException.protocolError(
+                        "OpenAI tool call at content index " + assembly.contentIndex
+                                + " finished without a non-blank id");
+            }
+            if (assembly.name == null || assembly.name.isBlank()) {
+                throw JaException.protocolError(
+                        "OpenAI tool call '" + assembly.id
+                                + "' finished without a non-blank name");
             }
             ToolCall call = ProviderRequestSupport.parseToolCall(
                     assembly.id, assembly.name, assembly.raw.toString(), codec());

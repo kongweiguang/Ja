@@ -26,6 +26,11 @@ import java.util.Objects;
  * @author kongweiguang
  */
 public final class AssistantMessageAccumulator {
+    /** Sentinel id used only for the transient placeholder before a streamed identity arrives. */
+    private static final String PENDING_TOOL_CALL_ID = "__ja-pending-tool-call-id__";
+    /** Sentinel name used only for the transient placeholder before a streamed identity arrives. */
+    private static final String PENDING_TOOL_CALL_NAME = "__ja-pending-tool-call-name__";
+
     private final CompletionRequest request;
     private final DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream;
     private final List<ContentBlock> content = new ArrayList<>();
@@ -116,13 +121,69 @@ public final class AssistantMessageAccumulator {
         stream.emit(new AssistantMessageEvent.ThinkingEnd(index, block.thinking(), snapshot(false)));
     }
 
-    /** Starts a tool call whose arguments are still incomplete and must not be executed. */
+    /**
+     * Starts a tool call whose arguments are still incomplete and must not be executed.
+     *
+     * <p>Streaming providers may not have received the real {@code id} or {@code name} yet when
+     * the first fragment arrives. Because {@link ToolCall} now rejects blank identities at the
+     * domain boundary, this placeholder substitutes a clearly-marked non-blank sentinel for blank
+     * inputs INTERNALLY ONLY. The sentinel never appears in any emitted event or snapshot — the
+     * {@link AssistantMessageEvent.ToolCallStart} event carries empty strings for unresolved
+     * identity fields, and {@link #snapshot(boolean)} filters any ToolCall still carrying a
+     * sentinel from published {@link AssistantMessage} instances. The placeholder is always
+     * replaced by {@link #endToolCall(int, ToolCall)},
+     * {@link #updateToolCallIdentity(int, String, String)}, or
+     * {@link #invalidateToolCall(int, String)} before any terminal snapshot is published.
+     */
     public synchronized int beginToolCall(String id, String name) {
         visibleOutput = true;
-        content.add(ToolCall.of(id, name, io.github.kongweiguang.ja.ai.domain.json.JsonObject.empty()));
+        boolean pendingId = id == null || id.isBlank();
+        boolean pendingName = name == null || name.isBlank();
+        String internalId = pendingId ? PENDING_TOOL_CALL_ID : id;
+        String internalName = pendingName ? PENDING_TOOL_CALL_NAME : name;
+        content.add(ToolCall.of(
+                internalId,
+                internalName,
+                io.github.kongweiguang.ja.ai.domain.json.JsonObject.empty()));
         int index = content.size() - 1;
-        stream.emit(new AssistantMessageEvent.ToolCallStart(index, id, name, snapshot(false)));
+        // P1-05C: Never emit placeholder sentinels in the event — pass empty strings for
+        // unresolved identity fields so no subscriber can observe the internal sentinels.
+        stream.emit(new AssistantMessageEvent.ToolCallStart(
+                index,
+                pendingId ? "" : id,
+                pendingName ? "" : name,
+                snapshot(false)));
         return index;
+    }
+
+    /**
+     * Updates the accumulator's pending tool-call identity slot when a provider resolves a
+     * non-blank {@code id} or {@code name} from a later streaming delta.
+     *
+     * <p>P1-05C: Without this synchronization, a stream that begins with a blank identity and is
+     * later interrupted would expose the internal {@code __ja-pending-tool-call-id__} /
+     * {@code __ja-pending-tool-call-name__} sentinels as a genuine {@link ToolCall} identity in
+     * terminal/error snapshots. Providers must call this method whenever they resolve a real
+     * identity value so the accumulator always reflects the latest authentic identity.
+     *
+     * @param index content index returned by {@link #beginToolCall(String, String)}
+     * @param id resolved non-blank call id, or {@code null} to leave the current id unchanged
+     * @param name resolved non-blank tool name, or {@code null} to leave the current name unchanged
+     */
+    public synchronized void updateToolCallIdentity(int index, String id, String name) {
+        ToolCall call = block(index, ToolCall.class);
+        String resolvedId = id != null && !id.isBlank() ? id : call.id();
+        String resolvedName = name != null && !name.isBlank() ? name : call.name();
+        // Never regress an authentic identity back to a pending placeholder.
+        if (PENDING_TOOL_CALL_ID.equals(resolvedId) && !PENDING_TOOL_CALL_ID.equals(call.id())) {
+            resolvedId = call.id();
+        }
+        if (PENDING_TOOL_CALL_NAME.equals(resolvedName) && !PENDING_TOOL_CALL_NAME.equals(call.name())) {
+            resolvedName = call.name();
+        }
+        if (!resolvedId.equals(call.id()) || !resolvedName.equals(call.name())) {
+            content.set(index, ToolCall.of(resolvedId, resolvedName, call.arguments()));
+        }
     }
 
     /** Emits a raw argument fragment without treating it as valid JSON. */
@@ -140,9 +201,19 @@ public final class AssistantMessageAccumulator {
         stream.emit(new AssistantMessageEvent.ToolCallEnd(index, toolCall, snapshot(false)));
     }
 
-    /** Marks an interrupted call invalid so no consumer can mistake partial arguments for valid input. */
+    /**
+     * Marks an interrupted call invalid so no consumer can mistake partial arguments for valid input.
+     *
+     * <p>P1-05C-R3: Content indices are NEVER shifted by invalidation. The slot is replaced
+     * in-place with an invalid ToolCall; when both identity fields still carry internal pending
+     * sentinels, {@link #snapshot(boolean)} filters the entry out of published messages. Removing
+     * the entry here would shift every subsequent content index and break provider-side
+     * invalidation loops that iterate tool assemblies by their original content index.
+     */
     public synchronized void invalidateToolCall(int index, String error) {
         ToolCall call = block(index, ToolCall.class);
+        // Always replace in-place — never remove — so content indices remain 100% stable.
+        // snapshot() already drops any ToolCall still carrying a pending sentinel identity.
         content.set(index, ToolCall.invalid(call.id(), call.name(), error));
     }
 
@@ -198,10 +269,28 @@ public final class AssistantMessageAccumulator {
         return stopReason;
     }
 
-    /** Creates an immutable snapshot; only terminal snapshots include elapsed duration and errors. */
+    /**
+     * Creates an immutable snapshot; only terminal snapshots include elapsed duration and errors.
+     *
+     * <p>P1-05C: Any ToolCall still carrying internal pending placeholder identity strings is
+     * filtered out before the snapshot is published. This is a defense-in-depth guarantee that
+     * {@code __ja-pending-tool-call-id__} / {@code __ja-pending-tool-call-name__} can never
+     * appear in ANY emitted {@link AssistantMessage}, regardless of which provider code path
+     * produced the snapshot.
+     */
     private AssistantMessage snapshot(boolean terminal) {
+        List<ContentBlock> safeContent = new ArrayList<>(content.size());
+        for (ContentBlock block : content) {
+            if (block instanceof ToolCall call
+                    && (PENDING_TOOL_CALL_ID.equals(call.id())
+                            || PENDING_TOOL_CALL_NAME.equals(call.name()))) {
+                // Drop any tool call whose identity was never authentically resolved.
+                continue;
+            }
+            safeContent.add(block);
+        }
         return new AssistantMessage(
-                List.copyOf(content),
+                List.copyOf(safeContent),
                 request.model().api(),
                 request.model().provider(),
                 request.model().model(),

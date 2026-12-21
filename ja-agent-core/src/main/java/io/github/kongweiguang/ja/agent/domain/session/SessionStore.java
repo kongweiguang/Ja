@@ -321,6 +321,21 @@ public interface SessionStore extends ApprovalStore {
     Optional<StoredRun> findRun(SessionKey key, String runId);
 
     /**
+     * Lists durable run lifecycle records owned by one session, ordered by creation time ascending,
+     * then run id ascending.
+     *
+     * <p>Scoped strictly by the full tenant/user/session identity in {@code key}. Core stores
+     * return every persisted run for the session deterministically so callers never reconstruct run
+     * history from message payloads or LRU caches.
+     *
+     * @param key full tenant-scoped session identity
+     * @return immutable list of stored runs ordered by createdAt ASC, runId ASC
+     */
+    default List<StoredRun> listRuns(SessionKey key) {
+        return List.of();
+    }
+
+    /**
      * Lists child runs spawned by one parent run.
      *
      * <p>Matches the full tenant/user partition of {@code parentKey}, the parent session identity,

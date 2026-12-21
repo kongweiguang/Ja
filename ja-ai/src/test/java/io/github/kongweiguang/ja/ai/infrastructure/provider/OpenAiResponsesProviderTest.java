@@ -284,4 +284,116 @@ class OpenAiResponsesProviderTest {
                 .setHeader("Content-Type", "text/event-stream")
                 .setBody(body));
     }
+
+    /**
+     * P1-05A: missing call_id must NOT fall back to item.id — the stream fails with a
+     * protocol error because item.id and call_id are different protocol identifiers.
+     */
+    @Test
+    void missingCallIdDoesNotFallBackToItemId() throws Exception {
+        enqueueSse(""
+                + sse("{\"type\":\"response.output_item.added\",\"item\":{\"id\":\"item-1\","
+                        + "\"type\":\"function_call\",\"name\":\"weather\",\"arguments\":\"\"}}")
+                + sse("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp-1\"}}"));
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(responses(server)), CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        ExecutionException failure = assertThrows(ExecutionException.class,
+                () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        collector.awaitTerminal();
+
+        JaException error = (JaException) failure.getCause();
+        assertEquals(JaErrorCode.PROTOCOL_ERROR, error.errorCode());
+        assertTrue(error.getMessage().contains("call_id"),
+                "Error must mention the missing call_id: " + error.getMessage());
+        collector.close();
+    }
+
+    /**
+     * P1-05A: duplicate response.output_item.added for an already-allocated item id is
+     * rejected with a protocol error BEFORE mutating maps or emitting events.
+     */
+    @Test
+    void duplicateOutputItemAddedIsRejected() throws Exception {
+        enqueueSse(""
+                + sse("{\"type\":\"response.output_item.added\",\"item\":{\"id\":\"item-1\","
+                        + "\"type\":\"function_call\",\"call_id\":\"call-1\",\"name\":\"weather\",\"arguments\":\"\"}}")
+                + sse("{\"type\":\"response.output_item.added\",\"item\":{\"id\":\"item-1\","
+                        + "\"type\":\"function_call\",\"call_id\":\"call-1\",\"name\":\"weather\",\"arguments\":\"\"}}")
+                + sse("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp-1\"}}"));
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(responses(server)), CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        ExecutionException failure = assertThrows(ExecutionException.class,
+                () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        collector.awaitTerminal();
+
+        JaException error = (JaException) failure.getCause();
+        assertEquals(JaErrorCode.PROTOCOL_ERROR, error.errorCode());
+        assertTrue(error.getMessage().contains("Duplicate"),
+                "Error must mention the duplicate: " + error.getMessage());
+        collector.close();
+    }
+
+    /**
+     * P1-05A: conflicting call_id in response.output_item.done AFTER
+     * response.function_call_arguments.done finalized arguments is rejected.
+     */
+    @Test
+    void conflictingCallIdInOutputItemDoneAfterArgumentsDoneIsRejected() throws Exception {
+        enqueueSse(""
+                + sse("{\"type\":\"response.output_item.added\",\"item\":{\"id\":\"item-1\","
+                        + "\"type\":\"function_call\",\"call_id\":\"call-1\",\"name\":\"weather\",\"arguments\":\"\"}}")
+                + sse("{\"type\":\"response.function_call_arguments.done\","
+                        + "\"item_id\":\"item-1\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}")
+                + sse("{\"type\":\"response.output_item.done\",\"item\":{\"id\":\"item-1\","
+                        + "\"type\":\"function_call\",\"call_id\":\"call-DIFFERENT\",\"name\":\"weather\","
+                        + "\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}}")
+                + sse("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp-1\"}}"));
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(responses(server)), CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        ExecutionException failure = assertThrows(ExecutionException.class,
+                () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        collector.awaitTerminal();
+
+        JaException error = (JaException) failure.getCause();
+        assertEquals(JaErrorCode.PROTOCOL_ERROR, error.errorCode());
+        assertTrue(error.getMessage().contains("Conflicting"),
+                "Error must mention the conflict: " + error.getMessage());
+        collector.close();
+    }
+
+    /**
+     * P1-05A: conflicting name in response.output_item.done AFTER
+     * response.function_call_arguments.done finalized arguments is rejected.
+     */
+    @Test
+    void conflictingNameInOutputItemDoneAfterArgumentsDoneIsRejected() throws Exception {
+        enqueueSse(""
+                + sse("{\"type\":\"response.output_item.added\",\"item\":{\"id\":\"item-1\","
+                        + "\"type\":\"function_call\",\"call_id\":\"call-1\",\"name\":\"weather\",\"arguments\":\"\"}}")
+                + sse("{\"type\":\"response.function_call_arguments.done\","
+                        + "\"item_id\":\"item-1\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}")
+                + sse("{\"type\":\"response.output_item.done\",\"item\":{\"id\":\"item-1\","
+                        + "\"type\":\"function_call\",\"call_id\":\"call-1\",\"name\":\"different_tool\","
+                        + "\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}}")
+                + sse("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp-1\"}}"));
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(responses(server)), CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        ExecutionException failure = assertThrows(ExecutionException.class,
+                () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        collector.awaitTerminal();
+
+        JaException error = (JaException) failure.getCause();
+        assertEquals(JaErrorCode.PROTOCOL_ERROR, error.errorCode());
+        assertTrue(error.getMessage().contains("Conflicting"),
+                "Error must mention the conflict: " + error.getMessage());
+        collector.close();
+    }
 }

@@ -344,6 +344,19 @@ public final class InMemorySessionStore implements SessionStore {
         return state == null ? Optional.empty() : state.findRun(runId);
     }
 
+    /** Lists all durable runs owned by one session, ordered by creation time then run identity. */
+    @Override
+    public List<StoredRun> listRuns(SessionKey key) {
+        Objects.requireNonNull(key, "key");
+        SessionState state = sessions.get(key);
+        if (state == null) {
+            return List.of();
+        }
+        return state.runs().stream()
+                .sorted(Comparator.comparing(StoredRun::createdAt).thenComparing(StoredRun::runId))
+                .toList();
+    }
+
     /** Lists child runs ordered by creation time then run identity. */
     @Override
     public List<StoredRun> findChildRuns(SessionKey parentKey, String parentRunId) {

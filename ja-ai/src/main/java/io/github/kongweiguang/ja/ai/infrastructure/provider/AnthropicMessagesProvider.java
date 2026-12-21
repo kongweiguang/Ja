@@ -470,6 +470,13 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
         /** Starts a text, thinking, redacted-thinking, or tool-use block at its provider index. */
         private void startBlock(JsonObject root, String rawEvent) {
             int providerIndex = index(root);
+            // P1-05B: Reject duplicate content_block_start for an already-allocated index
+            // BEFORE creating any second assembly or emitting events. A duplicate start would
+            // otherwise overwrite the indexed map while leaving both assemblies in blockOrder.
+            if (blocksByIndex.containsKey(providerIndex)) {
+                throw JaException.protocolError(
+                        "Duplicate Anthropic content_block_start for index: " + providerIndex);
+            }
             JsonObject block = ProviderRequestSupport.object(root, "content_block");
             if (block == null) {
                 throw JaException.protocolError("content_block_start is missing content_block");
@@ -489,6 +496,19 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
             } else if ("tool_use".equals(type)) {
                 String id = Objects.toString(ProviderRequestSupport.string(block, "id"), "");
                 String name = Objects.toString(ProviderRequestSupport.string(block, "name"), "");
+                // P1-05: Anthropic tool_use blocks carry their immutable identity in the start
+                // event. Reject blank identities immediately because later deltas only carry
+                // input_json fragments and can never repair a missing id or name.
+                if (id.isBlank()) {
+                    throw JaException.protocolError(
+                            "Anthropic tool_use block at index " + providerIndex
+                                    + " is missing a non-blank id");
+                }
+                if (name.isBlank()) {
+                    throw JaException.protocolError(
+                            "Anthropic tool_use block '" + id
+                                    + "' is missing a non-blank name");
+                }
                 assembly = new BlockAssembly(
                         BlockKind.TOOL, accumulator.beginToolCall(id, name), id, name);
                 // Hold the initial object until stop so an empty placeholder cannot concatenate
@@ -531,6 +551,13 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
         /** Routes a delta by both provider block index and delta type. */
         private void appendBlockDelta(JsonObject root) {
             BlockAssembly assembly = requireBlock(root);
+            // P1-05B: Reject deltas targeting an already-ended block. A delta arriving after
+            // content_block_stop would silently mutate finalized state or resurrect a closed block.
+            if (assembly.ended) {
+                throw JaException.protocolError(
+                        "Anthropic content_block_delta targets already-stopped block index: "
+                                + index(root));
+            }
             JsonObject delta = ProviderRequestSupport.object(root, "delta");
             if (delta == null) {
                 throw JaException.protocolError("content_block_delta is missing delta");

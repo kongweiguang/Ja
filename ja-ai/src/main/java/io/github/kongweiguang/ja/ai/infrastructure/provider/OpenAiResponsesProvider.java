@@ -407,9 +407,29 @@ public final class OpenAiResponsesProvider extends AbstractStreamingProvider {
             closeText();
             closeThinking();
             String itemId = itemId(item);
-            String callId = Objects.toString(
-                    ProviderRequestSupport.string(item, "call_id"), itemId);
-            String name = Objects.toString(ProviderRequestSupport.string(item, "name"), "");
+            // P1-05A: item.id and call_id are DIFFERENT protocol identifiers. Never substitute
+            // item.id for a missing call_id — a tool result correlated by the wrong identifier
+            // would silently misroute execution. Require an authentic call_id from the start.
+            String callId = ProviderRequestSupport.string(item, "call_id");
+            String name = ProviderRequestSupport.string(item, "name");
+            if (callId == null || callId.isBlank()) {
+                throw JaException.protocolError(
+                        "OpenAI Responses function_call item '" + itemId
+                                + "' is missing a non-blank call_id");
+            }
+            if (name == null || name.isBlank()) {
+                throw JaException.protocolError(
+                        "OpenAI Responses function_call item '" + itemId
+                                + "' is missing a non-blank name");
+            }
+            // P1-05A: Reject duplicate output_item.added for an already-allocated item key
+            // BEFORE mutating any map, list, or emitting events. A second added event for the
+            // same item would otherwise overwrite the assembly map while leaving both assemblies
+            // in toolOrder, producing divergent argument state.
+            if (toolsByItemId.containsKey(itemId)) {
+                throw JaException.protocolError(
+                        "Duplicate OpenAI Responses output_item.added for item_id: " + itemId);
+            }
             ToolAssembly assembly = new ToolAssembly(
                     accumulator.beginToolCall(callId, name), callId, name);
             toolsByItemId.put(itemId, assembly);
@@ -427,8 +447,17 @@ public final class OpenAiResponsesProvider extends AbstractStreamingProvider {
             if (item == null || !"function_call".equals(ProviderRequestSupport.string(item, "type"))) {
                 return;
             }
-            ToolAssembly assembly = toolsByItemId.get(itemId(item));
-            if (assembly != null && !assembly.ended) {
+            String itemId = itemId(item);
+            ToolAssembly assembly = toolsByItemId.get(itemId);
+            if (assembly == null) {
+                throw JaException.protocolError(
+                        "Unknown Responses function output_item.done item_id: " + itemId);
+            }
+            // P1-05A: output_item.done may carry call_id/name that must match the identity
+            // established by output_item.added — even after arguments.done already finalized.
+            // A conflicting identity here would corrupt tool-result correlation.
+            mergeIdentity(assembly, item, itemId);
+            if (!assembly.ended) {
                 String arguments = ProviderRequestSupport.string(item, "arguments");
                 if (arguments != null) {
                     assembly.raw.setLength(0);
@@ -438,9 +467,46 @@ public final class OpenAiResponsesProvider extends AbstractStreamingProvider {
             }
         }
 
+        /**
+         * Merges non-blank call_id and name from an event item into the assembly, rejecting
+         * any conflicting non-blank value as a protocol error.
+         *
+         * <p>P1-05A: Identity is established once and never silently overwritten. A later event
+         * supplying a DIFFERENT non-blank call_id or name — including output_item.done arriving
+         * after arguments.done finalized the call — indicates a protocol violation that would
+         * misroute tool-result correlation.
+         */
+        private void mergeIdentity(ToolAssembly assembly, JsonObject item, String itemId) {
+            String callId = ProviderRequestSupport.string(item, "call_id");
+            if (callId != null && !callId.isBlank()) {
+                if (assembly.id != null && !assembly.id.isBlank() && !assembly.id.equals(callId)) {
+                    throw JaException.protocolError(
+                            "Conflicting OpenAI Responses call_id for item '" + itemId
+                                    + "': already '" + assembly.id + "' but event supplies '"
+                                    + callId + "'");
+                }
+                assembly.id = callId;
+                accumulator.updateToolCallIdentity(assembly.contentIndex, callId, null);
+            }
+            String name = ProviderRequestSupport.string(item, "name");
+            if (name != null && !name.isBlank()) {
+                if (assembly.name != null && !assembly.name.isBlank() && !assembly.name.equals(name)) {
+                    throw JaException.protocolError(
+                            "Conflicting OpenAI Responses name for item '" + itemId
+                                    + "': already '" + assembly.name + "' but event supplies '"
+                                    + name + "'");
+                }
+                assembly.name = name;
+                accumulator.updateToolCallIdentity(assembly.contentIndex, null, name);
+            }
+        }
+
         /** Appends one arguments delta to the call identified by item_id. */
         private void appendArguments(JsonObject root) {
             ToolAssembly assembly = requireTool(root);
+            // P1-05A: Merge any non-blank call_id/name supplied alongside the delta, rejecting
+            // conflicts with the identity established by output_item.added.
+            mergeIdentity(assembly, root, itemId(root));
             String delta = ProviderRequestSupport.string(root, "delta");
             if (delta == null) {
                 throw JaException.protocolError("Function argument delta is missing delta text");
@@ -454,6 +520,9 @@ public final class OpenAiResponsesProvider extends AbstractStreamingProvider {
         /** Replaces fragments with the authoritative complete arguments text and emits ToolCallEnd. */
         private void completeArguments(JsonObject root) {
             ToolAssembly assembly = requireTool(root);
+            // P1-05A: Merge any non-blank call_id/name supplied alongside arguments.done,
+            // rejecting conflicts before finalizing the call.
+            mergeIdentity(assembly, root, itemId(root));
             String arguments = ProviderRequestSupport.string(root, "arguments");
             if (arguments == null) {
                 throw JaException.protocolError("Function arguments.done is missing arguments");
@@ -556,10 +625,27 @@ public final class OpenAiResponsesProvider extends AbstractStreamingProvider {
                     "OpenAI Responses incomplete event has unsupported reason: " + reason);
         }
 
-        /** Returns and parses one final tool call exactly once. */
+        /**
+         * Returns and parses one final tool call exactly once.
+         *
+         * <p>P1-05: The Responses API correlates function calls by immutable item identity, so
+         * id/name cannot be overwritten by later deltas. Finalization still rejects blank
+         * identities because a function_call item that never carried a real name or call_id
+         * would produce an uncorrelatable tool-result pair.
+         */
         private void finishToolCall(ToolAssembly assembly) {
             if (assembly.ended) {
                 return;
+            }
+            if (assembly.id == null || assembly.id.isBlank()) {
+                throw JaException.protocolError(
+                        "OpenAI Responses function call at content index " + assembly.contentIndex
+                                + " finished without a non-blank call_id");
+            }
+            if (assembly.name == null || assembly.name.isBlank()) {
+                throw JaException.protocolError(
+                        "OpenAI Responses function call '" + assembly.id
+                                + "' finished without a non-blank name");
             }
             ToolCall call = ProviderRequestSupport.parseToolCall(
                     assembly.id, assembly.name, assembly.raw.toString(), codec());
@@ -642,11 +728,11 @@ public final class OpenAiResponsesProvider extends AbstractStreamingProvider {
     private static final class ToolAssembly {
         private final int contentIndex;
         private final StringBuilder raw = new StringBuilder();
-        private final String id;
-        private final String name;
+        private String id;
+        private String name;
         private boolean ended;
 
-        /** Creates immutable identity plus mutable argument assembly state. */
+        /** Creates mutable identity plus mutable argument assembly state. */
         private ToolAssembly(int contentIndex, String id, String name) {
             this.contentIndex = contentIndex;
             this.id = id;

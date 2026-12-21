@@ -456,11 +456,416 @@ class OpenAiCompletionsProviderTest {
         collector.close();
     }
 
+    /**
+     * P1-05: Verifies empty-string id/name placeholders in subsequent SSE deltas do NOT
+     * overwrite a previously assembled non-blank identity.
+     */
+    @Test
+    void ignoresEmptyStringIdentityPlaceholdersInSubsequentDeltas() throws Exception {
+        enqueueSse(200, ""
+                + sse("{\"choices\":[{\"delta\":{\"tool_calls\":["
+                        + "{\"index\":0,\"id\":\"call-real\",\"function\":{\"name\":\"weather\","
+                        + "\"arguments\":\"{\\\"ci\"}}]}}]}")
+                // Subsequent delta carries empty "" placeholders for id and name.
+                + sse("{\"choices\":[{\"delta\":{\"tool_calls\":["
+                        + "{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"\","
+                        + "\"arguments\":\"ty\\\":\\\"Paris\\\"}\"}}]}}]}")
+                + sse("{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}")
+                + "data: [DONE]\n\n");
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(completions(server)), io.github.kongweiguang.ja.ai.domain.stream.CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        AssistantMessage message = stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        collector.awaitTerminal();
+
+        assertEquals(1, message.toolCalls().size());
+        ToolCall call = message.toolCalls().get(0);
+        assertEquals("call-real", call.id());
+        assertEquals("weather", call.name());
+        assertEquals("Paris", call.arguments().getString("city"));
+        assertFalse(call.hasArgumentsError());
+        collector.close();
+    }
+
+    /**
+     * P1-05: Verifies null id/name fields in subsequent SSE deltas do NOT overwrite a
+     * previously assembled non-blank identity.
+     */
+    @Test
+    void ignoresNullIdentityFieldsInSubsequentDeltas() throws Exception {
+        enqueueSse(200, ""
+                + sse("{\"choices\":[{\"delta\":{\"tool_calls\":["
+                        + "{\"index\":0,\"id\":\"call-real\",\"function\":{\"name\":\"weather\","
+                        + "\"arguments\":\"{\\\"ci\"}}]}}]}")
+                // Subsequent delta carries explicit null for id and name.
+                + sse("{\"choices\":[{\"delta\":{\"tool_calls\":["
+                        + "{\"index\":0,\"id\":null,\"function\":{\"name\":null,"
+                        + "\"arguments\":\"ty\\\":\\\"Paris\\\"}\"}}]}}]}")
+                + sse("{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}")
+                + "data: [DONE]\n\n");
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(completions(server)), io.github.kongweiguang.ja.ai.domain.stream.CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        AssistantMessage message = stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        collector.awaitTerminal();
+
+        assertEquals(1, message.toolCalls().size());
+        ToolCall call = message.toolCalls().get(0);
+        assertEquals("call-real", call.id());
+        assertEquals("weather", call.name());
+        assertEquals("Paris", call.arguments().getString("city"));
+        collector.close();
+    }
+
+    /**
+     * P1-05: Verifies whitespace-only id/name placeholders in subsequent deltas are ignored.
+     */
+    @Test
+    void ignoresWhitespaceOnlyIdentityPlaceholdersInSubsequentDeltas() throws Exception {
+        enqueueSse(200, ""
+                + sse("{\"choices\":[{\"delta\":{\"tool_calls\":["
+                        + "{\"index\":0,\"id\":\"call-real\",\"function\":{\"name\":\"weather\","
+                        + "\"arguments\":\"{\\\"ci\"}}]}}]}")
+                + sse("{\"choices\":[{\"delta\":{\"tool_calls\":["
+                        + "{\"index\":0,\"id\":\"   \",\"function\":{\"name\":\"  \","
+                        + "\"arguments\":\"ty\\\":\\\"Paris\\\"}\"}}]}}]}")
+                + sse("{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}")
+                + "data: [DONE]\n\n");
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(completions(server)), io.github.kongweiguang.ja.ai.domain.stream.CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        AssistantMessage message = stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        collector.awaitTerminal();
+
+        assertEquals(1, message.toolCalls().size());
+        ToolCall call = message.toolCalls().get(0);
+        assertEquals("call-real", call.id());
+        assertEquals("weather", call.name());
+        collector.close();
+    }
+
+    /**
+     * P1-05: Verifies a conflicting non-blank id for the same tool-call index is rejected
+     * as a protocol error.
+     */
+    @Test
+    void rejectsConflictingNonBlankToolCallIdAsProtocolError() throws Exception {
+        enqueueSse(200, ""
+                + sse("{\"choices\":[{\"delta\":{\"tool_calls\":["
+                        + "{\"index\":0,\"id\":\"call-a\",\"function\":{\"name\":\"weather\","
+                        + "\"arguments\":\"{}\"}}]}}]}")
+                + sse("{\"choices\":[{\"delta\":{\"tool_calls\":["
+                        + "{\"index\":0,\"id\":\"call-b\",\"function\":{\"arguments\":\"{\"}}]}}]}"));
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(completions(server)), io.github.kongweiguang.ja.ai.domain.stream.CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        ExecutionException failure = assertThrows(ExecutionException.class,
+                () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        collector.awaitTerminal();
+
+        JaException error = (JaException) failure.getCause();
+        assertEquals(JaErrorCode.PROTOCOL_ERROR, error.errorCode());
+        assertTrue(error.getMessage().contains("Conflicting OpenAI tool call id"));
+        collector.close();
+    }
+
+    /**
+     * P1-05: Verifies a conflicting non-blank name for the same tool-call index is rejected
+     * as a protocol error.
+     */
+    @Test
+    void rejectsConflictingNonBlankToolCallNameAsProtocolError() throws Exception {
+        enqueueSse(200, ""
+                + sse("{\"choices\":[{\"delta\":{\"tool_calls\":["
+                        + "{\"index\":0,\"id\":\"call-a\",\"function\":{\"name\":\"weather\","
+                        + "\"arguments\":\"{}\"}}]}}]}")
+                + sse("{\"choices\":[{\"delta\":{\"tool_calls\":["
+                        + "{\"index\":0,\"function\":{\"name\":\"time\",\"arguments\":\"{\"}}]}}]}"));
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(completions(server)), io.github.kongweiguang.ja.ai.domain.stream.CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        ExecutionException failure = assertThrows(ExecutionException.class,
+                () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        collector.awaitTerminal();
+
+        JaException error = (JaException) failure.getCause();
+        assertEquals(JaErrorCode.PROTOCOL_ERROR, error.errorCode());
+        assertTrue(error.getMessage().contains("Conflicting OpenAI tool call name"));
+        collector.close();
+    }
+
+    /**
+     * P1-05: Verifies a tool call that never receives a non-blank id is rejected at
+     * finalization as a protocol error.
+     */
+    @Test
+    void rejectsFinalizedToolCallWithBlankIdAsProtocolError() throws Exception {
+        enqueueSse(200, ""
+                + sse("{\"choices\":[{\"delta\":{\"tool_calls\":["
+                        + "{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"weather\","
+                        + "\"arguments\":\"{}\"}}]}}]}")
+                + sse("{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}")
+                + "data: [DONE]\n\n");
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(completions(server)), io.github.kongweiguang.ja.ai.domain.stream.CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        ExecutionException failure = assertThrows(ExecutionException.class,
+                () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        collector.awaitTerminal();
+
+        JaException error = (JaException) failure.getCause();
+        assertEquals(JaErrorCode.PROTOCOL_ERROR, error.errorCode());
+        assertTrue(error.getMessage().contains("without a non-blank id"));
+        collector.close();
+    }
+
+    /**
+     * P1-05: Verifies a tool call that never receives a non-blank name is rejected at
+     * finalization as a protocol error.
+     */
+    @Test
+    void rejectsFinalizedToolCallWithBlankNameAsProtocolError() throws Exception {
+        enqueueSse(200, ""
+                + sse("{\"choices\":[{\"delta\":{\"tool_calls\":["
+                        + "{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"\","
+                        + "\"arguments\":\"{}\"}}]}}]}")
+                + sse("{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}")
+                + "data: [DONE]\n\n");
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(completions(server)), io.github.kongweiguang.ja.ai.domain.stream.CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        ExecutionException failure = assertThrows(ExecutionException.class,
+                () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        collector.awaitTerminal();
+
+        JaException error = (JaException) failure.getCause();
+        assertEquals(JaErrorCode.PROTOCOL_ERROR, error.errorCode());
+        assertTrue(error.getMessage().contains("without a non-blank name"));
+        collector.close();
+    }
+
+    /**
+     * P1-05: Verifies fragmented identity (id and name arriving in separate deltas) assembles
+     * correctly when later fragments carry only arguments.
+     */
+    @Test
+    void assemblesFragmentedIdentityAcrossDeltas() throws Exception {
+        enqueueSse(200, ""
+                // First delta: only id, no function.
+                + sse("{\"choices\":[{\"delta\":{\"tool_calls\":["
+                        + "{\"index\":0,\"id\":\"call-frag\"}]}}]}")
+                // Second delta: function with name and first argument fragment.
+                + sse("{\"choices\":[{\"delta\":{\"tool_calls\":["
+                        + "{\"index\":0,\"function\":{\"name\":\"weather\","
+                        + "\"arguments\":\"{\\\"ci\"}}]}}]}")
+                // Third delta: only argument fragment, no id/name.
+                + sse("{\"choices\":[{\"delta\":{\"tool_calls\":["
+                        + "{\"index\":0,\"function\":{\"arguments\":\"ty\\\":\\\"Paris\\\"}\"}}]}}]}")
+                + sse("{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}")
+                + "data: [DONE]\n\n");
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(completions(server)), io.github.kongweiguang.ja.ai.domain.stream.CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        AssistantMessage message = stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        collector.awaitTerminal();
+
+        assertEquals(1, message.toolCalls().size());
+        ToolCall call = message.toolCalls().get(0);
+        assertEquals("call-frag", call.id());
+        assertEquals("weather", call.name());
+        assertEquals("Paris", call.arguments().getString("city"));
+        assertFalse(call.hasArgumentsError());
+        collector.close();
+    }
+
     /** Enqueues one successful SSE response. */
     private void enqueueSse(int status, String body) {
         server.enqueue(new MockResponse()
                 .setResponseCode(status)
                 .setHeader("Content-Type", "text/event-stream")
                 .setBody(body));
+    }
+
+    /**
+     * P1-05C: a stream interrupted after an initial blank-identity delta must NEVER leak
+     * __ja-pending-tool-call-id__ or __ja-pending-tool-call-name__ in partial/error snapshots.
+     */
+    @Test
+    void interruptedBlankIdentityStreamNeverLeaksPendingPlaceholders() throws Exception {
+        // Stream starts a tool call with blank id and name, then the connection drops.
+        enqueueSse(200, ""
+                + sse("{\"choices\":[{\"delta\":{\"tool_calls\":["
+                        + "{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"\","
+                        + "\"arguments\":\"{\\\"ci\"}}]}}]}"));
+        // No [DONE] marker — the stream is interrupted.
+        server.enqueue(new MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody("")
+                .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY));
+
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(completions(server)), io.github.kongweiguang.ja.ai.domain.stream.CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        assertThrows(ExecutionException.class,
+                () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        collector.awaitTerminal();
+
+        // Verify NO event payload and NO terminal snapshot contains the placeholder strings.
+        for (AssistantMessageEvent payload : collector.payloads()) {
+            String rendered = payload.toString();
+            assertFalse(rendered.contains("__ja-pending-tool-call-id__"),
+                    "Placeholder id leaked in event: " + rendered);
+            assertFalse(rendered.contains("__ja-pending-tool-call-name__"),
+                    "Placeholder name leaked in event: " + rendered);
+        }
+        collector.close();
+    }
+
+    /**
+     * P1-05C: when identity is resolved in a later delta, the accumulator is updated so a
+     * subsequent failure preserves the REAL identity, not the placeholder.
+     */
+    @Test
+    void resolvedIdentitySurvivesSubsequentStreamFailure() throws Exception {
+        // First delta: blank identity (placeholder used internally).
+        // Second delta: real identity arrives.
+        // Then the stream fails before [DONE].
+        enqueueSse(200, ""
+                + sse("{\"choices\":[{\"delta\":{\"tool_calls\":["
+                        + "{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"\","
+                        + "\"arguments\":\"{\\\"ci\"}}]}}]}")
+                + sse("{\"choices\":[{\"delta\":{\"tool_calls\":["
+                        + "{\"index\":0,\"id\":\"call-real\",\"function\":{\"name\":\"weather\"}}]}}]}"));
+        server.enqueue(new MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody("")
+                .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY));
+
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(completions(server)), io.github.kongweiguang.ja.ai.domain.stream.CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        assertThrows(ExecutionException.class,
+                () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        collector.awaitTerminal();
+
+        // The error snapshot must preserve the REAL identity, not placeholders.
+        for (AssistantMessageEvent payload : collector.payloads()) {
+            String rendered = payload.toString();
+            assertFalse(rendered.contains("__ja-pending-tool-call-id__"),
+                    "Placeholder id leaked in event: " + rendered);
+            assertFalse(rendered.contains("__ja-pending-tool-call-name__"),
+                    "Placeholder name leaked in event: " + rendered);
+        }
+
+        // Find the terminal error event and verify the snapshot preserves the real identity.
+        AssistantMessageEvent.Error terminal = collector.payloads().stream()
+                .filter(AssistantMessageEvent.Error.class::isInstance)
+                .map(AssistantMessageEvent.Error.class::cast)
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("Expected a terminal Error event"));
+        AssistantMessage snapshot = terminal.errorMessage();
+        assertNotNull(snapshot, "Error snapshot must not be null");
+
+        // JA-HOLISTIC-R3 #3: assert EXACTLY 1 tool call — never let an empty list pass vacuously.
+        List<ToolCall> toolCalls = snapshot.toolCalls();
+        assertEquals(1, toolCalls.size(),
+                "Error snapshot must contain EXACTLY 1 tool call (the resolved-identity call)");
+        ToolCall call = toolCalls.get(0);
+        assertEquals("call-real", call.id(), "Resolved id must survive stream failure");
+        assertEquals("weather", call.name(), "Resolved name must survive stream failure");
+        assertTrue(call.hasArgumentsError(),
+                "Interrupted call with incomplete arguments must be marked INVALID");
+        assertNotNull(call.argumentsError(),
+                "Interrupted call must carry a non-null argumentsError diagnostic");
+        collector.close();
+    }
+
+    /**
+     * JA-HOLISTIC-R3 #3 regression: multi-tool interrupted stream where Tool 0 has NO identity
+     * (both blank) and Tool 1 has a valid identity with incomplete arguments. The old code called
+     * {@code content.remove(index)} inside {@code invalidateToolCall}, shifting Tool 1 from
+     * index 1 to index 0 — so the provider's invalidation loop at index 1 threw out-of-bounds
+     * (swallowed by AbstractStreamingProvider), leaving Tool 1 looking VALID in the error snapshot.
+     *
+     * <p>The fix keeps content indices 100% stable: invalidation replaces slots in-place and
+     * {@code snapshot()} filters pending-sentinel entries. This test proves Tool 0's invalidation
+     * does NOT shift or break Tool 1's invalidation.
+     */
+    @Test
+    void multiToolInterruptedStreamKeepsStableContentSlots() throws Exception {
+        // Tool 0: blank id AND blank name (unresolved identity — pending sentinel internally).
+        // Tool 1: authentic id="call-second", name="refund", truncated arguments "{\"order\":".
+        // Then the stream fails before [DONE].
+        enqueueSse(200, ""
+                + sse("{\"choices\":[{\"delta\":{\"tool_calls\":["
+                        + "{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"\","
+                        + "\"arguments\":\"{\\\"ci\"}},"
+                        + "{\"index\":1,\"id\":\"call-second\",\"function\":{\"name\":\"refund\","
+                        + "\"arguments\":\"{\\\"order\\\":\"}}]}}]}"));
+        server.enqueue(new MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody("")
+                .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY));
+
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(completions(server)), io.github.kongweiguang.ja.ai.domain.stream.CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        assertThrows(ExecutionException.class,
+                () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        collector.awaitTerminal();
+
+        // No placeholder sentinel may leak into any event payload.
+        for (AssistantMessageEvent payload : collector.payloads()) {
+            String rendered = payload.toString();
+            assertFalse(rendered.contains("__ja-pending-tool-call-id__"),
+                    "Placeholder id leaked in event: " + rendered);
+            assertFalse(rendered.contains("__ja-pending-tool-call-name__"),
+                    "Placeholder name leaked in event: " + rendered);
+        }
+
+        AssistantMessageEvent.Error terminal = collector.payloads().stream()
+                .filter(AssistantMessageEvent.Error.class::isInstance)
+                .map(AssistantMessageEvent.Error.class::cast)
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("Expected a terminal Error event"));
+        AssistantMessage snapshot = terminal.errorMessage();
+        assertNotNull(snapshot, "Error snapshot must not be null");
+
+        List<ToolCall> toolCalls = snapshot.toolCalls();
+
+        // Tool 0 (blank id+name) must NOT appear — no pending sentinel leaked into the snapshot.
+        assertTrue(toolCalls.stream().noneMatch(c ->
+                        "__ja-pending-tool-call-id__".equals(c.id())
+                                || "__ja-pending-tool-call-name__".equals(c.name())),
+                "Pending sentinel Tool 0 must be filtered from the error snapshot");
+
+        // Tool 1 MUST appear with its authentic identity, marked INVALID.
+        // This proves Tool 0's invalidation did NOT shift Tool 1's content index.
+        assertEquals(1, toolCalls.size(),
+                "Error snapshot must contain EXACTLY 1 tool call (Tool 1 only; Tool 0 filtered)");
+        ToolCall second = toolCalls.get(0);
+        assertEquals("call-second", second.id(),
+                "Tool 1 id must survive — index shifting must not corrupt it");
+        assertEquals("refund", second.name(),
+                "Tool 1 name must survive — index shifting must not corrupt it");
+        assertTrue(second.hasArgumentsError(),
+                "Tool 1 with truncated arguments must be marked INVALID");
+        assertNotNull(second.argumentsError(),
+                "Tool 1 must carry a non-null argumentsError diagnostic");
+        collector.close();
     }
 }
