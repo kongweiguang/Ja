@@ -56,7 +56,7 @@
 | Phase 4d | `ja-agent-spring-boot-starter`（自动装配 + `@JaTool` + SSE 桥） | `pi-spring-starter` | DONE (`f8223f24`) | 19 Tests 全绿（含代理感知扫描与断线保活） |
 | Phase 5 | 剥离 Demo 至独立仓库、同步框架文档、6 模块 `clean install` | `pi-ja-cleanup` | DONE (`4fc54fd9`) | 188 Tests（187 pass / 0 fail / 1 skip），构件已入 `.m2` |
 | Phase 6 | **Codex 全仓终审 & 根因返工闭环** | Codex + Pi 返工 | DONE | 4 项 Must Fix + 3 项 Should Fix 全部从根因修复，全量 233 Tests 绿灯通过 |
-| Phase 7 | 独立参考应用 `ja-agent-demo`（Spring Boot + React）联调与实测 | `pi-demo-backend` + `pi-demo-frontend` | IN PROGRESS | 前端（React 19 + `@microsoft/fetch-event-source`）与后端（Magpie DeepSeek 活体冒烟）已就绪，正在对齐加固后构件并做真机联调 |
+| Phase 7 | 独立参考应用 `ja-agent-demo`（Spring Boot + React）联调与实测 | `pi-demo-backend` + `pi-demo-frontend` | DONE | Spring Boot 3.5 + React 19 + `@microsoft/fetch-event-source`；16 Tests 全绿，实调本机 Magpie DeepSeek 工具调用 + SSE + H2 持久化闭环通过 |
 | Phase 8 | **下一代核心能力演进（按需规划）** | 待 Phase 6/7 完成后排期 | PLANNED | 见下方第四节 Backlog |
 
 ### Phase 6 Codex 终审根因整改清单（已全部根治）
