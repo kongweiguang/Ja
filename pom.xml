@@ -122,11 +122,6 @@
                 <artifactId>ja-agent-spring-boot-starter</artifactId>
                 <version>${project.version}</version>
             </dependency>
-            <dependency>
-                <groupId>io.github.kongweiguang</groupId>
-                <artifactId>ja-agent-demo</artifactId>
-                <version>${project.version}</version>
-            </dependency>
         </dependencies>
     </dependencyManagement>
 
@@ -205,6 +200,5 @@
         <module>ja-agent-store-jdbc</module>
         <module>ja-agent-skills</module>
         <module>ja-agent-spring-boot-starter</module>
-        <module>ja-agent-demo</module>
     </modules>
 </project>
