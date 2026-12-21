@@ -6,7 +6,6 @@ import io.github.kongweiguang.ja.agent.domain.approval.RunContinuation;
 import io.github.kongweiguang.ja.agent.domain.approval.SuspendedToolBatch;
 import java.time.Instant;
 import java.util.List;
-import java.util.Objects;
 import java.util.Optional;
 
 /**

@@ -1179,6 +1179,79 @@ class StoreRootCauseRegressionTest {
         assertFalse(rawLogs.toString().contains(queueBase64));
     }
 
+    /** P1-01: admission and ordinary creation cannot overwrite the same in-memory session. */
+    @Test
+    void inMemoryChildAdmissionConflictsWithConcurrentSessionCreation() throws Exception {
+        InMemorySessionStore store = new InMemorySessionStore();
+        ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+        try {
+            for (int attempt = 0; attempt < 100; attempt++) {
+                String suffix = Integer.toString(attempt);
+                SessionKey parentKey = sessionKey("admission-race-parent-" + suffix);
+                SessionKey childKey = sessionKey("admission-race-child-" + suffix);
+                ChildRunAdmission admission = childAdmission(
+                        parentKey,
+                        "parent-run-" + suffix,
+                        childKey.sessionId(),
+                        "child-run-" + suffix,
+                        Instant.now());
+                CountDownLatch ready = new CountDownLatch(2);
+                CountDownLatch start = new CountDownLatch(1);
+                AtomicReference<SessionSnapshot> created = new AtomicReference<>();
+                AtomicReference<SessionConflictException> createConflict = new AtomicReference<>();
+                AtomicReference<Optional<SessionStore.OperationAppendResult>> admitted =
+                        new AtomicReference<>();
+                AtomicReference<SessionConflictException> admissionConflict = new AtomicReference<>();
+
+                Future<?> createResult = executor.submit(() -> {
+                    ready.countDown();
+                    start.await(10, TimeUnit.SECONDS);
+                    try {
+                        created.set(store.createSession(childKey, "manual", Map.of()));
+                    } catch (SessionConflictException conflict) {
+                        createConflict.set(conflict);
+                    }
+                    return null;
+                });
+                Future<?> admissionResult = executor.submit(() -> {
+                    ready.countDown();
+                    start.await(10, TimeUnit.SECONDS);
+                    try {
+                        admitted.set(store.admitChildRun(admission));
+                    } catch (SessionConflictException conflict) {
+                        admissionConflict.set(conflict);
+                    }
+                    return null;
+                });
+
+                assertTrue(ready.await(10, TimeUnit.SECONDS), "race contenders did not become ready");
+                start.countDown();
+                createResult.get(20, TimeUnit.SECONDS);
+                admissionResult.get(20, TimeUnit.SECONDS);
+
+                boolean creationSucceeded = created.get() != null;
+                boolean admissionSucceeded = admitted.get() != null && admitted.get().isPresent();
+                assertTrue(
+                        (creationSucceeded ^ (createConflict.get() != null)),
+                        "session creation must either publish or throw a conflict");
+                assertTrue(
+                        (admissionSucceeded ^ (admissionConflict.get() != null)),
+                        "child admission must either publish or throw a conflict");
+                assertTrue(creationSucceeded ^ admissionSucceeded, "exactly one operation must succeed");
+                assertNotNull(
+                        creationSucceeded ? admissionConflict.get() : createConflict.get(),
+                        "the losing operation must throw SessionConflictException");
+                SessionSnapshot winner = creationSucceeded
+                        ? created.get()
+                        : admitted.get().orElseThrow().snapshot();
+                assertEquals(winner, store.findSession(childKey).orElseThrow());
+            }
+        } finally {
+            executor.shutdownNow();
+            assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
     /** P1-12: two independent JSONL stores cannot both consume the last child slot. */
     @Test
     void jsonlChildAdmissionHasExactlyOneWinnerAcrossIndependentStores() throws Exception {

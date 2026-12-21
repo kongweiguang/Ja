@@ -6,20 +6,39 @@
 
     <groupId>io.github.kongweiguang</groupId>
     <artifactId>ja-parent</artifactId>
-    <version>1.0.0-SNAPSHOT</version>
+    <version>0.3.0</version>
     <packaging>pom</packaging>
 
     <name>Ja Parent</name>
     <description>Pure Java 21 backend agent runtime framework inspired by Pi's minimal philosophy.</description>
+    <url>https://github.com/kongweiguang/Ja</url>
     <inceptionYear>2026</inceptionYear>
 
     <licenses>
         <license>
-            <name>Apache-2.0</name>
+            <name>Apache License, Version 2.0</name>
             <url>https://www.apache.org/licenses/LICENSE-2.0.txt</url>
             <distribution>repo</distribution>
         </license>
     </licenses>
+
+    <developers>
+        <developer>
+            <id>kongweiguang</id>
+            <name>kongweiguang</name>
+            <email>240524885@qq.com</email>
+            <url>https://github.com/kongweiguang</url>
+            <organization>https://github.com/kongweiguang</organization>
+            <organizationUrl>https://github.com/kongweiguang</organizationUrl>
+        </developer>
+    </developers>
+
+    <scm>
+        <connection>scm:git:https://github.com/kongweiguang/Ja.git</connection>
+        <developerConnection>scm:git:ssh://git@github.com/kongweiguang/Ja.git</developerConnection>
+        <url>https://github.com/kongweiguang/Ja</url>
+        <tag>v0.3.0</tag>
+    </scm>
 
     <properties>
         <java.version>21</java.version>
@@ -35,6 +54,14 @@
         <json-schema-validator.version>1.5.9</json-schema-validator.version>
         <h2.version>2.3.232</h2.version>
         <okhttp.version>4.12.0</okhttp.version>
+        <skipUTs>false</skipUTs>
+
+        <!-- Empty defaults keep offline Failsafe runs skippable; CI overrides these with -D. -->
+        <ja.jdbc.it.url></ja.jdbc.it.url>
+        <ja.jdbc.it.username></ja.jdbc.it.username>
+        <ja.jdbc.it.password></ja.jdbc.it.password>
+        <ja.jdbc.it.dialect></ja.jdbc.it.dialect>
+        <ja.jdbc.it.allowReset></ja.jdbc.it.allowReset>
     </properties>
 
     <dependencyManagement>
@@ -146,6 +173,12 @@
                     <groupId>org.apache.maven.plugins</groupId>
                     <artifactId>maven-surefire-plugin</artifactId>
                     <version>3.5.2</version>
+                    <configuration>
+                        <skipTests>${skipUTs}</skipTests>
+                        <excludes>
+                            <exclude>**/*IT.java</exclude>
+                        </excludes>
+                    </configuration>
                 </plugin>
                 <plugin>
                     <groupId>org.apache.maven.plugins</groupId>
@@ -167,6 +200,128 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-failsafe-plugin</artifactId>
+                <version>3.5.2</version>
+                <configuration>
+                    <includes>
+                        <include>**/*IT.java</include>
+                    </includes>
+                    <systemPropertyVariables>
+                        <ja.jdbc.it.url>${ja.jdbc.it.url}</ja.jdbc.it.url>
+                        <ja.jdbc.it.username>${ja.jdbc.it.username}</ja.jdbc.it.username>
+                        <ja.jdbc.it.password>${ja.jdbc.it.password}</ja.jdbc.it.password>
+                        <ja.jdbc.it.dialect>${ja.jdbc.it.dialect}</ja.jdbc.it.dialect>
+                        <ja.jdbc.it.allowReset>${ja.jdbc.it.allowReset}</ja.jdbc.it.allowReset>
+                    </systemPropertyVariables>
+                </configuration>
+                <executions>
+                    <execution>
+                        <id>integration-test</id>
+                        <goals>
+                            <goal>integration-test</goal>
+                            <goal>verify</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-source-plugin</artifactId>
+                <version>3.4.0</version>
+                <executions>
+                    <execution>
+                        <id>attach-sources</id>
+                        <goals>
+                            <goal>jar-no-fork</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-javadoc-plugin</artifactId>
+                <version>3.12.0</version>
+                <configuration>
+                    <source>${maven.compiler.release}</source>
+                    <doclint>none</doclint>
+                    <quiet>true</quiet>
+                    <charset>UTF-8</charset>
+                    <encoding>UTF-8</encoding>
+                    <docencoding>UTF-8</docencoding>
+                </configuration>
+                <executions>
+                    <execution>
+                        <id>attach-javadocs</id>
+                        <goals>
+                            <goal>jar</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-checkstyle-plugin</artifactId>
+                <version>3.6.0</version>
+                <dependencies>
+                    <dependency>
+                        <groupId>com.puppycrawl.tools</groupId>
+                        <artifactId>checkstyle</artifactId>
+                        <version>10.21.4</version>
+                    </dependency>
+                </dependencies>
+                <configuration>
+                    <configLocation>${maven.multiModuleProjectDirectory}/config/checkstyle/checkstyle.xml</configLocation>
+                    <consoleOutput>true</consoleOutput>
+                    <failOnViolation>true</failOnViolation>
+                    <violationSeverity>error</violationSeverity>
+                    <includeTestSourceDirectory>false</includeTestSourceDirectory>
+                </configuration>
+                <executions>
+                    <execution>
+                        <id>checkstyle-verify</id>
+                        <phase>verify</phase>
+                        <goals>
+                            <goal>check</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>com.github.spotbugs</groupId>
+                <artifactId>spotbugs-maven-plugin</artifactId>
+                <version>4.8.6.6</version>
+                <dependencies>
+                    <dependency>
+                        <groupId>com.github.spotbugs</groupId>
+                        <artifactId>spotbugs</artifactId>
+                        <version>4.8.6</version>
+                    </dependency>
+                    <!-- ASM 9.8 lets the pinned analyzer read newer JDK runtime classes; app bytecode stays release 21. -->
+                    <dependency>
+                        <groupId>org.ow2.asm</groupId>
+                        <artifactId>asm</artifactId>
+                        <version>9.8</version>
+                    </dependency>
+                </dependencies>
+                <configuration>
+                    <effort>Default</effort>
+                    <threshold>Medium</threshold>
+                    <failOnError>true</failOnError>
+                    <excludeFilterFile>${maven.multiModuleProjectDirectory}/config/spotbugs/spotbugs-exclude.xml</excludeFilterFile>
+                    <includeTests>false</includeTests>
+                </configuration>
+                <executions>
+                    <execution>
+                        <id>spotbugs-verify</id>
+                        <phase>verify</phase>
+                        <goals>
+                            <goal>check</goal>
+                        </goals>
+                    </execution>
+                </executions>
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -207,4 +362,45 @@
         <module>ja-agent-observability</module>
         <module>ja-agent-spring-boot-starter</module>
     </modules>
+
+    <profiles>
+        <profile>
+            <id>ossrh</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.sonatype.central</groupId>
+                        <artifactId>central-publishing-maven-plugin</artifactId>
+                        <version>0.8.0</version>
+                        <extensions>true</extensions>
+                        <configuration>
+                            <publishingServerId>ossrh</publishingServerId>
+                            <autoPublish>true</autoPublish>
+                            <waitUntil>published</waitUntil>
+                        </configuration>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-gpg-plugin</artifactId>
+                        <version>3.2.7</version>
+                        <executions>
+                            <execution>
+                                <id>sign-artifacts</id>
+                                <phase>verify</phase>
+                                <goals>
+                                    <goal>sign</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                        <configuration>
+                            <gpgArguments>
+                                <arg>--pinentry-mode</arg>
+                                <arg>loopback</arg>
+                            </gpgArguments>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>

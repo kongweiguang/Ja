@@ -640,19 +640,14 @@ public final class MediaFormatInspector {
      *
      * <p>ImageIO readers can tolerate malformed LZW sub-blocks and still return a placeholder
      * image, so structural validation performs the table and bitstream checks before the decoder
-     * pass confirms the frame is actually readable within the already-checked pixel budget.
+     * pass confirms the frame is actually readable within the already-checked pixel budget. Only
+     * dictionary pixel counts affect validation; symbol reconstruction remains ImageIO's job.
      */
     private static void validateGifLzw(byte[] compressed, int minimumCodeSize, long expectedPixels) {
         int clearCode = 1 << minimumCodeSize;
         int endCode = clearCode + 1;
-        int[] prefix = new int[MAX_LZW_DICTIONARY_SIZE];
-        int[] suffix = new int[MAX_LZW_DICTIONARY_SIZE];
         int[] pixelCount = new int[MAX_LZW_DICTIONARY_SIZE];
-        for (int index = 0; index < prefix.length; index++) {
-            prefix[index] = -1;
-        }
         for (int code = 0; code < clearCode; code++) {
-            suffix[code] = code;
             pixelCount[code] = 1;
         }
         int nextCode = endCode + 1;
@@ -697,13 +692,10 @@ public final class MediaFormatInspector {
                 continue;
             }
             int emitted;
-            int first;
             if (code < nextCode) {
                 emitted = pixelCount[code];
-                first = firstSymbol(prefix, suffix, code);
             } else if (code == nextCode && code < MAX_LZW_DICTIONARY_SIZE) {
                 emitted = pixelCount[previousCode] + 1;
-                first = firstSymbol(prefix, suffix, previousCode);
             } else {
                 throw JaException.invalidAttachment("GIF LZW stream contains an invalid code");
             }
@@ -712,8 +704,6 @@ public final class MediaFormatInspector {
                 throw JaException.invalidAttachment("GIF LZW stream exceeds frame pixel count");
             }
             if (nextCode < MAX_LZW_DICTIONARY_SIZE) {
-                prefix[nextCode] = previousCode;
-                suffix[nextCode] = first;
                 pixelCount[nextCode] = pixelCount[previousCode] + 1;
                 nextCode++;
                 if (nextCode == (1 << codeSize) && codeSize < 12) {
@@ -728,15 +718,6 @@ public final class MediaFormatInspector {
         if (decodedPixels != expectedPixels) {
             throw JaException.invalidAttachment("GIF LZW stream does not decode the full frame");
         }
-    }
-
-    /** Returns the first symbol of an LZW dictionary entry by walking prefix links. */
-    private static int firstSymbol(int[] prefix, int[] suffix, int code) {
-        int current = code;
-        while (prefix[current] >= 0) {
-            current = prefix[current];
-        }
-        return suffix[current];
     }
 
     /**

@@ -50,7 +50,6 @@ import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
 import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
 import io.github.kongweiguang.ja.ai.domain.model.MediaModality;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
-import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.ai.infrastructure.json.JacksonJsonCodec;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;

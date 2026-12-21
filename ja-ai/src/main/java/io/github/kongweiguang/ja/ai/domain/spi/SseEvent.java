@@ -2,7 +2,6 @@
 package io.github.kongweiguang.ja.ai.domain.spi;
 
 import java.util.List;
-import java.util.Objects;
 
 /**
  * Transport-neutral server-sent event with data lines already joined according to SSE rules.

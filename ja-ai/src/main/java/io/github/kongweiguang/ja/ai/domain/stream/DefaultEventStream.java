@@ -203,10 +203,13 @@ public final class DefaultEventStream<E, R> implements EventStream<E, R> {
         }
     }
 
-    /** Returns the future which is completed by exactly one terminal transition. */
+    /**
+     * Returns a read-only stage completed by exactly one terminal transition, preventing callers
+     * from completing or obtruding the stream's internal future outside its ownership boundary.
+     */
     @Override
     public CompletionStage<R> result() {
-        return result;
+        return result.minimalCompletionStage();
     }
 
     /** Cancels owned production once and fails the stream with CANCELLED. */

@@ -624,7 +624,10 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
             terminal = true;
         }
 
-        /** Ends one block and parses complete tool input exactly once. */
+        /**
+         * Ends one block and parses complete tool input exactly once, rejecting future block kinds
+         * explicitly instead of silently leaving their accumulated state unfinished.
+         */
         private void finishBlock(BlockAssembly block) {
             if (block.ended) {
                 return;
@@ -649,6 +652,8 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
                             ProviderRequestSupport.parseToolCall(
                                     block.id, block.name, raw, codec()));
                 }
+                default -> throw JaException.protocolError(
+                        "Unsupported Anthropic content block kind: " + block.kind);
             }
             block.ended = true;
         }

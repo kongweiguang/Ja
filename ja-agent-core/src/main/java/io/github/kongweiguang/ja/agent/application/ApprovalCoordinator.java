@@ -4,8 +4,6 @@ package io.github.kongweiguang.ja.agent.application;
 import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
-import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
-import io.github.kongweiguang.ja.ai.domain.json.JsonString;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
@@ -767,9 +765,10 @@ final class ApprovalCoordinator {
 
     /**
      * Renews the executing batch lease periodically until closed so a legitimate execution longer
-     * than the initial lease is never marked OUTCOME_UNKNOWN by another runtime.
+     * than the initial lease is never marked OUTCOME_UNKNOWN by another runtime. The narrow handle
+     * has no checked close failure because cleanup only interrupts a local virtual thread.
      */
-    AutoCloseable startLeaseRenewal(AgentSession session, ApprovalClaim claim) {
+    SegmentLease startLeaseRenewal(AgentSession session, ApprovalClaim claim) {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(claim, "claim");
         Duration lease = runtime.executingClaimLease();
@@ -814,9 +813,9 @@ final class ApprovalCoordinator {
      * @param session owning session facade
      * @param run active run handle whose execution lease is renewed
      * @param activeClaim optional currently-executing approval claim whose lease is also renewed
-     * @return closeable handle stopping the heartbeat
+     * @return closeable handle stopping the heartbeat without a checked cleanup exception
      */
-    AutoCloseable startRunSegmentLeaseRenewal(
+    SegmentLease startRunSegmentLeaseRenewal(
             AgentSession session, DefaultAgentRun run, ApprovalClaim activeClaim) {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(run, "run");
@@ -897,8 +896,8 @@ final class ApprovalCoordinator {
                         }
                     }
                 });
-        AtomicReference<AutoCloseable> handleRef = new AtomicReference<>();
-        AutoCloseable handle = () -> {
+        AtomicReference<SegmentLease> handleRef = new AtomicReference<>();
+        SegmentLease handle = () -> {
             if (running.compareAndSet(true, false)) {
                 heartbeat.interrupt();
             }
@@ -1038,11 +1037,6 @@ final class ApprovalCoordinator {
     private static String safeMessage(Throwable error) {
         String message = error.getMessage();
         return message == null || message.isBlank() ? error.getClass().getSimpleName() : message;
-    }
-
-    /** Returns whether an executing batch has no live non-terminal owner in this process. */
-    private boolean isOrphanedExecuting(AgentSession session, StoredApprovalBatch stored) {
-        return isOrphanedExecuting(session, stored, runtime.clock().instant());
     }
 
     /**

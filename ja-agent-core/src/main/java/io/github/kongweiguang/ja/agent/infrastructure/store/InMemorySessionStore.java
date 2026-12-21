@@ -44,6 +44,7 @@ import java.util.function.Function;
  */
 public final class InMemorySessionStore implements SessionStore {
     private final ConcurrentHashMap<SessionKey, SessionState> sessions = new ConcurrentHashMap<>();
+    private final Object childAdmissionLock = new Object();
 
     /** Creates an empty store. */
     public InMemorySessionStore() {
@@ -112,23 +113,25 @@ public final class InMemorySessionStore implements SessionStore {
                 .toList();
     }
 
-    /** Atomically counts durable children and publishes the prepared aggregate under the store lock. */
+    /**
+     * Atomically counts durable children and publishes the prepared aggregate under a private lock,
+     * avoiding external monitor access to the concurrent map itself.
+     */
     @Override
     public Optional<OperationAppendResult> admitChildRun(ChildRunAdmission admission) {
         Objects.requireNonNull(admission, "admission");
-        synchronized (sessions) {
+        synchronized (childAdmissionLock) {
             int active = countActiveChildren(admission.parentKey(), admission.parentRunId());
             if (active >= admission.maxConcurrentChildren()) {
                 return Optional.empty();
             }
             SessionKey childKey = admission.childKey();
-            SessionState existing = sessions.get(childKey);
+            SessionState state = SessionState.fromChildAdmission(admission);
+            SessionState existing = sessions.putIfAbsent(childKey, state);
             if (existing != null) {
                 throw new SessionConflictException(
                         childKey.sessionId(), 0L, existing.snapshot().version());
             }
-            SessionState state = SessionState.fromChildAdmission(admission);
-            sessions.put(childKey, state);
             return Optional.of(new OperationAppendResult(
                     state.snapshot(),
                     admission.initialRun().runId(),

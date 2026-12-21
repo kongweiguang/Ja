@@ -235,6 +235,9 @@ public final class JdbcSessionSchema {
      * @param h2PostgresMode whether an H2 connection runs in PostgreSQL compatibility mode
      * @param table one of the seven schema table constants
      * @return complete CREATE TABLE IF NOT EXISTS DDL statement
+     *
+     * <p>Placeholders are replaced literally so SQL text keeps deterministic LF newlines on every
+     * operating system instead of introducing platform-specific format output.
      */
     static String createTableSql(
             JdbcDialect dialect, boolean h2PostgresMode, String table) {
@@ -274,7 +277,7 @@ public final class JdbcSessionSchema {
                             FOREIGN KEY (tenant_id, user_id, session_id)
                             REFERENCES ja_session (tenant_id, user_id, id) ON DELETE CASCADE
                     )
-                    """.formatted(largeJson);
+                    """.replace("%s", largeJson);
             case OPERATION_TABLE -> """
                     CREATE TABLE IF NOT EXISTS ja_session_operation (
                         tenant_id VARCHAR(128) NOT NULL,
@@ -320,7 +323,7 @@ public final class JdbcSessionSchema {
                             FOREIGN KEY (tenant_id, user_id, session_id)
                             REFERENCES ja_session (tenant_id, user_id, id) ON DELETE CASCADE
                     )
-                    """.formatted(largeJson);
+                    """.replace("%s", largeJson);
             case APPROVAL_BATCH_TABLE -> """
                     CREATE TABLE IF NOT EXISTS ja_approval_batch (
                         tenant_id VARCHAR(128) NOT NULL,
@@ -352,7 +355,7 @@ public final class JdbcSessionSchema {
                                 tenant_id, user_id, session_id, run_id
                             ) ON DELETE CASCADE
                     )
-                    """.formatted(largeJson, largeJson);
+                    """.replace("%s", largeJson);
             case APPROVAL_REQUEST_TABLE -> """
                     CREATE TABLE IF NOT EXISTS ja_approval_request (
                         tenant_id VARCHAR(128) NOT NULL,
@@ -383,7 +386,7 @@ public final class JdbcSessionSchema {
                                 tenant_id, user_id, session_id, batch_id
                             ) ON DELETE CASCADE
                     )
-                    """.formatted(largeJson);
+                    """.replace("%s", largeJson);
             case ATTACHMENT_TABLE -> """
                     CREATE TABLE IF NOT EXISTS ja_session_attachment (
                         tenant_id VARCHAR(128) NOT NULL,
@@ -408,7 +411,7 @@ public final class JdbcSessionSchema {
                                 tenant_id, user_id, session_id, id
                             ) ON DELETE CASCADE
                     )
-                    """.formatted(binary);
+                    """.replace("%s", binary);
             default -> throw new IllegalArgumentException("Unknown schema table: " + table);
         };
         String tableOptions = dialect.tableOptions();

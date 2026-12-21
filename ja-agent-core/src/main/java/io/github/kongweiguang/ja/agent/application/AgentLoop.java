@@ -199,7 +199,7 @@ public final class AgentLoop {
         // P1-04: Start ONE run-segment lease heartbeat covering the ENTIRE active execution
         // segment — initial start through all model calls and tool executions — so a second
         // runtime cannot take over while this segment is legitimately still running.
-        try (AutoCloseable segmentLease = runtime.approvalCoordinator()
+        try (SegmentLease segmentLease = runtime.approvalCoordinator()
                 .startRunSegmentLeaseRenewal(run.session(), run, null)) {
             RunExecution execution = RunExecution.start(
                     run, initialMessages, runtime.thinkingLevel(), runtime.clock().instant());
@@ -218,7 +218,7 @@ public final class AgentLoop {
             } catch (Throwable error) {
                 handleRunFailure(run, execution, error);
             }
-        } catch (Exception leaseError) {
+        } catch (RuntimeException leaseError) {
             throw JaException.internalError("Failed to close run-segment lease heartbeat", leaseError);
         }
     }
@@ -245,7 +245,7 @@ public final class AgentLoop {
         Objects.requireNonNull(run, "run");
         Objects.requireNonNull(continuation, "continuation");
         // P1-04: Continuous run-segment lease heartbeat across the ENTIRE recovered segment.
-        try (AutoCloseable segmentLease = runtime.approvalCoordinator()
+        try (SegmentLease segmentLease = runtime.approvalCoordinator()
                 .startRunSegmentLeaseRenewal(run.session(), run, null)) {
             RunExecution execution = null;
             try {
@@ -283,7 +283,7 @@ public final class AgentLoop {
                                 run, List.of(), runtime.thinkingLevel(), runtime.clock().instant());
                 handleRunFailure(run, failureExecution, error);
             }
-        } catch (Exception leaseError) {
+        } catch (RuntimeException leaseError) {
             throw JaException.internalError("Failed to close run-segment lease heartbeat", leaseError);
         }
     }
@@ -291,7 +291,8 @@ public final class AgentLoop {
     /**
      * Resumes one suspended run from its exclusive approval claim without re-issuing the original
      * model request, executes the frozen batch once, commits results atomically, and continues the
-     * normal loop from the completed turn boundary.
+     * normal loop from the completed turn boundary. Unexpected flow states fail explicitly rather
+     * than leaving a recovered run unresolved.
      */
     void resume(DefaultAgentRun run, ApprovalClaim claim) {
         Objects.requireNonNull(run, "run");
@@ -301,7 +302,7 @@ public final class AgentLoop {
         // segment — approval-tool execution AND all subsequent model calls — so a second runtime
         // cannot take over while this segment is legitimately still running. The heartbeat also
         // renews the active EXECUTING batch claim lease while executing the batch.
-        try (AutoCloseable segmentLease = runtime.approvalCoordinator()
+        try (SegmentLease segmentLease = runtime.approvalCoordinator()
                 .startRunSegmentLeaseRenewal(run.session(), run, claim)) {
             RunExecution execution = null;
             boolean toolExecutionBegun = false;
@@ -417,6 +418,8 @@ public final class AgentLoop {
                     case SUSPENDED -> {
                         // completeTurn never suspends directly; a later segment returns above.
                     }
+                    default -> throw JaException.internalError(
+                            "Unknown inner flow after approved batch: " + flow, null);
                 }
             } catch (Throwable error) {
                 if (!batchClosed) {
@@ -440,7 +443,7 @@ public final class AgentLoop {
                                 run, List.of(), runtime.thinkingLevel(), runtime.clock().instant());
                 handleRunFailure(run, failureExecution, error);
             }
-        } catch (Exception leaseError) {
+        } catch (RuntimeException leaseError) {
             throw JaException.internalError("Failed to close run-segment lease heartbeat", leaseError);
         }
     }
@@ -479,7 +482,10 @@ public final class AgentLoop {
         }
     }
 
-    /** Runs compaction, model, tool, middleware, and steering steps until suspension or inner stop. */
+    /**
+     * Runs compaction, model, tool, middleware, and steering steps until suspension or inner stop,
+     * rejecting unknown flow states instead of silently returning an inconsistent outcome.
+     */
     private ExecutionOutcome executeInnerLoop(RunExecution execution) {
         DefaultAgentRun run = execution.run;
         OutputContract<?> contract = run.outputContract();
@@ -778,6 +784,8 @@ public final class AgentLoop {
                 case SUSPENDED -> {
                     return ExecutionOutcome.SUSPENDED;
                 }
+                default -> throw JaException.internalError(
+                        "Unknown inner flow: " + flow, null);
             }
         }
     }

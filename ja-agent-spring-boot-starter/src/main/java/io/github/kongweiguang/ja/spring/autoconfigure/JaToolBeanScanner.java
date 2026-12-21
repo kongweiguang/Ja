@@ -93,7 +93,10 @@ public final class JaToolBeanScanner implements BeanPostProcessor, Ordered {
         }
     }
 
-    /** Scans and records one bean, returning only the tools contributed by that bean. */
+    /**
+     * Scans and records one bean, returning only its tools. Spring guarantees a non-null target
+     * class; user-class normalization remains centralized in the inspection helpers.
+     */
     public List<AgentTool> scanBean(Object bean, String beanName) {
         Objects.requireNonNull(bean, "bean");
         Objects.requireNonNull(beanName, "beanName");
@@ -103,9 +106,6 @@ public final class JaToolBeanScanner implements BeanPostProcessor, Ordered {
                 return existing;
             }
             Class<?> targetClass = AopUtils.getTargetClass(bean);
-            if (targetClass == null) {
-                targetClass = ClassUtils.getUserClass(bean);
-            }
             if (isInfrastructureType(targetClass)) {
                 toolsByBean.put(beanName, List.of());
                 return List.of();

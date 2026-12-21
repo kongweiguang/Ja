@@ -2151,7 +2151,7 @@ public final class JsonlSessionStore implements SessionStore {
         }
         try (Stream<Path> files = Files.list(attachmentDir)) {
             files.filter(Files::isRegularFile)
-                    .filter(path -> path.getFileName().toString().endsWith(".tmp"))
+                    .filter(path -> requiredFileName(path).endsWith(".tmp"))
                     .forEach(path -> {
                         try {
                             Files.deleteIfExists(path);
@@ -2166,11 +2166,11 @@ public final class JsonlSessionStore implements SessionStore {
 
     /** Removes leftover log temporary files for one session under the session lock. */
     private void cleanupOrphanedLogTemps(Path sessionPath) {
-        String prefix = sessionPath.getFileName().toString();
+        String prefix = requiredFileName(sessionPath);
         try (Stream<Path> files = Files.list(directory)) {
             files.filter(Files::isRegularFile)
                     .filter(path -> {
-                        String name = path.getFileName().toString();
+                        String name = requiredFileName(path);
                         return name.startsWith(prefix) && name.endsWith(".tmp");
                     })
                     .forEach(path -> {
@@ -2187,7 +2187,7 @@ public final class JsonlSessionStore implements SessionStore {
 
     /** Derives the session-private attachment directory from the hashed session file name. */
     private Path attachmentDirectory(Path sessionPath) {
-        String fileName = sessionPath.getFileName().toString();
+        String fileName = requiredFileName(sessionPath);
         String base = fileName.endsWith(FILE_SUFFIX)
                 ? fileName.substring(0, fileName.length() - FILE_SUFFIX.length())
                 : fileName;
@@ -2229,7 +2229,7 @@ public final class JsonlSessionStore implements SessionStore {
         cleanupAttachmentTemps(attachmentDirectory(path));
         Path temporary = null;
         try {
-            temporary = Files.createTempFile(directory, path.getFileName().toString(), ".tmp");
+            temporary = Files.createTempFile(directory, requiredFileName(path), ".tmp");
             writeBytesDurably(temporary, encodeLines(lines));
             moveAtomically(temporary, path);
         } catch (IOException error) {
@@ -2245,8 +2245,15 @@ public final class JsonlSessionStore implements SessionStore {
         }
     }
 
-    /** Uses an atomic same-directory move and syncs the parent entry where supported. */
+    /**
+     * Validates the target parent before an atomic same-directory move, then syncs that exact
+     * directory where supported so a root path cannot fail after the rename has published data.
+     */
     private void moveAtomically(Path temporary, Path path) throws IOException {
+        Path parent = path.getParent();
+        if (parent == null) {
+            throw new SessionStorageException("Target path must include a parent directory", null);
+        }
         boolean renamed = false;
         try {
             Files.move(
@@ -2260,7 +2267,7 @@ public final class JsonlSessionStore implements SessionStore {
         }
         if (renamed) {
             try {
-                directorySyncer.force(path.getParent());
+                directorySyncer.force(parent);
             } catch (IOException error) {
                 throw new PostRenameDurabilityException(path, error);
             }
@@ -2351,7 +2358,7 @@ public final class JsonlSessionStore implements SessionStore {
     private List<Path> sessionFiles() {
         try (Stream<Path> files = Files.list(directory)) {
             return files.filter(Files::isRegularFile)
-                    .filter(path -> path.getFileName().toString().endsWith(FILE_SUFFIX))
+                    .filter(path -> requiredFileName(path).endsWith(FILE_SUFFIX))
                     .sorted()
                     .toList();
         } catch (IOException error) {
@@ -2403,7 +2410,7 @@ public final class JsonlSessionStore implements SessionStore {
         ReentrantLock lock = LOCKS[Math.floorMod(path.hashCode(), LOCKS.length)];
         lock.lock();
         try {
-            Path lockPath = path.resolveSibling(path.getFileName().toString() + LOCK_SUFFIX);
+            Path lockPath = path.resolveSibling(requiredFileName(path) + LOCK_SUFFIX);
             try (FileChannel channel = FileChannel.open(
                             lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
                     FileLock ignored = channel.lock()) {
@@ -2421,6 +2428,15 @@ public final class JsonlSessionStore implements SessionStore {
         List<String> updated = new ArrayList<>(lines);
         updated.add(line);
         return List.copyOf(updated);
+    }
+
+    /**
+     * Returns a path's required file name, rejecting root or empty paths explicitly instead of
+     * allowing a provider-dependent null dereference during locking or temporary-file creation.
+     */
+    private static String requiredFileName(Path path) {
+        Objects.requireNonNull(path, "path");
+        return Objects.requireNonNull(path.getFileName(), "Path must include a file name").toString();
     }
 
     /** Normalizes a nullable partition value. */

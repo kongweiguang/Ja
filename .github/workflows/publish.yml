@@ -1,0 +1,198 @@
+# @author kongweiguang
+name: Publish to Maven Central
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Validate without publishing or creating a GitHub Release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: maven-central-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  postgres-it:
+    name: DB03 - PostgreSQL 16 integration tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: ja_test
+          POSTGRES_USER: ja
+          POSTGRES_PASSWORD: ja_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U ja -d ja_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Make Maven Wrapper executable
+        run: chmod +x ./mvnw
+      - name: Run PostgreSQL integration tests
+        run: >-
+          ./mvnw --batch-mode --no-transfer-progress
+          -pl ja-agent-store-jdbc -am verify
+          -DskipUTs=true -Dcheckstyle.skip=true -Dspotbugs.skip=true -Dmaven.javadoc.skip=true
+          -Dja.jdbc.it.allowReset=true
+          -Dja.jdbc.it.url=jdbc:postgresql://127.0.0.1:5432/ja_test
+          -Dja.jdbc.it.username=ja
+          -Dja.jdbc.it.password=ja_password
+          -Dja.jdbc.it.dialect=POSTGRESQL
+      - name: Assert Failsafe report
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          report = Path("ja-agent-store-jdbc/target/failsafe-reports/TEST-io.github.kongweiguang.ja.store.jdbc.ExternalJdbcDatabaseIT.xml")
+          assert report.is_file(), f"Failsafe report not found: {report}"
+          root = ET.parse(report).getroot()
+          expected_name = "io.github.kongweiguang.ja.store.jdbc.ExternalJdbcDatabaseIT"
+          assert root.attrib.get("name") == expected_name, root.attrib
+          actual = {
+              key: int(root.attrib.get(key, "0"))
+              for key in ("tests", "skipped", "failures", "errors")
+          }
+          expected = {"tests": 5, "skipped": 0, "failures": 0, "errors": 0}
+          assert actual == expected, f"Expected {expected}, got {actual}"
+          print(actual)
+          PY
+
+  mysql-it:
+    name: DB04 - MySQL 8.4 integration tests
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: ja_test
+          MYSQL_USER: ja
+          MYSQL_PASSWORD: ja_password
+          MYSQL_ROOT_PASSWORD: root_password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysql -h 127.0.0.1 -uja -pja_password ja_test -e 'SELECT 1'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Make Maven Wrapper executable
+        run: chmod +x ./mvnw
+      - name: Run MySQL integration tests
+        run: >-
+          ./mvnw --batch-mode --no-transfer-progress
+          -pl ja-agent-store-jdbc -am verify
+          -DskipUTs=true -Dcheckstyle.skip=true -Dspotbugs.skip=true -Dmaven.javadoc.skip=true
+          -Dja.jdbc.it.allowReset=true
+          '-Dja.jdbc.it.url=jdbc:mysql://127.0.0.1:3306/ja_test?useSSL=false&allowPublicKeyRetrieval=true'
+          -Dja.jdbc.it.username=ja
+          -Dja.jdbc.it.password=ja_password
+          -Dja.jdbc.it.dialect=MYSQL
+      - name: Assert Failsafe report
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          report = Path("ja-agent-store-jdbc/target/failsafe-reports/TEST-io.github.kongweiguang.ja.store.jdbc.ExternalJdbcDatabaseIT.xml")
+          assert report.is_file(), f"Failsafe report not found: {report}"
+          root = ET.parse(report).getroot()
+          expected_name = "io.github.kongweiguang.ja.store.jdbc.ExternalJdbcDatabaseIT"
+          assert root.attrib.get("name") == expected_name, root.attrib
+          actual = {
+              key: int(root.attrib.get(key, "0"))
+              for key in ("tests", "skipped", "failures", "errors")
+          }
+          expected = {"tests": 5, "skipped": 0, "failures": 0, "errors": 0}
+          assert actual == expected, f"Expected {expected}, got {actual}"
+          print(actual)
+          PY
+
+  publish:
+    name: Publish ${{ github.ref_name }}
+    needs: [postgres-it, mysql-it]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+          server-id: ossrh
+          server-username: MAVEN_CENTRAL_USERNAME
+          server-password: MAVEN_CENTRAL_TOKEN
+          gpg-private-key: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+          gpg-passphrase: MAVEN_GPG_PASSPHRASE
+      - name: Make Maven Wrapper executable
+        run: chmod +x ./mvnw
+      - name: Verify tag matches POM version
+        shell: bash
+        run: |
+          set -euo pipefail
+          pom_version="$(./mvnw -N --batch-mode --no-transfer-progress help:evaluate -Dexpression=project.version -q -DforceStdout)"
+          if [[ "${pom_version}" == *-SNAPSHOT ]]; then
+            echo "Refusing to release SNAPSHOT version: ${pom_version}" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            if [[ "${GITHUB_REF_NAME}" != "v${pom_version}" ]]; then
+              echo "Tag ${GITHUB_REF_NAME} does not match POM version ${pom_version}" >&2
+              exit 1
+            fi
+          elif [[ "${{ inputs.dry_run }}" != "true" ]]; then
+            echo "Manual publishing requires a v* tag ref unless dry_run is enabled." >&2
+            exit 1
+          fi
+          echo "Release version ${pom_version} validated."
+      - name: Run full verification
+        env:
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          ./mvnw --batch-mode --no-transfer-progress clean verify -Possrh
+          asc_count="$(find . -path '*/target/*.asc' | wc -l | tr -d ' ')"
+          if [[ "${asc_count}" -ne 29 ]]; then
+            echo "Expected 29 signed artifacts, found ${asc_count}" >&2
+            exit 1
+          fi
+          echo "Verified ${asc_count} PGP signatures."
+      - name: Publish signed artifacts to Maven Central
+        if: github.event_name == 'push' || inputs.dry_run != true
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_TOKEN: ${{ secrets.MAVEN_CENTRAL_TOKEN }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+        run: >-
+          ./mvnw --batch-mode --no-transfer-progress deploy -Possrh
+          -DskipTests -Dcheckstyle.skip=true -Dspotbugs.skip=true
+      - name: Create GitHub Release
+        if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.dry_run != true)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --title "Ja $GITHUB_REF_NAME" --generate-notes --verify-tag

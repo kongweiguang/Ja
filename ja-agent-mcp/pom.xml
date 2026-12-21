@@ -6,12 +6,13 @@
     <parent>
         <groupId>io.github.kongweiguang</groupId>
         <artifactId>ja-parent</artifactId>
-        <version>1.0.0-SNAPSHOT</version>
+        <version>0.3.0</version>
         <relativePath>../pom.xml</relativePath>
     </parent>
 
     <artifactId>ja-agent-mcp</artifactId>
     <name>Ja Agent MCP</name>
+    <description>Streamable HTTP Model Context Protocol client and Agent tool adapters for Ja.</description>
 
     <dependencies>
         <dependency>

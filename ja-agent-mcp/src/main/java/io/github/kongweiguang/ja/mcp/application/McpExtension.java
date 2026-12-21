@@ -117,13 +117,13 @@ public final class McpExtension implements AgentExtension, AutoCloseable {
     @Override
     public List<AgentTool> tools() {
         ensureStarted();
-        return tools;
+        return List.copyOf(tools);
     }
 
     /** Returns per-server health snapshots, lazily starting discovery on first monitoring access. */
     public List<McpServerStatus> statuses() {
         ensureStarted();
-        return statuses;
+        return List.copyOf(statuses);
     }
 
     /** Starts discovery once; subsequent calls return the current snapshot without duplicate handshakes. */
@@ -132,7 +132,7 @@ public final class McpExtension implements AgentExtension, AutoCloseable {
             if (!started) {
                 refresh(CancellationToken.none());
             }
-            return statuses;
+            return List.copyOf(statuses);
         }
     }
 
@@ -178,7 +178,7 @@ public final class McpExtension implements AgentExtension, AutoCloseable {
                 tools = List.copyOf(discoveredTools);
                 statuses = List.copyOf(discoveredStatuses);
                 started = true;
-                return statuses;
+                return List.copyOf(statuses);
             } finally {
                 for (DiscoveryTask task : tasks) {
                     if (!task.future().isDone()) {

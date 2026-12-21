@@ -76,7 +76,7 @@ final class DefaultAgentRun implements AgentRun {
     private volatile String currentAssistantEntryId;
     private volatile RunOwnership executionOwnership;
     /** Active run-segment lease heartbeat handle; stopped before suspension commits. */
-    private final AtomicReference<AutoCloseable> segmentHeartbeat = new AtomicReference<>();
+    private final AtomicReference<SegmentLease> segmentHeartbeat = new AtomicReference<>();
     private boolean observersRegistered;
     private boolean observersClosed;
 
@@ -597,7 +597,7 @@ final class DefaultAgentRun implements AgentRun {
      * Registers the active run-segment lease heartbeat handle so suspension can stop it before
      * committing the durable WAITING_APPROVAL transition.
      */
-    void segmentHeartbeat(AutoCloseable heartbeat) {
+    void segmentHeartbeat(SegmentLease heartbeat) {
         segmentHeartbeat.set(heartbeat);
     }
 
@@ -608,11 +608,11 @@ final class DefaultAgentRun implements AgentRun {
      * post-suspension state and wrongly cancel the legitimately suspended run.
      */
     void stopSegmentHeartbeat() {
-        AutoCloseable heartbeat = segmentHeartbeat.getAndSet(null);
+        SegmentLease heartbeat = segmentHeartbeat.getAndSet(null);
         if (heartbeat != null) {
             try {
                 heartbeat.close();
-            } catch (Exception error) {
+            } catch (RuntimeException error) {
                 LOGGER.warn(
                         "Failed to stop segment heartbeat for run {}: {}",
                         runId,
@@ -625,7 +625,7 @@ final class DefaultAgentRun implements AgentRun {
      * Clears the segment heartbeat reference only when it matches the supplied handle, preventing
      * a stale close from clearing a newer segment's heartbeat.
      */
-    void clearSegmentHeartbeat(AutoCloseable expected) {
+    void clearSegmentHeartbeat(SegmentLease expected) {
         segmentHeartbeat.compareAndSet(expected, null);
     }
 

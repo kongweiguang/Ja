@@ -6,7 +6,6 @@ import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
-import io.github.kongweiguang.ja.ai.domain.model.StopReason;
 import io.github.kongweiguang.ja.ai.domain.spi.CredentialResolver;
 import io.github.kongweiguang.ja.ai.domain.spi.HttpRequestSpec;
 import io.github.kongweiguang.ja.ai.domain.spi.HttpTransport;
@@ -262,7 +261,10 @@ public abstract class AbstractStreamingProvider implements ModelProvider {
                 failure.getCause());
     }
 
-    /** Waits for backoff with a latch so cancellation does not need to wait for the full delay. */
+    /**
+     * Waits for backoff with a latch so cancellation does not need to wait for the full delay; the
+     * latch result provides a fast path and the final token check closes the timeout race.
+     */
     private static void awaitDelay(Duration delay, CancellationToken cancellation) {
         cancellation.throwIfCancelled();
         if (delay.isZero()) {
@@ -278,7 +280,9 @@ public abstract class AbstractStreamingProvider implements ModelProvider {
             timeoutNanos = Long.MAX_VALUE;
         }
         try {
-            cancelled.await(timeoutNanos, TimeUnit.NANOSECONDS);
+            if (cancelled.await(timeoutNanos, TimeUnit.NANOSECONDS)) {
+                cancellation.throwIfCancelled();
+            }
             cancellation.throwIfCancelled();
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();

@@ -10,7 +10,6 @@ import io.github.kongweiguang.ja.ai.domain.spi.SseEvent;
 import io.github.kongweiguang.ja.ai.domain.spi.SseEventListener;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import java.io.IOException;
-import java.net.URI;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;

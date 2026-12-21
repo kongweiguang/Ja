@@ -2,6 +2,7 @@
 package io.github.kongweiguang.ja.agent.infrastructure.store;
 
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchStatus;
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchView;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalDecision;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalRequest;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalResolution;
@@ -28,9 +29,6 @@ import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
 import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.domain.session.SessionStore;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchView;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalStatus;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalView;
 import io.github.kongweiguang.ja.agent.domain.session.StoredApprovalBatch;
 import io.github.kongweiguang.ja.agent.domain.session.StoredAttachment;
 import io.github.kongweiguang.ja.agent.domain.session.StoredRun;
@@ -76,8 +74,11 @@ final class SessionState {
     private final Map<String, List<ApprovalResolution>> claimResolutions = new LinkedHashMap<>();
     /** Renewable execution lease deadlines for executing batches, keyed by batch identity. */
     private final Map<String, BatchLease> batchLeases = new LinkedHashMap<>();
-    /** Currently active durable run identity used to fence stale run-originated mutations. */
-    private String activeRunId;
+    /**
+     * Currently active durable run identity used to fence stale run-originated mutations. Volatile
+     * covers construction/replay publication; compound transitions remain guarded by this monitor.
+     */
+    private volatile String activeRunId;
 
     /** Creates state for an existing header during log replay. */
     SessionState(SessionSnapshot snapshot) {

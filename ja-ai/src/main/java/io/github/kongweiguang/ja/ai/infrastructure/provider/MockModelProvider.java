@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.ai.infrastructure.provider;
 
-import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.json.JsonCodec;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
@@ -203,7 +202,10 @@ public final class MockModelProvider implements ModelProvider {
         }
     }
 
-    /** Waits for a scripted delay with immediate cancellation notification. */
+    /**
+     * Waits for a scripted delay with immediate cancellation notification, using the latch result
+     * for the fast path and re-checking the token after timeout to avoid a cancellation race.
+     */
     private static void await(Duration delay, CancellationToken cancellation) {
         if (delay.isZero()) {
             cancellation.throwIfCancelled();
@@ -212,7 +214,9 @@ public final class MockModelProvider implements ModelProvider {
         CountDownLatch cancelled = new CountDownLatch(1);
         AutoCloseable registration = cancellation.onCancel(cancelled::countDown);
         try {
-            cancelled.await(delay.toNanos(), TimeUnit.NANOSECONDS);
+            if (cancelled.await(delay.toNanos(), TimeUnit.NANOSECONDS)) {
+                cancellation.throwIfCancelled();
+            }
             cancellation.throwIfCancelled();
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();

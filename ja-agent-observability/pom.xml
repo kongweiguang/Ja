@@ -6,13 +6,13 @@
     <parent>
         <groupId>io.github.kongweiguang</groupId>
         <artifactId>ja-parent</artifactId>
-        <version>1.0.0-SNAPSHOT</version>
+        <version>0.3.0</version>
         <relativePath>../pom.xml</relativePath>
     </parent>
 
     <artifactId>ja-agent-observability</artifactId>
     <name>Ja Agent Observability</name>
-    <description>Apache-2.0 licensed Micrometer Metrics and Observation integration for the Ja Agent runtime.</description>
+    <description>Micrometer metrics and observation integration for the Ja Agent runtime.</description>
 
     <dependencies>
         <dependency>

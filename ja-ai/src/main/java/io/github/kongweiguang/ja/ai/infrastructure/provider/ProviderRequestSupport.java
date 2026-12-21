@@ -4,7 +4,6 @@ package io.github.kongweiguang.ja.ai.infrastructure.provider;
 import io.github.kongweiguang.ja.ai.application.media.AttachmentPolicy;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
-import io.github.kongweiguang.ja.ai.domain.json.JsonBoolean;
 import io.github.kongweiguang.ja.ai.domain.json.JsonNull;
 import io.github.kongweiguang.ja.ai.domain.json.JsonNumber;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
@@ -171,18 +170,6 @@ final class ProviderRequestSupport {
             return array;
         }
         throw wrongType(key, "array");
-    }
-
-    /** Returns a nullable boolean field or rejects an upstream type mismatch. */
-    static Boolean bool(JsonObject object, String key) {
-        JsonValue value = object.get(key);
-        if (value == null || value instanceof JsonNull) {
-            return null;
-        }
-        if (value instanceof JsonBoolean bool) {
-            return bool.value();
-        }
-        throw wrongType(key, "boolean");
     }
 
     /** Returns a long field, defaulting absent and JSON null values to zero. */

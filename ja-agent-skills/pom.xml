@@ -6,12 +6,13 @@
     <parent>
         <groupId>io.github.kongweiguang</groupId>
         <artifactId>ja-parent</artifactId>
-        <version>1.0.0-SNAPSHOT</version>
+        <version>0.3.0</version>
         <relativePath>../pom.xml</relativePath>
     </parent>
 
     <artifactId>ja-agent-skills</artifactId>
     <name>Ja Agent Skills</name>
+    <description>Lazy SKILL.md discovery, catalogs, and read_skill extension support for Ja.</description>
 
     <dependencies>
         <dependency>
