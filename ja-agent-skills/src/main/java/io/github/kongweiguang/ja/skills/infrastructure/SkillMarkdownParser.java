@@ -202,13 +202,10 @@ public final class SkillMarkdownParser {
                         }
                         validateScalarBytes(location, parser.getText());
                     }
-                    case VALUE_STRING -> {
-                        countArrayElement(containers, location);
-                        validateScalarBytes(location, parser.getText());
-                    }
                     default -> {
                         if (token.isScalarValue()) {
                             countArrayElement(containers, location);
+                            validateScalarBytes(location, parser.getText());
                         }
                     }
                 }
@@ -237,9 +234,9 @@ public final class SkillMarkdownParser {
         }
     }
 
-    /** Rejects a YAML string token whose UTF-8 representation exceeds the per-scalar budget. */
+    /** Rejects any YAML scalar token whose UTF-8 representation exceeds the per-scalar budget. */
     private static void validateScalarBytes(String location, String value) {
-        if (exceedsUtf8Bytes(value, MAX_YAML_SCALAR_BYTES)) {
+        if (value != null && exceedsUtf8Bytes(value, MAX_YAML_SCALAR_BYTES)) {
             throw invalid(location, "YAML scalar exceeds " + MAX_YAML_SCALAR_BYTES + " UTF-8 bytes", null);
         }
     }

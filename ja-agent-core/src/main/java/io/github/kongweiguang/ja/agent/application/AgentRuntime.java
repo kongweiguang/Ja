@@ -44,6 +44,8 @@ import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Immutable shared runtime configuration and composition root for concurrent isolated sessions.
@@ -51,7 +53,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * @author kongweiguang
  */
 public final class AgentRuntime implements AutoCloseable {
+    private static final Logger LOGGER = LoggerFactory.getLogger(AgentRuntime.class);
     private static final int MAX_CONCURRENT_RUNS = 10_000;
+    private static final long EXECUTOR_TERMINATION_WAIT_MILLIS = 500L;
     private static final String DEFAULT_TITLE = "New session";
 
     private final ModelRef model;
@@ -340,6 +344,45 @@ public final class AgentRuntime implements AutoCloseable {
         sessions.clear();
         executor.shutdownNow();
         toolExecutor.shutdownNow();
+        awaitExecutorTermination("ja-run", executor, startNanos, budgetNanos);
+        awaitExecutorTermination("ja-tool-invoke", toolExecutor, startNanos, budgetNanos);
+    }
+
+    /**
+     * Waits briefly within the remaining shutdown budget for one executor to terminate and logs a
+     * structured warning when worker threads still have not exited, keeping closure observable.
+     */
+    private static void awaitExecutorTermination(
+            String executorName, ExecutorService service, long startNanos, long budgetNanos) {
+        long elapsed = Math.max(0L, System.nanoTime() - startNanos);
+        long remaining = budgetNanos > elapsed ? budgetNanos - elapsed : 0L;
+        long waitNanos = Math.min(
+                TimeUnit.MILLISECONDS.toNanos(EXECUTOR_TERMINATION_WAIT_MILLIS), remaining);
+        long waitedMillis = TimeUnit.NANOSECONDS.toMillis(waitNanos);
+        boolean terminated;
+        try {
+            terminated = service.awaitTermination(waitNanos, TimeUnit.NANOSECONDS);
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            LOGGER.warn(
+                    "Runtime close interrupted while awaiting executor termination: executor={}, waitedMs={}, activeThreads={}",
+                    executorName,
+                    waitedMillis,
+                    activeExecutorThreads(service));
+            return;
+        }
+        if (!terminated) {
+            LOGGER.warn(
+                    "Runtime close timed out awaiting executor termination: executor={}, waitedMs={}, activeThreads={}, shutdownNowIssued=true",
+                    executorName,
+                    waitedMillis,
+                    activeExecutorThreads(service));
+        }
+    }
+
+    /** Reports currently active worker threads when the executor exposes a thread pool. */
+    private static int activeExecutorThreads(ExecutorService service) {
+        return service instanceof ThreadPoolExecutor pool ? pool.getActiveCount() : -1;
     }
 
     /** Returns the internal loop factory used by session facades. */

@@ -20,6 +20,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
@@ -47,7 +48,11 @@ public class AgentSseBridge implements AutoCloseable {
     private final Duration heartbeatInterval;
     private final ScheduledExecutorService scheduler;
     private final Set<Bridge> bridges = ConcurrentHashMap.newKeySet();
-    private final AtomicBoolean closed = new AtomicBoolean();
+    private final AtomicBoolean ownerClosed = new AtomicBoolean();
+    private final AtomicInteger createdWriterThreads = new AtomicInteger();
+    private final AtomicInteger finishedWriterThreads = new AtomicInteger();
+    private final AtomicInteger createdReplayThreads = new AtomicInteger();
+    private final AtomicInteger finishedReplayThreads = new AtomicInteger();
 
     /** Creates a bridge with a clean mapper and a fifteen-second heartbeat. */
     public AgentSseBridge() {
@@ -101,7 +106,7 @@ public class AgentSseBridge implements AutoCloseable {
         if (timeout.isNegative()) {
             throw new IllegalArgumentException("timeout must not be negative");
         }
-        if (closed.get()) {
+        if (ownerClosed.get()) {
             throw new IllegalStateException("AgentSseBridge is closed");
         }
 
@@ -109,7 +114,7 @@ public class AgentSseBridge implements AutoCloseable {
         Bridge bridge = new Bridge(
                 run, emitter, Math.max(0L, afterSequence), timeout, new AgentEventSerializer(objectMapper));
         bridges.add(bridge);
-        if (closed.get()) {
+        if (ownerClosed.get()) {
             bridge.closeFromOwner();
             throw new IllegalStateException("AgentSseBridge is closed");
         }
@@ -130,6 +135,21 @@ public class AgentSseBridge implements AutoCloseable {
         return bridges.size();
     }
 
+    /** Returns how many writer virtual threads have not finished yet, for lifecycle tests. */
+    int activeWriterThreadCount() {
+        return createdWriterThreads.get() - finishedWriterThreads.get();
+    }
+
+    /** Returns how many writer virtual threads were created so tests can assert zero creation. */
+    int createdWriterThreadCount() {
+        return createdWriterThreads.get();
+    }
+
+    /** Returns how many replay virtual threads have not finished yet, for lifecycle tests. */
+    int activeReplayThreadCount() {
+        return createdReplayThreads.get() - finishedReplayThreads.get();
+    }
+
     /**
      * Stops every connection-owned resource without cancelling any background run.
      *
@@ -138,7 +158,7 @@ public class AgentSseBridge implements AutoCloseable {
      */
     @Override
     public void close() {
-        if (!closed.compareAndSet(false, true)) {
+        if (!ownerClosed.compareAndSet(false, true)) {
             return;
         }
         bridges.forEach(Bridge::closeFromOwner);
@@ -149,6 +169,32 @@ public class AgentSseBridge implements AutoCloseable {
     /** Starts a named daemon-like virtual thread owned by one connection. */
     private static Thread startVirtualThread(String name, Runnable task) {
         return Thread.ofVirtual().name(name).start(task);
+    }
+
+    /**
+     * Starts a tracked virtual thread so lifecycle tests can prove every created worker exits.
+     *
+     * <p>The created counter is incremented before starting and rolled back if startup fails; the
+     * finished counter runs in a finally block so a closed connection can never hide a live worker.
+     */
+    private static Thread startTrackedVirtualThread(
+            String name,
+            AtomicInteger created,
+            AtomicInteger finished,
+            Runnable task) {
+        created.incrementAndGet();
+        try {
+            return startVirtualThread(name, () -> {
+                try {
+                    task.run();
+                } finally {
+                    finished.incrementAndGet();
+                }
+            });
+        } catch (RuntimeException | Error error) {
+            finished.incrementAndGet();
+            throw error;
+        }
     }
 
     /** Converts very large durations without allowing arithmetic overflow to escape a connection. */
@@ -171,7 +217,7 @@ public class AgentSseBridge implements AutoCloseable {
 
     /** Outbound frames serialized by one connection's dedicated writer loop. */
     private sealed interface OutboundFrame
-            permits EventFrame, HeartbeatFrame, CompleteFrame {
+            permits EventFrame, HeartbeatFrame, CompleteFrame, CloseFrame {
     }
 
     /** One sequenced event waiting for the connection writer. */
@@ -188,6 +234,11 @@ public class AgentSseBridge implements AutoCloseable {
         INSTANCE
     }
 
+    /** Marker waking a blocked writer after its connection closes, even if the queue was empty. */
+    private enum CloseFrame implements OutboundFrame {
+        INSTANCE
+    }
+
     /**
      * One connection's subscription, sequence high-water mark, bounded outbound queue, and resources.
      *
@@ -201,8 +252,9 @@ public class AgentSseBridge implements AutoCloseable {
         private final Duration timeout;
         private final AgentEventSerializer serializer;
         private final Object ingestLock = new Object();
+        private final Object lifecycleLock = new Object();
         private final BlockingQueue<OutboundFrame> outbound = new ArrayBlockingQueue<>(SEND_QUEUE_CAPACITY);
-        private final AtomicBoolean done = new AtomicBoolean();
+        private final AtomicBoolean closed = new AtomicBoolean();
         private final AtomicReference<AutoCloseable> subscription = new AtomicReference<>();
 
         private volatile ScheduledFuture<?> heartbeatFuture;
@@ -228,54 +280,58 @@ public class AgentSseBridge implements AutoCloseable {
             lastSequence = afterSequence;
         }
 
-        /** Starts this connection's writer, lightweight timers, and asynchronous replay thread. */
+        /**
+         * Starts this connection's writer, lightweight timers, and asynchronous replay thread.
+         *
+         * <p>All creation happens under the same lifecycle lock used by {@link #closeConnection()},
+         * so a close either wins first and prevents every worker from being created, or waits until
+         * the references are published and then cancels, interrupts, and wakes them deterministically.
+         */
         private void start() {
-            try {
-                writerThread = startVirtualThread("ja-sse-writer-" + connectionId, this::writeLoop);
-                schedule();
-                if (done.get()) {
+            AutoCloseable danglingSubscription = null;
+            Throwable startFailure = null;
+            synchronized (lifecycleLock) {
+                if (closed.get()) {
                     return;
                 }
-                Thread replay = startVirtualThread(
-                        "ja-sse-replay-" + connectionId, this::startSubscription);
-                replayThread = replay;
-                if (done.get()) {
-                    replay.interrupt();
+                try {
+                    writerThread = startTrackedVirtualThread(
+                            "ja-sse-writer-" + connectionId,
+                            createdWriterThreads,
+                            finishedWriterThreads,
+                            this::writeLoop);
+                    scheduleLocked();
+                    replayThread = startTrackedVirtualThread(
+                            "ja-sse-replay-" + connectionId,
+                            createdReplayThreads,
+                            finishedReplayThreads,
+                            this::startSubscription);
+                } catch (RuntimeException | Error error) {
+                    closed.set(true);
+                    danglingSubscription = releaseResourcesLocked();
+                    startFailure = error;
                 }
-            } catch (RuntimeException error) {
-                fail(error);
+            }
+            if (startFailure != null) {
+                closeSubscription(danglingSubscription);
+                completeEmitterWithError(startFailure);
             }
         }
 
-        /** Starts heartbeat and lifetime callbacks before the asynchronous replay begins. */
-        private void schedule() {
-            if (done.get()) {
-                return;
-            }
-            try {
-                long heartbeatMillis = Math.max(1L, saturatedMillis(heartbeatInterval));
-                heartbeatFuture = scheduler.scheduleWithFixedDelay(
-                        this::heartbeat, heartbeatMillis, heartbeatMillis, TimeUnit.MILLISECONDS);
-                if (done.get()) {
-                    cleanupResources();
-                    return;
-                }
-                timeoutFuture = scheduler.schedule(
-                        this::timeout, Math.max(0L, saturatedMillis(timeout)), TimeUnit.MILLISECONDS);
-                if (done.get()) {
-                    // A container callback may have won while the futures were being installed.
-                    cleanupResources();
-                }
-            } catch (RuntimeException error) {
-                fail(error);
-            }
+        /** Installs heartbeat and lifetime callbacks while the lifecycle lock excludes cleanup races. */
+        private void scheduleLocked() {
+            long heartbeatMillis = Math.max(1L, saturatedMillis(heartbeatInterval));
+            heartbeatFuture = scheduler.scheduleWithFixedDelay(
+                    this::heartbeat, heartbeatMillis, heartbeatMillis, TimeUnit.MILLISECONDS);
+            timeoutFuture = scheduler.schedule(
+                    this::timeout, Math.max(0L, saturatedMillis(timeout)), TimeUnit.MILLISECONDS);
         }
 
         /** Replays a stable history snapshot and subscribes while holding the connection ingest lock. */
         private void startSubscription() {
             try {
                 synchronized (ingestLock) {
-                    if (done.get()) {
+                    if (closed.get()) {
                         return;
                     }
                     List<SequencedEvent<AgentEvent>> history = run.events().historySince(afterSequence)
@@ -287,7 +343,7 @@ public class AgentSseBridge implements AutoCloseable {
                             return;
                         }
                     }
-                    if (done.get()) {
+                    if (closed.get()) {
                         return;
                     }
                     AutoCloseable newSubscription = run.events().subscribe(new EventSubscriber<>() {
@@ -307,7 +363,7 @@ public class AgentSseBridge implements AutoCloseable {
                         }
                     });
                     subscription.set(newSubscription);
-                    if (done.get() && subscription.compareAndSet(newSubscription, null)) {
+                    if (closed.get() && subscription.compareAndSet(newSubscription, null)) {
                         closeSubscription(newSubscription);
                     }
                 }
@@ -321,11 +377,11 @@ public class AgentSseBridge implements AutoCloseable {
             if (isTerminal(event.event())) {
                 terminalEvent = true;
             }
-            if (done.get() || event.sequence() <= lastSequence) {
-                return !done.get();
+            if (closed.get() || event.sequence() <= lastSequence) {
+                return !closed.get();
             }
             OutboundFrame frame = new EventFrame(event);
-            while (!done.get()) {
+            while (!closed.get()) {
                 try {
                     if (outbound.offer(frame, 100L, TimeUnit.MILLISECONDS)) {
                         lastSequence = event.sequence();
@@ -343,7 +399,7 @@ public class AgentSseBridge implements AutoCloseable {
         private void onEvent(SequencedEvent<AgentEvent> event) {
             boolean slowConsumer = false;
             synchronized (ingestLock) {
-                if (done.get()) {
+                if (closed.get()) {
                     return;
                 }
                 if (isTerminal(event.event())) {
@@ -365,7 +421,7 @@ public class AgentSseBridge implements AutoCloseable {
 
         /** Requests completion behind already queued frames so terminal events are still flushed. */
         private void requestStreamCompletion() {
-            if (done.get()) {
+            if (closed.get()) {
                 return;
             }
             if (!outbound.offer(CompleteFrame.INSTANCE)) {
@@ -376,9 +432,9 @@ public class AgentSseBridge implements AutoCloseable {
         /** Serializes every frame on this connection's single writer virtual thread. */
         private void writeLoop() {
             try {
-                while (true) {
+                while (!closed.get() && !Thread.currentThread().isInterrupted()) {
                     OutboundFrame frame = outbound.take();
-                    if (done.get()) {
+                    if (closed.get() || frame == CloseFrame.INSTANCE) {
                         return;
                     }
                     if (frame instanceof EventFrame eventFrame) {
@@ -417,7 +473,7 @@ public class AgentSseBridge implements AutoCloseable {
 
         /** Non-blocking scheduler callback offering only a heartbeat frame to this connection queue. */
         private void heartbeat() {
-            if (done.get()) {
+            if (closed.get()) {
                 return;
             }
             if (!outbound.offer(HeartbeatFrame.INSTANCE)) {
@@ -427,17 +483,14 @@ public class AgentSseBridge implements AutoCloseable {
 
         /** Handles either container or scheduler timeout as a connection-only lifecycle event. */
         private void timeout() {
-            if (done.compareAndSet(false, true)) {
-                cleanupResources();
+            if (closeConnection()) {
                 completeEmitter();
             }
         }
 
         /** Handles a container completion callback without completing the emitter a second time. */
         private void clientDisconnected() {
-            if (done.compareAndSet(false, true)) {
-                cleanupResources();
-            }
+            closeConnection();
         }
 
         /** Handles a container error callback without recursively completing the failed response. */
@@ -447,24 +500,21 @@ public class AgentSseBridge implements AutoCloseable {
 
         /** Finishes normally on the writer only after all queued frames have been written. */
         private void finishNormally() {
-            if (done.compareAndSet(false, true)) {
-                cleanupResources();
+            if (closeConnection()) {
                 completeEmitter();
             }
         }
 
         /** Releases only this connection and reports a transport/serialization failure to its client. */
         private void fail(Throwable error) {
-            if (done.compareAndSet(false, true)) {
-                cleanupResources();
+            if (closeConnection()) {
                 completeEmitterWithError(error);
             }
         }
 
         /** Isolates one connection whose bounded send queue can no longer accept frames. */
         private void closeForSlowConsumer() {
-            if (done.compareAndSet(false, true)) {
-                cleanupResources();
+            if (closeConnection()) {
                 completeEmitterWithError(new SlowSubscriberException(
                         "SSE connection " + connectionId + " exceeded send queue capacity "
                                 + SEND_QUEUE_CAPACITY));
@@ -477,34 +527,63 @@ public class AgentSseBridge implements AutoCloseable {
             completeEmitter();
         }
 
-        /** Cancels scheduled work and closes only the subscription handle, never the run stream. */
-        private void cleanupResources() {
+        /**
+         * Closes this connection once and releases every owned resource.
+         *
+         * <p>The subscription handle is detached under the lifecycle lock but closed outside it, so
+         * an unsubscribe cannot deadlock against an ingest callback that is opening or closing the
+         * connection at the same time.
+         */
+        private boolean closeConnection() {
+            AutoCloseable current;
+            synchronized (lifecycleLock) {
+                if (!closed.compareAndSet(false, true)) {
+                    return false;
+                }
+                current = releaseResourcesLocked();
+            }
+            closeSubscription(current);
+            return true;
+        }
+
+        /**
+         * Cancels scheduled work, interrupts and wakes both workers, and unregisters the connection.
+         *
+         * <p>Callers must hold {@link #lifecycleLock}. A close sentinel is inserted after clearing
+         * the queue so a writer blocked in {@code take()} always wakes even when no frames remain.
+         */
+        private AutoCloseable releaseResourcesLocked() {
             ScheduledFuture<?> heartbeat = heartbeatFuture;
+            heartbeatFuture = null;
             if (heartbeat != null) {
                 heartbeat.cancel(false);
             }
             ScheduledFuture<?> timeoutTask = timeoutFuture;
+            timeoutFuture = null;
             if (timeoutTask != null) {
                 timeoutTask.cancel(false);
             }
-            AutoCloseable current = subscription.getAndSet(null);
-            if (current != null) {
-                closeSubscription(current);
-            }
             Thread writer = writerThread;
+            writerThread = null;
+            Thread replay = replayThread;
+            replayThread = null;
+            outbound.clear();
+            outbound.offer(CloseFrame.INSTANCE);
             if (writer != null) {
                 writer.interrupt();
             }
-            Thread replay = replayThread;
             if (replay != null) {
                 replay.interrupt();
             }
-            outbound.clear();
             bridges.remove(this);
+            return subscription.getAndSet(null);
         }
 
         /** Closes a subscription handle while containing cleanup failures from a disconnected client. */
         private void closeSubscription(AutoCloseable current) {
+            if (current == null) {
+                return;
+            }
             try {
                 current.close();
             } catch (Exception ignored) {

@@ -9,11 +9,13 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import javax.sql.DataSource;
 
 /**
@@ -41,6 +43,20 @@ public final class JdbcSessionSchema {
                     + "created_at_ms";
     private static final String OPERATION_COLUMNS =
             "tenant_id, user_id, session_id, operation_key, run_id, created_at_ms";
+
+    private static final List<String> SESSION_PRIMARY_KEY = List.of("tenant_id", "user_id", "id");
+    private static final List<String> ENTRY_PRIMARY_KEY =
+            List.of("tenant_id", "user_id", "session_id", "id");
+    private static final List<String> OPERATION_PRIMARY_KEY =
+            List.of("tenant_id", "user_id", "session_id", "operation_key");
+    private static final List<ForeignKeyColumn> ENTRY_SESSION_FOREIGN_KEY = List.of(
+            new ForeignKeyColumn("tenant_id", "tenant_id"),
+            new ForeignKeyColumn("user_id", "user_id"),
+            new ForeignKeyColumn("session_id", "id"));
+    private static final List<ForeignKeyColumn> OPERATION_SESSION_FOREIGN_KEY = List.of(
+            new ForeignKeyColumn("tenant_id", "tenant_id"),
+            new ForeignKeyColumn("user_id", "user_id"),
+            new ForeignKeyColumn("session_id", "id"));
 
     private static final String CREATE_SESSION_TABLE =
             """
@@ -114,7 +130,8 @@ public final class JdbcSessionSchema {
     }
 
     /**
-     * Verifies required tables, explicit columns, indexes, and the entry revision uniqueness rule.
+     * Verifies required tables, explicit columns, indexes, tenant-scoped primary keys, composite
+     * session foreign keys, and the entry revision uniqueness rule.
      *
      * @return {@code true} when the complete required schema is usable
      * @throws SessionStorageException when the schema is absent, incomplete, or not accessible
@@ -152,6 +169,11 @@ public final class JdbcSessionSchema {
                 null,
                 true,
                 List.of("tenant_id", "user_id", "session_id", "revision"));
+        requirePrimaryKey(connection, SESSION_TABLE, SESSION_PRIMARY_KEY);
+        requirePrimaryKey(connection, ENTRY_TABLE, ENTRY_PRIMARY_KEY);
+        requirePrimaryKey(connection, OPERATION_TABLE, OPERATION_PRIMARY_KEY);
+        requireForeignKey(connection, ENTRY_TABLE, SESSION_TABLE, ENTRY_SESSION_FOREIGN_KEY);
+        requireForeignKey(connection, OPERATION_TABLE, SESSION_TABLE, OPERATION_SESSION_FOREIGN_KEY);
     }
 
     /** Executes fixed DDL with a short-lived statement. */
@@ -208,6 +230,117 @@ public final class JdbcSessionSchema {
                 "Missing or invalid index on " + table + ": " + String.join(",", columns), null);
     }
 
+    /** Requires the primary key columns to match the tenant-scoped definition in exact order. */
+    private static void requirePrimaryKey(
+            Connection connection, String table, List<String> expectedColumns) throws SQLException {
+        DatabaseMetaData metadata = connection.getMetaData();
+        List<String> actualFound = null;
+        for (TableRef tableRef : tables(metadata, table)) {
+            List<PrimaryKeyColumn> columns = new ArrayList<>();
+            try (ResultSet rows = metadata.getPrimaryKeys(
+                    tableRef.catalog(), tableRef.schema(), tableRef.table())) {
+                while (rows.next()) {
+                    String column = rows.getString("COLUMN_NAME");
+                    if (column != null) {
+                        columns.add(new PrimaryKeyColumn(rows.getShort("KEY_SEQ"), normalize(column)));
+                    }
+                }
+            }
+            if (columns.isEmpty()) {
+                continue;
+            }
+            List<String> actual = columns.stream()
+                    .sorted(Comparator.comparingInt(PrimaryKeyColumn::position))
+                    .map(PrimaryKeyColumn::column)
+                    .toList();
+            if (actual.equals(expectedColumns)) {
+                return;
+            }
+            actualFound = actual;
+        }
+        if (actualFound == null) {
+            throw new SessionStorageException(
+                    "Missing primary key on " + table + ": expected ("
+                            + String.join(",", expectedColumns) + ")", null);
+        }
+        throw new SessionStorageException(
+                "Invalid primary key on " + table + ": expected ("
+                        + String.join(",", expectedColumns) + ") but found ("
+                        + String.join(",", actualFound) + ")", null);
+    }
+
+    /** Requires an imported foreign key with the exact tenant-scoped composite column mapping. */
+    private static void requireForeignKey(
+            Connection connection,
+            String table,
+            String referencedTable,
+            List<ForeignKeyColumn> expected) throws SQLException {
+        DatabaseMetaData metadata = connection.getMetaData();
+        List<ForeignKeyColumn> actualFound = null;
+        for (TableRef tableRef : tables(metadata, table)) {
+            Map<String, MutableForeignKey> grouped = new LinkedHashMap<>();
+            try (ResultSet rows = metadata.getImportedKeys(
+                    tableRef.catalog(), tableRef.schema(), tableRef.table())) {
+                while (rows.next()) {
+                    String pkTable = rows.getString("PKTABLE_NAME");
+                    String fkColumn = rows.getString("FKCOLUMN_NAME");
+                    String pkColumn = rows.getString("PKCOLUMN_NAME");
+                    if (pkTable == null || fkColumn == null || pkColumn == null
+                            || !pkTable.equalsIgnoreCase(referencedTable)) {
+                        continue;
+                    }
+                    String fkName = rows.getString("FK_NAME");
+                    String key = (fkName == null ? "" : fkName.toLowerCase(Locale.ROOT))
+                            + "|" + normalize(rows.getString("PKTABLE_SCHEM"))
+                            + "|" + normalize(pkTable);
+                    MutableForeignKey foreignKey = grouped.get(key);
+                    if (foreignKey == null) {
+                        foreignKey = new MutableForeignKey();
+                        grouped.put(key, foreignKey);
+                    }
+                    foreignKey.columns.add(new PositionedForeignKeyColumn(
+                            rows.getShort("KEY_SEQ"), normalize(fkColumn), normalize(pkColumn)));
+                }
+            }
+            for (MutableForeignKey foreignKey : grouped.values()) {
+                List<ForeignKeyColumn> actual = foreignKey.freeze();
+                if (sameForeignKey(actual, expected)) {
+                    return;
+                }
+                actualFound = actual;
+            }
+        }
+        String expectedDescription = describeForeignKey(expected);
+        if (actualFound == null) {
+            throw new SessionStorageException(
+                    "Missing foreign key on " + table + " referencing " + referencedTable
+                            + ": expected (" + expectedDescription + ")", null);
+        }
+        throw new SessionStorageException(
+                "Invalid foreign key on " + table + " referencing " + referencedTable
+                        + ": expected (" + expectedDescription + ") but found ("
+                        + describeForeignKey(actualFound) + ")", null);
+    }
+
+    /** Compares composite foreign key mappings independent of column order while rejecting extras. */
+    private static boolean sameForeignKey(
+            List<ForeignKeyColumn> actual, List<ForeignKeyColumn> expected) {
+        return actual.size() == expected.size()
+                && new HashSet<>(actual).equals(Set.copyOf(expected));
+    }
+
+    /** Formats normalized source-to-target column mappings for schema diagnostics. */
+    private static String describeForeignKey(List<ForeignKeyColumn> columns) {
+        return String.join(",", columns.stream()
+                .map(column -> column.fromColumn() + "->" + column.toColumn())
+                .toList());
+    }
+
+    /** Normalizes catalog identifiers for case-insensitive comparison across supported databases. */
+    private static String normalize(String identifier) {
+        return identifier == null ? "" : identifier.toLowerCase(Locale.ROOT);
+    }
+
     /** Returns whether a named index is visible through JDBC metadata. */
     private static boolean indexExists(Connection connection, String table, String indexName)
             throws SQLException {
@@ -223,7 +356,7 @@ public final class JdbcSessionSchema {
         for (TableRef tableRef : tables) {
             Map<String, MutableIndex> grouped = new LinkedHashMap<>();
             try (ResultSet rows = metadata.getIndexInfo(
-                    null, tableRef.schema(), tableRef.table(), false, false)) {
+                    tableRef.catalog(), tableRef.schema(), tableRef.table(), false, false)) {
                 while (rows.next()) {
                     String name = rows.getString("INDEX_NAME");
                     String column = rows.getString("COLUMN_NAME");
@@ -251,7 +384,8 @@ public final class JdbcSessionSchema {
             while (rows.next()) {
                 String candidate = rows.getString("TABLE_NAME");
                 if (candidate != null && candidate.equalsIgnoreCase(table)) {
-                    result.add(new TableRef(rows.getString("TABLE_SCHEM"), candidate));
+                    result.add(new TableRef(
+                            rows.getString("TABLE_CAT"), rows.getString("TABLE_SCHEM"), candidate));
                 }
             }
         }
@@ -291,7 +425,32 @@ public final class JdbcSessionSchema {
         }
     }
 
+    /** One primary key column and its one-based ordinal position. */
+    private record PrimaryKeyColumn(short position, String column) {
+    }
+
+    /** Mutable accumulator for one imported foreign key while reading metadata rows. */
+    private static final class MutableForeignKey {
+        private final List<PositionedForeignKeyColumn> columns = new ArrayList<>();
+
+        /** Freezes columns in KEY_SEQ order as normalized source-to-target mappings. */
+        private List<ForeignKeyColumn> freeze() {
+            return columns.stream()
+                    .sorted(Comparator.comparingInt(PositionedForeignKeyColumn::position))
+                    .map(column -> new ForeignKeyColumn(column.fromColumn(), column.toColumn()))
+                    .toList();
+        }
+    }
+
+    /** Positioned foreign key column mapping used only while sorting metadata rows. */
+    private record PositionedForeignKeyColumn(short position, String fromColumn, String toColumn) {
+    }
+
+    /** Normalized source-to-target column mapping of one imported foreign key. */
+    private record ForeignKeyColumn(String fromColumn, String toColumn) {
+    }
+
     /** Actual JDBC metadata table identity. */
-    private record TableRef(String schema, String table) {
+    private record TableRef(String catalog, String schema, String table) {
     }
 }

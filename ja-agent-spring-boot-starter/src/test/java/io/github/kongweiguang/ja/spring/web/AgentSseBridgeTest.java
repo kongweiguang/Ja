@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.spring.web;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
@@ -28,6 +29,9 @@ import java.util.Objects;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -199,6 +203,103 @@ class AgentSseBridgeTest {
         fastRun.close();
     }
 
+    /** Closing while the bridge is still registering callbacks must not create any virtual threads. */
+    @Test
+    void closeDuringRegistrationPreventsWriterAndReplayCreation() throws Exception {
+        FakeRun run = new FakeRun();
+        CloseOnCompletionEmitter emitter = new CloseOnCompletionEmitter();
+        TestBridge bridge = new TestBridge(Duration.ofSeconds(15), emitter);
+        emitter.closeTarget = bridge;
+        try (bridge) {
+            bridge.bridge(run, 0, Duration.ofSeconds(5), MAPPER);
+
+            assertThat(bridge.createdWriterThreadCount()).isZero();
+            assertThat(bridge.activeWriterThreadCount()).isZero();
+            assertThat(bridge.activeReplayThreadCount()).isZero();
+            assertThat(bridge.activeConnectionCount()).isZero();
+            assertThat(emitter.isCompleted()).isTrue();
+        }
+        run.close();
+    }
+
+    /** Concurrent bridge and close calls must leave no live writer or replay virtual threads. */
+    @Test
+    void concurrentBridgeAndCloseNeverLeaksVirtualThreads() throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        AtomicInteger unexpectedFailures = new AtomicInteger();
+        try {
+            for (int iteration = 0; iteration < 200; iteration++) {
+                FakeRun run = new FakeRun();
+                TestBridge bridge = new TestBridge(Duration.ofSeconds(15));
+                CountDownLatch ready = new CountDownLatch(2);
+                CountDownLatch start = new CountDownLatch(1);
+                Future<?> bridging = pool.submit(() -> {
+                    ready.countDown();
+                    start.await();
+                    try {
+                        bridge.bridge(run, 0, Duration.ofSeconds(5), MAPPER);
+                    } catch (IllegalStateException expectedWhenClosed) {
+                        // The owner closed before this connection finished registering.
+                    } catch (Throwable unexpected) {
+                        unexpectedFailures.incrementAndGet();
+                    }
+                    return null;
+                });
+                Future<?> closing = pool.submit(() -> {
+                    ready.countDown();
+                    start.await();
+                    try {
+                        bridge.close();
+                    } catch (Throwable unexpected) {
+                        unexpectedFailures.incrementAndGet();
+                    }
+                    return null;
+                });
+
+                assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+                start.countDown();
+                bridging.get(5, TimeUnit.SECONDS);
+                closing.get(5, TimeUnit.SECONDS);
+                awaitWorkersExit(bridge);
+                assertThat(bridge.activeConnectionCount()).isZero();
+                run.close();
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        assertThat(unexpectedFailures).hasValue(0);
+    }
+
+    /** Redacts header-shaped structured keys while preserving harmless token accounting fields. */
+    @Test
+    void serializerRedactsStructuredHeaderKeysAndKeepsTokenCounts() throws Exception {
+        AgentEventSerializer serializer = new AgentEventSerializer(MAPPER);
+        JsonObject payload = JsonObject.builder()
+                .put("x-api-key", "plain-secret")
+                .put("x-auth-token", "abc")
+                .put("maxTokens", 1024)
+                .put("inputTokens", 512)
+                .build();
+
+        String argumentsJson = serializer.serialize(new AgentEvent.ToolExecutionStart(
+                "session", "run", "call-1", "tool", payload));
+        JsonNode arguments = MAPPER.readTree(argumentsJson).get("arguments");
+        assertThat(arguments.get("x-api-key").asText()).isEqualTo("[redacted]");
+        assertThat(arguments.get("x-auth-token").asText()).isEqualTo("[redacted]");
+        assertThat(arguments.get("maxTokens").asLong()).isEqualTo(1024L);
+        assertThat(arguments.get("inputTokens").asLong()).isEqualTo(512L);
+        assertThat(argumentsJson).doesNotContain("plain-secret", "\"abc\"");
+
+        ToolResult result = ToolResult.of(List.of(TextContent.of("ok")), payload, false);
+        String detailsJson = serializer.serialize(new AgentEvent.ToolExecutionEnd(
+                "session", "run", "call-1", "tool", result));
+        JsonNode details = MAPPER.readTree(detailsJson).get("details");
+        assertThat(details.get("x-api-key").asText()).isEqualTo("[redacted]");
+        assertThat(details.get("x-auth-token").asText()).isEqualTo("[redacted]");
+        assertThat(details.get("maxTokens").asLong()).isEqualTo(1024L);
+        assertThat(detailsJson).doesNotContain("plain-secret", "\"abc\"");
+    }
+
     /** Redacts credentials inside tool text and every diagnostic error field, not only JSON keys. */
     @Test
     void serializerSanitizesCredentialsInToolTextAndErrors() {
@@ -302,6 +403,17 @@ class AgentSseBridgeTest {
 
         assertThat(MAPPER.readTree(json).get("totalTokens").asLong()).isEqualTo(30);
         assertThat(MAPPER.readTree(json).get("inputTokens").asLong()).isEqualTo(10);
+    }
+
+    /** Waits briefly for both virtual-thread worker kinds to finish and asserts none remain active. */
+    private static void awaitWorkersExit(AgentSseBridge bridge) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while ((bridge.activeWriterThreadCount() != 0 || bridge.activeReplayThreadCount() != 0)
+                && System.nanoTime() < deadline) {
+            Thread.sleep(5);
+        }
+        assertThat(bridge.activeWriterThreadCount()).as("active writer virtual threads").isZero();
+        assertThat(bridge.activeReplayThreadCount()).as("active replay virtual threads").isZero();
     }
 
     /** Extracts the SSE id used to verify ordering and replay de-duplication. */
@@ -429,6 +541,21 @@ class AgentSseBridgeTest {
         private long matchingFrames(String fragment) {
             synchronized (frames) {
                 return frames.stream().filter(frame -> frame.contains(fragment)).count();
+            }
+        }
+    }
+
+    /** Emitter that shuts down its bridge from inside callback registration before start(). */
+    private static final class CloseOnCompletionEmitter extends RecordingEmitter {
+        private volatile AgentSseBridge closeTarget;
+
+        /** Closes the owning bridge at the exact callback-registration point of bridge(). */
+        @Override
+        public void onCompletion(Runnable callback) {
+            super.onCompletion(callback);
+            AgentSseBridge target = closeTarget;
+            if (target != null) {
+                target.close();
             }
         }
     }

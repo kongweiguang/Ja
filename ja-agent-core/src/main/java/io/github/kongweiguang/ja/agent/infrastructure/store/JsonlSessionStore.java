@@ -5,6 +5,7 @@ import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
+import io.github.kongweiguang.ja.agent.domain.session.OperationKeys;
 import io.github.kongweiguang.ja.agent.domain.session.SessionConflictException;
 import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
@@ -251,17 +252,44 @@ public final class JsonlSessionStore implements SessionStore {
     /** Records an idempotency binding as an independent log record. */
     @Override
     public void recordRunOperation(SessionKey key, String operationKey, String runId) {
+        String validOperationKey = OperationKeys.requireValidOperationKey(operationKey);
+        String validRunId = OperationKeys.requireValidRunId(runId);
         Path path = fileFor(key);
         withLock(path, () -> {
             Log log = readRequiredLog(path, key);
-            Optional<String> existing = log.state().findRunId(operationKey);
-            if (existing.isPresent() && existing.get().equals(runId)) {
+            Optional<String> existing = log.state().findRunId(validOperationKey);
+            if (existing.isPresent() && existing.get().equals(validRunId)) {
                 return null;
             }
-            log.state().recordRunOperation(operationKey, runId);
+            log.state().recordRunOperation(validOperationKey, validRunId);
             writeLog(
                     path,
-                    append(log.lines(), SessionStoreJson.line("operation", null, null, operationKey, runId)));
+                    append(
+                            log.lines(),
+                            SessionStoreJson.line(
+                                    "operation", null, null, validOperationKey, validRunId)));
+            return null;
+        });
+    }
+
+    /** Records the internal completion marker as an independent log record without opening its namespace. */
+    @Override
+    public void recordCompletedOperation(SessionKey key, String operationKey, String runId) {
+        String completedKey = OperationKeys.completedKey(operationKey);
+        String validRunId = OperationKeys.requireValidRunId(runId);
+        Path path = fileFor(key);
+        withLock(path, () -> {
+            Log log = readRequiredLog(path, key);
+            Optional<String> existing = log.state().findRunId(completedKey);
+            if (existing.isPresent() && existing.get().equals(validRunId)) {
+                return null;
+            }
+            log.state().recordCompletedOperation(operationKey, validRunId);
+            writeLog(
+                    path,
+                    append(
+                            log.lines(),
+                            SessionStoreJson.line("operation", null, null, completedKey, validRunId)));
             return null;
         });
     }
@@ -292,7 +320,7 @@ public final class JsonlSessionStore implements SessionStore {
                         requireReplayState(state, path).restoreSnapshot(
                                 SessionStoreJson.snapshotFromJson(object.get("snapshot")));
                     }
-                    case "operation" -> requireReplayState(state, path).recordRunOperation(
+                    case "operation" -> requireReplayState(state, path).replayOperation(
                             SessionStoreJson.requiredString(object, "operationKey"),
                             SessionStoreJson.requiredString(object, "runId"));
                     default -> throw JaException.protocolError("Unknown JSONL record kind: " + kind);
@@ -345,7 +373,7 @@ public final class JsonlSessionStore implements SessionStore {
             }
         }
         if (operationKey != null) {
-            current.recordRunOperation(operationKey, runId);
+            current.replayOperation(operationKey, runId);
         }
         return current;
     }

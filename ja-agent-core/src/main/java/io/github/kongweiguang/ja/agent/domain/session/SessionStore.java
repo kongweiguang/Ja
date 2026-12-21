@@ -87,6 +87,20 @@ public interface SessionStore {
     void recordRunOperation(SessionKey key, String operationKey, String runId);
 
     /**
+     * Records the internal completion marker for one public operation key.
+     *
+     * <p>Public callers cannot write the reserved completion namespace through
+     * {@link #recordRunOperation}; core stores override this method to persist the marker while still
+     * enforcing the public operation-key validation boundary.
+     */
+    default void recordCompletedOperation(SessionKey key, String operationKey, String runId) {
+        recordRunOperation(
+                Objects.requireNonNull(key, "key"),
+                OperationKeys.completedKey(operationKey),
+                OperationKeys.requireValidRunId(runId));
+    }
+
+    /**
      * Immutable result of an atomic append-with-operation transaction.
      *
      * @param snapshot current snapshot after the atomic operation, or unchanged snapshot for an existing key

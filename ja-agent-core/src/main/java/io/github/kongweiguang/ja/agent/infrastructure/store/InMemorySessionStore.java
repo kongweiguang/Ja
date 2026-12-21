@@ -128,6 +128,12 @@ public final class InMemorySessionStore implements SessionStore {
         requireState(key).recordRunOperation(operationKey, runId);
     }
 
+    /** Records an internal completion marker through the validated internal store path. */
+    @Override
+    public void recordCompletedOperation(SessionKey key, String operationKey, String runId) {
+        requireState(key).recordCompletedOperation(operationKey, runId);
+    }
+
     /** Returns the required state or translates absence into the domain exception. */
     private SessionState requireState(SessionKey key) {
         Objects.requireNonNull(key, "key");

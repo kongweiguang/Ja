@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -61,5 +62,56 @@ class SensitiveDataSanitizerTest {
         String text = "HTTP 400: invalid model parameter max_tokens=64 total_tokens=12";
 
         assertEquals(text, SensitiveDataSanitizer.sanitize(text));
+    }
+
+    /** Verifies URL userinfo credentials are redacted without corrupting ordinary email addresses. */
+    @Test
+    void redactsUrlCredentialsWithoutTouchingEmailAddresses() {
+        assertEquals("https://[redacted]@example.test/v1",
+                SensitiveDataSanitizer.sanitize("https://alice:password@example.test/v1"));
+        assertEquals("http://[redacted]@proxy:8080",
+                SensitiveDataSanitizer.sanitize("http://user:pass@proxy:8080"));
+        assertEquals("http://[redacted]@proxy.local:8080",
+                SensitiveDataSanitizer.sanitize("http://token@proxy.local:8080"));
+        assertEquals("dev@example.com", SensitiveDataSanitizer.sanitize("dev@example.com"));
+        assertEquals("contact user@example.com at https://example.test/a@b",
+                SensitiveDataSanitizer.sanitize(
+                        "contact user@example.com at https://example.test/a@b"));
+    }
+
+    /** Verifies one shared predicate covers header, query, and JSON credential key names. */
+    @Test
+    void recognizesSensitiveKeyNamesAndRedactsTheirAssignments() {
+        assertTrue(SensitiveDataSanitizer.isSensitiveKeyName("x-api-key"));
+        assertTrue(SensitiveDataSanitizer.isSensitiveKeyName("api-key"));
+        assertTrue(SensitiveDataSanitizer.isSensitiveKeyName("Authorization"));
+        assertTrue(SensitiveDataSanitizer.isSensitiveKeyName("token"));
+        assertTrue(SensitiveDataSanitizer.isSensitiveKeyName("secret"));
+        assertTrue(SensitiveDataSanitizer.isSensitiveKeyName("password"));
+        assertFalse(SensitiveDataSanitizer.isSensitiveKeyName("max_tokens"));
+        assertFalse(SensitiveDataSanitizer.isSensitiveKeyName("total_tokens"));
+        assertFalse(SensitiveDataSanitizer.isSensitiveKeyName("dev"));
+        assertFalse(SensitiveDataSanitizer.isSensitiveKeyName(null));
+
+        String text = "x-api-key: header-key; api-key=query-key; "
+                + "{\"x-api-key\":\"json-x-key\",\"api-key\":\"json-api-key\","
+                + "\"authorization\":\"Bearer json-bearer\",\"token\":\"json-token\","
+                + "\"secret\":\"json-secret\",\"password\":\"json-password\"}";
+
+        String sanitized = SensitiveDataSanitizer.sanitize(text);
+
+        for (String secret : List.of("header-key", "query-key", "json-x-key", "json-api-key",
+                "json-bearer", "json-token", "json-secret", "json-password")) {
+            assertFalse(sanitized.contains(secret), secret);
+        }
+        assertTrue(sanitized.contains("x-api-key: [redacted]"));
+        assertTrue(sanitized.contains("api-key=[redacted]"));
+        assertEquals(sanitized, SensitiveDataSanitizer.sanitize(sanitized));
+
+        String nested = "{\"payload\":{\"x-api-key\":\"nested-secret\",\"max_tokens\":12}}";
+        String sanitizedNested = SensitiveDataSanitizer.sanitize(nested);
+        assertFalse(sanitizedNested.contains("nested-secret"));
+        assertTrue(sanitizedNested.contains("\"x-api-key\":\"[redacted]\""));
+        assertTrue(sanitizedNested.contains("\"max_tokens\":12"));
     }
 }

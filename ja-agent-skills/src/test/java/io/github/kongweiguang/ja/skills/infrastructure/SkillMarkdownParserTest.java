@@ -230,6 +230,20 @@ class SkillMarkdownParserTest {
         assertTrue(error.getMessage().contains("scalar exceeds"));
     }
 
+    /** Verifies oversized numeric scalars cannot bypass the scalar budget alongside strings. */
+    @Test
+    void rejectsOverlongNumericYamlScalarDuringStreaming() {
+        // Arrange
+        String markdown = "---\nname: numeric-scalar\ndescription: Numeric scalar\nextra: "
+                + "9".repeat(SkillMarkdownParser.MAX_YAML_SCALAR_BYTES + 1)
+                + "\n---\nBody";
+
+        // Act and assert
+        SkillValidationException error = assertThrows(SkillValidationException.class,
+                () -> parser.parse("test", "memory:numeric-scalar", markdown));
+        assertTrue(error.getMessage().contains("scalar exceeds"));
+    }
+
     /** Verifies total YAML token volume is bounded even when field and array counts stay legal. */
     @Test
     void rejectsYamlTokenCountExceedingBudget() {

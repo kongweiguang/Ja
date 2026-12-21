@@ -2,6 +2,7 @@
 package io.github.kongweiguang.ja.ai.infrastructure.http;
 
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.domain.spi.HttpRequestSpec;
 import io.github.kongweiguang.ja.ai.domain.spi.HttpResponseSpec;
 import io.github.kongweiguang.ja.ai.domain.spi.HttpTransport;
@@ -242,7 +243,8 @@ public final class OkHttpTransport implements HttpTransport, AutoCloseable {
             }
             return builder.build();
         } catch (IllegalArgumentException error) {
-            throw JaException.invalidArgument("Invalid HTTP request: " + error.getMessage());
+            throw JaException.invalidArgument("Invalid HTTP request: "
+                    + SensitiveDataSanitizer.sanitizeDiagnostic(error.getMessage(), 256));
         }
     }
 
@@ -288,7 +290,8 @@ public final class OkHttpTransport implements HttpTransport, AutoCloseable {
         if (error instanceof JaException jaException) {
             return jaException;
         }
-        return JaException.internalError("SSE listener failed: " + error.getMessage(), error);
+        return JaException.internalError("SSE listener failed: "
+                + SensitiveDataSanitizer.sanitizeDiagnostic(error.getMessage(), 256), error);
     }
 
     /** Closes cancellation registrations without masking the terminal transport result. */

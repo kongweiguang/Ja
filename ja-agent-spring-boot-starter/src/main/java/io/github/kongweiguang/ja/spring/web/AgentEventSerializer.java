@@ -50,8 +50,16 @@ import java.util.Set;
 public final class AgentEventSerializer {
     private static final String REDACTED = "[redacted]";
     private static final Set<String> SENSITIVE_KEYS = Set.of(
-            "apikey", "authorization", "accesstoken", "refreshtoken", "token", "secret",
-            "password", "passwd", "credential", "credentials", "privatekey", "clientsecret");
+            "xapikey", "xauthtoken", "sessiontoken", "bearertoken", "signingsecret",
+            "webhooksecret", "auth", "apikey", "authorization", "accesstoken", "refreshtoken",
+            "token", "secret", "password", "passwd", "credential", "credentials",
+            "privatekey", "clientsecret");
+    private static final List<String> SENSITIVE_KEY_SUFFIXES = List.of(
+            "apikey", "secret", "password", "privatekey", "token");
+    private static final Set<String> NON_SENSITIVE_TOKEN_KEYS = Set.of(
+            "totaltokens", "inputtokens", "outputtokens", "maxtokens", "reasoningtokens",
+            "cachereadtokens", "cachewritetokens", "totaltoken", "inputtoken", "outputtoken",
+            "maxtoken", "reasoningtoken", "cachereadtoken", "cachewritetoken");
 
     private final ObjectMapper objectMapper;
 
@@ -397,10 +405,27 @@ public final class AgentEventSerializer {
         return SensitiveDataSanitizer.sanitize(value);
     }
 
-    /** Returns whether a key commonly carries a credential rather than ordinary model output. */
+    /**
+     * Returns whether a key commonly carries a credential rather than ordinary model output.
+     *
+     * <p>Normalization removes punctuation so header names such as {@code x-api-key} and
+     * {@code x-auth-token} match the same rules as camelCase keys. Known token accounting fields
+     * are excluded explicitly so harmless limits like {@code maxTokens} stay visible to clients.
+     */
     private static boolean isSensitiveKey(String key) {
         String normalized = key.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]", "");
-        return SENSITIVE_KEYS.contains(normalized);
+        if (SENSITIVE_KEYS.contains(normalized)) {
+            return true;
+        }
+        if (NON_SENSITIVE_TOKEN_KEYS.contains(normalized)) {
+            return false;
+        }
+        for (String suffix : SENSITIVE_KEY_SUFFIXES) {
+            if (normalized.endsWith(suffix)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Concatenates only visible text blocks; image bytes and opaque signatures are intentionally omitted. */

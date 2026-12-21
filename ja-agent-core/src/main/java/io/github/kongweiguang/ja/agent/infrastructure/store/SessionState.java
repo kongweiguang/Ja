@@ -5,6 +5,7 @@ import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.agent.domain.session.SessionConflictException;
 import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
+import io.github.kongweiguang.ja.agent.domain.session.OperationKeys;
 import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.domain.session.SessionStore;
 import java.time.Instant;
@@ -126,22 +127,16 @@ final class SessionState {
             String proposedRunId,
             Instant updatedAt) {
         Objects.requireNonNull(newEntries, "newEntries");
-        Objects.requireNonNull(operationKey, "operationKey");
-        if (operationKey.isBlank()) {
-            throw JaException.invalidArgument("operationKey cannot be blank");
-        }
-        Objects.requireNonNull(proposedRunId, "proposedRunId");
-        if (proposedRunId.isBlank()) {
-            throw JaException.invalidArgument("proposedRunId cannot be blank");
-        }
-        String existing = operations.get(operationKey);
+        String validOperationKey = OperationKeys.requireValidOperationKey(operationKey);
+        String validRunId = OperationKeys.requireValidRunId(proposedRunId);
+        String existing = operations.get(validOperationKey);
         if (existing != null) {
             return new SessionStore.OperationAppendResult(snapshot, existing, true);
         }
         SessionSnapshot updated = appendEntries(
                 expectedVersion, expectedTipEntryId, newEntries, updatedAt);
-        operations.put(operationKey, proposedRunId);
-        return new SessionStore.OperationAppendResult(updated, proposedRunId, false);
+        operations.put(validOperationKey, validRunId);
+        return new SessionStore.OperationAppendResult(updated, validRunId, false);
     }
 
     /** Moves the tip without copying entries and increments the mutation version once. */
@@ -204,8 +199,27 @@ final class SessionState {
 
     /** Records an idempotency operation once and rejects conflicting reuse. */
     synchronized void recordRunOperation(String operationKey, String runId) {
-        Objects.requireNonNull(operationKey, "operationKey");
-        Objects.requireNonNull(runId, "runId");
+        recordValidatedOperation(
+                OperationKeys.requireValidOperationKey(operationKey),
+                OperationKeys.requireValidRunId(runId));
+    }
+
+    /** Records the internal completion marker while keeping the reserved namespace closed to callers. */
+    synchronized void recordCompletedOperation(String operationKey, String runId) {
+        recordValidatedOperation(
+                OperationKeys.completedKey(operationKey),
+                OperationKeys.requireValidRunId(runId));
+    }
+
+    /** Replays a persisted public binding or completion marker after applying the same policy checks. */
+    synchronized void replayOperation(String operationKey, String runId) {
+        recordValidatedOperation(
+                OperationKeys.requireStoredOperationKey(operationKey),
+                OperationKeys.requireValidRunId(runId));
+    }
+
+    /** Stores one already validated binding and rejects attempts to rebind it to another run. */
+    private void recordValidatedOperation(String operationKey, String runId) {
         String existing = operations.putIfAbsent(operationKey, runId);
         if (existing != null && !existing.equals(runId)) {
             throw new SessionConflictException(

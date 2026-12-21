@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.ai.domain.error;
 
+import java.util.List;
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -15,24 +17,58 @@ import java.util.regex.Pattern;
 public final class SensitiveDataSanitizer {
     private static final String REDACTED = "[redacted]";
     private static final String PLACEHOLDER = "\u0001ja-redacted\u0001";
-    private static final String SECRET_KEY_GROUP =
-            "(?:api[_-]?key|x-api-key|authorization|access[_-]?token|refresh[_-]?token|id[_-]?token"
-                    + "|token|client[_-]?secret|secret|password|passwd)";
+    private static final List<String> SENSITIVE_KEY_SUFFIXES = List.of(
+            "apikey", "authorization", "token", "secret", "secrets", "password",
+            "passwd", "pwd", "credential", "credentials", "privatekey", "secretkey", "cookie");
 
-    private static final Pattern JSON_SECRET = Pattern.compile(
-            "(?i)(\"" + SECRET_KEY_GROUP + "\"\\s*:\\s*)"
-                    + "(?:\"(?:[^\"\\\\]|\\\\.)*\"|[^,}\\]\\s]+)");
-    private static final Pattern AUTHORIZATION_BEARER = Pattern.compile(
-            "(?i)\\bbearer\\s+[A-Za-z0-9._~+/=\\[\\]-]+");
+    private static final Pattern JSON_KEY_CANDIDATE = Pattern.compile(
+            "\"((?:[^\"\\\\]|\\\\.)*)\"(\\s*:\\s*)");
+    private static final Pattern AUTHORIZATION_SCHEME = Pattern.compile(
+            "(?i)\\b(bearer|basic)\\s+[^\\s,;}\"']+");
     private static final Pattern SK_KEY = Pattern.compile(
             "(?i)\\bsk-[A-Za-z0-9_-]+");
-    private static final Pattern KEY_VALUE_SECRET = Pattern.compile(
-            "(?i)\\b(" + SECRET_KEY_GROUP + ")\\b(\\s*[:=]\\s*)"
-                    + "(?!(?:bearer|basic)\\b)(?!\\[redacted\\])"
-                    + "(\"(?:[^\"\\\\]|\\\\.)*\"|'[^']*'|[^\\s,;}\\]]+)");
+    private static final Pattern URL_CREDENTIAL = Pattern.compile(
+            "(?i)\\b([a-z][a-z0-9+.-]*://)([^\\s/@?#\"'<>]+)@");
+    private static final Pattern KEY_VALUE_CANDIDATE = Pattern.compile(
+            "(?<![A-Za-z0-9_.-])([A-Za-z][A-Za-z0-9_.-]*)(\\s*[:=]\\s*)");
 
     /** Prevents instantiation of this stateless utility. */
     private SensitiveDataSanitizer() {
+    }
+
+    /**
+     * Returns whether a field or header name conventionally carries a credential.
+     *
+     * <p>Names are compared case-insensitively after removing separators and punctuation, so
+     * {@code x-api-key}, {@code api_key}, and {@code apiKey} share one classification rule with
+     * JSON and key-value redaction. Plural token-accounting names such as {@code max_tokens}
+     * remain non-sensitive.
+     *
+     * @param key field, header, or JSON key name, possibly {@code null}
+     * @return {@code true} when the key name is credential-bearing
+     */
+    public static boolean isSensitiveKeyName(String key) {
+        if (key == null) {
+            return false;
+        }
+        String lower = key.toLowerCase(Locale.ROOT);
+        StringBuilder normalized = new StringBuilder(lower.length());
+        for (int i = 0; i < lower.length(); i++) {
+            char c = lower.charAt(i);
+            if (c >= 'a' && c <= 'z' || c >= '0' && c <= '9') {
+                normalized.append(c);
+            }
+        }
+        if (normalized.length() == 0) {
+            return false;
+        }
+        String compact = normalized.toString();
+        for (String suffix : SENSITIVE_KEY_SUFFIXES) {
+            if (compact.endsWith(suffix)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -46,8 +82,9 @@ public final class SensitiveDataSanitizer {
             return null;
         }
         String sanitized = replaceJsonSecrets(text);
-        sanitized = replaceAuthorizationBearer(sanitized);
+        sanitized = replaceAuthorizationSchemes(sanitized);
         sanitized = replaceSkKeys(sanitized);
+        sanitized = replaceUrlCredentials(sanitized);
         sanitized = replaceKeyValueSecrets(sanitized);
         return sanitized.replace(PLACEHOLDER, REDACTED);
     }
@@ -78,26 +115,49 @@ public final class SensitiveDataSanitizer {
 
     /** Replaces quoted JSON credential values while preserving the key name for readability. */
     private static String replaceJsonSecrets(String text) {
-        Matcher matcher = JSON_SECRET.matcher(text);
-        StringBuffer output = new StringBuffer();
-        while (matcher.find()) {
-            String replacement = matcher.group(1) + "\"" + PLACEHOLDER + "\"";
-            matcher.appendReplacement(output, Matcher.quoteReplacement(replacement));
+        Matcher matcher = JSON_KEY_CANDIDATE.matcher(text);
+        StringBuilder output = new StringBuilder(text.length());
+        int scanPosition = 0;
+        int copyPosition = 0;
+        while (matcher.find(scanPosition)) {
+            if (!isSensitiveKeyName(matcher.group(1))) {
+                // Resume at the value so credentials nested inside non-sensitive objects remain visible.
+                scanPosition = matcher.end();
+                continue;
+            }
+            int valueStart = matcher.end();
+            if (valueStart >= text.length()) {
+                break;
+            }
+            char first = text.charAt(valueStart);
+            if (first == '"') {
+                int valueEnd = scanQuoted(text, valueStart, '"');
+                output.append(text, copyPosition, valueStart);
+                output.append('"').append(PLACEHOLDER).append('"');
+                copyPosition = valueEnd;
+                scanPosition = valueEnd;
+            } else {
+                int valueEnd = scanJsonUnquoted(text, valueStart);
+                if (valueEnd == valueStart) {
+                    scanPosition = valueStart;
+                    continue;
+                }
+                output.append(text, copyPosition, valueStart);
+                output.append('"').append(PLACEHOLDER).append('"');
+                copyPosition = valueEnd;
+                scanPosition = valueEnd;
+            }
         }
-        matcher.appendTail(output);
+        output.append(text, copyPosition, text.length());
         return output.toString();
     }
 
-    /** Keeps the Bearer scheme marker but removes the token value. */
-    private static String replaceAuthorizationBearer(String text) {
-        Matcher matcher = AUTHORIZATION_BEARER.matcher(text);
+    /** Keeps the Bearer or Basic scheme marker but removes the credential value. */
+    private static String replaceAuthorizationSchemes(String text) {
+        Matcher matcher = AUTHORIZATION_SCHEME.matcher(text);
         StringBuffer output = new StringBuffer();
         while (matcher.find()) {
-            String matched = matcher.group();
-            int schemeEnd = matched.indexOf(' ');
-            String replacement = schemeEnd > 0
-                    ? matched.substring(0, schemeEnd) + " " + PLACEHOLDER
-                    : PLACEHOLDER;
+            String replacement = matcher.group(1) + " " + PLACEHOLDER;
             matcher.appendReplacement(output, Matcher.quoteReplacement(replacement));
         }
         matcher.appendTail(output);
@@ -115,23 +175,119 @@ public final class SensitiveDataSanitizer {
         return output.toString();
     }
 
-    /** Replaces {@code key=value} and header-style credential assignments. */
-    private static String replaceKeyValueSecrets(String text) {
-        Matcher matcher = KEY_VALUE_SECRET.matcher(text);
+    /**
+     * Replaces URL userinfo credentials without matching plain email addresses: a scheme prefix and
+     * an {@code @} before any path or query delimiter are both required.
+     */
+    private static String replaceUrlCredentials(String text) {
+        Matcher matcher = URL_CREDENTIAL.matcher(text);
         StringBuffer output = new StringBuffer();
         while (matcher.find()) {
-            String value = matcher.group(3);
-            String replacement = matcher.group(1) + matcher.group(2);
-            if (value.startsWith("\"")) {
-                replacement += "\"" + PLACEHOLDER + "\"";
-            } else if (value.startsWith("'")) {
-                replacement += "'" + PLACEHOLDER + "'";
-            } else {
-                replacement += PLACEHOLDER;
-            }
+            String replacement = matcher.group(1) + PLACEHOLDER + "@";
             matcher.appendReplacement(output, Matcher.quoteReplacement(replacement));
         }
         matcher.appendTail(output);
         return output.toString();
+    }
+
+    /**
+     * Replaces {@code key=value} and header-style credential assignments using the shared key predicate.
+     * Non-sensitive keys advance only past their separator so nested assignments in values remain visible.
+     */
+    private static String replaceKeyValueSecrets(String text) {
+        Matcher matcher = KEY_VALUE_CANDIDATE.matcher(text);
+        StringBuilder output = new StringBuilder(text.length());
+        int scanPosition = 0;
+        int copyPosition = 0;
+        while (matcher.find(scanPosition)) {
+            if (!isSensitiveKeyName(matcher.group(1))) {
+                scanPosition = matcher.end();
+                continue;
+            }
+            int valueStart = matcher.end();
+            if (valueStart >= text.length()) {
+                break;
+            }
+            if (startsWithAuthorizationScheme(text, valueStart)) {
+                scanPosition = valueStart;
+                continue;
+            }
+            char first = text.charAt(valueStart);
+            if (first == '"' || first == '\'') {
+                int valueEnd = scanQuoted(text, valueStart, first);
+                output.append(text, copyPosition, valueStart);
+                output.append(first).append(PLACEHOLDER).append(first);
+                copyPosition = valueEnd;
+                scanPosition = valueEnd;
+            } else {
+                int valueEnd = scanUnquoted(text, valueStart);
+                if (valueEnd == valueStart) {
+                    scanPosition = valueStart;
+                    continue;
+                }
+                output.append(text, copyPosition, valueStart);
+                output.append(PLACEHOLDER);
+                copyPosition = valueEnd;
+                scanPosition = valueEnd;
+            }
+        }
+        output.append(text, copyPosition, text.length());
+        return output.toString();
+    }
+
+    /** Detects an authorization scheme word so its credential token is redacted only once. */
+    private static boolean startsWithAuthorizationScheme(String text, int start) {
+        return startsWithWord(text, start, "bearer") || startsWithWord(text, start, "basic");
+    }
+
+    /** Checks a case-insensitive word at {@code start} followed by whitespace or end of text. */
+    private static boolean startsWithWord(String text, int start, String word) {
+        int end = start + word.length();
+        return end <= text.length()
+                && text.regionMatches(true, start, word, 0, word.length())
+                && (end == text.length() || Character.isWhitespace(text.charAt(end)));
+    }
+
+    /** Finds the end of a quoted assignment value while respecting escaped quote characters. */
+    private static int scanQuoted(String text, int start, char quote) {
+        int index = start + 1;
+        while (index < text.length()) {
+            char c = text.charAt(index);
+            if (c == '\\' && index + 1 < text.length()) {
+                index += 2;
+                continue;
+            }
+            if (c == quote) {
+                return index + 1;
+            }
+            index++;
+        }
+        return text.length();
+    }
+
+    /** Finds the end of an unquoted assignment value using the diagnostic delimiter set. */
+    private static int scanUnquoted(String text, int start) {
+        int index = start;
+        while (index < text.length()) {
+            char c = text.charAt(index);
+            if (Character.isWhitespace(c) || c == ',' || c == ';' || c == '}') {
+                break;
+            }
+            index++;
+        }
+        return index;
+    }
+
+    /** Finds the end of an unquoted JSON scalar before the next structural delimiter. */
+    private static int scanJsonUnquoted(String text, int start) {
+        int index = start;
+        while (index < text.length()) {
+            char c = text.charAt(index);
+            if (Character.isWhitespace(c) || c == ',' || c == '}' || c == ']') {
+                break;
+            }
+            index++;
+        }
+        return index;
     }
 }

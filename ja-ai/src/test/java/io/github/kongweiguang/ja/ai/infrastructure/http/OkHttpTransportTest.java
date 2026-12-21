@@ -2,6 +2,7 @@
 package io.github.kongweiguang.ja.ai.infrastructure.http;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -13,6 +14,9 @@ import io.github.kongweiguang.ja.ai.domain.spi.SseEvent;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationTokenSource;
 import io.github.kongweiguang.ja.ai.support.StreamingSseServer;
+import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
@@ -121,6 +125,32 @@ class OkHttpTransportTest {
         assertTrue(!badRequest.getMessage().contains("plain-secret"));
         assertTrue(!badRequest.getMessage().contains("sk-live-secret987654"));
         assertTrue(badRequest.getMessage().length() <= "HTTP 400: ".length() + 256);
+    }
+
+    /** Verifies I/O failure diagnostics redact URL credentials and bound external exception text. */
+    @Test
+    void ioFailureDiagnosticsRedactCredentialsAndTruncate() {
+        IOException error = new IOException(
+                "connect failed for https://alice:secret@proxy.internal/v1 " + "x".repeat(400));
+
+        JaException mapped = HttpErrors.fromIo(error, CancellationToken.none());
+
+        assertFalse(mapped.getMessage().contains("secret"));
+        assertFalse(mapped.getMessage().contains("alice"));
+        assertTrue(mapped.getMessage().contains("https://[redacted]@proxy.internal/v1"));
+        assertTrue(mapped.getMessage().length() <= "HTTP transport failed: ".length() + 256);
+
+        JaException timeout = HttpErrors.fromIo(
+                new SocketTimeoutException("timeout https://bob:timeout-secret@proxy.internal/v1"),
+                CancellationToken.none());
+        assertFalse(timeout.getMessage().contains("timeout-secret"));
+        assertTrue(timeout.getMessage().contains("https://[redacted]@proxy.internal/v1"));
+
+        JaException interrupted = HttpErrors.fromIo(
+                new InterruptedIOException("interrupted https://carol:io-secret@proxy.internal/v1"),
+                CancellationToken.none());
+        assertFalse(interrupted.getMessage().contains("io-secret"));
+        assertTrue(interrupted.getMessage().contains("https://[redacted]@proxy.internal/v1"));
     }
 
     /** Verifies delta seconds, HTTP dates, past dates, and malformed Retry-After values. */

@@ -57,16 +57,24 @@ final class HttpErrors {
                     reason == null || reason.isBlank() ? "Cancelled" : reason, error);
         }
         if (error instanceof SocketTimeoutException) {
-            return JaException.networkTimeout("HTTP request timed out: " + error.getMessage(), error);
+            return JaException.networkTimeout(
+                    "HTTP request timed out: " + describeIo(error), error);
         }
         if (error instanceof InterruptedIOException) {
-            return JaException.networkTimeout("HTTP stream was interrupted: " + error.getMessage(), error);
+            return JaException.networkTimeout(
+                    "HTTP stream was interrupted: " + describeIo(error), error);
         }
         if (error instanceof IOException) {
             return JaException.providerError(
-                    "HTTP transport failed: " + error.getMessage(), true, null, error);
+                    "HTTP transport failed: " + describeIo(error), true, null, error);
         }
         return JaException.internalError("Unexpected HTTP transport failure", error);
+    }
+
+    /** Redacts and bounds external I/O exception text before it enters a safe diagnostic message. */
+    private static String describeIo(Throwable error) {
+        String detail = SensitiveDataSanitizer.sanitizeDiagnostic(error.getMessage(), MAX_ERROR_BODY_CHARS);
+        return detail == null || detail.isBlank() ? error.getClass().getSimpleName() : detail;
     }
 
     /**

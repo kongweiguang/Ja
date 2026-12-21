@@ -12,6 +12,7 @@ import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
 import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
 import io.github.kongweiguang.ja.agent.domain.session.FollowUpQueue;
+import io.github.kongweiguang.ja.agent.domain.session.OperationKeys;
 import io.github.kongweiguang.ja.agent.domain.session.SessionBusyException;
 import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
@@ -23,12 +24,15 @@ import io.github.kongweiguang.ja.agent.domain.session.SteeringQueue;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -43,7 +47,7 @@ import org.slf4j.LoggerFactory;
  */
 public final class AgentSession implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(AgentSession.class);
-    private static final String COMPLETED_OPERATION_PREFIX = "\u0000ja:completed:";
+    private static final int MAX_CACHED_TERMINAL_RUNS = 64;
 
     private final AgentRuntime runtime;
     private final SessionKey key;
@@ -52,8 +56,11 @@ public final class AgentSession implements AutoCloseable {
     private final Object lock = new Object();
     private final SteeringQueue steeringQueue = new SteeringQueue();
     private final FollowUpQueue followUpQueue = new FollowUpQueue();
-    private final ConcurrentHashMap<String, AgentRun> runsById = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, String> operationKeysByRunId = new ConcurrentHashMap<>();
+    /** Access-ordered run cache guarded by {@link #lock}; only terminal entries are evicted. */
+    private final LinkedHashMap<String, AgentRun> runsById =
+            new LinkedHashMap<>(MAX_CACHED_TERMINAL_RUNS + 1, 0.75f, true);
+    /** Operation-key bindings of cached runs, kept in lockstep with {@link #runsById}. */
+    private final Map<String, String> operationKeysByRunId = new HashMap<>();
 
     private DefaultAgentRun activeRun;
     private DefaultAgentRun lastRun;
@@ -103,9 +110,7 @@ public final class AgentSession implements AutoCloseable {
                 Optional<String> existingRunId = store.findRunIdByOperationKey(
                         key, normalizedOperationKey);
                 if (existingRunId.isPresent()) {
-                    return runsById.computeIfAbsent(
-                            existingRunId.get(),
-                            runId -> restoredRun(runId, normalizedOperationKey));
+                    return cachedOrRestoredRunLocked(existingRunId.get(), normalizedOperationKey);
                 }
             }
             ensureNoActiveRunLocked();
@@ -140,9 +145,7 @@ public final class AgentSession implements AutoCloseable {
                         false);
             }
             if (appendResult.existingOperation()) {
-                return runsById.computeIfAbsent(
-                        appendResult.runId(),
-                        runId -> restoredRun(runId, normalizedOperationKey));
+                return cachedOrRestoredRunLocked(appendResult.runId(), normalizedOperationKey);
             }
             String runId = appendResult.runId();
             DefaultAgentRun run = runtime.loop()
@@ -397,12 +400,14 @@ public final class AgentSession implements AutoCloseable {
 
     /** Records a successful idempotent completion before releasing the active-run slot. */
     private void onRunTerminal(DefaultAgentRun run) {
+        String operationKey;
+        synchronized (lock) {
+            operationKey = operationKeysByRunId.get(run.runId());
+        }
         try {
-            String operationKey = operationKeysByRunId.get(run.runId());
             AgentResult result = run.terminalResult();
             if (operationKey != null && result != null && result.state() == RunState.COMPLETED) {
-                store.recordRunOperation(
-                        key, completedOperationKey(operationKey), run.runId());
+                store.recordCompletedOperation(key, operationKey, run.runId());
             }
         } catch (RuntimeException error) {
             LOGGER.warn(
@@ -414,8 +419,51 @@ public final class AgentSession implements AutoCloseable {
                 if (activeRun == run) {
                     activeRun = null;
                 }
+                if (operationKeysByRunId.containsKey(run.runId())) {
+                    // Re-touch the terminal run before eviction so the cache keeps the most recently
+                    // completed/retried terminal runs and never evicts the still-active run.
+                    runsById.get(run.runId());
+                    evictOverflowTerminalRunsLocked();
+                }
             }
         }
+    }
+
+    /** Returns the cached run or falls back to the same restored-handle path used after restart. */
+    private AgentRun cachedOrRestoredRunLocked(String runId, String operationKey) {
+        AgentRun cached = runsById.get(runId);
+        if (cached != null) {
+            return cached;
+        }
+        return restoredRun(runId, operationKey);
+    }
+
+    /** Evicts least-recently-used terminal runs beyond the fixed bound while preserving active runs. */
+    private void evictOverflowTerminalRunsLocked() {
+        int terminalCount = 0;
+        for (AgentRun cached : runsById.values()) {
+            if (isEvictableTerminalRunLocked(cached)) {
+                terminalCount++;
+            }
+        }
+        if (terminalCount <= MAX_CACHED_TERMINAL_RUNS) {
+            return;
+        }
+        Iterator<Map.Entry<String, AgentRun>> iterator = runsById.entrySet().iterator();
+        while (terminalCount > MAX_CACHED_TERMINAL_RUNS && iterator.hasNext()) {
+            Map.Entry<String, AgentRun> entry = iterator.next();
+            if (!isEvictableTerminalRunLocked(entry.getValue())) {
+                continue;
+            }
+            iterator.remove();
+            operationKeysByRunId.remove(entry.getKey());
+            terminalCount--;
+        }
+    }
+
+    /** Active and non-terminal runs stay pinned until their terminal callback releases them. */
+    private boolean isEvictableTerminalRunLocked(AgentRun cached) {
+        return cached != activeRun && cached.state().isTerminal();
     }
 
     /** Rejects new public work while closing or closed. */
@@ -442,7 +490,7 @@ public final class AgentSession implements AutoCloseable {
     /** Restores a recorded success or an explicit unknown outcome without re-executing user work. */
     private RestoredAgentRun restoredRun(String runId, String operationKey) {
         boolean completed = store.findRunIdByOperationKey(
-                        key, completedOperationKey(operationKey))
+                        key, OperationKeys.completedKey(operationKey))
                 .map(runId::equals)
                 .orElse(false);
         return new RestoredAgentRun(this, runId, completed);
@@ -460,22 +508,11 @@ public final class AgentSession implements AutoCloseable {
                 : current.getMessage();
     }
 
-    /** Returns the internal completion-marker key for an operation key. */
-    private static String completedOperationKey(String operationKey) {
-        return COMPLETED_OPERATION_PREFIX + operationKey;
-    }
-
-    /** Rejects blank or reserved operation keys rather than accidentally sharing an idempotency identity. */
+    /** Rejects invalid operation keys while preserving null as "no idempotency key" for this facade. */
     private static String normalizeOperationKey(String operationKey) {
         if (operationKey == null) {
             return null;
         }
-        if (operationKey.isBlank()) {
-            throw JaException.invalidArgument("operationKey cannot be blank");
-        }
-        if (operationKey.startsWith(COMPLETED_OPERATION_PREFIX)) {
-            throw JaException.invalidArgument("operationKey uses a reserved prefix");
-        }
-        return operationKey;
+        return OperationKeys.requireValidOperationKey(operationKey);
     }
 }
