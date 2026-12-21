@@ -82,7 +82,7 @@ mvn -B clean install
 
 The build runs the parent and all six modules (seven reactor projects). The parent manages OkHttp `4.12.0`, Jackson `2.19.4`, NetworkNT `1.5.9`, Spring Boot `3.5.14`, JUnit `5.12.2`, SLF4J `2.0.17`, and H2 `2.3.232`. Maven Enforcer rejects Jackson 3 and vendor-specific AI SDKs.
 
-See [docs/architecture.md](docs/architecture.md) for module boundaries, DDD layering, design-pattern mappings, and runtime invariants.
+Architecture and implementation documentation (`architecture.md`, `implementation-plan.md`) is maintained in the workspace-level `docs/` directory outside this code repository.
 
 ## License
 
