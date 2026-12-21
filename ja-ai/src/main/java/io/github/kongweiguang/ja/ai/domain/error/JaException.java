@@ -131,6 +131,54 @@ public class JaException extends RuntimeException {
         return new JaException(JaErrorCode.PROTOCOL_ERROR, false, null, null, message, cause);
     }
 
+    /**
+     * Creates an unsupported-media failure; callers must keep the message free of attachment data
+     * while still describing the safe modality, MIME type, and model capability boundary.
+     */
+    public static JaException unsupportedMedia(String message) {
+        return new JaException(JaErrorCode.UNSUPPORTED_MEDIA, false, 415, null, message, null);
+    }
+
+    /** Creates an attachment size-budget failure mapped to HTTP 413. */
+    public static JaException attachmentTooLarge(String message) {
+        return new JaException(JaErrorCode.ATTACHMENT_TOO_LARGE, false, 413, null, message, null);
+    }
+
+    /** Creates a malformed or unsupported attachment failure mapped to HTTP 400. */
+    public static JaException invalidAttachment(String message) {
+        return new JaException(JaErrorCode.INVALID_ATTACHMENT, false, 400, null, message, null);
+    }
+
+    /** Creates a malformed attachment failure while retaining the parser or reader cause. */
+    public static JaException invalidAttachment(String message, Throwable cause) {
+        return new JaException(JaErrorCode.INVALID_ATTACHMENT, false, 400, null, message, cause);
+    }
+
+    /** Creates a structured-output contract failure mapped to HTTP 422. */
+    public static JaException outputValidationFailed(String message) {
+        return new JaException(JaErrorCode.OUTPUT_VALIDATION_FAILED, false, 422, null, message, null);
+    }
+
+    /** Creates a structured-output validation failure while retaining the validator cause. */
+    public static JaException outputValidationFailed(String message, Throwable cause) {
+        return new JaException(JaErrorCode.OUTPUT_VALIDATION_FAILED, false, 422, null, message, cause);
+    }
+
+    /** Creates an approval state conflict failure mapped to HTTP 409. */
+    public static JaException approvalConflict(String message) {
+        return new JaException(JaErrorCode.APPROVAL_CONFLICT, false, 409, null, message, null);
+    }
+
+    /** Creates an expired approval failure mapped to HTTP 410. */
+    public static JaException approvalExpired(String message) {
+        return new JaException(JaErrorCode.APPROVAL_EXPIRED, false, 410, null, message, null);
+    }
+
+    /** Creates an ambiguous run-outcome failure mapped to HTTP 409 and never retried automatically. */
+    public static JaException runOutcomeUnknown(String message) {
+        return new JaException(JaErrorCode.RUN_OUTCOME_UNKNOWN, false, 409, null, message, null);
+    }
+
     /** Returns the structured error category. */
     public JaErrorCode errorCode() {
         return errorCode;

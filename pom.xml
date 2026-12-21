@@ -119,6 +119,11 @@
             </dependency>
             <dependency>
                 <groupId>io.github.kongweiguang</groupId>
+                <artifactId>ja-agent-observability</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.github.kongweiguang</groupId>
                 <artifactId>ja-agent-spring-boot-starter</artifactId>
                 <version>${project.version}</version>
             </dependency>
@@ -199,6 +204,7 @@
         <module>ja-agent-mcp</module>
         <module>ja-agent-store-jdbc</module>
         <module>ja-agent-skills</module>
+        <module>ja-agent-observability</module>
         <module>ja-agent-spring-boot-starter</module>
     </modules>
 </project>

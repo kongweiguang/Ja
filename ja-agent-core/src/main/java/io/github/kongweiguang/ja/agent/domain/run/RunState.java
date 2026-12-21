@@ -18,6 +18,8 @@ public enum RunState {
     RUNNING,
     /** A safe compaction boundary is being generated and appended. */
     COMPACTING,
+    /** A frozen tool batch is persisted and awaiting human approval; execution resources are released. */
+    WAITING_APPROVAL,
     /** Cancellation has been requested and open tool calls are being closed. */
     CANCEL_REQUESTED,
     /** The run reached a natural completed state. */
@@ -43,9 +45,10 @@ public enum RunState {
         return switch (this) {
             case ACCEPTED -> target == RUNNING || target == CANCEL_REQUESTED
                     || target == CANCELLED || target == FAILED;
-            case RUNNING -> target == COMPACTING || target == CANCEL_REQUESTED
-                    || target == COMPLETED || target == FAILED;
+            case RUNNING -> target == COMPACTING || target == WAITING_APPROVAL
+                    || target == CANCEL_REQUESTED || target == COMPLETED || target == FAILED;
             case COMPACTING -> target == RUNNING || target == CANCEL_REQUESTED || target == FAILED;
+            case WAITING_APPROVAL -> target == RUNNING || target == CANCEL_REQUESTED || target == FAILED;
             case CANCEL_REQUESTED -> target == CANCELLED || target == FAILED;
             case COMPLETED, CANCELLED, FAILED -> false;
             default -> false;

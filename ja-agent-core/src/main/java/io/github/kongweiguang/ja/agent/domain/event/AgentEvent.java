@@ -7,10 +7,14 @@ import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
 import io.github.kongweiguang.ja.ai.domain.stream.AssistantMessageEvent;
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchView;
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalView;
 import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
 import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
+import io.github.kongweiguang.ja.ai.domain.model.Usage;
+import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 
@@ -31,11 +35,27 @@ public sealed interface AgentEvent permits
         AgentEvent.ContextCompacted,
         AgentEvent.TurnEnd,
         AgentEvent.RunCompleted,
-        AgentEvent.RunFailed {
+        AgentEvent.RunFailed,
+        AgentEvent.ApprovalRequested,
+        AgentEvent.ApprovalResolved,
+        AgentEvent.RunSuspended,
+        AgentEvent.RunResumed,
+        AgentEvent.ModelCallStarted,
+        AgentEvent.ModelCallEnded,
+        AgentEvent.OutputCorrectionRequested,
+        AgentEvent.SubRunEnded {
     /** Validates shared correlation identities. */
     static void requireIds(String sessionId, String runId) {
         Objects.requireNonNull(sessionId, "sessionId");
         Objects.requireNonNull(runId, "runId");
+    }
+
+    /** Rejects null or blank required lifecycle text fields. */
+    private static void requireNonBlank(String value, String name) {
+        Objects.requireNonNull(value, name);
+        if (value.isBlank()) {
+            throw new IllegalArgumentException(name + " cannot be blank");
+        }
     }
 
     /** Run acceptance and execution start. */
@@ -159,6 +179,138 @@ public sealed interface AgentEvent permits
             if (terminalState != RunState.FAILED && terminalState != RunState.CANCELLED) {
                 throw new IllegalArgumentException("RunFailed requires FAILED or CANCELLED");
             }
+        }
+    }
+
+    /** Frozen tool batch awaiting human approval after its transaction committed. */
+    record ApprovalRequested(String sessionId, String runId, ApprovalBatchView batch)
+            implements AgentEvent {
+        public ApprovalRequested {
+            requireIds(sessionId, runId);
+            Objects.requireNonNull(batch, "batch");
+        }
+    }
+
+    /** One approval request resolved at a committed batch version. */
+    record ApprovalResolved(
+            String sessionId, String runId, ApprovalView approval, long batchVersion)
+            implements AgentEvent {
+        public ApprovalResolved {
+            requireIds(sessionId, runId);
+            Objects.requireNonNull(approval, "approval");
+            if (batchVersion < 0) {
+                throw new IllegalArgumentException("batchVersion cannot be negative");
+            }
+        }
+    }
+
+    /** Run suspended while its frozen approval batch waits for a decision. */
+    record RunSuspended(String sessionId, String runId, String batchId, int turnIndex)
+            implements AgentEvent {
+        public RunSuspended {
+            requireIds(sessionId, runId);
+            requireNonBlank(batchId, "batchId");
+            if (turnIndex <= 0) {
+                throw new IllegalArgumentException("turnIndex must be positive");
+            }
+        }
+    }
+
+    /** Run resumed after its frozen approval batch was resolved. */
+    record RunResumed(String sessionId, String runId, String batchId, int turnIndex)
+            implements AgentEvent {
+        public RunResumed {
+            requireIds(sessionId, runId);
+            requireNonBlank(batchId, "batchId");
+            if (turnIndex <= 0) {
+                throw new IllegalArgumentException("turnIndex must be positive");
+            }
+        }
+    }
+
+    /** One logical model provider request start attempt. */
+    record ModelCallStarted(
+            String sessionId,
+            String runId,
+            int turnIndex,
+            int attempt,
+            String provider,
+            String api,
+            String model)
+            implements AgentEvent {
+        public ModelCallStarted {
+            requireIds(sessionId, runId);
+            if (turnIndex <= 0) {
+                throw new IllegalArgumentException("turnIndex must be positive");
+            }
+            if (attempt <= 0) {
+                throw new IllegalArgumentException("attempt must be positive");
+            }
+            requireNonBlank(provider, "provider");
+            requireNonBlank(api, "api");
+            requireNonBlank(model, "model");
+        }
+    }
+
+    /** One logical model provider request outcome with token usage and elapsed duration. */
+    record ModelCallEnded(
+            String sessionId,
+            String runId,
+            int turnIndex,
+            int attempt,
+            Usage usage,
+            Duration duration,
+            String outcome)
+            implements AgentEvent {
+        public ModelCallEnded {
+            requireIds(sessionId, runId);
+            if (turnIndex <= 0) {
+                throw new IllegalArgumentException("turnIndex must be positive");
+            }
+            if (attempt <= 0) {
+                throw new IllegalArgumentException("attempt must be positive");
+            }
+            Objects.requireNonNull(usage, "usage");
+            Objects.requireNonNull(duration, "duration");
+            requireNonBlank(outcome, "outcome");
+        }
+    }
+
+    /** One bounded output correction attempt requested after strict validation failed. */
+    record OutputCorrectionRequested(
+            String sessionId,
+            String runId,
+            int turnIndex,
+            int attempt,
+            String strategy,
+            String reason)
+            implements AgentEvent {
+        public OutputCorrectionRequested {
+            requireIds(sessionId, runId);
+            if (turnIndex <= 0) {
+                throw new IllegalArgumentException("turnIndex must be positive");
+            }
+            if (attempt <= 0) {
+                throw new IllegalArgumentException("attempt must be positive");
+            }
+            requireNonBlank(strategy, "strategy");
+            requireNonBlank(reason, "reason");
+        }
+    }
+
+    /** One delegated child run reached a terminal outcome. */
+    record SubRunEnded(
+            String sessionId,
+            String runId,
+            String childSessionId,
+            String childRunId,
+            String outcome)
+            implements AgentEvent {
+        public SubRunEnded {
+            requireIds(sessionId, runId);
+            requireNonBlank(childSessionId, "childSessionId");
+            requireNonBlank(childRunId, "childRunId");
+            requireNonBlank(outcome, "outcome");
         }
     }
 }

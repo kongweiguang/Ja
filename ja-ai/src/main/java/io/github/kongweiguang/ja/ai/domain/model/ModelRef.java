@@ -8,6 +8,10 @@ import java.util.Objects;
 /**
  * Model routing and endpoint reference; credentials are referenced by id and never stored here.
  *
+ * <p>Capabilities travel with the reference so model-specific schema and multimodal support is
+ * explicit at every call site. The six-argument constructor derives a conservative default from
+ * the protocol identifier to keep direct construction safe for unknown third-party endpoints.
+ *
  * @author kongweiguang
  * @param provider provider identifier
  * @param model upstream model identifier
@@ -15,6 +19,7 @@ import java.util.Objects;
  * @param endpoint complete protocol endpoint
  * @param credentialId credential lookup key, not a secret
  * @param compatibility vendor compatibility settings
+ * @param capabilities declared model and endpoint capabilities
  */
 public record ModelRef(
         String provider,
@@ -22,7 +27,8 @@ public record ModelRef(
         String api,
         URI endpoint,
         String credentialId,
-        CompatibilityProfile compatibility) {
+        CompatibilityProfile compatibility,
+        ModelCapabilities capabilities) {
     /** Validates required routing data without accepting plaintext credentials. */
     public ModelRef {
         Objects.requireNonNull(provider, "provider");
@@ -30,6 +36,30 @@ public record ModelRef(
         Objects.requireNonNull(api, "api");
         Objects.requireNonNull(endpoint, "endpoint");
         Objects.requireNonNull(compatibility, "compatibility");
+        Objects.requireNonNull(capabilities, "capabilities");
+    }
+
+    /**
+     * Creates a reference with capabilities derived conservatively from its protocol identifier.
+     *
+     * <p>This overload preserves compatibility for direct callers while avoiding accidental
+     * assumption of JSON Schema or multimodal support for an unknown endpoint.
+     */
+    public ModelRef(
+            String provider,
+            String model,
+            String api,
+            URI endpoint,
+            String credentialId,
+            CompatibilityProfile compatibility) {
+        this(
+                provider,
+                model,
+                api,
+                endpoint,
+                credentialId,
+                compatibility,
+                defaultCapabilities(api));
     }
 
     /** Creates an OpenAI chat-completions reference using OPENAI_API_KEY. */
@@ -40,7 +70,8 @@ public record ModelRef(
                 ModelApi.OPENAI_COMPLETIONS,
                 URI.create("https://api.openai.com/v1/chat/completions"),
                 "OPENAI_API_KEY",
-                CompatibilityProfile.standard());
+                CompatibilityProfile.standard(),
+                ModelCapabilities.openAiOfficialDefaults());
     }
 
     /** Creates an OpenAI responses reference using OPENAI_API_KEY. */
@@ -51,7 +82,8 @@ public record ModelRef(
                 ModelApi.OPENAI_RESPONSES,
                 URI.create("https://api.openai.com/v1/responses"),
                 "OPENAI_API_KEY",
-                CompatibilityProfile.standard());
+                CompatibilityProfile.standard(),
+                ModelCapabilities.openAiOfficialDefaults());
     }
 
     /** Creates an Anthropic messages reference using ANTHROPIC_API_KEY. */
@@ -62,7 +94,8 @@ public record ModelRef(
                 ModelApi.ANTHROPIC_MESSAGES,
                 URI.create("https://api.anthropic.com/v1/messages"),
                 "ANTHROPIC_API_KEY",
-                CompatibilityProfile.standard());
+                CompatibilityProfile.standard(),
+                ModelCapabilities.anthropicOfficialDefaults());
     }
 
     /** Creates an OpenAI-compatible chat-completions reference from a base URL. */
@@ -88,7 +121,8 @@ public record ModelRef(
                 ModelApi.OPENAI_COMPLETIONS,
                 endpoint,
                 credentialId,
-                CompatibilityProfile.openAiCompatible());
+                CompatibilityProfile.openAiCompatible(),
+                ModelCapabilities.openAiCompatibleConservative());
     }
 
     /** Creates a local mock reference which requires no credential. */
@@ -99,17 +133,40 @@ public record ModelRef(
                 ModelApi.MOCK,
                 URI.create("http://localhost/mock"),
                 null,
-                CompatibilityProfile.standard());
+                CompatibilityProfile.standard(),
+                ModelCapabilities.openAiOfficialDefaults());
     }
 
-    /** Returns a copy with a different complete endpoint, useful for private gateways and tests. */
+    /** Returns a copy with different declared capabilities. */
+    public ModelRef withCapabilities(ModelCapabilities capabilities) {
+        return new ModelRef(
+                provider, model, api, endpoint, credentialId, compatibility, capabilities);
+    }
+
+    /** Returns a copy with a different complete endpoint while preserving capabilities. */
     public ModelRef withEndpoint(URI endpoint) {
-        return new ModelRef(provider, model, api, endpoint, credentialId, compatibility);
+        return new ModelRef(
+                provider, model, api, endpoint, credentialId, compatibility, capabilities);
     }
 
-    /** Returns a copy with different vendor compatibility settings. */
+    /** Returns a copy with different vendor compatibility settings while preserving capabilities. */
     public ModelRef withCompatibility(CompatibilityProfile compatibility) {
-        return new ModelRef(provider, model, api, endpoint, credentialId, compatibility);
+        return new ModelRef(
+                provider, model, api, endpoint, credentialId, compatibility, capabilities);
+    }
+
+    /** Selects the safe default capability preset for direct six-argument construction. */
+    private static ModelCapabilities defaultCapabilities(String api) {
+        if (api == null) {
+            throw new NullPointerException("api");
+        }
+        return switch (api) {
+            case ModelApi.OPENAI_COMPLETIONS -> ModelCapabilities.openAiCompatibleConservative();
+            case ModelApi.OPENAI_RESPONSES -> ModelCapabilities.openAiOfficialDefaults();
+            case ModelApi.ANTHROPIC_MESSAGES -> ModelCapabilities.anthropicOfficialDefaults();
+            case ModelApi.MOCK -> ModelCapabilities.openAiOfficialDefaults();
+            default -> ModelCapabilities.builderDefaults();
+        };
     }
 
     /** Parses a URI and translates syntax failures into the module's client error. */

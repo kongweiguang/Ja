@@ -10,7 +10,10 @@ import java.util.Objects;
  * @author kongweiguang
  */
 public sealed interface GuardrailDecision permits
-        GuardrailDecision.Allow, GuardrailDecision.Deny, GuardrailDecision.Transform {
+        GuardrailDecision.Allow,
+        GuardrailDecision.Deny,
+        GuardrailDecision.Transform,
+        GuardrailDecision.Ask {
     /** Permits evaluation to continue with the current arguments. */
     record Allow() implements GuardrailDecision {
     }
@@ -26,6 +29,16 @@ public sealed interface GuardrailDecision permits
     record Transform(JsonObject updatedArguments) implements GuardrailDecision {
         public Transform {
             Objects.requireNonNull(updatedArguments, "updatedArguments");
+        }
+    }
+
+    /** Suspends the frozen tool batch for explicit human approval with a non-blank explanation. */
+    record Ask(String reason) implements GuardrailDecision {
+        public Ask {
+            Objects.requireNonNull(reason, "reason");
+            if (reason.isBlank()) {
+                throw new IllegalArgumentException("reason cannot be blank");
+            }
         }
     }
 }

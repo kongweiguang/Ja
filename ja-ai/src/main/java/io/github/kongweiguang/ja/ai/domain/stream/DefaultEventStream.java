@@ -17,11 +17,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Default bounded multi-observer stream using one virtual-thread dispatch loop per subscription.
+ * Default bounded multi-observer stream using on-demand serial virtual-thread drains per subscription.
  *
  * <p>Producers never wait for subscriber capacity. A full queue isolates only that subscriber, while
  * callback failures are contained by the same boundary. Publication, retained history, terminal state,
  * and result completion are coordinated by one monitor so late subscribers observe a consistent stream.
+ * Idle subscriptions retain no parked dispatch thread; each queued delivery schedules one serial drain
+ * worker which exits as soon as its queue is empty.
  *
  * @author kongweiguang
  * @param <E> event type
@@ -187,9 +189,6 @@ public final class DefaultEventStream<E, R> implements EventStream<E, R> {
                         subscription,
                         new Delivery<>(null, terminal, terminalError));
             }
-            if (subscription.active) {
-                subscription.start();
-            }
         }
         return () -> unsubscribe(subscription);
     }
@@ -247,6 +246,19 @@ public final class DefaultEventStream<E, R> implements EventStream<E, R> {
         }
     }
 
+    /** Returns the number of subscriptions with an active drain worker for concurrency verification. */
+    int activeWorkerCount() {
+        synchronized (lock) {
+            int count = 0;
+            for (Subscription subscription : subscribers.values()) {
+                if (subscription.draining.get()) {
+                    count++;
+                }
+            }
+            return count;
+        }
+    }
+
     /** Appends one event under the stream monitor and evicts the oldest event at the history bound. */
     private SequencedEvent<E> appendHistory(E event) {
         SequencedEvent<E> sequenced = new SequencedEvent<>(++nextSequence, Instant.now(), event);
@@ -263,6 +275,7 @@ public final class DefaultEventStream<E, R> implements EventStream<E, R> {
             return false;
         }
         if (subscription.queue.offer(delivery)) {
+            subscription.scheduleDrain();
             return true;
         }
         SlowSubscriberException error = new SlowSubscriberException(
@@ -300,12 +313,13 @@ public final class DefaultEventStream<E, R> implements EventStream<E, R> {
     private record Delivery<E>(SequencedEvent<E> event, Terminal terminal, Throwable error) {
     }
 
-    /** Per-subscriber queue, dispatch thread, and one-shot terminal notification state. */
+    /** Per-subscriber queue, on-demand drain ownership, and one-shot terminal notification state. */
     private final class Subscription {
         private final long id;
         private final EventSubscriber<E> subscriber;
         private final ArrayBlockingQueue<Delivery<E>> queue;
         private final AtomicBoolean terminalNotified = new AtomicBoolean();
+        private final AtomicBoolean draining = new AtomicBoolean();
         private volatile boolean active = true;
         private volatile Thread worker;
 
@@ -316,18 +330,41 @@ public final class DefaultEventStream<E, R> implements EventStream<E, R> {
             this.queue = new ArrayBlockingQueue<>(capacity);
         }
 
-        /** Starts this subscriber's virtual-thread dispatch loop. */
-        private void start() {
-            worker = Thread.startVirtualThread(this::dispatchLoop);
+        /**
+         * Arms one serial drain worker when this subscription is active. The atomic owner flag
+         * guarantees callbacks remain strictly serial while idle subscriptions keep no parked
+         * threads.
+         */
+        private void scheduleDrain() {
+            if (active && draining.compareAndSet(false, true)) {
+                Thread.startVirtualThread(this::drain);
+            }
         }
 
-        /** Serializes callbacks for this subscriber and contains every callback failure. */
-        private void dispatchLoop() {
+        /**
+         * Drains queued deliveries in FIFO order until the queue is empty, the subscription closes,
+         * or a terminal notification completes. Releasing ownership performs a last-moment recheck so
+         * an item offered concurrently with the empty poll is never stranded.
+         */
+        private void drain() {
+            Thread current = Thread.currentThread();
+            worker = current;
+            boolean ownsDrain = true;
             try {
                 while (active) {
-                    Delivery<E> delivery = queue.take();
-                    if (!active) {
-                        break;
+                    Delivery<E> delivery = queue.poll();
+                    if (delivery == null) {
+                        if (worker == current) {
+                            worker = null;
+                        }
+                        draining.set(false);
+                        ownsDrain = false;
+                        if (active && !queue.isEmpty() && draining.compareAndSet(false, true)) {
+                            ownsDrain = true;
+                            worker = current;
+                            continue;
+                        }
+                        return;
                     }
                     if (delivery.event() != null) {
                         try {
@@ -337,27 +374,34 @@ public final class DefaultEventStream<E, R> implements EventStream<E, R> {
                             active = false;
                             queue.clear();
                             notifyError(error);
-                            break;
+                            return;
                         }
                     }
                     if (!active) {
-                        break;
+                        return;
                     }
                     if (delivery.terminal() == Terminal.COMPLETE) {
                         notifyComplete();
-                        break;
+                        active = false;
+                        return;
                     }
                     if (delivery.terminal() == Terminal.ERROR) {
                         notifyError(delivery.error());
-                        break;
+                        active = false;
+                        return;
                     }
                 }
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
             } finally {
-                active = false;
-                queue.clear();
-                removeFailedSubscription(this);
+                if (worker == current) {
+                    worker = null;
+                }
+                if (ownsDrain) {
+                    draining.set(false);
+                }
+                if (!active) {
+                    queue.clear();
+                    removeFailedSubscription(this);
+                }
             }
         }
 

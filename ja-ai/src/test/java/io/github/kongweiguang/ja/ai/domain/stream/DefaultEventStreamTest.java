@@ -4,15 +4,23 @@ package io.github.kongweiguang.ja.ai.domain.stream;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.error.SlowSubscriberException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -60,6 +68,7 @@ class DefaultEventStreamTest {
         CountDownLatch fastDone = new CountDownLatch(1);
         Semaphore fastProcessed = new Semaphore(0);
         AtomicReference<Throwable> slowFailure = new AtomicReference<>();
+        AtomicInteger slowErrors = new AtomicInteger();
         List<String> fastEvents = new CopyOnWriteArrayList<>();
 
         AutoCloseable slowSubscription = stream.subscribe(new EventSubscriber<>() {
@@ -76,6 +85,7 @@ class DefaultEventStreamTest {
             @Override
             public void onError(Throwable error) {
                 slowFailure.set(error);
+                slowErrors.incrementAndGet();
                 slowError.countDown();
             }
         });
@@ -105,6 +115,7 @@ class DefaultEventStreamTest {
 
             assertTrue(slowError.await(2, TimeUnit.SECONDS), "Slow error was not prompt");
             assertInstanceOf(SlowSubscriberException.class, slowFailure.get());
+            assertEquals(1, slowErrors.get());
             assertTrue(stream.complete("done"));
             assertTrue(fastDone.await(5, TimeUnit.SECONDS));
             assertEquals(List.of("one", "two", "three", "four"), fastEvents);
@@ -226,6 +237,188 @@ class DefaultEventStreamTest {
         stream.close();
     }
 
+    /** Verifies idle open subscriptions retain no dispatch workers and resume cleanly on demand. */
+    @Test
+    void idleSubscriptionsHoldZeroActiveWorkers() throws Exception {
+        int subscriptionCount = 1000;
+        DefaultEventStream<String, String> stream = new DefaultEventStream<>(4, 8);
+        List<AutoCloseable> handles = new ArrayList<>(subscriptionCount);
+        List<List<String>> received = new ArrayList<>(subscriptionCount);
+        List<List<Long>> sequences = new ArrayList<>(subscriptionCount);
+        CountDownLatch firstRound = new CountDownLatch(subscriptionCount);
+        CountDownLatch secondRound = new CountDownLatch(subscriptionCount);
+        try {
+            for (int index = 0; index < subscriptionCount; index++) {
+                List<String> events = Collections.synchronizedList(new ArrayList<>());
+                List<Long> eventSequences = Collections.synchronizedList(new ArrayList<>());
+                received.add(events);
+                sequences.add(eventSequences);
+                handles.add(stream.subscribe(new EventSubscriber<>() {
+                    @Override
+                    public void onEvent(SequencedEvent<String> event) {
+                        events.add(event.event());
+                        eventSequences.add(event.sequence());
+                        if (events.size() == 1) {
+                            firstRound.countDown();
+                        } else if (events.size() == 2) {
+                            secondRound.countDown();
+                        }
+                    }
+                }));
+            }
+
+            assertEquals(0, stream.activeWorkerCount());
+            assertTrue(stream.emit("wake"));
+            assertTrue(firstRound.await(10, TimeUnit.SECONDS));
+            awaitActiveWorkers(stream, 0);
+            assertEquals(subscriptionCount, stream.activeSubscriberCount());
+            assertEquals(0, stream.activeWorkerCount());
+
+            assertTrue(stream.emit("resume"));
+            assertTrue(secondRound.await(10, TimeUnit.SECONDS));
+            awaitActiveWorkers(stream, 0);
+            for (int index = 0; index < subscriptionCount; index++) {
+                assertEquals(List.of("wake", "resume"), received.get(index));
+                assertEquals(List.of(1L, 2L), sequences.get(index));
+            }
+        } finally {
+            for (AutoCloseable handle : handles) {
+                handle.close();
+            }
+            stream.close();
+        }
+    }
+
+    /** Verifies concurrent producers and racing subscribers observe every event in strict order. */
+    @Test
+    void concurrentProducersAndSubscribersPreserveEveryOrderedEvent() throws Exception {
+        int producerCount = 4;
+        int eventsPerProducer = 250;
+        int totalEvents = producerCount * eventsPerProducer;
+        int subscriberCount = 8;
+        DefaultEventStream<String, String> stream =
+                new DefaultEventStream<>(totalEvents + 16, totalEvents + 16);
+        List<RecordingSubscriber> subscribers = Collections.synchronizedList(new ArrayList<>());
+        List<AutoCloseable> handles = Collections.synchronizedList(new ArrayList<>());
+        CountDownLatch startGate = new CountDownLatch(1);
+        CountDownLatch emissionStarted = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(producerCount + subscriberCount - 2);
+        try {
+            for (int index = 0; index < 2; index++) {
+                RecordingSubscriber recorder = new RecordingSubscriber();
+                subscribers.add(recorder);
+                handles.add(stream.subscribe(recorder));
+            }
+            List<Future<?>> producerFutures = new ArrayList<>();
+            for (int producer = 0; producer < producerCount; producer++) {
+                int producerId = producer;
+                producerFutures.add(pool.submit(() -> {
+                    awaitUninterruptibly(startGate);
+                    for (int index = 0; index < eventsPerProducer; index++) {
+                        if (!stream.emit("p" + producerId + "-" + index)) {
+                            throw new AssertionError("stream terminated before producers finished");
+                        }
+                        emissionStarted.countDown();
+                    }
+                }));
+            }
+            List<Future<?>> subscriberFutures = new ArrayList<>();
+            for (int index = 2; index < subscriberCount; index++) {
+                subscriberFutures.add(pool.submit(() -> {
+                    awaitUninterruptibly(startGate);
+                    awaitUninterruptibly(emissionStarted);
+                    Thread.yield();
+                    RecordingSubscriber recorder = new RecordingSubscriber();
+                    AutoCloseable handle = stream.subscribe(recorder);
+                    subscribers.add(recorder);
+                    handles.add(handle);
+                }));
+            }
+
+            startGate.countDown();
+            for (Future<?> future : producerFutures) {
+                future.get(10, TimeUnit.SECONDS);
+            }
+            for (Future<?> future : subscriberFutures) {
+                future.get(10, TimeUnit.SECONDS);
+            }
+
+            assertTrue(stream.complete("done"));
+            assertEquals("done", stream.result().toCompletableFuture().get(10, TimeUnit.SECONDS));
+            Set<String> expectedPayloads = new HashSet<>();
+            for (int producer = 0; producer < producerCount; producer++) {
+                for (int index = 0; index < eventsPerProducer; index++) {
+                    expectedPayloads.add("p" + producer + "-" + index);
+                }
+            }
+            assertEquals(subscriberCount, subscribers.size());
+            for (RecordingSubscriber recorder : subscribers) {
+                assertTrue(recorder.done.await(10, TimeUnit.SECONDS));
+                assertNull(recorder.failure.get());
+                List<SequencedEvent<String>> events = recorder.events;
+                assertEquals(totalEvents, events.size());
+                Set<String> actualPayloads = new HashSet<>();
+                for (int index = 0; index < totalEvents; index++) {
+                    SequencedEvent<String> event = events.get(index);
+                    assertEquals(index + 1L, event.sequence());
+                    actualPayloads.add(event.event());
+                }
+                assertEquals(expectedPayloads, actualPayloads);
+            }
+            awaitActiveWorkers(stream, 0);
+            assertEquals(0, stream.activeSubscriberCount());
+        } finally {
+            for (AutoCloseable handle : handles) {
+                handle.close();
+            }
+            pool.shutdownNow();
+            stream.close();
+        }
+    }
+
+    /** Verifies close interrupts a blocked drain, clears queued items, and emits no callbacks. */
+    @Test
+    void closeInterruptsActiveDrainAndClearsPendingDeliveries() throws Exception {
+        DefaultEventStream<String, String> stream = new DefaultEventStream<>(16, 16);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch interrupted = new CountDownLatch(1);
+        AtomicInteger callbackCount = new AtomicInteger();
+        AtomicReference<Throwable> error = new AtomicReference<>();
+        stream.subscribe(new EventSubscriber<>() {
+            @Override
+            public void onEvent(SequencedEvent<String> event) {
+                callbackCount.incrementAndGet();
+                entered.countDown();
+                try {
+                    new CountDownLatch(1).await();
+                } catch (InterruptedException expected) {
+                    Thread.currentThread().interrupt();
+                    interrupted.countDown();
+                }
+            }
+
+            @Override
+            public void onError(Throwable failure) {
+                error.set(failure);
+            }
+        });
+        try {
+            stream.emit("one");
+            stream.emit("two");
+            stream.emit("three");
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            stream.close();
+            assertTrue(interrupted.await(5, TimeUnit.SECONDS));
+            awaitActiveWorkers(stream, 0);
+            assertEquals(1, callbackCount.get());
+            assertEquals(0, stream.activeSubscriberCount());
+            assertNull(error.get());
+            assertFalse(stream.emit("late"));
+        } finally {
+            stream.close();
+        }
+    }
+
     /** Creates a collecting subscriber with terminal latch. */
     private static EventSubscriber<String> subscriber(
             List<String> events, CountDownLatch done, AtomicReference<Throwable> failure) {
@@ -253,7 +446,7 @@ class DefaultEventStreamTest {
         return events.stream().map(SequencedEvent::event).toList();
     }
 
-    /** Waits for asynchronous dispatch-loop cleanup with a bounded deadline. */
+    /** Waits for asynchronous dispatch-worker cleanup with a bounded deadline. */
     private static void awaitActiveSubscribers(
             DefaultEventStream<String, String> stream, int expected) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
@@ -261,5 +454,51 @@ class DefaultEventStreamTest {
             Thread.sleep(10);
         }
         assertEquals(expected, stream.activeSubscriberCount());
+    }
+
+    /** Waits for on-demand drain workers to exit with a bounded deadline. */
+    private static void awaitActiveWorkers(
+            DefaultEventStream<String, String> stream, int expected) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (stream.activeWorkerCount() != expected && System.nanoTime() < deadline) {
+            Thread.sleep(10);
+        }
+        assertEquals(expected, stream.activeWorkerCount());
+    }
+
+    /** Awaits a coordination latch inside executor tasks without propagating checked exceptions. */
+    private static void awaitUninterruptibly(CountDownLatch latch) {
+        try {
+            latch.await();
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(error);
+        }
+    }
+
+    /** Collects sequenced events for one subscriber and signals terminal completion. */
+    private static final class RecordingSubscriber implements EventSubscriber<String> {
+        private final List<SequencedEvent<String>> events = new ArrayList<>();
+        private final CountDownLatch done = new CountDownLatch(1);
+        private final AtomicReference<Throwable> failure = new AtomicReference<>();
+
+        /** Appends one sequenced event on this subscriber's serial drain worker. */
+        @Override
+        public void onEvent(SequencedEvent<String> event) {
+            events.add(event);
+        }
+
+        /** Records an unexpected terminal error and releases the waiter. */
+        @Override
+        public void onError(Throwable error) {
+            failure.set(error);
+            done.countDown();
+        }
+
+        /** Releases the waiter after all queued events have been delivered. */
+        @Override
+        public void onComplete() {
+            done.countDown();
+        }
     }
 }

@@ -12,6 +12,11 @@ import java.util.Objects;
 /**
  * Immutable provider-neutral completion request with protocol extensions isolated in metadata maps.
  *
+ * <p>Structured-output fields live alongside the existing request contract so middleware that
+ * rebuilds a request must use {@link Builder#from(CompletionRequest)} rather than copying fields by
+ * hand. The nine-argument constructor delegates with no response format and automatic tool choice
+ * for compatibility with callers written before Phase 8.
+ *
  * @author kongweiguang
  * @param model model reference
  * @param systemPrompt optional leading system prompt
@@ -22,6 +27,8 @@ import java.util.Objects;
  * @param maxTokens optional output token bound
  * @param headers additional transport headers
  * @param metadata application metadata not automatically sent upstream
+ * @param responseFormat optional structured-output JSON Schema format
+ * @param toolChoice tool selection mode, defaulting to {@link ToolChoice.Auto}
  */
 public record CompletionRequest(
         ModelRef model,
@@ -32,7 +39,9 @@ public record CompletionRequest(
         Double temperature,
         Integer maxTokens,
         Map<String, String> headers,
-        Map<String, Object> metadata) {
+        Map<String, Object> metadata,
+        ResponseFormat responseFormat,
+        ToolChoice toolChoice) {
     /** Takes defensive snapshots and validates values whose invalidity is provider-independent. */
     public CompletionRequest {
         Objects.requireNonNull(model, "model");
@@ -57,6 +66,39 @@ public record CompletionRequest(
         if (maxTokens != null && maxTokens <= 0) {
             throw JaException.invalidArgument("maxTokens must be positive");
         }
+        if (toolChoice == null) {
+            toolChoice = ToolChoice.auto();
+        }
+    }
+
+    /**
+     * Creates a pre-Phase 8 request shape with plain text output and automatic tool choice.
+     *
+     * <p>Keeping this overload lets existing direct constructors compile while routing all new
+     * fields through canonical normalization.
+     */
+    public CompletionRequest(
+            ModelRef model,
+            String systemPrompt,
+            List<Message> messages,
+            List<ToolDefinition> tools,
+            ThinkingLevel thinkingLevel,
+            Double temperature,
+            Integer maxTokens,
+            Map<String, String> headers,
+            Map<String, Object> metadata) {
+        this(
+                model,
+                systemPrompt,
+                messages,
+                tools,
+                thinkingLevel,
+                temperature,
+                maxTokens,
+                headers,
+                metadata,
+                null,
+                ToolChoice.auto());
     }
 
     /** Creates a request builder. */
@@ -84,6 +126,35 @@ public record CompletionRequest(
         private Integer maxTokens;
         private final LinkedHashMap<String, String> headers = new LinkedHashMap<>();
         private final LinkedHashMap<String, Object> metadata = new LinkedHashMap<>();
+        private ResponseFormat responseFormat;
+        private ToolChoice toolChoice = ToolChoice.auto();
+
+        /** Creates an empty builder. */
+        public Builder() {
+        }
+
+        /**
+         * Creates a builder populated with every field of an existing request.
+         *
+         * <p>Middleware must use this factory so response format and tool choice survive request
+         * reconstruction instead of silently reverting to plain text and automatic choice.
+         */
+        public static Builder from(CompletionRequest request) {
+            Objects.requireNonNull(request, "request");
+            Builder builder = new Builder();
+            builder.model(request.model());
+            builder.systemPrompt(request.systemPrompt());
+            builder.messages(request.messages());
+            builder.tools(request.tools());
+            builder.thinkingLevel(request.thinkingLevel());
+            builder.temperature(request.temperature());
+            builder.maxTokens(request.maxTokens());
+            builder.headers(request.headers());
+            builder.metadata(request.metadata());
+            builder.responseFormat(request.responseFormat());
+            builder.toolChoice(request.toolChoice());
+            return builder;
+        }
 
         /** Sets the target model. */
         public Builder model(ModelRef value) {
@@ -167,6 +238,18 @@ public record CompletionRequest(
             return this;
         }
 
+        /** Sets the optional structured-output JSON Schema format; null selects plain text. */
+        public Builder responseFormat(ResponseFormat value) {
+            responseFormat = value;
+            return this;
+        }
+
+        /** Sets the tool selection mode; null is normalized to automatic selection on build. */
+        public Builder toolChoice(ToolChoice value) {
+            toolChoice = value;
+            return this;
+        }
+
         /** Validates and builds an immutable request. */
         public CompletionRequest build() {
             if (model == null) {
@@ -181,7 +264,9 @@ public record CompletionRequest(
                     temperature,
                     maxTokens,
                     headers,
-                    metadata);
+                    metadata,
+                    responseFormat,
+                    toolChoice);
         }
     }
 }
