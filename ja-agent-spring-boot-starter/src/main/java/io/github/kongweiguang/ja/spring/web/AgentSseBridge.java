@@ -80,9 +80,21 @@ public class AgentSseBridge implements AutoCloseable {
         });
     }
 
-    /** Bridges a run using this bridge's default mapper. */
+    /** Bridges a run using this bridge's default mapper without closing on suspension. */
     public SseEmitter bridge(AgentRun run, long afterSequence, Duration timeout) {
-        return bridge(run, afterSequence, timeout, defaultObjectMapper);
+        return bridge(run, afterSequence, timeout, defaultObjectMapper, false);
+    }
+
+    /** Bridges a run with the default mapper and an explicit suspension completion policy. */
+    public SseEmitter bridge(
+            AgentRun run, long afterSequence, Duration timeout, boolean completeOnSuspend) {
+        return bridge(run, afterSequence, timeout, defaultObjectMapper, completeOnSuspend);
+    }
+
+    /** Bridges a run using an explicit mapper without closing on suspension. */
+    public SseEmitter bridge(
+            AgentRun run, long afterSequence, Duration timeout, ObjectMapper objectMapper) {
+        return bridge(run, afterSequence, timeout, objectMapper, false);
     }
 
     /**
@@ -91,15 +103,23 @@ public class AgentSseBridge implements AutoCloseable {
      * <p>The subscription replays retained history itself; the sequence high-water mark removes the
      * resulting duplicates while the connection ingest monitor closes the history/subscribe race. All
      * writes happen on the connection's own virtual thread so one blocked client never blocks another.
+     * When {@code completeOnSuspend} is enabled, a delivered {@code run_suspended} event is followed
+     * by an orderly response completion, releasing the HTTP connection while the suspended run keeps
+     * its durable identity so a later request can reconnect from the suspension sequence.
      *
      * @param run background run to observe, never owned or cancelled by this connection
      * @param afterSequence last sequence received by the client, or zero for a new subscription
      * @param timeout maximum response lifetime; zero requests an immediate timeout
      * @param objectMapper mapper used for the flat event DTO
+     * @param completeOnSuspend whether to complete this response after emitting {@code run_suspended}
      * @return the Spring MVC emitter to return from a controller
      */
     public SseEmitter bridge(
-            AgentRun run, long afterSequence, Duration timeout, ObjectMapper objectMapper) {
+            AgentRun run,
+            long afterSequence,
+            Duration timeout,
+            ObjectMapper objectMapper,
+            boolean completeOnSuspend) {
         Objects.requireNonNull(run, "run");
         Objects.requireNonNull(timeout, "timeout");
         Objects.requireNonNull(objectMapper, "objectMapper");
@@ -112,7 +132,12 @@ public class AgentSseBridge implements AutoCloseable {
 
         SseEmitter emitter = createEmitter(timeout);
         Bridge bridge = new Bridge(
-                run, emitter, Math.max(0L, afterSequence), timeout, new AgentEventSerializer(objectMapper));
+                run,
+                emitter,
+                Math.max(0L, afterSequence),
+                timeout,
+                new AgentEventSerializer(objectMapper),
+                completeOnSuspend);
         bridges.add(bridge);
         if (ownerClosed.get()) {
             bridge.closeFromOwner();
@@ -251,6 +276,7 @@ public class AgentSseBridge implements AutoCloseable {
         private final long afterSequence;
         private final Duration timeout;
         private final AgentEventSerializer serializer;
+        private final boolean completeOnSuspend;
         private final Object ingestLock = new Object();
         private final Object lifecycleLock = new Object();
         private final BlockingQueue<OutboundFrame> outbound = new ArrayBlockingQueue<>(SEND_QUEUE_CAPACITY);
@@ -270,13 +296,15 @@ public class AgentSseBridge implements AutoCloseable {
                 SseEmitter emitter,
                 long afterSequence,
                 Duration timeout,
-                AgentEventSerializer serializer) {
+                AgentEventSerializer serializer,
+                boolean completeOnSuspend) {
             connectionId = CONNECTION_IDS.incrementAndGet();
             this.run = run;
             this.emitter = emitter;
             this.afterSequence = afterSequence;
             this.timeout = timeout;
             this.serializer = serializer;
+            this.completeOnSuspend = completeOnSuspend;
             lastSequence = afterSequence;
         }
 
@@ -385,7 +413,25 @@ public class AgentSseBridge implements AutoCloseable {
                 try {
                     if (outbound.offer(frame, 100L, TimeUnit.MILLISECONDS)) {
                         lastSequence = event.sequence();
+                        if (shouldCompleteOnSuspend(event.event())) {
+                            return enqueueReplayCompletionLocked();
+                        }
                         return true;
+                    }
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            return false;
+        }
+
+        /** Queues orderly completion behind an already offered suspension frame during replay. */
+        private boolean enqueueReplayCompletionLocked() {
+            while (!closed.get()) {
+                try {
+                    if (outbound.offer(CompleteFrame.INSTANCE, 100L, TimeUnit.MILLISECONDS)) {
+                        return false;
                     }
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
@@ -398,6 +444,7 @@ public class AgentSseBridge implements AutoCloseable {
         /** Enqueues one live event without ever blocking the run's publisher thread. */
         private void onEvent(SequencedEvent<AgentEvent> event) {
             boolean slowConsumer = false;
+            boolean completeAfterEvent = false;
             synchronized (ingestLock) {
                 if (closed.get()) {
                     return;
@@ -410,13 +457,21 @@ public class AgentSseBridge implements AutoCloseable {
                 }
                 if (outbound.offer(new EventFrame(event))) {
                     lastSequence = event.sequence();
+                    completeAfterEvent = shouldCompleteOnSuspend(event.event());
                 } else {
                     slowConsumer = true;
                 }
             }
             if (slowConsumer) {
                 closeForSlowConsumer();
+            } else if (completeAfterEvent) {
+                requestStreamCompletion();
             }
+        }
+
+        /** Returns whether this connection should end right after delivering a suspension event. */
+        private boolean shouldCompleteOnSuspend(AgentEvent event) {
+            return completeOnSuspend && event instanceof AgentEvent.RunSuspended;
         }
 
         /** Requests completion behind already queued frames so terminal events are still flushed. */

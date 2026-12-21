@@ -5,6 +5,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
@@ -17,7 +18,10 @@ import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.json.JsonString;
 import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
+import io.github.kongweiguang.ja.ai.domain.model.AttachmentContent;
 import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
+import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
+import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.SystemMessage;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
@@ -27,9 +31,14 @@ import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
 import io.github.kongweiguang.ja.ai.domain.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.domain.stream.SequencedEvent;
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchView;
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalRequest;
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalResolution;
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalView;
 import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
+import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -77,55 +86,113 @@ public final class AgentEventSerializer {
     public ObjectNode toJsonNode(AgentEvent event) {
         Objects.requireNonNull(event, "event");
         ObjectNode node;
-        if (event instanceof AgentEvent.RunStarted started) {
-            node = base(event, started.sessionId(), started.runId());
-        } else if (event instanceof AgentEvent.TurnStarted started) {
-            node = base(event, started.sessionId(), started.runId());
-            node.put("turnIndex", started.turnIndex());
-        } else if (event instanceof AgentEvent.MessageStart started) {
-            node = base(event, started.sessionId(), started.runId());
-            putMessage(node, started.message());
-        } else if (event instanceof AgentEvent.MessageDelta delta) {
-            node = base(event, delta.sessionId(), delta.runId());
-            putDelta(node, delta.delta());
-        } else if (event instanceof AgentEvent.MessageEnd ended) {
-            node = base(event, ended.sessionId(), ended.runId());
-            putMessage(node, ended.message());
-        } else if (event instanceof AgentEvent.ToolExecutionStart started) {
-            node = base(event, started.sessionId(), started.runId());
-            node.put("toolCallId", started.toolCallId());
-            node.put("toolName", started.toolName());
-            node.set("arguments", jsonValue(started.arguments()));
-        } else if (event instanceof AgentEvent.ToolExecutionUpdate update) {
-            node = base(event, update.sessionId(), update.runId());
-            node.put("toolCallId", update.toolCallId());
-            node.put("toolName", update.toolName());
-            putToolResult(node, update.partial());
-        } else if (event instanceof AgentEvent.ToolExecutionEnd ended) {
-            node = base(event, ended.sessionId(), ended.runId());
-            node.put("toolCallId", ended.toolCallId());
-            node.put("toolName", ended.toolName());
-            putToolResult(node, ended.result());
-        } else if (event instanceof AgentEvent.ContextCompacted compacted) {
-            node = base(event, compacted.sessionId(), compacted.runId());
-            node.put("firstKeptEntryId", compacted.compaction().firstKeptEntryId());
-            node.put("summary", sanitize(compacted.compaction().summary()));
-            node.put("tokensBefore", compacted.compaction().tokensBefore());
-            node.put("tokensAfter", compacted.compaction().tokensAfter());
-        } else if (event instanceof AgentEvent.TurnEnd ended) {
-            node = base(event, ended.sessionId(), ended.runId());
-            node.put("turnIndex", ended.turnIndex());
-            putAssistant(node, ended.assistantMessage());
-            node.put("toolResultCount", ended.toolResults().size());
-        } else if (event instanceof AgentEvent.RunCompleted completed) {
-            node = base(event, completed.sessionId(), completed.runId());
-            putResult(node, completed.result());
-        } else if (event instanceof AgentEvent.RunFailed failed) {
-            node = base(event, failed.sessionId(), failed.runId());
-            node.put("state", failed.terminalState().name());
-            putError(node, failed.error());
-        } else {
-            throw new IllegalArgumentException("Unsupported agent event: " + event.getClass().getName());
+        switch (event) {
+            case AgentEvent.RunStarted started -> node = base(event, started.sessionId(), started.runId());
+            case AgentEvent.TurnStarted started -> {
+                node = base(event, started.sessionId(), started.runId());
+                node.put("turnIndex", started.turnIndex());
+            }
+            case AgentEvent.MessageStart started -> {
+                node = base(event, started.sessionId(), started.runId());
+                putMessage(node, started.message());
+            }
+            case AgentEvent.MessageDelta delta -> {
+                node = base(event, delta.sessionId(), delta.runId());
+                putDelta(node, delta.delta());
+            }
+            case AgentEvent.MessageEnd ended -> {
+                node = base(event, ended.sessionId(), ended.runId());
+                putMessage(node, ended.message());
+            }
+            case AgentEvent.ToolExecutionStart started -> {
+                node = base(event, started.sessionId(), started.runId());
+                node.put("toolCallId", started.toolCallId());
+                node.put("toolName", started.toolName());
+                node.set("arguments", jsonValue(started.arguments()));
+            }
+            case AgentEvent.ToolExecutionUpdate update -> {
+                node = base(event, update.sessionId(), update.runId());
+                node.put("toolCallId", update.toolCallId());
+                node.put("toolName", update.toolName());
+                putToolResult(node, update.partial());
+            }
+            case AgentEvent.ToolExecutionEnd ended -> {
+                node = base(event, ended.sessionId(), ended.runId());
+                node.put("toolCallId", ended.toolCallId());
+                node.put("toolName", ended.toolName());
+                putToolResult(node, ended.result());
+            }
+            case AgentEvent.ContextCompacted compacted -> {
+                node = base(event, compacted.sessionId(), compacted.runId());
+                node.put("firstKeptEntryId", compacted.compaction().firstKeptEntryId());
+                node.put("summary", sanitize(compacted.compaction().summary()));
+                node.put("tokensBefore", compacted.compaction().tokensBefore());
+                node.put("tokensAfter", compacted.compaction().tokensAfter());
+            }
+            case AgentEvent.TurnEnd ended -> {
+                node = base(event, ended.sessionId(), ended.runId());
+                node.put("turnIndex", ended.turnIndex());
+                putAssistant(node, ended.assistantMessage());
+                node.put("toolResultCount", ended.toolResults().size());
+            }
+            case AgentEvent.RunCompleted completed -> {
+                node = base(event, completed.sessionId(), completed.runId());
+                putResult(node, completed.result());
+            }
+            case AgentEvent.RunFailed failed -> {
+                node = base(event, failed.sessionId(), failed.runId());
+                node.put("state", failed.terminalState().name());
+                putError(node, failed.error());
+            }
+            case AgentEvent.ApprovalRequested requested -> {
+                node = base(event, requested.sessionId(), requested.runId());
+                node.set("batch", approvalBatchNode(requested.batch()));
+            }
+            case AgentEvent.ApprovalResolved resolved -> {
+                node = base(event, resolved.sessionId(), resolved.runId());
+                node.put("batchVersion", resolved.batchVersion());
+                node.set("approval", approvalViewNode(resolved.approval()));
+            }
+            case AgentEvent.RunSuspended suspended -> {
+                node = base(event, suspended.sessionId(), suspended.runId());
+                node.put("batchId", suspended.batchId());
+                node.put("turnIndex", suspended.turnIndex());
+            }
+            case AgentEvent.RunResumed resumed -> {
+                node = base(event, resumed.sessionId(), resumed.runId());
+                node.put("batchId", resumed.batchId());
+                node.put("turnIndex", resumed.turnIndex());
+            }
+            case AgentEvent.ModelCallStarted started -> {
+                node = base(event, started.sessionId(), started.runId());
+                node.put("turnIndex", started.turnIndex());
+                node.put("attempt", started.attempt());
+                node.put("provider", sanitize(started.provider()));
+                node.put("api", sanitize(started.api()));
+                node.put("model", sanitize(started.model()));
+            }
+            case AgentEvent.ModelCallEnded ended -> {
+                node = base(event, ended.sessionId(), ended.runId());
+                node.put("turnIndex", ended.turnIndex());
+                node.put("attempt", ended.attempt());
+                node.set("usage", usageNode(ended.usage()));
+                node.put("durationMs", durationMillis(ended.duration()));
+                node.put("outcome", sanitize(ended.outcome()));
+            }
+            case AgentEvent.OutputCorrectionRequested correction -> {
+                node = base(event, correction.sessionId(), correction.runId());
+                node.put("turnIndex", correction.turnIndex());
+                node.put("attempt", correction.attempt());
+                node.put("strategy", sanitize(correction.strategy()));
+                node.put("reason", sanitize(correction.reason()));
+            }
+            case AgentEvent.SubRunEnded ended -> {
+                node = base(event, ended.sessionId(), ended.runId());
+                node.put("childSessionId", sanitize(ended.childSessionId()));
+                node.put("childRunId", sanitize(ended.childRunId()));
+                node.put("outcome", sanitize(ended.outcome()));
+            }
+            default -> throw new IllegalArgumentException("Unsupported agent event: " + event.getClass().getName());
         }
         return node;
     }
@@ -200,6 +267,30 @@ public final class AgentEventSerializer {
         if (event instanceof AgentEvent.RunFailed) {
             return "run_failed";
         }
+        if (event instanceof AgentEvent.ApprovalRequested) {
+            return "approval_requested";
+        }
+        if (event instanceof AgentEvent.ApprovalResolved) {
+            return "approval_resolved";
+        }
+        if (event instanceof AgentEvent.RunSuspended) {
+            return "run_suspended";
+        }
+        if (event instanceof AgentEvent.RunResumed) {
+            return "run_resumed";
+        }
+        if (event instanceof AgentEvent.ModelCallStarted) {
+            return "model_call_started";
+        }
+        if (event instanceof AgentEvent.ModelCallEnded) {
+            return "model_call_ended";
+        }
+        if (event instanceof AgentEvent.OutputCorrectionRequested) {
+            return "output_correction_requested";
+        }
+        if (event instanceof AgentEvent.SubRunEnded) {
+            return "sub_run_ended";
+        }
         throw new IllegalArgumentException("Unsupported agent event: " + event.getClass().getName());
     }
 
@@ -226,6 +317,7 @@ public final class AgentEventSerializer {
         if (message instanceof UserMessage user) {
             node.put("messageType", "user");
             node.put("text", sanitize(textOf(user.content())));
+            putAttachments(node, user.content());
         } else if (message instanceof AssistantMessage assistant) {
             node.put("messageType", "assistant");
             putAssistant(node, assistant);
@@ -237,6 +329,7 @@ public final class AgentEventSerializer {
             node.put("toolCallId", result.toolCallId());
             node.put("toolName", result.toolName());
             node.put("text", sanitize(textOf(result.content())));
+            putAttachments(node, result.content());
             node.put("isError", result.isError());
             node.put("durationMillis", result.duration().toMillis());
         } else {
@@ -247,6 +340,7 @@ public final class AgentEventSerializer {
     /** Adds visible assistant output and accounting while omitting replay signatures and images. */
     private static void putAssistant(ObjectNode node, AssistantMessage message) {
         node.put("text", sanitize(message.text()));
+        putAttachments(node, message.content());
         node.put("toolCallCount", message.toolCalls().size());
         node.put("stopReason", message.stopReason().name());
         if (message.errorMessage() != null) {
@@ -332,6 +426,7 @@ public final class AgentEventSerializer {
     /** Adds safe tool outcome fields and redacted optional details. */
     private void putToolResult(ObjectNode node, ToolResult result) {
         node.put("text", sanitize(result.text()));
+        putAttachments(node, result.content());
         node.put("isError", result.isError());
         node.put("terminate", result.terminate());
         node.put("durationMillis", result.duration().toMillis());
@@ -359,11 +454,106 @@ public final class AgentEventSerializer {
     /** Adds only the safe diagnostic contract of a Ja exception, never its cause or stack trace. */
     private static void putError(ObjectNode node, JaException error) {
         node.put("error", sanitize(error.getMessage()));
-        node.put("errorCode", error.errorCode().name());
+        node.put("errorCode", error.errorCode().code());
         node.put("code", error.code());
         node.put("retryable", error.retryable());
         if (error.httpStatus() != null) {
             node.put("httpStatus", error.httpStatus());
+        }
+    }
+
+    /** Emits the safe approval batch snapshot without raw tool arguments or session internals. */
+    private static ObjectNode approvalBatchNode(ApprovalBatchView batch) {
+        ObjectNode node = JsonNodeFactory.instance.objectNode();
+        node.put("batchId", batch.batchId());
+        node.put("runId", batch.runId());
+        node.put("batchVersion", batch.batchVersion());
+        node.put("expectedSessionVersion", batch.expectedSessionVersion());
+        node.put("serverTime", batch.serverTime().toString());
+        ArrayNode approvals = node.putArray("approvals");
+        for (ApprovalView view : batch.approvals()) {
+            approvals.add(approvalViewNode(view));
+        }
+        return node;
+    }
+
+    /** Projects only client-safe approval fields and redacts any secret in the argument summary. */
+    private static ObjectNode approvalViewNode(ApprovalView view) {
+        ApprovalRequest request = view.request();
+        ObjectNode node = JsonNodeFactory.instance.objectNode();
+        node.put("approvalId", request.approvalId());
+        node.put("toolCallId", request.toolCallId());
+        node.put("toolName", sanitize(request.toolName()));
+        node.put("reason", sanitize(request.reason()));
+        node.put("status", view.status().name());
+        node.put("createdAt", request.createdAt().toString());
+        node.put("expiresAt", request.expiresAt().toString());
+        node.set("argumentSummary", jsonValue(request.argumentSummary()));
+        ApprovalResolution resolution = view.resolution();
+        if (resolution == null) {
+            node.putNull("resolution");
+        } else {
+            node.set("resolution", approvalResolutionNode(resolution));
+        }
+        return node;
+    }
+
+    /** Emits the recorded decision metadata with free-form explanation text sanitized. */
+    private static ObjectNode approvalResolutionNode(ApprovalResolution resolution) {
+        ObjectNode node = JsonNodeFactory.instance.objectNode();
+        node.put("approvalId", resolution.approvalId());
+        node.put("decision", resolution.decision().name());
+        node.put("decidedBy", sanitize(resolution.decidedBy()));
+        node.put("reason", sanitize(resolution.reason()));
+        node.put("decidedAt", resolution.decidedAt().toString());
+        return node;
+    }
+
+    /** Builds the nested safe token accounting object used by model-call telemetry events. */
+    private static ObjectNode usageNode(Usage usage) {
+        ObjectNode node = JsonNodeFactory.instance.objectNode();
+        putUsage(node, usage);
+        return node;
+    }
+
+    /** Converts a duration to milliseconds without throwing for extreme event-supplied durations. */
+    private static long durationMillis(Duration duration) {
+        try {
+            return duration.toMillis();
+        } catch (ArithmeticException overflow) {
+            return duration.isNegative() ? Long.MIN_VALUE : Long.MAX_VALUE;
+        }
+    }
+
+    /**
+     * Emits only safe attachment metadata and never reads base64 payloads for SSE clients.
+     *
+     * <p>Attachment bodies are intentionally excluded from browser frames; clients that need an
+     * upload preview already own the local file reference.
+     */
+    private static void putAttachments(ObjectNode node, List<ContentBlock> content) {
+        List<AttachmentContent> attachments = content.stream()
+                .filter(AttachmentContent.class::isInstance)
+                .map(AttachmentContent.class::cast)
+                .toList();
+        if (attachments.isEmpty()) {
+            return;
+        }
+        ArrayNode array = node.putArray("attachments");
+        for (AttachmentContent attachment : attachments) {
+            ObjectNode item = JsonNodeFactory.instance.objectNode();
+            if (attachment instanceof ImageContent image) {
+                item.put("type", "image");
+                item.put("mimeType", image.mimeType());
+            } else if (attachment instanceof DocumentContent document) {
+                item.put("type", "document");
+                item.put("mimeType", document.mimeType());
+                item.put("fileName", document.fileName());
+            } else {
+                item.put("type", attachment.modality().name().toLowerCase(Locale.ROOT));
+                item.put("mimeType", attachment.mimeType());
+            }
+            array.add(item);
         }
     }
 

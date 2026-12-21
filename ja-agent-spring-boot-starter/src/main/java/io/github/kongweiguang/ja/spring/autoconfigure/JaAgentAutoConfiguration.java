@@ -2,6 +2,7 @@
 package io.github.kongweiguang.ja.spring.autoconfigure;
 
 import io.github.kongweiguang.ja.ai.domain.json.JsonCodec;
+import io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits;
 import io.github.kongweiguang.ja.ai.domain.model.CompatibilityProfile;
 import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
 import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
@@ -15,20 +16,25 @@ import io.github.kongweiguang.ja.ai.domain.spi.RetryPolicy;
 import io.github.kongweiguang.ja.ai.infrastructure.http.OkHttpTransport;
 import io.github.kongweiguang.ja.ai.infrastructure.json.JacksonJsonCodec;
 import io.github.kongweiguang.ja.agent.application.AgentRuntime;
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalPolicy;
+import io.github.kongweiguang.ja.agent.domain.approval.DefaultApprovalArgumentProjector;
 import io.github.kongweiguang.ja.agent.domain.context.ContextBudget;
 import io.github.kongweiguang.ja.agent.domain.context.DefaultCompactionStrategy;
 import io.github.kongweiguang.ja.agent.domain.context.PromptSection;
 import io.github.kongweiguang.ja.agent.domain.extension.AgentExtension;
 import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
 import io.github.kongweiguang.ja.agent.domain.middleware.ToolGuardrail;
+import io.github.kongweiguang.ja.agent.domain.output.OutputContract;
 import io.github.kongweiguang.ja.agent.domain.run.RunContext;
 import io.github.kongweiguang.ja.agent.domain.session.SessionStore;
+import io.github.kongweiguang.ja.agent.domain.subrun.SubRunPolicy;
 import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.infrastructure.store.InMemorySessionStore;
 import io.github.kongweiguang.ja.agent.infrastructure.store.JsonlSessionStore;
 import io.github.kongweiguang.ja.spring.properties.JaAgentProperties;
 import java.net.URI;
 import java.nio.file.Path;
+import java.time.Clock;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
@@ -147,10 +153,15 @@ public class JaAgentAutoConfiguration {
             ObjectProvider<ToolGuardrail> guardrails,
             ObjectProvider<AgentExtension> extensions,
             ObjectProvider<PromptSection> promptSections,
+            ObjectProvider<OutputContract<?>> outputContracts,
+            ObjectProvider<Clock> clock,
             ObjectProvider<AgentRuntimeCustomizer> customizers,
             JaToolBeanScanner toolScanner,
             ConfigurableApplicationContext applicationContext) {
         toolScanner.scan(applicationContext);
+        JaAgentProperties.ApprovalProperties approval = properties.getApproval();
+        JaAgentProperties.SubrunProperties subrun = properties.getSubrun();
+        JaAgentProperties.AttachmentProperties attachments = properties.getAttachments();
         AgentRuntime.Builder builder = AgentRuntime.builder()
                 .model(modelRef(properties.getModel()))
                 .credentialResolver(credentialResolver)
@@ -163,7 +174,23 @@ public class JaAgentAutoConfiguration {
                 .followUpMode(properties.getFollowUpMode())
                 .thinkingLevel(properties.getModel().getThinkingLevel())
                 .sessionStore(sessionStore.getIfAvailable(InMemorySessionStore::new))
-                .compaction(contextBudget(properties), new DefaultCompactionStrategy());
+                .compaction(contextBudget(properties), new DefaultCompactionStrategy())
+                .approvalPolicy(new ApprovalPolicy(
+                        approval.getTimeout(),
+                        DefaultApprovalArgumentProjector.strictDefault(),
+                        approval.getPolicyRevision()))
+                .subRunPolicy(new SubRunPolicy(
+                        subrun.getMaxDepth(),
+                        subrun.getMaxConcurrentChildren(),
+                        subrun.isInheritAttachments(),
+                        subrun.getAllowedTools()))
+                .enableSubtaskTool(subrun.isEnableSubtaskTool())
+                .attachmentLimits(new AttachmentLimits(
+                        attachments.getMaxFileBytes(),
+                        attachments.getMaxRequestBytes(),
+                        attachments.getMaxAttachmentsPerMessage(),
+                        attachments.getMaxAttachmentsPerRequest(),
+                        AttachmentLimits.defaults().allowedMimeTypes()));
 
         // Request defaults run first so application middleware can intentionally override them.
         if (properties.getModel().getTemperature() != null
@@ -176,6 +203,8 @@ public class JaAgentAutoConfiguration {
         guardrails.orderedStream().forEach(builder::guardrail);
         extensions.orderedStream().forEach(builder::extension);
         promptSections.orderedStream().forEach(builder::promptSection);
+        outputContracts.orderedStream().forEach(builder::outputContract);
+        clock.ifAvailable(builder::clock);
         customizers.orderedStream().forEach(customizer -> customizer.customize(builder));
         return builder.build();
     }
@@ -248,12 +277,12 @@ public class JaAgentAutoConfiguration {
      *
      * @author kongweiguang
      */
-    private static final class ModelRequestMiddleware implements AgentMiddleware {
+    static final class ModelRequestMiddleware implements AgentMiddleware {
         private final Double temperature;
         private final Integer maxTokens;
 
         /** Captures only non-secret request defaults, never the containing properties object. */
-        private ModelRequestMiddleware(JaAgentProperties.ModelProperties model) {
+        ModelRequestMiddleware(JaAgentProperties.ModelProperties model) {
             temperature = model.getTemperature();
             maxTokens = model.getMaxTokens();
         }
@@ -267,17 +296,10 @@ public class JaAgentAutoConfiguration {
         /** Copies the immutable request while replacing only configured sampling values. */
         @Override
         public CompletionRequest prepareRequest(RunContext context, CompletionRequest request) {
-            CompletionRequest.Builder builder = CompletionRequest.builder()
-                    .model(request.model())
-                    .systemPrompt(request.systemPrompt())
-                    .messages(request.messages())
-                    .tools(request.tools())
-                    .thinkingLevel(request.thinkingLevel())
+            return CompletionRequest.Builder.from(request)
                     .temperature(temperature == null ? request.temperature() : temperature)
                     .maxTokens(maxTokens == null ? request.maxTokens() : maxTokens)
-                    .headers(request.headers())
-                    .metadata(request.metadata());
-            return builder.build();
+                    .build();
         }
     }
 }

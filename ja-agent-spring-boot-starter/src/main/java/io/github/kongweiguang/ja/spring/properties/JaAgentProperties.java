@@ -2,12 +2,14 @@
 package io.github.kongweiguang.ja.spring.properties;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits;
 import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
 import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
 import io.github.kongweiguang.ja.agent.domain.session.QueueDrainMode;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionMode;
 import java.net.URI;
 import java.time.Duration;
+import java.util.Set;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.NestedConfigurationProperty;
 
@@ -36,6 +38,14 @@ public class JaAgentProperties {
     private final CompactionProperties compaction = new CompactionProperties();
     @NestedConfigurationProperty
     private final RetryProperties retry = new RetryProperties();
+    @NestedConfigurationProperty
+    private final ObservabilityProperties observability = new ObservabilityProperties();
+    @NestedConfigurationProperty
+    private final ApprovalProperties approval = new ApprovalProperties();
+    @NestedConfigurationProperty
+    private final SubrunProperties subrun = new SubrunProperties();
+    @NestedConfigurationProperty
+    private final AttachmentProperties attachments = new AttachmentProperties();
 
     /** Returns whether auto-configuration is enabled. */
     public boolean isEnabled() {
@@ -125,6 +135,26 @@ public class JaAgentProperties {
     /** Returns provider retry settings. */
     public RetryProperties getRetry() {
         return retry;
+    }
+
+    /** Returns optional observability middleware settings. */
+    public ObservabilityProperties getObservability() {
+        return observability;
+    }
+
+    /** Returns approval policy settings. */
+    public ApprovalProperties getApproval() {
+        return approval;
+    }
+
+    /** Returns sub-run policy settings. */
+    public SubrunProperties getSubrun() {
+        return subrun;
+    }
+
+    /** Returns attachment budget settings. */
+    public AttachmentProperties getAttachments() {
+        return attachments;
     }
 
     /** Supported built-in session store types. */
@@ -380,5 +410,240 @@ public class JaAgentProperties {
         public void setMaxDelay(Duration maxDelay) {
             this.maxDelay = maxDelay;
         }
+    }
+
+    /**
+     * Optional observability auto-configuration and low-cardinality allowlists.
+     *
+     * @author kongweiguang
+     */
+    public static class ObservabilityProperties {
+        private boolean enabled = true;
+        private boolean metricsEnabled = true;
+        private boolean tracingEnabled;
+        private boolean histogramEnabled;
+        private Set<String> allowedProviders = Set.of("openai", "anthropic", "mock");
+        private Set<String> allowedModels = Set.of();
+        private Set<String> allowedToolNames = Set.of();
+
+        /** Returns whether the observability auto-configuration is active. */
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        /** Sets whether the observability auto-configuration is active. */
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        /** Returns whether Micrometer metrics are enabled. */
+        public boolean isMetricsEnabled() {
+            return metricsEnabled;
+        }
+
+        /** Sets whether Micrometer metrics are enabled. */
+        public void setMetricsEnabled(boolean metricsEnabled) {
+            this.metricsEnabled = metricsEnabled;
+        }
+
+        /** Returns whether Micrometer Observation tracing is enabled. */
+        public boolean isTracingEnabled() {
+            return tracingEnabled;
+        }
+
+        /** Sets whether Micrometer Observation tracing is enabled. */
+        public void setTracingEnabled(boolean tracingEnabled) {
+            this.tracingEnabled = tracingEnabled;
+        }
+
+        /** Returns whether exported timers publish percentile histograms. */
+        public boolean isHistogramEnabled() {
+            return histogramEnabled;
+        }
+
+        /** Sets whether exported timers publish percentile histograms. */
+        public void setHistogramEnabled(boolean histogramEnabled) {
+            this.histogramEnabled = histogramEnabled;
+        }
+
+        /** Returns allowed provider tag values; everything else maps to other. */
+        public Set<String> getAllowedProviders() {
+            return allowedProviders;
+        }
+
+        /** Sets allowed provider tag values. */
+        public void setAllowedProviders(Set<String> allowedProviders) {
+            this.allowedProviders = copySet(allowedProviders);
+        }
+
+        /** Returns allowed model identifiers; everything else maps to other. */
+        public Set<String> getAllowedModels() {
+            return allowedModels;
+        }
+
+        /** Sets allowed model identifiers. */
+        public void setAllowedModels(Set<String> allowedModels) {
+            this.allowedModels = copySet(allowedModels);
+        }
+
+        /** Returns allowed tool names; everything else maps to other. */
+        public Set<String> getAllowedToolNames() {
+            return allowedToolNames;
+        }
+
+        /** Sets allowed tool names. */
+        public void setAllowedToolNames(Set<String> allowedToolNames) {
+            this.allowedToolNames = copySet(allowedToolNames);
+        }
+    }
+
+    /**
+     * Approval policy timeout, modification, and policy revision identity.
+     *
+     * @author kongweiguang
+     */
+    public static class ApprovalProperties {
+        private Duration timeout = Duration.ofHours(24);
+        private String policyRevision = "v1";
+
+        /** Returns the lifetime applied to newly created approval requests. */
+        public Duration getTimeout() {
+            return timeout;
+        }
+
+        /** Sets the lifetime applied to newly created approval requests. */
+        public void setTimeout(Duration timeout) {
+            this.timeout = timeout;
+        }
+
+        /** Returns the persisted approval policy revision. */
+        public String getPolicyRevision() {
+            return policyRevision;
+        }
+
+        /** Sets the persisted approval policy revision. */
+        public void setPolicyRevision(String policyRevision) {
+            this.policyRevision = policyRevision;
+        }
+    }
+
+    /**
+     * Sub-run depth, concurrency, attachment inheritance, and delegated tool settings.
+     *
+     * @author kongweiguang
+     */
+    public static class SubrunProperties {
+        private int maxDepth = 2;
+        private int maxConcurrentChildren = 4;
+        private boolean inheritAttachments;
+        private boolean enableSubtaskTool;
+        private Set<String> allowedTools = Set.of();
+
+        /** Returns the maximum child run depth. */
+        public int getMaxDepth() {
+            return maxDepth;
+        }
+
+        /** Sets the maximum child run depth. */
+        public void setMaxDepth(int maxDepth) {
+            this.maxDepth = maxDepth;
+        }
+
+        /** Returns the maximum concurrent child runs per parent run. */
+        public int getMaxConcurrentChildren() {
+            return maxConcurrentChildren;
+        }
+
+        /** Sets the maximum concurrent child runs per parent run. */
+        public void setMaxConcurrentChildren(int maxConcurrentChildren) {
+            this.maxConcurrentChildren = maxConcurrentChildren;
+        }
+
+        /** Returns whether children may inherit authorized parent attachments. */
+        public boolean isInheritAttachments() {
+            return inheritAttachments;
+        }
+
+        /** Sets whether children may inherit authorized parent attachments. */
+        public void setInheritAttachments(boolean inheritAttachments) {
+            this.inheritAttachments = inheritAttachments;
+        }
+
+        /** Returns whether the built-in subtask tool is registered. */
+        public boolean isEnableSubtaskTool() {
+            return enableSubtaskTool;
+        }
+
+        /** Sets whether the built-in subtask tool is registered. */
+        public void setEnableSubtaskTool(boolean enableSubtaskTool) {
+            this.enableSubtaskTool = enableSubtaskTool;
+        }
+
+        /** Returns the delegated tool allowlist; empty inherits parent tools. */
+        public Set<String> getAllowedTools() {
+            return allowedTools;
+        }
+
+        /** Sets the delegated tool allowlist. */
+        public void setAllowedTools(Set<String> allowedTools) {
+            this.allowedTools = copySet(allowedTools);
+        }
+    }
+
+    /**
+     * Attachment byte, count, and format budget applied before provider mapping.
+     *
+     * @author kongweiguang
+     */
+    public static class AttachmentProperties {
+        private long maxFileBytes = AttachmentLimits.DEFAULT_MAX_FILE_BYTES;
+        private long maxRequestBytes = AttachmentLimits.DEFAULT_MAX_REQUEST_BYTES;
+        private int maxAttachmentsPerMessage = AttachmentLimits.DEFAULT_MAX_ATTACHMENTS_PER_MESSAGE;
+        private int maxAttachmentsPerRequest = AttachmentLimits.DEFAULT_MAX_ATTACHMENTS_PER_REQUEST;
+
+        /** Returns the decoded byte cap for one attachment. */
+        public long getMaxFileBytes() {
+            return maxFileBytes;
+        }
+
+        /** Sets the decoded byte cap for one attachment. */
+        public void setMaxFileBytes(long maxFileBytes) {
+            this.maxFileBytes = maxFileBytes;
+        }
+
+        /** Returns the decoded byte cap across one request. */
+        public long getMaxRequestBytes() {
+            return maxRequestBytes;
+        }
+
+        /** Sets the decoded byte cap across one request. */
+        public void setMaxRequestBytes(long maxRequestBytes) {
+            this.maxRequestBytes = maxRequestBytes;
+        }
+
+        /** Returns the attachment count cap for one message. */
+        public int getMaxAttachmentsPerMessage() {
+            return maxAttachmentsPerMessage;
+        }
+
+        /** Sets the attachment count cap for one message. */
+        public void setMaxAttachmentsPerMessage(int maxAttachmentsPerMessage) {
+            this.maxAttachmentsPerMessage = maxAttachmentsPerMessage;
+        }
+
+        /** Returns the attachment count cap across one request. */
+        public int getMaxAttachmentsPerRequest() {
+            return maxAttachmentsPerRequest;
+        }
+
+        /** Sets the attachment count cap across one request. */
+        public void setMaxAttachmentsPerRequest(int maxAttachmentsPerRequest) {
+            this.maxAttachmentsPerRequest = maxAttachmentsPerRequest;
+        }
+    }
+
+    /** Copies a nullable set defensively for immutable property snapshots. */
+    private static Set<String> copySet(Set<String> values) {
+        return values == null ? Set.of() : Set.copyOf(values);
     }
 }

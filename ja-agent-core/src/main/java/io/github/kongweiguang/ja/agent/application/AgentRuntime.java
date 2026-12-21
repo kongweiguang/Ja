@@ -7,6 +7,12 @@ import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.domain.spi.CredentialResolver;
 import io.github.kongweiguang.ja.ai.domain.spi.Credentials;
 import io.github.kongweiguang.ja.ai.domain.spi.ProviderRegistry;
+import io.github.kongweiguang.ja.ai.application.media.AttachmentPolicy;
+import io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits;
+import io.github.kongweiguang.ja.agent.application.output.ToolFallbackStrategy;
+import io.github.kongweiguang.ja.agent.application.subrun.DelegateSubtaskTool;
+import io.github.kongweiguang.ja.agent.application.subrun.GetSubtaskResultTool;
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalPolicy;
 import io.github.kongweiguang.ja.agent.domain.context.CompactionStrategy;
 import io.github.kongweiguang.ja.agent.domain.context.ContextBudget;
 import io.github.kongweiguang.ja.agent.domain.context.DefaultCompactionStrategy;
@@ -14,12 +20,14 @@ import io.github.kongweiguang.ja.agent.domain.context.PromptSection;
 import io.github.kongweiguang.ja.agent.domain.extension.AgentExtension;
 import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
 import io.github.kongweiguang.ja.agent.domain.middleware.ToolGuardrail;
+import io.github.kongweiguang.ja.agent.domain.output.OutputContract;
 import io.github.kongweiguang.ja.agent.domain.session.QueueDrainMode;
 import io.github.kongweiguang.ja.agent.domain.session.SessionConflictException;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
 import io.github.kongweiguang.ja.agent.domain.session.SessionNotFoundException;
 import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.domain.session.SessionStore;
+import io.github.kongweiguang.ja.agent.domain.subrun.SubRunPolicy;
 import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.domain.tool.DefaultToolOutputProjector;
 import io.github.kongweiguang.ja.agent.domain.tool.JsonSchemaValidator;
@@ -28,10 +36,12 @@ import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionMode;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolOutputProjector;
 import io.github.kongweiguang.ja.agent.infrastructure.schema.NetworkntJsonSchemaValidator;
 import io.github.kongweiguang.ja.agent.infrastructure.store.InMemorySessionStore;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -56,6 +66,7 @@ public final class AgentRuntime implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(AgentRuntime.class);
     private static final int MAX_CONCURRENT_RUNS = 10_000;
     private static final long EXECUTOR_TERMINATION_WAIT_MILLIS = 500L;
+    private static final Duration APPROVAL_SCAN_INTERVAL = Duration.ofSeconds(30);
     private static final String DEFAULT_TITLE = "New session";
 
     private final ModelRef model;
@@ -77,14 +88,24 @@ public final class AgentRuntime implements AutoCloseable {
     private final ToolOutputProjector toolOutputProjector;
     private final ThinkingLevel thinkingLevel;
     private final JsonSchemaValidator schemaValidator;
+    private final ApprovalPolicy approvalPolicy;
+    private final Clock clock;
+    private final AttachmentLimits attachmentLimits;
+    private final Map<String, OutputContract<?>> outputContracts;
+    private final SubRunPolicy subRunPolicy;
+    private final boolean subtaskToolEnabled;
+    private final AttachmentPolicy attachmentPolicy;
     private final ExecutorService executor;
     private final ExecutorService toolExecutor;
     private final Duration shutdownTimeout;
     private final ConcurrentHashMap<SessionKey, AgentSession> sessions = new ConcurrentHashMap<>();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AgentLoop loop;
+    private final ApprovalCoordinator approvalCoordinator;
+    private final SubRunExecutor subRunExecutor;
+    private final ApprovalExpiryScheduler expiryScheduler;
 
-    /** Freezes builder state and creates the shared named-virtual-thread run executor. */
+    /** Freezes builder state, registers built-ins, and creates shared named-virtual-thread executors. */
     private AgentRuntime(Builder builder) {
         model = builder.model;
         credentialResolver = builder.credentialResolver;
@@ -93,7 +114,14 @@ public final class AgentRuntime implements AutoCloseable {
                 : builder.providerRegistry;
         systemPrompt = builder.systemPrompt;
         promptSections = sortedPromptSections(builder.promptSections);
-        tools = builder.tools.freeze();
+        approvalPolicy = builder.approvalPolicy;
+        clock = builder.clock;
+        attachmentLimits = builder.attachmentLimits;
+        outputContracts = Map.copyOf(builder.outputContracts);
+        subRunPolicy = builder.subRunPolicy;
+        subtaskToolEnabled = builder.enableSubtaskTool;
+        attachmentPolicy = new AttachmentPolicy(attachmentLimits);
+        tools = buildFrozenTools(builder, this);
         middlewares = sortedMiddlewares(builder.middlewares);
         guardrails = List.copyOf(builder.guardrails);
         extensions = List.copyOf(builder.extensions);
@@ -123,6 +151,25 @@ public final class AgentRuntime implements AutoCloseable {
                 new SynchronousQueue<>(),
                 new NamedVirtualThreadFactory("ja-tool-invoke-"));
         loop = new AgentLoop(this);
+        approvalCoordinator = new ApprovalCoordinator(this);
+        subRunExecutor = new DefaultSubRunExecutor(this);
+        expiryScheduler = new ApprovalExpiryScheduler(this, APPROVAL_SCAN_INTERVAL);
+        expiryScheduler.start();
+    }
+
+    /**
+     * Copies user-registered tools, appends enabled built-in delegation tools, and freezes the catalog.
+     *
+     * <p>Copying prevents a rebuilt or reused builder from receiving duplicate built-in registrations
+     * while keeping the published catalog immutable for all sessions sharing this runtime.
+     */
+    private static ToolCatalog buildFrozenTools(Builder builder, AgentRuntime runtime) {
+        ToolCatalog catalog = builder.tools.copy();
+        if (builder.enableSubtaskTool) {
+            catalog.register(new DelegateSubtaskTool(runtime));
+            catalog.register(new GetSubtaskResultTool(runtime));
+        }
+        return catalog.freeze();
     }
 
     /** Creates a runtime builder with local deterministic infrastructure defaults. */
@@ -317,6 +364,69 @@ public final class AgentRuntime implements AutoCloseable {
         return schemaValidator;
     }
 
+    /** Returns the frozen approval policy shared by suspension and resume validation. */
+    public ApprovalPolicy approvalPolicy() {
+        return approvalPolicy;
+    }
+
+    /** Returns the server clock used for durable approval and entry timestamps. */
+    public Clock clock() {
+        return clock;
+    }
+
+    /** Returns the configured attachment limits used for request validation. */
+    public AttachmentLimits attachmentLimits() {
+        return attachmentLimits;
+    }
+
+    /** Returns the immutable registered structured-output contracts keyed by contract identity. */
+    public Map<String, OutputContract<?>> outputContracts() {
+        return outputContracts;
+    }
+
+    /** Returns the frozen sub-run policy controlling depth, concurrency, and tool inheritance. */
+    public SubRunPolicy subRunPolicy() {
+        return subRunPolicy;
+    }
+
+    /** Returns whether the built-in delegation tools are exposed in the frozen tool catalog. */
+    public boolean subtaskToolEnabled() {
+        return subtaskToolEnabled;
+    }
+
+    /** Resolves one registered structured-output contract by its stable identity. */
+    public Optional<OutputContract<?>> findOutputContract(String contractId) {
+        if (contractId == null) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(outputContracts.get(contractId));
+    }
+
+    /** Returns the runtime-scoped approval coordinator. */
+    public ApprovalCoordinator approvalCoordinator() {
+        return approvalCoordinator;
+    }
+
+    /** Returns the runtime-scoped sub-run executor. */
+    public SubRunExecutor subRunExecutor() {
+        return subRunExecutor;
+    }
+
+    /** Returns the attachment validation policy configured for this runtime. */
+    public AttachmentPolicy attachmentPolicy() {
+        return attachmentPolicy;
+    }
+
+    /** Returns the shared expiry scheduler scanning open sessions. */
+    public ApprovalExpiryScheduler expiryScheduler() {
+        return expiryScheduler;
+    }
+
+    /** Returns a snapshot of currently cached open session facades for expiry scanning. */
+    public List<AgentSession> cachedSessions() {
+        return List.copyOf(sessions.values());
+    }
+
     /** Returns the finite shutdown deadline applied by runtime and session closure. */
     public Duration shutdownTimeout() {
         return shutdownTimeout;
@@ -333,6 +443,7 @@ public final class AgentRuntime implements AutoCloseable {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
+        expiryScheduler.close();
         List<AgentSession> openSessions = List.copyOf(sessions.values());
         long startNanos = System.nanoTime();
         long budgetNanos = nanosSaturated(shutdownTimeout);
@@ -468,6 +579,12 @@ public final class AgentRuntime implements AutoCloseable {
         private ThinkingLevel thinkingLevel = ThinkingLevel.OFF;
         private JsonSchemaValidator schemaValidator = new NetworkntJsonSchemaValidator();
         private Duration shutdownTimeout = Duration.ofSeconds(5);
+        private ApprovalPolicy approvalPolicy = ApprovalPolicy.defaults();
+        private Clock clock = Clock.systemUTC();
+        private AttachmentLimits attachmentLimits = AttachmentLimits.defaults();
+        private final Map<String, OutputContract<?>> outputContracts = new LinkedHashMap<>();
+        private SubRunPolicy subRunPolicy = SubRunPolicy.defaults();
+        private boolean enableSubtaskTool;
 
         /** Creates an empty builder. */
         private Builder() {
@@ -508,8 +625,10 @@ public final class AgentRuntime implements AutoCloseable {
             return this;
         }
 
-        /** Registers one tool strategy. */
+        /** Registers one tool strategy while reserving the synthetic structured-output tool name. */
         public Builder tool(AgentTool value) {
+            Objects.requireNonNull(value, "tool");
+            rejectReservedToolName(value.definition().name());
             tools.register(value);
             return this;
         }
@@ -614,12 +733,74 @@ public final class AgentRuntime implements AutoCloseable {
             return this;
         }
 
-        /** Validates required state and builds an immutable shared runtime. */
+        /** Sets the approval lifetime, argument projection, and policy revision. */
+        public Builder approvalPolicy(ApprovalPolicy policy) {
+            approvalPolicy = Objects.requireNonNull(policy, "approvalPolicy");
+            return this;
+        }
+
+        /** Sets the server clock used for durable entry and approval timestamps. */
+        public Builder clock(Clock value) {
+            clock = Objects.requireNonNull(value, "clock");
+            return this;
+        }
+
+        /** Sets the attachment byte and count budget enforced before model requests. */
+        public Builder attachmentLimits(AttachmentLimits limits) {
+            attachmentLimits = Objects.requireNonNull(limits, "attachmentLimits");
+            return this;
+        }
+
+        /**
+         * Registers one structured-output contract by its stable identity.
+         *
+         * <p>Re-registering the same shape fingerprint is an idempotent no-op; reusing an identity with
+         * a different result type or schema is rejected so persisted runs cannot bind the wrong type.
+         */
+        public Builder outputContract(OutputContract<?> contract) {
+            Objects.requireNonNull(contract, "outputContract");
+            OutputContract<?> existing = outputContracts.get(contract.id());
+            if (existing != null) {
+                if (!existing.fingerprint().equals(contract.fingerprint())) {
+                    throw JaException.invalidArgument(
+                            "OutputContract '" + contract.id()
+                                    + "' is already registered with a different fingerprint");
+                }
+                return this;
+            }
+            outputContracts.put(contract.id(), contract);
+            return this;
+        }
+
+        /** Sets the child-run depth, concurrency, inheritance, and tool allow-list policy. */
+        public Builder subRunPolicy(SubRunPolicy policy) {
+            subRunPolicy = Objects.requireNonNull(policy, "subRunPolicy");
+            return this;
+        }
+
+        /** Enables the built-in delegate_subtask and get_subtask_result tools when true. */
+        public Builder enableSubtaskTool(boolean enabled) {
+            enableSubtaskTool = enabled;
+            return this;
+        }
+
+        /** Validates required state, rejects reserved tool names, and builds an immutable runtime. */
         public AgentRuntime build() {
             if (model == null) {
                 throw JaException.invalidArgument("model is required");
             }
+            for (AgentTool tool : tools.tools()) {
+                rejectReservedToolName(tool.definition().name());
+            }
             return new AgentRuntime(this);
+        }
+
+        /** Rejects user tools which collide with the synthetic structured-output protocol tool. */
+        private static void rejectReservedToolName(String name) {
+            if (ToolFallbackStrategy.isSyntheticTool(name)) {
+                throw JaException.invalidArgument(
+                        "Tool name '" + name + "' is reserved for structured-output submission");
+            }
         }
     }
 }
