@@ -1,0 +1,280 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+package io.github.kongweiguang.ja.store.jdbc;
+
+import io.github.kongweiguang.ja.agent.domain.session.SessionStorageException;
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import javax.sql.DataSource;
+
+/**
+ * Idempotent relational schema owner for the JDBC session repository adapter.
+ *
+ * <p>All identifiers are fixed DDL constants; runtime values are never interpolated into SQL. The
+ * installation borrows and returns connections but never closes the supplied {@link DataSource}.
+ *
+ * @author kongweiguang
+ */
+public final class JdbcSessionSchema {
+    /** Session header table. */
+    public static final String SESSION_TABLE = "ja_session";
+    /** Append-only entry table. */
+    public static final String ENTRY_TABLE = "ja_session_entry";
+    /** Idempotency operation table. */
+    public static final String OPERATION_TABLE = "ja_session_operation";
+
+    private static final String SESSION_COLUMNS =
+            "id, tenant_id, user_id, version, tip_entry_id, title, metadata_json, "
+                    + "created_at_ms, updated_at_ms";
+    private static final String ENTRY_COLUMNS =
+            "id, session_id, parent_id, revision, entry_type, payload_json, created_at_ms";
+    private static final String OPERATION_COLUMNS = "session_id, operation_key, run_id, created_at_ms";
+
+    private static final String CREATE_SESSION_TABLE =
+            """
+            CREATE TABLE IF NOT EXISTS ja_session (
+                id VARCHAR(128) PRIMARY KEY,
+                tenant_id VARCHAR(128) NOT NULL,
+                user_id VARCHAR(128) NOT NULL,
+                version BIGINT NOT NULL,
+                tip_entry_id VARCHAR(128),
+                title VARCHAR(255),
+                metadata_json TEXT NOT NULL,
+                created_at_ms BIGINT NOT NULL,
+                updated_at_ms BIGINT NOT NULL
+            )
+            """;
+    private static final String CREATE_ENTRY_TABLE =
+            """
+            CREATE TABLE IF NOT EXISTS ja_session_entry (
+                id VARCHAR(128) PRIMARY KEY,
+                session_id VARCHAR(128) NOT NULL,
+                parent_id VARCHAR(128),
+                revision BIGINT NOT NULL,
+                entry_type VARCHAR(64) NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at_ms BIGINT NOT NULL,
+                CONSTRAINT uq_ja_session_entry_revision UNIQUE (session_id, revision),
+                CONSTRAINT fk_ja_session_entry_session FOREIGN KEY (session_id)
+                    REFERENCES ja_session (id) ON DELETE CASCADE
+            )
+            """;
+    private static final String CREATE_OPERATION_TABLE =
+            """
+            CREATE TABLE IF NOT EXISTS ja_session_operation (
+                session_id VARCHAR(128) NOT NULL,
+                operation_key VARCHAR(256) NOT NULL,
+                run_id VARCHAR(128) NOT NULL,
+                created_at_ms BIGINT NOT NULL,
+                PRIMARY KEY (session_id, operation_key),
+                CONSTRAINT fk_ja_session_operation_session FOREIGN KEY (session_id)
+                    REFERENCES ja_session (id) ON DELETE CASCADE
+            )
+            """;
+    private static final String CREATE_SESSION_INDEX =
+            "CREATE INDEX idx_ja_session_tenant_user_updated ON ja_session "
+                    + "(tenant_id, user_id, updated_at_ms)";
+    private static final String CREATE_ENTRY_INDEX =
+            "CREATE INDEX idx_ja_session_entry_session_parent ON ja_session_entry "
+                    + "(session_id, parent_id)";
+
+    /** Creates the schema and its indexes when absent; repeated installation is safe. */
+    public static void install(DataSource dataSource) {
+        Objects.requireNonNull(dataSource, "dataSource");
+        JdbcTransactions.execute(dataSource, "install schema", connection -> {
+            execute(connection, CREATE_SESSION_TABLE);
+            execute(connection, CREATE_ENTRY_TABLE);
+            execute(connection, CREATE_OPERATION_TABLE);
+            ensureIndex(connection, SESSION_TABLE, "idx_ja_session_tenant_user_updated", CREATE_SESSION_INDEX);
+            ensureIndex(connection, ENTRY_TABLE, "idx_ja_session_entry_session_parent", CREATE_ENTRY_INDEX);
+            verify(connection);
+            return null;
+        });
+    }
+
+    /**
+     * Verifies required tables, explicit columns, indexes, and the entry revision uniqueness rule.
+     *
+     * @return {@code true} when the complete required schema is usable
+     * @throws SessionStorageException when the schema is absent, incomplete, or not accessible
+     */
+    public static boolean verify(DataSource dataSource) {
+        Objects.requireNonNull(dataSource, "dataSource");
+        try (Connection connection = dataSource.getConnection()) {
+            verify(connection);
+            return true;
+        } catch (SQLException error) {
+            throw JdbcTransactions.storage("verify schema", error);
+        }
+    }
+
+    /** Verifies through an existing connection so installation can validate before committing. */
+    private static void verify(Connection connection) throws SQLException {
+        verifyColumns(connection, SESSION_TABLE, SESSION_COLUMNS);
+        verifyColumns(connection, ENTRY_TABLE, ENTRY_COLUMNS);
+        verifyColumns(connection, OPERATION_TABLE, OPERATION_COLUMNS);
+        requireIndex(
+                connection,
+                SESSION_TABLE,
+                "idx_ja_session_tenant_user_updated",
+                false,
+                List.of("tenant_id", "user_id", "updated_at_ms"));
+        requireIndex(
+                connection,
+                ENTRY_TABLE,
+                "idx_ja_session_entry_session_parent",
+                false,
+                List.of("session_id", "parent_id"));
+        requireIndex(connection, ENTRY_TABLE, null, true, List.of("session_id", "revision"));
+    }
+
+    /** Executes fixed DDL with a short-lived statement. */
+    private static void execute(Connection connection, String sql) throws SQLException {
+        try (Statement statement = connection.createStatement()) {
+            statement.execute(sql);
+        }
+    }
+
+    /** Creates an index using the idempotent syntax supported by H2/PostgreSQL and metadata on MySQL. */
+    private static void ensureIndex(
+            Connection connection, String table, String index, String createSql) throws SQLException {
+        String product = connection.getMetaData().getDatabaseProductName();
+        String normalized = product == null ? "" : product.toLowerCase(Locale.ROOT);
+        if (normalized.contains("mysql") || normalized.contains("mariadb")) {
+            if (!indexExists(connection, table, index)) {
+                execute(connection, createSql);
+            }
+            return;
+        }
+        int extension = createSql.indexOf("CREATE INDEX ");
+        if (extension < 0) {
+            throw new SQLException("Unsupported index DDL");
+        }
+        String idempotentSql = createSql.substring(0, extension + "CREATE INDEX ".length())
+                + "IF NOT EXISTS "
+                + createSql.substring(extension + "CREATE INDEX ".length());
+        execute(connection, idempotentSql);
+    }
+
+    /** Checks a relation through its explicit projection, which also validates every required column. */
+    private static void verifyColumns(Connection connection, String table, String columns) throws SQLException {
+        try (Statement statement = connection.createStatement();
+                ResultSet ignored = statement.executeQuery(
+                        "SELECT " + columns + " FROM " + table + " WHERE 1 = 0")) {
+            // Executing the projection is the portable column check; no rows are required.
+        }
+    }
+
+    /** Finds an index by name, or by uniqueness and ordered columns when name is null. */
+    private static void requireIndex(
+            Connection connection,
+            String table,
+            String indexName,
+            boolean unique,
+            List<String> columns) throws SQLException {
+        for (IndexInfo index : indexes(connection, table)) {
+            boolean nameMatches = indexName == null || index.name().equalsIgnoreCase(indexName);
+            if (nameMatches && index.unique() == unique && index.columns().equals(columns)) {
+                return;
+            }
+        }
+        throw new SessionStorageException(
+                "Missing or invalid index on " + table + ": " + String.join(",", columns), null);
+    }
+
+    /** Returns whether a named index is visible through JDBC metadata. */
+    private static boolean indexExists(Connection connection, String table, String indexName)
+            throws SQLException {
+        return indexes(connection, table).stream()
+                .anyMatch(index -> index.name().equalsIgnoreCase(indexName));
+    }
+
+    /** Reads and groups index columns in ordinal order using case-insensitive identifier matching. */
+    private static List<IndexInfo> indexes(Connection connection, String table) throws SQLException {
+        DatabaseMetaData metadata = connection.getMetaData();
+        List<TableRef> tables = tables(metadata, table);
+        List<IndexInfo> result = new ArrayList<>();
+        for (TableRef tableRef : tables) {
+            Map<String, MutableIndex> grouped = new LinkedHashMap<>();
+            try (ResultSet rows = metadata.getIndexInfo(
+                    null, tableRef.schema(), tableRef.table(), false, false)) {
+                while (rows.next()) {
+                    String name = rows.getString("INDEX_NAME");
+                    String column = rows.getString("COLUMN_NAME");
+                    if (name == null || column == null) {
+                        continue;
+                    }
+                    String key = name.toLowerCase(Locale.ROOT);
+                    MutableIndex index = grouped.get(key);
+                    if (index == null) {
+                        index = new MutableIndex(name, rows.getBoolean("NON_UNIQUE"));
+                        grouped.put(key, index);
+                    }
+                    index.columns.add(new IndexedColumn(rows.getShort("ORDINAL_POSITION"), column));
+                }
+            }
+            grouped.values().forEach(index -> result.add(index.freeze()));
+        }
+        return result;
+    }
+
+    /** Resolves actual catalog/schema/table spelling before requesting index metadata. */
+    private static List<TableRef> tables(DatabaseMetaData metadata, String table) throws SQLException {
+        List<TableRef> result = new ArrayList<>();
+        try (ResultSet rows = metadata.getTables(null, null, null, null)) {
+            while (rows.next()) {
+                String candidate = rows.getString("TABLE_NAME");
+                if (candidate != null && candidate.equalsIgnoreCase(table)) {
+                    result.add(new TableRef(rows.getString("TABLE_SCHEM"), candidate));
+                }
+            }
+        }
+        return result;
+    }
+
+    /** Mutable metadata accumulator used only while reading a driver result set. */
+    private static final class MutableIndex {
+        private final String name;
+        private final boolean nonUnique;
+        private final List<IndexedColumn> columns = new ArrayList<>();
+
+        private MutableIndex(String name, boolean nonUnique) {
+            this.name = name;
+            this.nonUnique = nonUnique;
+        }
+
+        /** Freezes the accumulated column names in database ordinal order. */
+        private IndexInfo freeze() {
+            List<String> names = columns.stream()
+                    .sorted(Comparator.comparingInt(IndexedColumn::position))
+                    .map(IndexedColumn::name)
+                    .map(name -> name.toLowerCase(Locale.ROOT))
+                    .toList();
+            return new IndexInfo(name, nonUnique, names);
+        }
+    }
+
+    /** One indexed column and its one-based ordinal position. */
+    private record IndexedColumn(short position, String name) {
+    }
+
+    /** Immutable index metadata used by verification. */
+    private record IndexInfo(String name, boolean nonUnique, List<String> columns) {
+        private boolean unique() {
+            return !nonUnique;
+        }
+    }
+
+    /** Actual JDBC metadata table identity. */
+    private record TableRef(String schema, String table) {
+    }
+}
