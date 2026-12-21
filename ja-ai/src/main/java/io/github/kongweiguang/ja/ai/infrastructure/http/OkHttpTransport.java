@@ -1,0 +1,257 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+package io.github.kongweiguang.ja.ai.infrastructure.http;
+
+import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.domain.spi.HttpRequestSpec;
+import io.github.kongweiguang.ja.ai.domain.spi.HttpResponseSpec;
+import io.github.kongweiguang.ja.ai.domain.spi.HttpTransport;
+import io.github.kongweiguang.ja.ai.domain.spi.SseEvent;
+import io.github.kongweiguang.ja.ai.domain.spi.SseEventListener;
+import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
+import java.io.IOException;
+import java.net.URI;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import okhttp3.Call;
+import okhttp3.ConnectionPool;
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
+import okhttp3.sse.EventSource;
+import okhttp3.sse.EventSourceListener;
+import okhttp3.sse.EventSources;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * OkHttp 4.12 transport with explicit timeout, status, SSE, and cancellation boundaries.
+ *
+ * @author kongweiguang
+ */
+public final class OkHttpTransport implements HttpTransport, AutoCloseable {
+    private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
+    private static final Logger LOGGER = LoggerFactory.getLogger(OkHttpTransport.class);
+
+    private final OkHttpClient client;
+    private final EventSource.Factory eventSourceFactory;
+    private final boolean ownsClient;
+
+    /** Creates a transport owning a client with 10s/120s/30s connect/read/write timeouts. */
+    public OkHttpTransport() {
+        this(defaultClient(), true);
+    }
+
+    /**
+     * Uses a caller-owned client without shutting it down when this transport closes.
+     *
+     * @param client fully configured OkHttp client
+     */
+    public OkHttpTransport(OkHttpClient client) {
+        this(client, false);
+    }
+
+    /** Creates the transport and its SSE factory from one client. */
+    private OkHttpTransport(OkHttpClient client, boolean ownsClient) {
+        this.client = Objects.requireNonNull(client, "client");
+        this.eventSourceFactory = EventSources.createFactory(client);
+        this.ownsClient = ownsClient;
+    }
+
+    /** Executes a blocking call and maps both HTTP and I/O failures consistently. */
+    @Override
+    public HttpResponseSpec execute(HttpRequestSpec request, CancellationToken cancellation) {
+        Objects.requireNonNull(request, "request");
+        Objects.requireNonNull(cancellation, "cancellation");
+        cancellation.throwIfCancelled();
+        Call call = client.newCall(toOkHttpRequest(request));
+        AutoCloseable registration = cancellation.onCancel(call::cancel);
+        try (Response response = call.execute()) {
+            HttpResponseSpec spec = fromResponse(response);
+            if (!spec.isSuccessful()) {
+                throw HttpErrors.fromResponse(spec);
+            }
+            return spec;
+        } catch (IOException error) {
+            throw HttpErrors.fromIo(error, cancellation);
+        } finally {
+            closeRegistration(registration);
+        }
+    }
+
+    /**
+     * Runs an EventSource and waits until its callback chain terminates before returning or throwing.
+     *
+     * <p>Waiting for callback termination is intentional: it forms a happens-before boundary between
+     * parser updates and the provider's retry/terminal decision, preventing late events crossing attempts.
+     */
+    @Override
+    public void streamSse(
+            HttpRequestSpec request, SseEventListener listener, CancellationToken cancellation) {
+        Objects.requireNonNull(request, "request");
+        Objects.requireNonNull(listener, "listener");
+        Objects.requireNonNull(cancellation, "cancellation");
+        cancellation.throwIfCancelled();
+
+        CountDownLatch terminated = new CountDownLatch(1);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        AtomicReference<EventSource> sourceReference = new AtomicReference<>();
+        EventSourceListener eventListener = new EventSourceListener() {
+            @Override
+            public void onEvent(EventSource eventSource, String id, String type, String data) {
+                if (terminated.getCount() == 0 || failure.get() != null) {
+                    return;
+                }
+                try {
+                    listener.onEvent(new SseEvent(type, data, id, List.of()));
+                } catch (Throwable error) {
+                    failure.compareAndSet(null, listenerFailure(error));
+                    eventSource.cancel();
+                    // onFailure/onClosed releases the waiter after OkHttp's callback chain ends.
+                }
+            }
+
+            @Override
+            public void onClosed(EventSource eventSource) {
+                terminated.countDown();
+            }
+
+            @Override
+            public void onFailure(EventSource eventSource, Throwable throwable, Response response) {
+                if (response != null) {
+                    failure.compareAndSet(null, responseFailure(response));
+                } else {
+                    failure.compareAndSet(null, HttpErrors.fromIo(throwable, cancellation));
+                }
+                terminated.countDown();
+            }
+        };
+
+        AutoCloseable registration = cancellation.onCancel(() -> {
+            EventSource source = sourceReference.get();
+            if (source != null) {
+                source.cancel();
+            }
+        });
+        boolean interrupted = false;
+        try {
+            EventSource source = eventSourceFactory.newEventSource(toOkHttpRequest(request), eventListener);
+            sourceReference.set(source);
+            if (cancellation.isCancelled()) {
+                source.cancel();
+            }
+            while (true) {
+                try {
+                    terminated.await();
+                    break;
+                } catch (InterruptedException error) {
+                    interrupted = true;
+                    source.cancel();
+                }
+            }
+        } finally {
+            closeRegistration(registration);
+        }
+
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+            throw JaException.cancelled("SSE waiting thread was interrupted", failure.get());
+        }
+        if (cancellation.isCancelled()) {
+            throw JaException.cancelled(cancellation.reason(), failure.get());
+        }
+        Throwable terminalFailure = failure.get();
+        if (terminalFailure instanceof JaException jaException) {
+            throw jaException;
+        }
+        if (terminalFailure != null) {
+            throw HttpErrors.fromIo(terminalFailure, cancellation);
+        }
+    }
+
+    /** Releases only resources owned by this transport; injected clients remain caller-owned. */
+    @Override
+    public void close() {
+        if (ownsClient) {
+            client.dispatcher().executorService().shutdown();
+            client.connectionPool().evictAll();
+        }
+    }
+
+    /** Builds the default client with bounded timeouts and a bounded idle connection pool. */
+    private static OkHttpClient defaultClient() {
+        return new OkHttpClient.Builder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(120, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
+                .connectionPool(new ConnectionPool(5, 5, TimeUnit.MINUTES))
+                .retryOnConnectionFailure(false)
+                .build();
+    }
+
+    /** Converts the neutral request to OkHttp without exposing that type across the SPI. */
+    private static Request toOkHttpRequest(HttpRequestSpec spec) {
+        try {
+            Request.Builder builder = new Request.Builder().url(spec.uri().toString());
+            spec.headers().forEach(builder::header);
+            String method = spec.method();
+            if ("GET".equals(method) || "HEAD".equals(method)) {
+                builder.method(method, null);
+            } else {
+                String body = spec.body() == null ? "" : spec.body();
+                builder.method(method, RequestBody.create(body, JSON));
+            }
+            return builder.build();
+        } catch (IllegalArgumentException error) {
+            throw JaException.invalidArgument("Invalid HTTP request: " + error.getMessage());
+        }
+    }
+
+    /** Reads one response and snapshots its headers before OkHttp closes the body. */
+    private static HttpResponseSpec fromResponse(Response response) throws IOException {
+        Map<String, String> headers = new LinkedHashMap<>();
+        for (String name : response.headers().names()) {
+            headers.put(name, response.header(name));
+        }
+        ResponseBody body = response.body();
+        return new HttpResponseSpec(
+                response.code(), headers, body == null ? "" : body.string());
+    }
+
+    /** Maps an SSE error response while its body is still available inside the callback. */
+    private static JaException responseFailure(Response response) {
+        try {
+            return HttpErrors.fromResponse(fromResponse(response));
+        } catch (IOException error) {
+            return JaException.providerError(
+                    "HTTP " + response.code() + " error body could not be read",
+                    response.code() == 408 || response.code() >= 500,
+                    response.code(),
+                    error);
+        }
+    }
+
+    /** Contains listener failures as module exceptions rather than losing them on OkHttp threads. */
+    private static JaException listenerFailure(Throwable error) {
+        if (error instanceof JaException jaException) {
+            return jaException;
+        }
+        return JaException.internalError("SSE listener failed: " + error.getMessage(), error);
+    }
+
+    /** Closes cancellation registrations without masking the terminal transport result. */
+    private static void closeRegistration(AutoCloseable registration) {
+        try {
+            registration.close();
+        } catch (Exception error) {
+            LOGGER.warn("Failed to close cancellation registration", error);
+        }
+    }
+}

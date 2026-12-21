@@ -1,0 +1,533 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+package io.github.kongweiguang.ja.ai.infrastructure.provider;
+
+import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
+import io.github.kongweiguang.ja.ai.domain.json.JsonCodec;
+import io.github.kongweiguang.ja.ai.domain.json.JsonNull;
+import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
+import io.github.kongweiguang.ja.ai.domain.json.JsonString;
+import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
+import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
+import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
+import io.github.kongweiguang.ja.ai.domain.model.CompatibilityProfile;
+import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
+import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
+import io.github.kongweiguang.ja.ai.domain.model.Message;
+import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
+import io.github.kongweiguang.ja.ai.domain.model.StopReason;
+import io.github.kongweiguang.ja.ai.domain.model.SystemMessage;
+import io.github.kongweiguang.ja.ai.domain.model.TextContent;
+import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
+import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
+import io.github.kongweiguang.ja.ai.domain.model.ToolDefinition;
+import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
+import io.github.kongweiguang.ja.ai.domain.model.Usage;
+import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
+import io.github.kongweiguang.ja.ai.domain.spi.CredentialResolver;
+import io.github.kongweiguang.ja.ai.domain.spi.HttpRequestSpec;
+import io.github.kongweiguang.ja.ai.domain.spi.HttpTransport;
+import io.github.kongweiguang.ja.ai.domain.spi.RetryPolicy;
+import io.github.kongweiguang.ja.ai.domain.spi.SseEvent;
+import io.github.kongweiguang.ja.ai.infrastructure.http.OkHttpTransport;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import okhttp3.OkHttpClient;
+
+/**
+ * OpenAI Responses SSE adapter with item-correlated reasoning, text, and function arguments.
+ *
+ * @author kongweiguang
+ */
+public final class OpenAiResponsesProvider extends AbstractStreamingProvider {
+    /** Creates a provider with the default Jackson codec. */
+    public OpenAiResponsesProvider(
+            HttpTransport transport, CredentialResolver credentials, RetryPolicy retryPolicy) {
+        super(transport, credentials, retryPolicy);
+    }
+
+    /** Creates a provider with explicit codec and strategy ports. */
+    public OpenAiResponsesProvider(
+            HttpTransport transport,
+            JsonCodec codec,
+            CredentialResolver credentials,
+            RetryPolicy retryPolicy) {
+        super(transport, codec, credentials, retryPolicy);
+    }
+
+    /** Creates a provider around a caller-owned OkHttp client. */
+    public OpenAiResponsesProvider(
+            OkHttpClient client, CredentialResolver credentials, RetryPolicy retryPolicy) {
+        this(new OkHttpTransport(client), credentials, retryPolicy);
+    }
+
+    /** Returns the responses protocol route identifier. */
+    @Override
+    public String api() {
+        return ModelApi.OPENAI_RESPONSES;
+    }
+
+    /** Builds a Responses API request using input items and function tool schemas. */
+    @Override
+    protected HttpRequestSpec buildRequest(CompletionRequest request, String credential) {
+        CompatibilityProfile compatibility = request.model().compatibility();
+        JsonObject.Builder body = JsonObject.builder()
+                .put("model", request.model().model())
+                .put("stream", true);
+        if (request.systemPrompt() != null) {
+            body.put("instructions", request.systemPrompt());
+        }
+        List<JsonValue> input = new ArrayList<>();
+        for (Message message : request.messages()) {
+            input.addAll(toInputItems(message));
+        }
+        body.put("input", new JsonArray(input));
+        if (!request.tools().isEmpty()) {
+            List<JsonValue> tools = new ArrayList<>();
+            for (ToolDefinition tool : request.tools()) {
+                tools.add(JsonObject.builder()
+                        .put("type", "function")
+                        .put("name", tool.name())
+                        .put("description", tool.description())
+                        .put("parameters", tool.parameters())
+                        .build());
+            }
+            body.put("tools", new JsonArray(tools));
+        }
+        if (compatibility.supportsStreamUsage()) {
+            body.put("stream_options", JsonObject.builder().put("include_usage", true).build());
+        }
+        if (compatibility.supportsReasoningEffort()
+                && request.thinkingLevel() != ThinkingLevel.OFF) {
+            body.put("reasoning", JsonObject.builder()
+                    .put("effort", request.thinkingLevel().name().toLowerCase(Locale.ROOT))
+                    .put("summary", "auto")
+                    .build());
+        }
+        if (request.temperature() != null) {
+            body.put("temperature", request.temperature());
+        }
+        if (request.maxTokens() != null) {
+            body.put("max_output_tokens", request.maxTokens().longValue());
+        }
+        ProviderRequestSupport.applyExtraBody(body, compatibility, codec());
+
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Authorization", "Bearer " + credential);
+        headers.put("Content-Type", "application/json");
+        headers.put("Accept", "text/event-stream");
+        headers.putAll(ProviderRequestSupport.headers(request, compatibility));
+        return HttpRequestSpec.post(
+                request.model().endpoint(), headers, codec().toJson(body.build()));
+    }
+
+    /** Creates fresh item-correlated parser state for each HTTP attempt. */
+    @Override
+    protected StreamParser createParser(
+            CompletionRequest request, AssistantMessageAccumulator accumulator) {
+        return new ResponsesParser(accumulator);
+    }
+
+    /** Converts domain history to Responses input messages and function call items. */
+    private List<JsonValue> toInputItems(Message message) {
+        List<JsonValue> items = new ArrayList<>();
+        if (message instanceof SystemMessage system) {
+            items.add(inputMessage("system", ProviderRequestSupport.renderSystem(system)));
+        } else if (message instanceof UserMessage user) {
+            if (user.content().size() == 1
+                    && user.content().get(0) instanceof TextContent text) {
+                items.add(inputMessage("user", text.text()));
+            } else {
+                List<JsonValue> content = new ArrayList<>();
+                for (ContentBlock block : user.content()) {
+                    if (block instanceof TextContent text) {
+                        content.add(JsonObject.builder()
+                                .put("type", "input_text")
+                                .put("text", text.text())
+                                .build());
+                    } else if (block instanceof ImageContent image) {
+                        content.add(JsonObject.builder()
+                                .put("type", "input_image")
+                                .put("image_url", "data:" + image.mimeType()
+                                        + ";base64," + image.base64Data())
+                                .build());
+                    } else {
+                        throw JaException.invalidArgument("Unsupported Responses user content block");
+                    }
+                }
+                items.add(JsonObject.builder()
+                        .put("role", "user")
+                        .put("content", new JsonArray(content))
+                        .build());
+            }
+        } else if (message instanceof AssistantMessage assistant) {
+            String text = ProviderRequestSupport.text(assistant.content());
+            if (!text.isEmpty()) {
+                items.add(JsonObject.builder()
+                        .put("role", "assistant")
+                        .put("content", new JsonArray(List.of(JsonObject.builder()
+                                .put("type", "output_text")
+                                .put("text", text)
+                                .build())))
+                        .build());
+            }
+            for (ToolCall call : assistant.toolCalls()) {
+                if (call.hasArgumentsError()) {
+                    throw JaException.invalidArgument(
+                            "Cannot replay invalid tool call arguments: " + call.id());
+                }
+                items.add(JsonObject.builder()
+                        .put("type", "function_call")
+                        .put("call_id", call.id())
+                        .put("name", call.name())
+                        .put("arguments", codec().toJson(call.arguments()))
+                        .build());
+            }
+        } else if (message instanceof ToolResultMessage result) {
+            items.add(JsonObject.builder()
+                    .put("type", "function_call_output")
+                    .put("call_id", result.toolCallId())
+                    .put("output", ProviderRequestSupport.text(result.content()))
+                    .build());
+        } else {
+            throw JaException.internalError("Unsupported message type: " + message.getClass().getName(), null);
+        }
+        return items;
+    }
+
+    /** Creates a plain input message accepted by the Responses API. */
+    private static JsonObject inputMessage(String role, String text) {
+        return JsonObject.builder().put("role", role).put("content", text).build();
+    }
+
+    /** Decodes Responses event types while ignoring unknown events for forward compatibility. */
+    private final class ResponsesParser implements StreamParser {
+        private final AssistantMessageAccumulator accumulator;
+        private final Map<String, ToolAssembly> toolsByItemId = new LinkedHashMap<>();
+        private final List<ToolAssembly> toolOrder = new ArrayList<>();
+        private Integer activeText;
+        private Integer activeThinking;
+        private String activeTextItem;
+        private String activeThinkingItem;
+        private boolean terminal;
+        private StopReason stopReason = StopReason.STOP;
+        private Usage usage = Usage.ZERO;
+        private String responseId;
+
+        /** Creates parser state sharing only the logical accumulator. */
+        private ResponsesParser(AssistantMessageAccumulator accumulator) {
+            this.accumulator = accumulator;
+        }
+
+        /** Routes one Responses SSE event to its item assembler. */
+        @Override
+        public void onEvent(SseEvent event) {
+            if (terminal || event.data().isBlank()) {
+                return;
+            }
+            JsonObject root = codec().parseObject(event.data());
+            String type = ProviderRequestSupport.string(root, "type");
+            if (type == null) {
+                type = event.event();
+            }
+            if (type == null) {
+                throw JaException.protocolError("Responses event is missing its type");
+            }
+            switch (type) {
+                case "response.created", "response.in_progress" -> readResponse(root);
+                case "response.output_item.added" -> addOutputItem(root);
+                case "response.output_item.done" -> completeOutputItem(root);
+                case "response.function_call_arguments.delta" -> appendArguments(root);
+                case "response.function_call_arguments.done" -> completeArguments(root);
+                case "response.output_text.delta" -> appendText(root);
+                case "response.output_text.done" -> closeText();
+                case "response.reasoning_summary_text.delta", "response.reasoning_text.delta" ->
+                        appendThinking(root);
+                case "response.reasoning_summary_text.done", "response.reasoning_text.done" ->
+                        closeThinking();
+                case "response.completed" -> completeResponse(root, false);
+                case "response.incomplete" -> completeResponse(root, true);
+                case "response.failed" -> throw responseFailure(root);
+                case "error" -> throw responseFailure(root);
+                default -> {
+                    // Unknown event types are ignored so newer compatible servers remain usable.
+                }
+            }
+        }
+
+        /** Requires a terminal response event and finalizes all outstanding item state. */
+        @Override
+        public AssistantMessage complete() {
+            if (!terminal) {
+                throw JaException.providerError(
+                        "OpenAI Responses stream ended without a terminal response event",
+                        true,
+                        null,
+                        null);
+            }
+            closeText();
+            closeThinking();
+            toolOrder.forEach(this::finishToolCall);
+            StopReason finalReason = stopReason == StopReason.STOP && !toolOrder.isEmpty()
+                    ? StopReason.TOOL_USE
+                    : stopReason;
+            return accumulator.complete(finalReason, usage, responseId);
+        }
+
+        /** Marks interrupted function arguments invalid before publishing the error snapshot. */
+        @Override
+        public void onError(JaException error) {
+            for (ToolAssembly assembly : toolOrder) {
+                if (!assembly.ended) {
+                    accumulator.invalidateToolCall(
+                            assembly.contentIndex,
+                            "Incomplete tool arguments after stream failure; raw=" + assembly.raw);
+                    assembly.ended = true;
+                }
+            }
+        }
+
+        /** Reads response id and cumulative usage from a response-bearing event. */
+        private void readResponse(JsonObject root) {
+            JsonObject response = ProviderRequestSupport.object(root, "response");
+            if (response == null) {
+                return;
+            }
+            String id = ProviderRequestSupport.string(response, "id");
+            if (id != null) {
+                responseId = id;
+                accumulator.updateResponseId(id);
+            }
+            JsonObject usageObject = ProviderRequestSupport.object(response, "usage");
+            if (usageObject != null) {
+                usage = parseUsage(usageObject);
+                accumulator.updateUsage(usage);
+            }
+        }
+
+        /** Starts a function call when its output item is added. */
+        private void addOutputItem(JsonObject root) {
+            JsonObject item = ProviderRequestSupport.object(root, "item");
+            if (item == null || !"function_call".equals(ProviderRequestSupport.string(item, "type"))) {
+                return;
+            }
+            closeText();
+            closeThinking();
+            String itemId = itemId(item);
+            String callId = Objects.toString(
+                    ProviderRequestSupport.string(item, "call_id"), itemId);
+            String name = Objects.toString(ProviderRequestSupport.string(item, "name"), "");
+            ToolAssembly assembly = new ToolAssembly(
+                    accumulator.beginToolCall(callId, name), callId, name);
+            toolsByItemId.put(itemId, assembly);
+            toolOrder.add(assembly);
+            String initialArguments = ProviderRequestSupport.string(item, "arguments");
+            if (initialArguments != null && !initialArguments.isEmpty()) {
+                assembly.raw.append(initialArguments);
+                accumulator.appendToolCall(assembly.contentIndex, initialArguments);
+            }
+        }
+
+        /** Uses a completed output item as a fallback when no separate arguments.done arrived. */
+        private void completeOutputItem(JsonObject root) {
+            JsonObject item = ProviderRequestSupport.object(root, "item");
+            if (item == null || !"function_call".equals(ProviderRequestSupport.string(item, "type"))) {
+                return;
+            }
+            ToolAssembly assembly = toolsByItemId.get(itemId(item));
+            if (assembly != null && !assembly.ended) {
+                String arguments = ProviderRequestSupport.string(item, "arguments");
+                if (arguments != null) {
+                    assembly.raw.setLength(0);
+                    assembly.raw.append(arguments);
+                }
+                finishToolCall(assembly);
+            }
+        }
+
+        /** Appends one arguments delta to the call identified by item_id. */
+        private void appendArguments(JsonObject root) {
+            ToolAssembly assembly = requireTool(root);
+            String delta = ProviderRequestSupport.string(root, "delta");
+            if (delta == null) {
+                throw JaException.protocolError("Function argument delta is missing delta text");
+            }
+            if (!delta.isEmpty()) {
+                assembly.raw.append(delta);
+                accumulator.appendToolCall(assembly.contentIndex, delta);
+            }
+        }
+
+        /** Replaces fragments with the authoritative complete arguments text and emits ToolCallEnd. */
+        private void completeArguments(JsonObject root) {
+            ToolAssembly assembly = requireTool(root);
+            String arguments = ProviderRequestSupport.string(root, "arguments");
+            if (arguments == null) {
+                throw JaException.protocolError("Function arguments.done is missing arguments");
+            }
+            assembly.raw.setLength(0);
+            assembly.raw.append(arguments);
+            finishToolCall(assembly);
+        }
+
+        /** Appends output text, separating different item ids into different content blocks. */
+        private void appendText(JsonObject root) {
+            closeThinking();
+            String itemId = itemId(root);
+            if (activeText != null && !itemId.equals(activeTextItem)) {
+                closeText();
+            }
+            if (activeText == null) {
+                activeText = accumulator.beginText();
+                activeTextItem = itemId;
+            }
+            String delta = ProviderRequestSupport.string(root, "delta");
+            if (delta != null && !delta.isEmpty()) {
+                accumulator.appendText(activeText, delta);
+            }
+        }
+
+        /** Appends reasoning summary or reasoning text with item-based block separation. */
+        private void appendThinking(JsonObject root) {
+            closeText();
+            String itemId = itemId(root);
+            if (activeThinking != null && !itemId.equals(activeThinkingItem)) {
+                closeThinking();
+            }
+            if (activeThinking == null) {
+                activeThinking = accumulator.beginThinking();
+                activeThinkingItem = itemId;
+            }
+            String delta = ProviderRequestSupport.string(root, "delta");
+            if (delta != null && !delta.isEmpty()) {
+                accumulator.appendThinking(activeThinking, delta);
+            }
+        }
+
+        /** Ends the active text block and clears its item association. */
+        private void closeText() {
+            if (activeText != null) {
+                accumulator.endText(activeText);
+                activeText = null;
+                activeTextItem = null;
+            }
+        }
+
+        /** Ends the active reasoning block and clears its item association. */
+        private void closeThinking() {
+            if (activeThinking != null) {
+                accumulator.endThinking(activeThinking);
+                activeThinking = null;
+                activeThinkingItem = null;
+            }
+        }
+
+        /** Marks completed or incomplete responses and reads their final usage. */
+        private void completeResponse(JsonObject root, boolean incomplete) {
+            readResponse(root);
+            terminal = true;
+            stopReason = incomplete ? StopReason.LENGTH : StopReason.STOP;
+        }
+
+        /** Returns and parses one final tool call exactly once. */
+        private void finishToolCall(ToolAssembly assembly) {
+            if (assembly.ended) {
+                return;
+            }
+            ToolCall call = ProviderRequestSupport.parseToolCall(
+                    assembly.id, assembly.name, assembly.raw.toString(), codec());
+            accumulator.endToolCall(assembly.contentIndex, call);
+            assembly.ended = true;
+        }
+
+        /** Resolves mandatory item_id state or fails instead of associating fragments blindly. */
+        private ToolAssembly requireTool(JsonObject root) {
+            String itemId = itemId(root);
+            ToolAssembly assembly = toolsByItemId.get(itemId);
+            if (assembly == null) {
+                throw JaException.protocolError("Unknown Responses function item_id: " + itemId);
+            }
+            return assembly;
+        }
+
+        /** Reads an item id from either an event root or an output item. */
+        private static String itemId(JsonObject object) {
+            String itemId = ProviderRequestSupport.string(object, "item_id");
+            if (itemId == null) {
+                itemId = ProviderRequestSupport.string(object, "id");
+            }
+            if (itemId == null) {
+                itemId = ProviderRequestSupport.string(object, "call_id");
+            }
+            if (itemId == null || itemId.isBlank()) {
+                throw JaException.protocolError("Responses event is missing item_id");
+            }
+            return itemId;
+        }
+
+        /** Parses Responses usage and its cache/reasoning detail subsets. */
+        private static Usage parseUsage(JsonObject usage) {
+            long input = ProviderRequestSupport.longValue(usage, "input_tokens");
+            long output = ProviderRequestSupport.longValue(usage, "output_tokens");
+            long cacheRead = 0;
+            long cacheWrite = ProviderRequestSupport.longValue(usage, "cache_write_tokens");
+            JsonObject inputDetails = ProviderRequestSupport.object(usage, "input_tokens_details");
+            if (inputDetails != null) {
+                cacheRead = ProviderRequestSupport.longValue(inputDetails, "cached_tokens");
+                if (cacheWrite == 0) {
+                    cacheWrite = ProviderRequestSupport.longValue(inputDetails, "cache_write_tokens");
+                }
+            }
+            long reasoning = 0;
+            JsonObject outputDetails = ProviderRequestSupport.object(usage, "output_tokens_details");
+            if (outputDetails != null) {
+                reasoning = ProviderRequestSupport.longValue(outputDetails, "reasoning_tokens");
+            }
+            long total = ProviderRequestSupport.longValue(usage, "total_tokens");
+            if (total == 0 && (input != 0 || output != 0)) {
+                total = Math.addExact(input, output);
+            }
+            return new Usage(input, output, cacheRead, cacheWrite, reasoning, total);
+        }
+
+        /** Extracts a safe provider error from response.failed or error events. */
+        private JaException responseFailure(JsonObject root) {
+            JsonObject response = ProviderRequestSupport.object(root, "response");
+            JsonObject container = response == null ? root : response;
+            JsonValue error = container.get("error");
+            String message = ProviderRequestSupport.string(container, "message");
+            if (error instanceof JsonObject object) {
+                message = Objects.toString(ProviderRequestSupport.string(object, "message"), message);
+            } else if (error instanceof JsonString string) {
+                message = string.value();
+            } else if (error != null && !(error instanceof JsonNull) && message == null) {
+                message = codec().toJson(error);
+            }
+            return JaException.providerError(
+                    "OpenAI Responses error: " + Objects.toString(message, "unknown provider error"),
+                    false,
+                    null,
+                    null);
+        }
+    }
+
+    /** Raw function-call state correlated by Responses item id. */
+    private static final class ToolAssembly {
+        private final int contentIndex;
+        private final StringBuilder raw = new StringBuilder();
+        private final String id;
+        private final String name;
+        private boolean ended;
+
+        /** Creates immutable identity plus mutable argument assembly state. */
+        private ToolAssembly(int contentIndex, String id, String name) {
+            this.contentIndex = contentIndex;
+            this.id = id;
+            this.name = name;
+        }
+    }
+}

@@ -1,0 +1,46 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+package io.github.kongweiguang.ja.ai.domain.error;
+
+/**
+ * Stable five-character error codes grouped by client, system, and third-party failure origin.
+ *
+ * @author kongweiguang
+ */
+public enum JaErrorCode {
+    INVALID_ARGUMENT("A0100"),
+    UNAUTHORIZED("A0401"),
+    RATE_LIMITED("A0429"),
+    CLIENT_ERROR("A0400"),
+    INTERNAL_ERROR("B0001"),
+    CANCELLED("B0100"),
+    SLOW_SUBSCRIBER("B0200"),
+    PROVIDER_NOT_FOUND("B0300"),
+    PROVIDER_ERROR("C0001"),
+    NETWORK_TIMEOUT("C0100"),
+    PROTOCOL_ERROR("C0200");
+
+    private final String code;
+
+    /** Keeps the wire value independent from the Java enum name. */
+    JaErrorCode(String code) {
+        this.code = code;
+    }
+
+    /**
+     * Returns the stable external code rather than the mutable implementation name.
+     *
+     * @return five-character error code
+     */
+    public String code() {
+        return code;
+    }
+
+    /**
+     * Returns the stable external code using JavaBean style for framework interoperation.
+     *
+     * @return five-character error code
+     */
+    public String getCode() {
+        return code;
+    }
+}

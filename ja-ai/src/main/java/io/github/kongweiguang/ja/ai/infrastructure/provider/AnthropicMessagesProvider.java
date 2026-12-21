@@ -1,0 +1,592 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+package io.github.kongweiguang.ja.ai.infrastructure.provider;
+
+import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
+import io.github.kongweiguang.ja.ai.domain.json.JsonCodec;
+import io.github.kongweiguang.ja.ai.domain.json.JsonNull;
+import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
+import io.github.kongweiguang.ja.ai.domain.json.JsonString;
+import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
+import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
+import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
+import io.github.kongweiguang.ja.ai.domain.model.CompatibilityProfile;
+import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
+import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
+import io.github.kongweiguang.ja.ai.domain.model.Message;
+import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
+import io.github.kongweiguang.ja.ai.domain.model.StopReason;
+import io.github.kongweiguang.ja.ai.domain.model.SystemMessage;
+import io.github.kongweiguang.ja.ai.domain.model.TextContent;
+import io.github.kongweiguang.ja.ai.domain.model.ThinkingContent;
+import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
+import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
+import io.github.kongweiguang.ja.ai.domain.model.ToolDefinition;
+import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
+import io.github.kongweiguang.ja.ai.domain.model.Usage;
+import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
+import io.github.kongweiguang.ja.ai.domain.spi.CredentialResolver;
+import io.github.kongweiguang.ja.ai.domain.spi.HttpRequestSpec;
+import io.github.kongweiguang.ja.ai.domain.spi.HttpTransport;
+import io.github.kongweiguang.ja.ai.domain.spi.RetryPolicy;
+import io.github.kongweiguang.ja.ai.domain.spi.SseEvent;
+import io.github.kongweiguang.ja.ai.infrastructure.http.OkHttpTransport;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import okhttp3.OkHttpClient;
+
+/**
+ * Anthropic Messages SSE adapter with signed thinking and indexed mixed content blocks.
+ *
+ * @author kongweiguang
+ */
+public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
+    private static final String ANTHROPIC_VERSION = "2023-06-01";
+
+    /** Creates a provider with the default Jackson codec. */
+    public AnthropicMessagesProvider(
+            HttpTransport transport, CredentialResolver credentials, RetryPolicy retryPolicy) {
+        super(transport, credentials, retryPolicy);
+    }
+
+    /** Creates a provider with explicit codec and strategy ports. */
+    public AnthropicMessagesProvider(
+            HttpTransport transport,
+            JsonCodec codec,
+            CredentialResolver credentials,
+            RetryPolicy retryPolicy) {
+        super(transport, codec, credentials, retryPolicy);
+    }
+
+    /** Creates a provider around a caller-owned OkHttp client. */
+    public AnthropicMessagesProvider(
+            OkHttpClient client, CredentialResolver credentials, RetryPolicy retryPolicy) {
+        this(new OkHttpTransport(client), credentials, retryPolicy);
+    }
+
+    /** Returns the Anthropic protocol route identifier. */
+    @Override
+    public String api() {
+        return ModelApi.ANTHROPIC_MESSAGES;
+    }
+
+    /** Builds a Messages API request with top-level system instructions and input_schema tools. */
+    @Override
+    protected HttpRequestSpec buildRequest(CompletionRequest request, String credential) {
+        CompatibilityProfile compatibility = request.model().compatibility();
+        int thinkingBudget = thinkingBudget(request.thinkingLevel());
+        int maxTokens = request.maxTokens() == null
+                ? Math.max(1_024, thinkingBudget + 1_024)
+                : request.maxTokens();
+        if (thinkingBudget > 0 && maxTokens <= thinkingBudget) {
+            throw JaException.invalidArgument("Anthropic maxTokens must exceed the thinking budget");
+        }
+
+        List<String> systemParts = new ArrayList<>();
+        if (request.systemPrompt() != null && !request.systemPrompt().isBlank()) {
+            systemParts.add(request.systemPrompt());
+        }
+        List<JsonValue> messages = new ArrayList<>();
+        for (Message message : request.messages()) {
+            if (message instanceof SystemMessage system) {
+                systemParts.add(ProviderRequestSupport.renderSystem(system));
+            } else {
+                messages.add(toMessage(message));
+            }
+        }
+        if (messages.isEmpty()) {
+            throw JaException.invalidArgument("Anthropic requires at least one non-system message");
+        }
+
+        JsonObject.Builder body = JsonObject.builder()
+                .put("model", request.model().model())
+                .put("max_tokens", maxTokens)
+                .put("stream", true)
+                .put("messages", new JsonArray(messages));
+        if (!systemParts.isEmpty()) {
+            body.put("system", String.join("\n\n", systemParts));
+        }
+        if (!request.tools().isEmpty()) {
+            List<JsonValue> tools = new ArrayList<>();
+            for (ToolDefinition tool : request.tools()) {
+                tools.add(JsonObject.builder()
+                        .put("name", tool.name())
+                        .put("description", tool.description())
+                        .put("input_schema", tool.parameters())
+                        .build());
+            }
+            body.put("tools", new JsonArray(tools));
+        }
+        if (request.temperature() != null) {
+            body.put("temperature", request.temperature());
+        }
+        if (thinkingBudget > 0) {
+            body.put("thinking", JsonObject.builder()
+                    .put("type", "enabled")
+                    .put("budget_tokens", thinkingBudget)
+                    .build());
+        }
+        ProviderRequestSupport.applyExtraBody(body, compatibility, codec());
+
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("x-api-key", credential);
+        headers.put("anthropic-version", ANTHROPIC_VERSION);
+        headers.put("Content-Type", "application/json");
+        headers.put("Accept", "text/event-stream");
+        headers.putAll(ProviderRequestSupport.headers(request, compatibility));
+        return HttpRequestSpec.post(
+                request.model().endpoint(), headers, codec().toJson(body.build()));
+    }
+
+    /** Creates fresh indexed content-block state for one attempt. */
+    @Override
+    protected StreamParser createParser(
+            CompletionRequest request, AssistantMessageAccumulator accumulator) {
+        return new AnthropicParser(accumulator);
+    }
+
+    /** Converts one non-system domain message to Anthropic format. */
+    private JsonObject toMessage(Message message) {
+        if (message instanceof UserMessage user) {
+            return JsonObject.builder()
+                    .put("role", "user")
+                    .put("content", userContent(user.content()))
+                    .build();
+        }
+        if (message instanceof AssistantMessage assistant) {
+            List<JsonValue> content = new ArrayList<>();
+            for (ContentBlock block : assistant.content()) {
+                if (block instanceof TextContent text) {
+                    content.add(JsonObject.builder()
+                            .put("type", "text")
+                            .put("text", text.text())
+                            .build());
+                } else if (block instanceof ThinkingContent thinking) {
+                    if (thinking.redacted()) {
+                        content.add(JsonObject.builder()
+                                .put("type", "redacted_thinking")
+                                .put("data", Objects.toString(
+                                        thinking.thinkingSignature(), thinking.thinking()))
+                                .build());
+                    } else {
+                        JsonObject.Builder converted = JsonObject.builder()
+                                .put("type", "thinking")
+                                .put("thinking", thinking.thinking());
+                        if (thinking.thinkingSignature() != null) {
+                            converted.put("signature", thinking.thinkingSignature());
+                        }
+                        content.add(converted.build());
+                    }
+                } else if (block instanceof ToolCall call) {
+                    if (call.hasArgumentsError()) {
+                        throw JaException.invalidArgument(
+                                "Cannot replay invalid tool call arguments: " + call.id());
+                    }
+                    content.add(JsonObject.builder()
+                            .put("type", "tool_use")
+                            .put("id", call.id())
+                            .put("name", call.name())
+                            .put("input", call.arguments())
+                            .build());
+                } else {
+                    throw JaException.invalidArgument("Unsupported Anthropic assistant content block");
+                }
+            }
+            return JsonObject.builder()
+                    .put("role", "assistant")
+                    .put("content", new JsonArray(content))
+                    .build();
+        }
+        if (message instanceof ToolResultMessage result) {
+            if (result.content().stream().anyMatch(ImageContent.class::isInstance)) {
+                throw JaException.invalidArgument("Anthropic tool results in this module support text only");
+            }
+            return JsonObject.builder()
+                    .put("role", "user")
+                    .put("content", new JsonArray(List.of(JsonObject.builder()
+                            .put("type", "tool_result")
+                            .put("tool_use_id", result.toolCallId())
+                            .put("content", ProviderRequestSupport.text(result.content()))
+                            .put("is_error", result.isError())
+                            .build())))
+                    .build();
+        }
+        throw JaException.internalError("Unsupported Anthropic message type", null);
+    }
+
+    /** Converts user text and images to Anthropic content blocks. */
+    private static JsonValue userContent(List<ContentBlock> content) {
+        if (content.size() == 1 && content.get(0) instanceof TextContent text) {
+            return new JsonString(text.text());
+        }
+        List<JsonValue> values = new ArrayList<>();
+        for (ContentBlock block : content) {
+            if (block instanceof TextContent text) {
+                values.add(JsonObject.builder()
+                        .put("type", "text")
+                        .put("text", text.text())
+                        .build());
+            } else if (block instanceof ImageContent image) {
+                values.add(JsonObject.builder()
+                        .put("type", "image")
+                        .put("source", JsonObject.builder()
+                                .put("type", "base64")
+                                .put("media_type", image.mimeType())
+                                .put("data", image.base64Data())
+                                .build())
+                        .build());
+            } else {
+                throw JaException.invalidArgument("Unsupported Anthropic user content block");
+            }
+        }
+        return new JsonArray(values);
+    }
+
+    /** Maps normalized reasoning effort to Anthropic budget tokens. */
+    private static int thinkingBudget(ThinkingLevel level) {
+        return switch (level) {
+            case OFF -> 0;
+            case MINIMAL -> 1_024;
+            case LOW -> 2_048;
+            case MEDIUM -> 4_096;
+            case HIGH -> 8_192;
+        };
+    }
+
+    /** Indexed SSE parser for Anthropic content blocks and cumulative message usage. */
+    private final class AnthropicParser implements StreamParser {
+        private final AssistantMessageAccumulator accumulator;
+        private final Map<Integer, BlockAssembly> blocksByIndex = new LinkedHashMap<>();
+        private final List<BlockAssembly> blockOrder = new ArrayList<>();
+        private boolean terminal;
+        private StopReason stopReason = StopReason.STOP;
+        private String responseId;
+        private long inputTokens;
+        private long outputTokens;
+        private long cacheReadTokens;
+        private long cacheWriteTokens;
+        private long reasoningTokens;
+        private long totalTokens;
+
+        /** Creates parser state sharing only the logical message accumulator. */
+        private AnthropicParser(AssistantMessageAccumulator accumulator) {
+            this.accumulator = accumulator;
+        }
+
+        /** Routes one Anthropic SSE event by its type field. */
+        @Override
+        public void onEvent(SseEvent event) {
+            if (terminal || event.data().isBlank()) {
+                return;
+            }
+            JsonObject root = codec().parseObject(event.data());
+            String type = ProviderRequestSupport.string(root, "type");
+            if (type == null) {
+                type = event.event();
+            }
+            if (type == null) {
+                throw JaException.protocolError("Anthropic event is missing its type");
+            }
+            switch (type) {
+                case "message_start" -> startMessage(root);
+                case "content_block_start" -> startBlock(root);
+                case "content_block_delta" -> appendBlockDelta(root);
+                case "content_block_stop" -> finishBlock(requireBlock(root));
+                case "message_delta" -> appendMessageDelta(root);
+                case "message_stop" -> terminal = true;
+                case "error" -> throw streamError(root);
+                case "ping" -> {
+                    // Keepalive requires no state transition.
+                }
+                default -> {
+                    // Ignore new compatible event types rather than failing an otherwise valid stream.
+                }
+            }
+        }
+
+        /** Requires message_stop, closes remaining blocks, and computes total usage. */
+        @Override
+        public AssistantMessage complete() {
+            if (!terminal) {
+                throw JaException.providerError(
+                        "Anthropic stream ended before message_stop", true, null, null);
+            }
+            blockOrder.forEach(this::finishBlock);
+            long total = totalTokens != 0 ? totalTokens : Math.addExact(inputTokens, outputTokens);
+            Usage usage = new Usage(
+                    inputTokens,
+                    outputTokens,
+                    cacheReadTokens,
+                    cacheWriteTokens,
+                    reasoningTokens,
+                    total);
+            StopReason finalReason = stopReason == StopReason.STOP && hasToolCalls()
+                    ? StopReason.TOOL_USE
+                    : stopReason;
+            return accumulator.complete(finalReason, usage, responseId);
+        }
+
+        /** Invalidates every unfinished tool call before an error snapshot becomes visible. */
+        @Override
+        public void onError(JaException error) {
+            for (BlockAssembly block : blockOrder) {
+                if (!block.ended && block.kind == BlockKind.TOOL) {
+                    accumulator.invalidateToolCall(
+                            block.contentIndex,
+                            "Incomplete tool arguments after stream failure; raw=" + block.raw);
+                    block.ended = true;
+                }
+            }
+        }
+
+        /** Reads message identity and initial input/cache usage. */
+        private void startMessage(JsonObject root) {
+            JsonObject message = ProviderRequestSupport.object(root, "message");
+            if (message == null) {
+                throw JaException.protocolError("message_start is missing message");
+            }
+            responseId = ProviderRequestSupport.string(message, "id");
+            accumulator.updateResponseId(responseId);
+            JsonObject usage = ProviderRequestSupport.object(message, "usage");
+            if (usage != null) {
+                readUsage(usage);
+            }
+        }
+
+        /** Starts a text, thinking, redacted-thinking, or tool-use block at its provider index. */
+        private void startBlock(JsonObject root) {
+            int providerIndex = index(root);
+            JsonObject block = ProviderRequestSupport.object(root, "content_block");
+            if (block == null) {
+                throw JaException.protocolError("content_block_start is missing content_block");
+            }
+            String type = ProviderRequestSupport.string(block, "type");
+            BlockAssembly assembly;
+            if ("text".equals(type)) {
+                assembly = new BlockAssembly(BlockKind.TEXT, accumulator.beginText());
+            } else if ("thinking".equals(type)) {
+                assembly = new BlockAssembly(
+                        BlockKind.THINKING,
+                        accumulator.beginThinking(ProviderRequestSupport.string(block, "signature"), false));
+            } else if ("redacted_thinking".equals(type)) {
+                assembly = new BlockAssembly(
+                        BlockKind.THINKING,
+                        accumulator.beginThinking(ProviderRequestSupport.string(block, "data"), true));
+            } else if ("tool_use".equals(type)) {
+                String id = Objects.toString(ProviderRequestSupport.string(block, "id"), "");
+                String name = Objects.toString(ProviderRequestSupport.string(block, "name"), "");
+                assembly = new BlockAssembly(
+                        BlockKind.TOOL, accumulator.beginToolCall(id, name), id, name);
+                JsonValue input = block.get("input");
+                if (input != null && !(input instanceof JsonNull)) {
+                    String initial = codec().toJson(input);
+                    assembly.raw.append(initial);
+                    accumulator.appendToolCall(assembly.contentIndex, initial);
+                }
+            } else {
+                throw JaException.protocolError("Unsupported Anthropic content block type: " + type);
+            }
+            blocksByIndex.put(providerIndex, assembly);
+            blockOrder.add(assembly);
+        }
+
+        /** Routes a delta by both provider block index and delta type. */
+        private void appendBlockDelta(JsonObject root) {
+            BlockAssembly assembly = requireBlock(root);
+            JsonObject delta = ProviderRequestSupport.object(root, "delta");
+            if (delta == null) {
+                throw JaException.protocolError("content_block_delta is missing delta");
+            }
+            String type = ProviderRequestSupport.string(delta, "type");
+            switch (Objects.toString(type, "")) {
+                case "text_delta" -> {
+                    requireKind(assembly, BlockKind.TEXT);
+                    accumulator.appendText(
+                            assembly.contentIndex,
+                            Objects.toString(ProviderRequestSupport.string(delta, "text"), ""));
+                }
+                case "thinking_delta" -> {
+                    requireKind(assembly, BlockKind.THINKING);
+                    accumulator.appendThinking(
+                            assembly.contentIndex,
+                            Objects.toString(ProviderRequestSupport.string(delta, "thinking"), ""));
+                }
+                case "signature_delta" -> {
+                    requireKind(assembly, BlockKind.THINKING);
+                    accumulator.updateThinkingSignature(
+                            assembly.contentIndex, ProviderRequestSupport.string(delta, "signature"));
+                }
+                case "input_json_delta" -> {
+                    requireKind(assembly, BlockKind.TOOL);
+                    String fragment = Objects.toString(
+                            ProviderRequestSupport.string(delta, "partial_json"), "");
+                    assembly.raw.append(fragment);
+                    if (!fragment.isEmpty()) {
+                        accumulator.appendToolCall(assembly.contentIndex, fragment);
+                    }
+                }
+                default -> throw JaException.protocolError("Unsupported Anthropic delta type: " + type);
+            }
+        }
+
+        /** Reads stop_reason and cumulative output usage from message_delta. */
+        private void appendMessageDelta(JsonObject root) {
+            JsonObject delta = ProviderRequestSupport.object(root, "delta");
+            if (delta != null) {
+                String reason = ProviderRequestSupport.string(delta, "stop_reason");
+                if (reason != null) {
+                    stopReason = mapStopReason(reason);
+                }
+            }
+            JsonObject usage = ProviderRequestSupport.object(root, "usage");
+            if (usage != null) {
+                readUsage(usage);
+            }
+        }
+
+        /** Ends one block and parses complete tool input exactly once. */
+        private void finishBlock(BlockAssembly block) {
+            if (block.ended) {
+                return;
+            }
+            switch (block.kind) {
+                case TEXT -> accumulator.endText(block.contentIndex);
+                case THINKING -> accumulator.endThinking(block.contentIndex);
+                case TOOL -> accumulator.endToolCall(
+                        block.contentIndex,
+                        ProviderRequestSupport.parseToolCall(
+                                block.id, block.name, block.raw.toString(), codec()));
+            }
+            block.ended = true;
+        }
+
+        /** Returns indexed state or rejects an invalid delta association. */
+        private BlockAssembly requireBlock(JsonObject root) {
+            int providerIndex = index(root);
+            BlockAssembly block = blocksByIndex.get(providerIndex);
+            if (block == null) {
+                throw JaException.protocolError("Unknown Anthropic content block index: " + providerIndex);
+            }
+            return block;
+        }
+
+        /** Reads a provider content index with protocol-level overflow handling. */
+        private static int index(JsonObject root) {
+            try {
+                return Math.toIntExact(ProviderRequestSupport.longValue(root, "index"));
+            } catch (ArithmeticException error) {
+                throw JaException.protocolError("Anthropic content index is out of range", error);
+            }
+        }
+
+        /** Verifies that a delta matches the started block kind. */
+        private static void requireKind(BlockAssembly block, BlockKind expected) {
+            if (block.kind != expected) {
+                throw JaException.protocolError("Anthropic delta does not match its content block type");
+            }
+        }
+
+        /** Updates only fields present in a cumulative usage object, preserving message_start values. */
+        private void readUsage(JsonObject usage) {
+            if (present(usage, "input_tokens")) {
+                inputTokens = ProviderRequestSupport.longValue(usage, "input_tokens");
+            }
+            if (present(usage, "output_tokens")) {
+                outputTokens = ProviderRequestSupport.longValue(usage, "output_tokens");
+            }
+            if (present(usage, "cache_read_input_tokens")) {
+                cacheReadTokens = ProviderRequestSupport.longValue(usage, "cache_read_input_tokens");
+            }
+            if (present(usage, "cache_creation_input_tokens")) {
+                cacheWriteTokens = ProviderRequestSupport.longValue(usage, "cache_creation_input_tokens");
+            }
+            if (present(usage, "reasoning_tokens")) {
+                reasoningTokens = ProviderRequestSupport.longValue(usage, "reasoning_tokens");
+            }
+            if (present(usage, "total_tokens")) {
+                totalTokens = ProviderRequestSupport.longValue(usage, "total_tokens");
+            }
+            accumulator.updateUsage(new Usage(
+                    inputTokens,
+                    outputTokens,
+                    cacheReadTokens,
+                    cacheWriteTokens,
+                    reasoningTokens,
+                    totalTokens));
+        }
+
+        /** Returns whether a usage field is present and not JSON null. */
+        private static boolean present(JsonObject object, String key) {
+            JsonValue value = object.get(key);
+            return value != null && !(value instanceof JsonNull);
+        }
+
+        /** Returns whether any tool block has started. */
+        private boolean hasToolCalls() {
+            return blockOrder.stream().anyMatch(block -> block.kind == BlockKind.TOOL);
+        }
+
+        /** Maps Anthropic stop reasons without silently accepting unknown terminal states. */
+        private static StopReason mapStopReason(String reason) {
+            return switch (reason) {
+                case "end_turn", "stop_sequence" -> StopReason.STOP;
+                case "max_tokens" -> StopReason.LENGTH;
+                case "tool_use" -> StopReason.TOOL_USE;
+                case "refusal" -> throw JaException.providerError(
+                        "Anthropic refused the response", false, null, null);
+                default -> throw JaException.protocolError("Unknown Anthropic stop_reason: " + reason);
+            };
+        }
+
+        /** Maps stream error payloads, retaining retry semantics for overload and rate limiting. */
+        private JaException streamError(JsonObject root) {
+            JsonValue errorValue = root.get("error");
+            JsonObject error = errorValue instanceof JsonObject object ? object : root;
+            String type = ProviderRequestSupport.string(error, "type");
+            String message = errorValue instanceof JsonString string
+                    ? string.value()
+                    : Objects.toString(
+                            ProviderRequestSupport.string(error, "message"), "Anthropic stream error");
+            if ("overloaded_error".equals(type)) {
+                return JaException.providerError(message, true, null, null);
+            }
+            if ("rate_limit_error".equals(type)) {
+                return JaException.rateLimited(message, null, null);
+            }
+            return JaException.providerError(message, false, null, null);
+        }
+    }
+
+    /** Content block kind used to validate delta routing. */
+    private enum BlockKind {
+        TEXT,
+        THINKING,
+        TOOL
+    }
+
+    /** Mutable assembly state for one provider-indexed content block. */
+    private static final class BlockAssembly {
+        private final BlockKind kind;
+        private final int contentIndex;
+        private final StringBuilder raw = new StringBuilder();
+        private final String id;
+        private final String name;
+        private boolean ended;
+
+        /** Creates a text or thinking block without tool identity. */
+        private BlockAssembly(BlockKind kind, int contentIndex) {
+            this(kind, contentIndex, "", "");
+        }
+
+        /** Creates a block with optional tool identity and raw argument state. */
+        private BlockAssembly(BlockKind kind, int contentIndex, String id, String name) {
+            this.kind = kind;
+            this.contentIndex = contentIndex;
+            this.id = id;
+            this.name = name;
+        }
+    }
+}

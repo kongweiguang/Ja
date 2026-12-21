@@ -1,0 +1,178 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+package io.github.kongweiguang.ja.ai.domain.error;
+
+import java.time.Duration;
+import java.util.Objects;
+
+/**
+ * Provider-neutral failure carrying retry and HTTP metadata without leaking transport types.
+ *
+ * @author kongweiguang
+ */
+public class JaException extends RuntimeException {
+    private final JaErrorCode errorCode;
+    private final boolean retryable;
+    private final Integer httpStatus;
+    private final Duration retryAfter;
+
+    /**
+     * Creates a fully described failure; nullable HTTP metadata represents an unavailable response.
+     *
+     * @param errorCode stable error category
+     * @param retryable whether an attempt without visible output may be repeated
+     * @param httpStatus upstream HTTP status, if any
+     * @param retryAfter server-requested delay, if any
+     * @param message safe diagnostic message
+     * @param cause original failure, if any
+     */
+    public JaException(
+            JaErrorCode errorCode,
+            boolean retryable,
+            Integer httpStatus,
+            Duration retryAfter,
+            String message,
+            Throwable cause) {
+        super(Objects.requireNonNull(message, "message"), cause);
+        this.errorCode = Objects.requireNonNull(errorCode, "errorCode");
+        this.retryable = retryable;
+        this.httpStatus = httpStatus;
+        this.retryAfter = retryAfter;
+    }
+
+    /**
+     * Creates a failure with all metadata explicit.
+     *
+     * @return new immutable exception
+     */
+    public static JaException of(
+            JaErrorCode code,
+            boolean retryable,
+            Integer httpStatus,
+            Duration retryAfter,
+            String message,
+            Throwable cause) {
+        return new JaException(code, retryable, httpStatus, retryAfter, message, cause);
+    }
+
+    /** Creates an invalid client input failure. */
+    public static JaException invalidArgument(String message) {
+        return new JaException(JaErrorCode.INVALID_ARGUMENT, false, null, null, message, null);
+    }
+
+    /** Creates an authentication failure which must not be retried automatically. */
+    public static JaException unauthorized(String message) {
+        return new JaException(JaErrorCode.UNAUTHORIZED, false, 401, null, message, null);
+    }
+
+    /** Creates an authentication failure with an upstream status and cause. */
+    public static JaException unauthorized(String message, Integer status, Throwable cause) {
+        return new JaException(JaErrorCode.UNAUTHORIZED, false, status, null, message, cause);
+    }
+
+    /** Creates a rate-limit failure and preserves the server's retry hint. */
+    public static JaException rateLimited(String message, Integer status, Duration retryAfter) {
+        return new JaException(JaErrorCode.RATE_LIMITED, true, status, retryAfter, message, null);
+    }
+
+    /** Creates a non-retryable client response failure. */
+    public static JaException clientError(String message, Integer status) {
+        return new JaException(JaErrorCode.CLIENT_ERROR, false, status, null, message, null);
+    }
+
+    /** Creates an internal implementation failure. */
+    public static JaException internalError(String message, Throwable cause) {
+        return new JaException(JaErrorCode.INTERNAL_ERROR, false, null, null, message, cause);
+    }
+
+    /** Creates a cancellation failure using the supplied reason as its safe message. */
+    public static JaException cancelled(String reason) {
+        return new JaException(JaErrorCode.CANCELLED, false, null, null, reason, null);
+    }
+
+    /** Creates a cancellation failure while retaining the transport cause. */
+    public static JaException cancelled(String reason, Throwable cause) {
+        return new JaException(JaErrorCode.CANCELLED, false, null, null, reason, cause);
+    }
+
+    /** Creates a slow-consumer failure. */
+    public static JaException slowSubscriber(String message) {
+        return new JaException(JaErrorCode.SLOW_SUBSCRIBER, false, null, null, message, null);
+    }
+
+    /** Creates a missing provider route failure. */
+    public static JaException providerNotFound(String api) {
+        return new JaException(
+                JaErrorCode.PROVIDER_NOT_FOUND,
+                false,
+                null,
+                null,
+                "No model provider registered for api: " + api,
+                null);
+    }
+
+    /** Creates an upstream failure with an explicit retry decision. */
+    public static JaException providerError(
+            String message, boolean retryable, Integer status, Throwable cause) {
+        return new JaException(JaErrorCode.PROVIDER_ERROR, retryable, status, null, message, cause);
+    }
+
+    /** Creates a network timeout failure which is retryable only before visible output. */
+    public static JaException networkTimeout(String message, Throwable cause) {
+        return new JaException(JaErrorCode.NETWORK_TIMEOUT, true, null, null, message, cause);
+    }
+
+    /** Creates a malformed upstream payload failure. */
+    public static JaException protocolError(String message) {
+        return new JaException(JaErrorCode.PROTOCOL_ERROR, false, null, null, message, null);
+    }
+
+    /** Creates a malformed upstream payload failure and retains its parser cause. */
+    public static JaException protocolError(String message, Throwable cause) {
+        return new JaException(JaErrorCode.PROTOCOL_ERROR, false, null, null, message, cause);
+    }
+
+    /** Returns the structured error category. */
+    public JaErrorCode errorCode() {
+        return errorCode;
+    }
+
+    /** Returns the structured error category using JavaBean style. */
+    public JaErrorCode getErrorCode() {
+        return errorCode;
+    }
+
+    /** Returns the five-character external code. */
+    public String code() {
+        return errorCode.code();
+    }
+
+    /** Returns whether retry policy may consider another attempt. */
+    public boolean retryable() {
+        return retryable;
+    }
+
+    /** Returns whether retry policy may consider another attempt using JavaBean style. */
+    public boolean isRetryable() {
+        return retryable;
+    }
+
+    /** Returns the upstream HTTP status, or {@code null} when no response was received. */
+    public Integer httpStatus() {
+        return httpStatus;
+    }
+
+    /** Returns the upstream HTTP status using JavaBean style. */
+    public Integer getHttpStatus() {
+        return httpStatus;
+    }
+
+    /** Returns the server-requested retry delay, or {@code null} when absent. */
+    public Duration retryAfter() {
+        return retryAfter;
+    }
+
+    /** Returns the server-requested retry delay using JavaBean style. */
+    public Duration getRetryAfter() {
+        return retryAfter;
+    }
+}

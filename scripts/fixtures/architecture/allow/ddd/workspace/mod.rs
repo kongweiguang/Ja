@@ -1,2 +1,0 @@
-// @author kongweiguang
-mod domain;

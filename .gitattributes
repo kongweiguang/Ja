@@ -1,16 +1,1 @@
-# @author kongweiguang
-# SPDX-License-Identifier: GPL-3.0-or-later
-
-# SQLite 迁移按实际 UTF-8 字节计算摘要，须保持 Windows 检出后的字节内容稳定。
-*.sql text eol=lf
-
-# 前端换行符由 Prettier 管理，Windows 检出时须保持与 endOfLine=lf 配置一致。
-apps/desktop/**/*.ts text eol=lf
-apps/desktop/**/*.tsx text eol=lf
-apps/desktop/**/*.css text eol=lf
-
-# Node 验收脚本按源码行边界核对接线，Windows 干净检出也须保持同一 LF 基线。
-scripts/**/*.mjs text eol=lf
-
-# Jazzer reads these files as exact regression bytes; line-ending conversion would change the fuzz inputs.
-ja-agent/ja-agent-core/src/test/resources/io/github/kongweiguang/ja/agent/infrastructure/model/shared/ProviderInputFuzzTestInputs/** binary
+* text=auto eol=lf
