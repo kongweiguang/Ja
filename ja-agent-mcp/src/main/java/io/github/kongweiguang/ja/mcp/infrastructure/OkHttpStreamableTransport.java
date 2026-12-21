@@ -1,0 +1,273 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+package io.github.kongweiguang.ja.mcp.infrastructure;
+
+import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
+import io.github.kongweiguang.ja.ai.domain.json.JsonCodec;
+import io.github.kongweiguang.ja.ai.domain.json.JsonNumber;
+import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
+import io.github.kongweiguang.ja.ai.domain.json.JsonString;
+import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
+import io.github.kongweiguang.ja.ai.domain.spi.HttpRequestSpec;
+import io.github.kongweiguang.ja.ai.domain.spi.HttpResponseSpec;
+import io.github.kongweiguang.ja.ai.domain.spi.HttpTransport;
+import io.github.kongweiguang.ja.ai.domain.spi.SseEventListener;
+import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
+import io.github.kongweiguang.ja.ai.infrastructure.http.OkHttpTransport;
+import io.github.kongweiguang.ja.mcp.domain.McpServerConfig;
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.net.SocketTimeoutException;
+import java.time.Duration;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.TimeUnit;
+import okhttp3.Call;
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * OkHttp streaming adapter which composes the shared {@link OkHttpTransport} and adds early SSE completion.
+ *
+ * <p>The shared transport intentionally exposes buffered {@link HttpResponseSpec} values. MCP response
+ * streams may remain open after their matching JSON-RPC response, so this adapter reads SSE lines
+ * incrementally and returns a buffered snapshot containing the correlated event as soon as it arrives.
+ * JSON and injected {@link HttpTransport} strategies retain the existing buffered behavior.
+ *
+ * @author kongweiguang
+ */
+final class OkHttpStreamableTransport implements HttpTransport, AutoCloseable {
+    private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
+    private static final Logger LOGGER = LoggerFactory.getLogger(OkHttpStreamableTransport.class);
+
+    private final OkHttpClient client;
+    private final OkHttpTransport delegate;
+    private final JsonCodec codec;
+    private final boolean ownsClient;
+
+    /** Creates an owned client with the configured bounded timeouts and a shared-transport delegate. */
+    OkHttpStreamableTransport(McpServerConfig config, JsonCodec codec) {
+        this(newClient(config.timeout()), codec, true);
+    }
+
+    /** Freezes the native client, shared delegate, and codec used for request/response correlation. */
+    private OkHttpStreamableTransport(OkHttpClient client, JsonCodec codec, boolean ownsClient) {
+        this.client = Objects.requireNonNull(client, "client");
+        this.delegate = new OkHttpTransport(client);
+        this.codec = Objects.requireNonNull(codec, "codec");
+        this.ownsClient = ownsClient;
+    }
+
+    /** Executes JSON normally but consumes SSE incrementally until the request's correlated event arrives. */
+    @Override
+    public HttpResponseSpec execute(HttpRequestSpec request, CancellationToken cancellation) {
+        Objects.requireNonNull(request, "request");
+        Objects.requireNonNull(cancellation, "cancellation");
+        cancellation.throwIfCancelled();
+        Long requestId = requestId(request);
+        Call call = client.newCall(toOkHttpRequest(request));
+        AutoCloseable registration = cancellation.onCancel(call::cancel);
+        try (Response response = call.execute()) {
+            Map<String, String> headers = headers(response);
+            if (!response.isSuccessful()) {
+                return new HttpResponseSpec(response.code(), headers, readBody(response.body()));
+            }
+            if (requestId == null) {
+                return new HttpResponseSpec(response.code(), headers, "");
+            }
+            String contentType = response.header("Content-Type");
+            if (isSse(contentType)) {
+                return new HttpResponseSpec(
+                        response.code(), headers, readSseResponse(response.body(), requestId));
+            }
+            return new HttpResponseSpec(response.code(), headers, readBody(response.body()));
+        } catch (IOException error) {
+            throw mapIo(error, cancellation);
+        } finally {
+            closeRegistration(registration);
+        }
+    }
+
+    /** Delegates the shared SSE port unchanged for callers which explicitly use that strategy. */
+    @Override
+    public void streamSse(
+            HttpRequestSpec request, SseEventListener listener, CancellationToken cancellation) {
+        delegate.streamSse(request, listener, cancellation);
+    }
+
+    /** Cancels native calls and releases only the client owned by this adapter. */
+    @Override
+    public void close() {
+        delegate.close();
+        if (ownsClient) {
+            client.dispatcher().cancelAll();
+            client.dispatcher().executorService().shutdownNow();
+            client.connectionPool().evictAll();
+        }
+    }
+
+    /** Reads one SSE response without waiting for a persistent stream to close after its matching event. */
+    private String readSseResponse(ResponseBody body, long requestId) throws IOException {
+        if (body == null) {
+            throw JaException.protocolError("MCP SSE response has no body");
+        }
+        try (BufferedReader reader = new BufferedReader(body.charStream())) {
+            McpSseParser parser = new McpSseParser();
+            while (true) {
+                String line = reader.readLine();
+                if (line == null) {
+                    McpSseParser.Event event = parser.finish();
+                    if (event != null && isMatchingEvent(event.data(), event.eventType(), requestId)) {
+                        return event.raw();
+                    }
+                    throw JaException.protocolError(
+                            "MCP SSE stream ended without a response for request " + requestId);
+                }
+                McpSseParser.Event event = parser.accept(line);
+                if (event != null && isMatchingEvent(event.data(), event.eventType(), requestId)) {
+                    return event.raw();
+                }
+            }
+        }
+    }
+
+    /** Tests an event for the correlated JSON-RPC response while leaving error mapping to the decoder. */
+    private boolean isMatchingEvent(String data, String eventType, long requestId) {
+        if (!eventType.isEmpty() && !"message".equals(eventType)) {
+            return false;
+        }
+        if (data.isBlank()) {
+            return false;
+        }
+        return containsMatchingResponse(codec.parse(data), requestId);
+    }
+
+    /** Finds a correlated response in one event or a JSON-RPC batch event. */
+    private boolean containsMatchingResponse(JsonValue payload, long requestId) {
+        if (payload instanceof JsonArray array) {
+            for (JsonValue item : array.values()) {
+                if (containsMatchingResponse(item, requestId)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (!(payload instanceof JsonObject object)) {
+            return false;
+        }
+        boolean hasResult = object.containsKey("result");
+        boolean hasError = object.containsKey("error");
+        if (!hasResult && !hasError) {
+            return false;
+        }
+        JsonValue id = object.get("id");
+        return (hasError && id == null) || McpResponseDecoder.idMatches(id, requestId);
+    }
+
+    /** Extracts the numeric request id, using null only for a JSON-RPC notification. */
+    private Long requestId(HttpRequestSpec request) {
+        JsonObject payload = codec.parseObject(request.body());
+        if (!payload.containsKey("id")) {
+            return null;
+        }
+        JsonValue id = payload.get("id");
+        try {
+            if (id instanceof JsonNumber number) {
+                return number.value().longValueExact();
+            }
+            if (id instanceof JsonString string) {
+                return Long.valueOf(string.value());
+            }
+        } catch (ArithmeticException | NumberFormatException error) {
+            throw JaException.invalidArgument("MCP request id must be an exact long");
+        }
+        throw JaException.invalidArgument("MCP request id must be numeric");
+    }
+
+    /** Converts the neutral request to OkHttp while preserving the shared transport's media semantics. */
+    private static Request toOkHttpRequest(HttpRequestSpec spec) {
+        try {
+            Request.Builder builder = new Request.Builder().url(spec.uri().toString());
+            spec.headers().forEach(builder::header);
+            String method = spec.method();
+            if ("GET".equals(method) || "HEAD".equals(method)) {
+                builder.method(method, null);
+            } else {
+                builder.method(method, RequestBody.create(spec.body() == null ? "" : spec.body(), JSON));
+            }
+            return builder.build();
+        } catch (IllegalArgumentException error) {
+            throw JaException.invalidArgument("Invalid HTTP request: " + error.getMessage());
+        }
+    }
+
+    /** Snapshots response headers before the native response is closed. */
+    private static Map<String, String> headers(Response response) {
+        Map<String, String> headers = new LinkedHashMap<>();
+        for (String name : response.headers().names()) {
+            headers.put(name, response.header(name));
+        }
+        return headers;
+    }
+
+    /** Reads a non-streaming or error body with the same null-body behavior as the shared transport. */
+    private static String readBody(ResponseBody body) throws IOException {
+        return body == null ? "" : body.string();
+    }
+
+    /** Returns whether a response Content-Type denotes an SSE stream, ignoring parameters and case. */
+    private static boolean isSse(String contentType) {
+        if (contentType == null) {
+            return false;
+        }
+        int separator = contentType.indexOf(';');
+        return "text/event-stream".equalsIgnoreCase(
+                (separator < 0 ? contentType : contentType.substring(0, separator)).trim());
+    }
+
+    /** Maps native I/O failures to the same cancellation, timeout, and provider categories as the shared port. */
+    private static JaException mapIo(IOException error, CancellationToken cancellation) {
+        if (cancellation.isCancelled()) {
+            return JaException.cancelled(cancellation.reason(), error);
+        }
+        if (error instanceof SocketTimeoutException || error instanceof InterruptedIOException) {
+            return JaException.networkTimeout("MCP HTTP request timed out: " + error.getMessage(), error);
+        }
+        return JaException.providerError(
+                "MCP HTTP transport failed: " + error.getMessage(), true, null, error);
+    }
+
+    /** Builds a bounded native client; the outer client still enforces the complete operation deadline. */
+    private static OkHttpClient newClient(Duration timeout) {
+        long millis;
+        try {
+            millis = timeout.toMillis();
+        } catch (ArithmeticException error) {
+            millis = Integer.MAX_VALUE;
+        }
+        millis = Math.max(1L, Math.min(millis, Integer.MAX_VALUE));
+        return new OkHttpClient.Builder()
+                .connectTimeout(millis, TimeUnit.MILLISECONDS)
+                .readTimeout(millis, TimeUnit.MILLISECONDS)
+                .writeTimeout(millis, TimeUnit.MILLISECONDS)
+                .retryOnConnectionFailure(false)
+                .build();
+    }
+
+    /** Closes a cancellation registration without hiding the terminal response or failure. */
+    private static void closeRegistration(AutoCloseable registration) {
+        try {
+            registration.close();
+        } catch (Exception error) {
+            LOGGER.warn("Failed to close MCP cancellation registration", error);
+        }
+    }
+}
