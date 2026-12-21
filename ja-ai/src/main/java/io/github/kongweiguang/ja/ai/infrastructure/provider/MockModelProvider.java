@@ -8,6 +8,8 @@ import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
 import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
+import io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities;
+import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
 import io.github.kongweiguang.ja.ai.domain.model.StopReason;
 import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
@@ -58,6 +60,12 @@ public final class MockModelProvider implements ModelProvider {
     @Override
     public String api() {
         return ModelApi.MOCK;
+    }
+
+    /** Returns the route's declared capabilities because the mock protocol imposes no ceiling. */
+    @Override
+    public ModelCapabilities capabilities(ModelRef model) {
+        return model == null ? ModelCapabilities.textOnly() : model.capabilities();
     }
 
     /** Enqueues one text block split into the supplied deltas. */

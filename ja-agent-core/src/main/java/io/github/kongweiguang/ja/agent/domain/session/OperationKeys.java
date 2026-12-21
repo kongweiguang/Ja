@@ -12,8 +12,14 @@ import io.github.kongweiguang.ja.ai.domain.error.JaException;
  * @author kongweiguang
  */
 public final class OperationKeys {
-    /** Reserved prefix for internal completion markers stored alongside public operation bindings. */
-    public static final String COMPLETED_PREFIX = "\u0000ja:completed:";
+    /**
+     * Reserved ASCII-safe prefix for internal completion markers stored alongside public operation
+     * bindings.
+     *
+     * <p>A leading NUL byte is rejected by PostgreSQL {@code VARCHAR} strings, so the prefix uses
+     * ordinary ASCII characters. All persisted operation keys also reject embedded NUL characters.
+     */
+    public static final String COMPLETED_PREFIX = "__ja_completed__:";
 
     /** Base operation keys leave room inside the persisted 256-character column for the prefix. */
     public static final int MAX_OPERATION_KEY_LENGTH = 256 - COMPLETED_PREFIX.length();
@@ -25,7 +31,7 @@ public final class OperationKeys {
     private OperationKeys() {
     }
 
-    /** Validates one caller-supplied operation key, rejecting blank, reserved, and overlong values. */
+    /** Validates one caller-supplied operation key, rejecting blank, NUL, reserved, and overlong values. */
     public static String requireValidOperationKey(String operationKey) {
         if (operationKey == null) {
             throw JaException.invalidArgument("operationKey cannot be null");
@@ -33,6 +39,7 @@ public final class OperationKeys {
         if (operationKey.isBlank()) {
             throw JaException.invalidArgument("operationKey cannot be blank");
         }
+        rejectNul(operationKey, "operationKey");
         if (operationKey.startsWith(COMPLETED_PREFIX)) {
             throw JaException.invalidArgument("operationKey uses a reserved prefix");
         }
@@ -43,7 +50,7 @@ public final class OperationKeys {
         return operationKey;
     }
 
-    /** Validates one run identity using the same null, blank, and length boundaries as the store schema. */
+    /** Validates one run identity using the same schema boundaries, including rejecting NUL characters. */
     public static String requireValidRunId(String runId) {
         if (runId == null) {
             throw JaException.invalidArgument("runId cannot be null");
@@ -51,6 +58,7 @@ public final class OperationKeys {
         if (runId.isBlank()) {
             throw JaException.invalidArgument("runId cannot be blank");
         }
+        rejectNul(runId, "runId");
         if (runId.length() > MAX_RUN_ID_LENGTH) {
             throw JaException.invalidArgument(
                     "runId exceeds maximum length of " + MAX_RUN_ID_LENGTH);
@@ -71,11 +79,19 @@ public final class OperationKeys {
         if (operationKey.isBlank()) {
             throw JaException.invalidArgument("operationKey cannot be blank");
         }
+        rejectNul(operationKey, "operationKey");
         if (operationKey.startsWith(COMPLETED_PREFIX)) {
             String baseKey = operationKey.substring(COMPLETED_PREFIX.length());
             requireValidOperationKey(baseKey);
             return operationKey;
         }
         return requireValidOperationKey(operationKey);
+    }
+
+    /** Rejects embedded NUL characters which PostgreSQL VARCHAR columns cannot store. */
+    private static void rejectNul(String value, String name) {
+        if (value.indexOf('\u0000') >= 0) {
+            throw JaException.invalidArgument(name + " cannot contain a NUL character");
+        }
     }
 }

@@ -9,18 +9,24 @@ import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.json.JsonString;
 import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
+import io.github.kongweiguang.ja.ai.domain.model.AttachmentContent;
 import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
 import io.github.kongweiguang.ja.ai.domain.model.CompatibilityProfile;
 import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
+import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
 import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
+import io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities;
+import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
+import io.github.kongweiguang.ja.ai.domain.model.ResponseFormat;
 import io.github.kongweiguang.ja.ai.domain.model.StopReason;
 import io.github.kongweiguang.ja.ai.domain.model.SystemMessage;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.ThinkingContent;
 import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
+import io.github.kongweiguang.ja.ai.domain.model.ToolChoice;
 import io.github.kongweiguang.ja.ai.domain.model.ToolDefinition;
 import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
@@ -73,11 +79,25 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
         return ModelApi.ANTHROPIC_MESSAGES;
     }
 
+    /** Returns the protocol ceiling intersected with the route's declared model capabilities. */
+    @Override
+    public ModelCapabilities capabilities(ModelRef model) {
+        return ProviderRequestSupport.effectiveCapabilities(model);
+    }
+
+    /** Rejects unsupported structured-output and attachment requests before any HTTP attempt. */
+    @Override
+    protected void validateRequest(CompletionRequest request) {
+        ProviderRequestSupport.validateRequestConstraints(
+                request, capabilities(request.model()), api());
+    }
+
     /** Builds a Messages API request with top-level system instructions and input_schema tools. */
     @Override
     protected HttpRequestSpec buildRequest(CompletionRequest request, String credential) {
         CompatibilityProfile compatibility = request.model().compatibility();
-        int thinkingBudget = thinkingBudget(request.thinkingLevel());
+        boolean forcedToolChoice = isForcedToolChoice(request.toolChoice());
+        int thinkingBudget = forcedToolChoice ? 0 : thinkingBudget(request.thinkingLevel());
         int maxTokens = request.maxTokens() == null
                 ? Math.max(1_024, thinkingBudget + 1_024)
                 : request.maxTokens();
@@ -119,6 +139,19 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
                         .build());
             }
             body.put("tools", new JsonArray(tools));
+        }
+        JsonValue toolChoice = encodeToolChoice(request.toolChoice());
+        if (toolChoice != null) {
+            body.put("tool_choice", toolChoice);
+        }
+        if (request.responseFormat() != null) {
+            ResponseFormat format = request.responseFormat();
+            body.put("output_config", JsonObject.builder()
+                    .put("format", JsonObject.builder()
+                            .put("type", "json_schema")
+                            .put("schema", format.schema())
+                            .build())
+                    .build());
         }
         if (request.temperature() != null) {
             body.put("temperature", request.temperature());
@@ -201,9 +234,7 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
                     .build();
         }
         if (message instanceof ToolResultMessage result) {
-            if (result.content().stream().anyMatch(ImageContent.class::isInstance)) {
-                throw JaException.invalidArgument("Anthropic tool results in this module support text only");
-            }
+            rejectToolResultAttachments(result.content());
             return JsonObject.builder()
                     .put("role", "user")
                     .put("content", new JsonArray(List.of(JsonObject.builder()
@@ -217,7 +248,73 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
         throw JaException.internalError("Unsupported Anthropic message type", null);
     }
 
-    /** Converts user text and images to Anthropic content blocks. */
+    /**
+     * Maps provider-neutral tool selection onto Anthropic Messages wire objects.
+     *
+     * <p>Automatic selection is omitted to preserve the baseline request shape; required and named
+     * modes use Anthropic's any/tool forms, and callers must also omit extended thinking because
+     * Anthropic rejects forced tool choice combined with thinking.
+     */
+    private static JsonValue encodeToolChoice(ToolChoice toolChoice) {
+        if (toolChoice instanceof ToolChoice.Auto) {
+            return null;
+        }
+        if (toolChoice instanceof ToolChoice.None) {
+            return JsonObject.builder().put("type", "none").build();
+        }
+        if (toolChoice instanceof ToolChoice.Required) {
+            return JsonObject.builder().put("type", "any").build();
+        }
+        if (toolChoice instanceof ToolChoice.Named named) {
+            return JsonObject.builder()
+                    .put("type", "tool")
+                    .put("name", named.name())
+                    .build();
+        }
+        throw JaException.invalidArgument("Unsupported tool choice: " + toolChoice);
+    }
+
+    /** Returns whether the request forces a tool and therefore must omit extended thinking. */
+    private static boolean isForcedToolChoice(ToolChoice toolChoice) {
+        return toolChoice instanceof ToolChoice.Required || toolChoice instanceof ToolChoice.Named;
+    }
+
+    /** Rejects tool-result attachments because this provider maps tool results as plain text. */
+    private static void rejectToolResultAttachments(List<ContentBlock> content) {
+        for (ContentBlock block : content) {
+            if (block instanceof AttachmentContent attachment) {
+                throw JaException.unsupportedMedia(
+                        "Anthropic tool results support text content only; unsupported attachment modality "
+                                + attachment.modality() + " with MIME type " + attachment.mimeType());
+            }
+        }
+    }
+
+    /** Encodes PDFs as base64 documents and text files as Anthropic native text documents. */
+    private static JsonObject documentBlock(DocumentContent document) {
+        if ("application/pdf".equals(document.mimeType())) {
+            return JsonObject.builder()
+                    .put("type", "document")
+                    .put("source", JsonObject.builder()
+                            .put("type", "base64")
+                            .put("media_type", "application/pdf")
+                            .put("data", document.base64Data())
+                            .build())
+                    .put("title", document.fileName())
+                    .build();
+        }
+        return JsonObject.builder()
+                .put("type", "document")
+                .put("source", JsonObject.builder()
+                        .put("type", "text")
+                        .put("media_type", "text/plain")
+                        .put("data", ProviderRequestSupport.decodeTextDocument(document))
+                        .build())
+                .put("title", document.fileName())
+                .build();
+    }
+
+    /** Converts user text, images, and documents to Anthropic content blocks. */
     private static JsonValue userContent(List<ContentBlock> content) {
         if (content.size() == 1 && content.get(0) instanceof TextContent text) {
             return new JsonString(text.text());
@@ -238,6 +335,8 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
                                 .put("data", image.base64Data())
                                 .build())
                         .build());
+            } else if (block instanceof DocumentContent document) {
+                values.add(documentBlock(document));
             } else {
                 throw JaException.invalidArgument("Unsupported Anthropic user content block");
             }
@@ -339,10 +438,15 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
         public void onError(JaException error) {
             for (BlockAssembly block : blockOrder) {
                 if (!block.ended && block.kind == BlockKind.TOOL) {
+                    int rawLength = block.hasDelta
+                            ? block.deltaJson.length()
+                            : block.initialInput == null
+                                    ? 0
+                                    : codec().toJson(block.initialInput).length();
                     accumulator.invalidateToolCall(
                             block.contentIndex,
                             "Incomplete tool arguments after stream failure (raw length="
-                                    + block.raw.length() + ")");
+                                    + rawLength + ")");
                     block.ended = true;
                 }
             }
@@ -386,11 +490,15 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
                 String name = Objects.toString(ProviderRequestSupport.string(block, "name"), "");
                 assembly = new BlockAssembly(
                         BlockKind.TOOL, accumulator.beginToolCall(id, name), id, name);
+                // Hold the initial object until stop so an empty placeholder cannot concatenate
+                // with streamed input_json_delta fragments into invalid JSON like {}{...}.
                 JsonValue input = block.get("input");
                 if (input != null && !(input instanceof JsonNull)) {
-                    String initial = codec().toJson(input);
-                    assembly.raw.append(initial);
-                    accumulator.appendToolCall(assembly.contentIndex, initial);
+                    if (!(input instanceof JsonObject inputObject)) {
+                        throw JaException.protocolError(
+                                "Anthropic tool_use input must be a JSON object");
+                    }
+                    assembly.initialInput = inputObject;
                 }
             } else {
                 throw JaException.protocolError("Unsupported Anthropic content block type: " + type);
@@ -429,8 +537,13 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
                     requireKind(assembly, BlockKind.TOOL);
                     String fragment = Objects.toString(
                             ProviderRequestSupport.string(delta, "partial_json"), "");
-                    assembly.raw.append(fragment);
                     if (!fragment.isEmpty()) {
+                        if (assembly.initialInput != null && assembly.initialInput.size() > 0) {
+                            throw JaException.protocolError(
+                                    "Conflicting Anthropic tool_use initial input and input_json_delta");
+                        }
+                        assembly.hasDelta = true;
+                        assembly.deltaJson.append(fragment);
                         accumulator.appendToolCall(assembly.contentIndex, fragment);
                     }
                 }
@@ -471,10 +584,23 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
             switch (block.kind) {
                 case TEXT -> accumulator.endText(block.contentIndex);
                 case THINKING -> accumulator.endThinking(block.contentIndex);
-                case TOOL -> accumulator.endToolCall(
-                        block.contentIndex,
-                        ProviderRequestSupport.parseToolCall(
-                                block.id, block.name, block.raw.toString(), codec()));
+                case TOOL -> {
+                    String raw;
+                    if (block.hasDelta) {
+                        raw = block.deltaJson.toString();
+                    } else if (block.initialInput != null) {
+                        raw = codec().toJson(block.initialInput);
+                        if (!raw.isEmpty()) {
+                            accumulator.appendToolCall(block.contentIndex, raw);
+                        }
+                    } else {
+                        raw = "";
+                    }
+                    accumulator.endToolCall(
+                            block.contentIndex,
+                            ProviderRequestSupport.parseToolCall(
+                                    block.id, block.name, raw, codec()));
+                }
             }
             block.ended = true;
         }
@@ -587,9 +713,11 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
     private static final class BlockAssembly {
         private final BlockKind kind;
         private final int contentIndex;
-        private final StringBuilder raw = new StringBuilder();
         private final String id;
         private final String name;
+        private JsonObject initialInput;
+        private final StringBuilder deltaJson = new StringBuilder();
+        private boolean hasDelta;
         private boolean ended;
 
         /** Creates a text or thinking block without tool identity. */
@@ -597,7 +725,7 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
             this(kind, contentIndex, "", "");
         }
 
-        /** Creates a block with optional tool identity and raw argument state. */
+        /** Creates a block with optional tool identity tracked apart from initial input state. */
         private BlockAssembly(BlockKind kind, int contentIndex, String id, String name) {
             this.kind = kind;
             this.contentIndex = contentIndex;

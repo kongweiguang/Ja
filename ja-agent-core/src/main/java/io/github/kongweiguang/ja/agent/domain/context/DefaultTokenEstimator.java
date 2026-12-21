@@ -3,7 +3,9 @@ package io.github.kongweiguang.ja.agent.domain.context;
 
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
+import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
 import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
+import io.github.kongweiguang.ja.ai.domain.model.MediaModality;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.SystemMessage;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
@@ -24,6 +26,12 @@ public final class DefaultTokenEstimator implements TokenEstimator {
     private static final long MESSAGE_OVERHEAD = 4L;
     private static final long BLOCK_OVERHEAD = 2L;
     private static final long TOOL_CALL_OVERHEAD = 6L;
+    private static final long IMAGE_TOKEN_COST = 1024L;
+    private static final long MIN_PDF_TOKENS = 256L;
+    private static final long MAX_PDF_TOKENS = 16_384L;
+    private static final long PDF_BYTES_PER_TOKEN = 512L;
+    private static final long MIN_TEXT_DOCUMENT_TOKENS = 16L;
+    private static final long TEXT_DOCUMENT_BYTES_PER_TOKEN = 4L;
 
     /** Creates a stateless estimator. */
     public DefaultTokenEstimator() {
@@ -79,8 +87,10 @@ public final class DefaultTokenEstimator implements TokenEstimator {
                 tokens += estimateText(text.text());
             } else if (block instanceof ThinkingContent thinking) {
                 tokens += estimateText(thinking.thinking());
-            } else if (block instanceof ImageContent image) {
-                tokens += estimateText(image.base64Data()) + estimateText(image.mimeType());
+            } else if (block instanceof ImageContent) {
+                tokens += IMAGE_TOKEN_COST;
+            } else if (block instanceof DocumentContent document) {
+                tokens += estimateDocument(document);
             } else if (block instanceof ToolCall call) {
                 tokens += TOOL_CALL_OVERHEAD + estimateText(call.id()) + estimateText(call.name())
                         + estimateText(call.arguments().toString());
@@ -90,5 +100,22 @@ public final class DefaultTokenEstimator implements TokenEstimator {
             }
         }
         return tokens;
+    }
+
+    /**
+     * Estimates a document from payload length and modality without decoding its base64 body.
+     *
+     * <p>PDFs receive a bounded page-like budget while text documents approximate decoded UTF-8
+     * bytes at four bytes per token plus file-name overhead. Computing decoded length from the
+     * encoded string length avoids allocating or decoding large attachment payloads during compaction.
+     */
+    private long estimateDocument(DocumentContent document) {
+        long decodedBytes = document.base64Data().length() * 3L / 4L;
+        if (document.modality() == MediaModality.PDF) {
+            long pdfTokens = Math.max(MIN_PDF_TOKENS, decodedBytes / PDF_BYTES_PER_TOKEN);
+            return Math.min(MAX_PDF_TOKENS, pdfTokens);
+        }
+        long bodyTokens = Math.max(MIN_TEXT_DOCUMENT_TOKENS, decodedBytes / TEXT_DOCUMENT_BYTES_PER_TOKEN);
+        return Math.addExact(bodyTokens, estimateText(document.fileName()));
     }
 }

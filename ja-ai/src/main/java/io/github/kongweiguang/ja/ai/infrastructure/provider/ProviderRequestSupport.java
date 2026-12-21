@@ -10,17 +10,32 @@ import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.json.JsonString;
 import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
 import io.github.kongweiguang.ja.ai.domain.json.JsonCodec;
+import io.github.kongweiguang.ja.ai.domain.model.AttachmentContent;
+import io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits;
 import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
 import io.github.kongweiguang.ja.ai.domain.model.CompatibilityProfile;
 import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
+import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
+import io.github.kongweiguang.ja.ai.domain.model.MediaModality;
+import io.github.kongweiguang.ja.ai.domain.model.Message;
+import io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities;
+import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
 import io.github.kongweiguang.ja.ai.domain.model.SystemMessage;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
+import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
+import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
 import com.fasterxml.jackson.core.JacksonException;
 import com.fasterxml.jackson.core.JsonLocation;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Shared protocol mapping helpers with strict upstream type checks and explicit tool parse failures.
@@ -28,8 +43,92 @@ import java.util.Map;
  * @author kongweiguang
  */
 final class ProviderRequestSupport {
+    private static final ModelCapabilities PROTOCOL_CEILING = new ModelCapabilities(
+            true,
+            true,
+            true,
+            true,
+            Set.of(
+                    MediaModality.TEXT,
+                    MediaModality.IMAGE,
+                    MediaModality.PDF,
+                    MediaModality.TEXT_DOCUMENT),
+            AttachmentLimits.defaults().allowedMimeTypes(),
+            AttachmentLimits.defaults());
+
+    private static final Set<String> PROTECTED_PROTOCOL_FIELDS = Set.of(
+            "model",
+            "messages",
+            "input",
+            "tools",
+            "tool_choice",
+            "response_format",
+            "stream");
+
     /** Prevents instantiation of this static support class. */
     private ProviderRequestSupport() {
+    }
+
+    /**
+     * Returns the protocol implementation ceiling intersected with the route's model declaration.
+     *
+     * <p>Protocols may implement more than an individual endpoint or model supports, so effective
+     * capabilities can only narrow the caller's declaration and never expand it.
+     */
+    static ModelCapabilities effectiveCapabilities(ModelRef model) {
+        if (model == null) {
+            return ModelCapabilities.textOnly();
+        }
+        return PROTOCOL_CEILING.intersect(model.capabilities());
+    }
+
+    /**
+     * Validates request-level capability constraints before credentials or HTTP attempts are touched.
+     *
+     * <p>Structured-output schemas and every user/tool attachment are checked against the effective
+     * capability intersection. Tool results stay text-only in this phase, so attachments there are
+     * rejected explicitly instead of being silently dropped by text projection.
+     */
+    static void validateRequestConstraints(
+            CompletionRequest request, ModelCapabilities capabilities, String providerApi) {
+        if (request.responseFormat() != null && !capabilities.nativeJsonSchema()) {
+            throw JaException.invalidArgument(
+                    "Model " + request.model().model()
+                            + " does not support native JSON Schema response format");
+        }
+        for (Message message : request.messages()) {
+            if (message instanceof UserMessage user) {
+                validateAttachments(user.content(), capabilities, request);
+            } else if (message instanceof ToolResultMessage result) {
+                validateAttachments(result.content(), capabilities, request);
+                for (ContentBlock block : result.content()) {
+                    if (block instanceof AttachmentContent attachment) {
+                        throw JaException.unsupportedMedia(
+                                providerApi + " tool results support text content only;"
+                                        + " unsupported attachment modality "
+                                        + attachment.modality()
+                                        + " with MIME type " + attachment.mimeType());
+                    }
+                }
+            }
+        }
+    }
+
+    /** Rejects any attachment whose modality or MIME type is outside the effective capability set. */
+    private static void validateAttachments(
+            List<ContentBlock> blocks, ModelCapabilities capabilities, CompletionRequest request) {
+        for (ContentBlock block : blocks) {
+            if (block instanceof AttachmentContent attachment
+                    && (!capabilities.supportsModality(attachment.modality())
+                            || !capabilities.supportsMimeType(attachment.mimeType()))) {
+                throw JaException.unsupportedMedia(
+                        "Model " + request.model().model()
+                                + " does not support attachment modality " + attachment.modality()
+                                + " with MIME type " + attachment.mimeType()
+                                + " (supported modalities=" + capabilities.inputModalities()
+                                + ", allowed MIME types=" + capabilities.allowedMimeTypes() + ")");
+            }
+        }
     }
 
     /** Returns a nullable string field or rejects an upstream type mismatch as C0200. */
@@ -111,14 +210,69 @@ final class ProviderRequestSupport {
         throw wrongType("[" + index + "]", "object");
     }
 
-    /** Concatenates visible text blocks for providers accepting plain string content. */
+    /**
+     * Concatenates visible text blocks for providers accepting plain string content.
+     *
+     * <p>Attachment blocks are never silently filtered: any attachment reaching this text-only
+     * projection path fails with {@code UNSUPPORTED_MEDIA} so callers cannot mistake an omitted
+     * image or document for a complete prompt.
+     */
     static String text(List<ContentBlock> content) {
         StringBuilder text = new StringBuilder();
-        content.stream()
-                .filter(TextContent.class::isInstance)
-                .map(TextContent.class::cast)
-                .forEach(block -> text.append(block.text()));
+        for (ContentBlock block : content) {
+            if (block instanceof TextContent textContent) {
+                text.append(textContent.text());
+            } else if (block instanceof AttachmentContent attachment) {
+                throw JaException.unsupportedMedia(
+                        "Attachment content cannot be projected to plain text: modality="
+                                + attachment.modality() + ", mimeType=" + attachment.mimeType());
+            }
+        }
         return text.toString();
+    }
+
+    /** Decodes a text document payload strictly as UTF-8 without echoing body data in failures. */
+    static String decodeTextDocument(DocumentContent document) {
+        byte[] decoded;
+        try {
+            decoded = Base64.getDecoder().decode(document.base64Data());
+        } catch (IllegalArgumentException error) {
+            throw JaException.invalidAttachment(
+                    "Text document payload is not valid base64: " + document.fileName(), error);
+        }
+        try {
+            return StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(decoded))
+                    .toString();
+        } catch (CharacterCodingException error) {
+            throw JaException.invalidAttachment(
+                    "Text document is not valid UTF-8: " + document.fileName(), error);
+        }
+    }
+
+    /** Wraps decoded text with an unambiguous document boundary and escaped display metadata. */
+    static String delimitedDocument(DocumentContent document) {
+        return "<document filename=\"" + escapeDocumentAttribute(document.fileName())
+                + "\" mime=\"" + escapeDocumentAttribute(document.mimeType()) + "\">\n"
+                + decodeTextDocument(document) + "\n</document>";
+    }
+
+    /** Escapes delimiter-sensitive attribute characters while keeping ordinary names unchanged. */
+    private static String escapeDocumentAttribute(String value) {
+        StringBuilder escaped = new StringBuilder(value.length());
+        for (int index = 0; index < value.length(); index++) {
+            char character = value.charAt(index);
+            switch (character) {
+                case '&' -> escaped.append("&amp;");
+                case '"' -> escaped.append("&quot;");
+                case '<' -> escaped.append("&lt;");
+                case '>' -> escaped.append("&gt;");
+                default -> escaped.append(character);
+            }
+        }
+        return escaped.toString();
     }
 
     /** Renders base system content and non-null named sections in insertion order. */
@@ -144,12 +298,55 @@ final class ProviderRequestSupport {
         return headers;
     }
 
-    /** Merges arbitrary vendor body extensions last using the codec port, not Jackson types. */
+    /**
+     * Merges vendor body extensions last while protecting framework-owned protocol fields.
+     *
+     * <p>Allowing extensions to overwrite core fields could bypass structured-output contracts,
+     * attachment validation, or stream assembly, so protected top-level and nested format fields
+     * fail before any HTTP request is built. Unrelated parameters such as {@code seed} or
+     * {@code top_p} continue to merge normally.
+     */
     static void applyExtraBody(
             JsonObject.Builder builder,
             CompatibilityProfile compatibility,
             JsonCodec codec) {
-        compatibility.extraBodyParams().forEach((key, value) -> builder.put(key, jsonValue(value, codec)));
+        if (compatibility.extraBodyParams().isEmpty()) {
+            return;
+        }
+        JsonObject current = builder.build();
+        compatibility.extraBodyParams().forEach((key, value) -> {
+            if (PROTECTED_PROTOCOL_FIELDS.contains(key)) {
+                throw protectedBodyConflict(key);
+            }
+            JsonValue converted = jsonValue(value, codec);
+            if ("text".equals(key)
+                    && (containsFormat(converted) || hasNestedField(current, "text", "format"))) {
+                throw protectedBodyConflict("text.format");
+            }
+            if ("output_config".equals(key)
+                    && (containsFormat(converted)
+                            || hasNestedField(current, "output_config", "format"))) {
+                throw protectedBodyConflict("output_config.format");
+            }
+            builder.put(key, converted);
+        });
+    }
+
+    /** Builds the stable client error for a compatibility extension attempting a protected overwrite. */
+    private static JaException protectedBodyConflict(String field) {
+        return JaException.invalidArgument(
+                "Compatibility extraBody conflicts with protected protocol field: " + field);
+    }
+
+    /** Returns whether an extension value carries a nested protected format field. */
+    private static boolean containsFormat(JsonValue value) {
+        return value instanceof JsonObject object && object.containsKey("format");
+    }
+
+    /** Returns whether the framework already populated a nested protected field. */
+    private static boolean hasNestedField(JsonObject object, String parent, String child) {
+        JsonValue value = object.get(parent);
+        return value instanceof JsonObject nested && nested.containsKey(child);
     }
 
     /** Converts an extension value through the codec SPI while preserving domain JSON values. */

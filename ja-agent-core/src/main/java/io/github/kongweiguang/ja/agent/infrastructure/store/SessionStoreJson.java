@@ -8,6 +8,7 @@ import io.github.kongweiguang.ja.ai.domain.json.JsonNumber;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.json.JsonString;
 import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
+import io.github.kongweiguang.ja.agent.domain.session.AttachmentRef;
 import io.github.kongweiguang.ja.agent.domain.session.EntryType;
 import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
@@ -38,6 +39,17 @@ final class SessionStoreJson {
             List<SessionEntry> entries,
             String operationKey,
             String runId) {
+        return line(kind, snapshot, entries, operationKey, runId, null);
+    }
+
+    /** Serializes one complete log line including optional attachment metadata references. */
+    static String line(
+            String kind,
+            SessionSnapshot snapshot,
+            List<SessionEntry> entries,
+            String operationKey,
+            String runId,
+            List<AttachmentRef> attachments) {
         JsonObject.Builder line = JsonObject.builder().put("kind", kind);
         if (snapshot != null) {
             line.put("snapshot", snapshotToJson(snapshot));
@@ -53,7 +65,31 @@ final class SessionStoreJson {
         if (runId != null) {
             line.put("runId", runId);
         }
+        if (attachments != null && !attachments.isEmpty()) {
+            List<JsonValue> values = new ArrayList<>();
+            attachments.forEach(reference -> values.add(StoreRecordCodec.attachmentRefToJson(reference)));
+            line.put("attachments", JsonArray.of(values));
+        }
         return CODEC.toJson(line.build());
+    }
+
+    /** Serializes one already constructed JSON record line. */
+    static String toJson(JsonObject object) {
+        return CODEC.toJson(object);
+    }
+
+    /** Builds the canonical JSON array for a list of session entries. */
+    static JsonArray entriesToJson(List<SessionEntry> entries) {
+        List<JsonValue> values = new ArrayList<>();
+        entries.forEach(entry -> values.add(entryToJson(entry)));
+        return JsonArray.of(values);
+    }
+
+    /** Builds the canonical JSON array for attachment metadata references. */
+    static JsonArray attachmentRefsToJson(List<AttachmentRef> attachments) {
+        List<JsonValue> values = new ArrayList<>();
+        attachments.forEach(reference -> values.add(StoreRecordCodec.attachmentRefToJson(reference)));
+        return JsonArray.of(values);
     }
 
     /** Parses one log line at the file trust boundary. */

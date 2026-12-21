@@ -9,17 +9,23 @@ import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.json.JsonString;
 import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
+import io.github.kongweiguang.ja.ai.domain.model.AttachmentContent;
 import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
 import io.github.kongweiguang.ja.ai.domain.model.CompatibilityProfile;
 import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
+import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
 import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
+import io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities;
+import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
+import io.github.kongweiguang.ja.ai.domain.model.ResponseFormat;
 import io.github.kongweiguang.ja.ai.domain.model.StopReason;
 import io.github.kongweiguang.ja.ai.domain.model.SystemMessage;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
+import io.github.kongweiguang.ja.ai.domain.model.ToolChoice;
 import io.github.kongweiguang.ja.ai.domain.model.ToolDefinition;
 import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
@@ -71,6 +77,19 @@ public final class OpenAiResponsesProvider extends AbstractStreamingProvider {
         return ModelApi.OPENAI_RESPONSES;
     }
 
+    /** Returns the protocol ceiling intersected with the route's declared model capabilities. */
+    @Override
+    public ModelCapabilities capabilities(ModelRef model) {
+        return ProviderRequestSupport.effectiveCapabilities(model);
+    }
+
+    /** Rejects unsupported structured-output and attachment requests before any HTTP attempt. */
+    @Override
+    protected void validateRequest(CompletionRequest request) {
+        ProviderRequestSupport.validateRequestConstraints(
+                request, capabilities(request.model()), api());
+    }
+
     /** Builds a Responses API request using input items and function tool schemas. */
     @Override
     protected HttpRequestSpec buildRequest(CompletionRequest request, String credential) {
@@ -97,6 +116,21 @@ public final class OpenAiResponsesProvider extends AbstractStreamingProvider {
                         .build());
             }
             body.put("tools", new JsonArray(tools));
+        }
+        if (request.responseFormat() != null) {
+            ResponseFormat format = request.responseFormat();
+            body.put("text", JsonObject.builder()
+                    .put("format", JsonObject.builder()
+                            .put("type", "json_schema")
+                            .put("name", format.name())
+                            .put("strict", format.strict())
+                            .put("schema", format.schema())
+                            .build())
+                    .build());
+        }
+        JsonValue toolChoice = encodeToolChoice(request.toolChoice());
+        if (toolChoice != null) {
+            body.put("tool_choice", toolChoice);
         }
         if (compatibility.supportsStreamUsage()) {
             body.put("stream_options", JsonObject.builder().put("include_usage", true).build());
@@ -155,6 +189,8 @@ public final class OpenAiResponsesProvider extends AbstractStreamingProvider {
                                 .put("image_url", "data:" + image.mimeType()
                                         + ";base64," + image.base64Data())
                                 .build());
+                    } else if (block instanceof DocumentContent document) {
+                        content.add(documentContent(document));
                     } else {
                         throw JaException.invalidArgument("Unsupported Responses user content block");
                     }
@@ -188,6 +224,7 @@ public final class OpenAiResponsesProvider extends AbstractStreamingProvider {
                         .build());
             }
         } else if (message instanceof ToolResultMessage result) {
+            rejectToolResultAttachments(result.content());
             items.add(JsonObject.builder()
                     .put("type", "function_call_output")
                     .put("call_id", result.toolCallId())
@@ -197,6 +234,57 @@ public final class OpenAiResponsesProvider extends AbstractStreamingProvider {
             throw JaException.internalError("Unsupported message type: " + message.getClass().getName(), null);
         }
         return items;
+    }
+
+    /**
+     * Maps provider-neutral tool selection onto Responses API wire objects.
+     *
+     * <p>Automatic selection stays omitted for wire compatibility with existing requests; explicit
+     * modes use the Responses-specific flat named-function shape rather than chat-completions nesting.
+     */
+    private static JsonValue encodeToolChoice(ToolChoice toolChoice) {
+        if (toolChoice instanceof ToolChoice.Auto) {
+            return null;
+        }
+        if (toolChoice instanceof ToolChoice.None) {
+            return new JsonString("none");
+        }
+        if (toolChoice instanceof ToolChoice.Required) {
+            return new JsonString("required");
+        }
+        if (toolChoice instanceof ToolChoice.Named named) {
+            return JsonObject.builder()
+                    .put("type", "function")
+                    .put("name", named.name())
+                    .build();
+        }
+        throw JaException.invalidArgument("Unsupported tool choice: " + toolChoice);
+    }
+
+    /** Rejects tool-result attachments because this provider maps tool results as plain text. */
+    private static void rejectToolResultAttachments(List<ContentBlock> content) {
+        for (ContentBlock block : content) {
+            if (block instanceof AttachmentContent attachment) {
+                throw JaException.unsupportedMedia(
+                        "OpenAI Responses tool results support text content only; unsupported attachment modality "
+                                + attachment.modality() + " with MIME type " + attachment.mimeType());
+            }
+        }
+    }
+
+    /** Encodes PDFs as Responses input_file items and text documents as delimited input_text. */
+    private static JsonObject documentContent(DocumentContent document) {
+        if ("application/pdf".equals(document.mimeType())) {
+            return JsonObject.builder()
+                    .put("type", "input_file")
+                    .put("filename", document.fileName())
+                    .put("file_data", "data:application/pdf;base64," + document.base64Data())
+                    .build();
+        }
+        return JsonObject.builder()
+                .put("type", "input_text")
+                .put("text", ProviderRequestSupport.delimitedDocument(document))
+                .build();
     }
 
     /** Creates a plain input message accepted by the Responses API. */

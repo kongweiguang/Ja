@@ -10,8 +10,11 @@ import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.json.JsonString;
 import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
+import io.github.kongweiguang.ja.ai.domain.model.AttachmentContent;
 import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
+import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
 import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
+import io.github.kongweiguang.ja.ai.domain.model.MediaModality;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.StopReason;
 import io.github.kongweiguang.ja.ai.domain.model.SystemMessage;
@@ -39,20 +42,36 @@ public final class MessageCodec {
     private MessageCodec() {
     }
 
-    /** Encodes every sealed message and content variant without vendor-specific types. */
+    /** Encodes every sealed message and content variant inline without vendor-specific types. */
     public static JsonObject toJson(Message message) {
+        return toJson(message, null);
+    }
+
+    /**
+     * Encodes a message, optionally replacing binary attachment payloads with durable references.
+     *
+     * <p>When {@code writer} is non-null every {@link AttachmentContent} block is written through
+     * {@link AttachmentWriter#write(AttachmentContent)} and encoded as a compact
+     * {@code type=attachment} reference; when {@code writer} is null payloads remain inline for
+     * backward-compatible persistence.
+     *
+     * @param message message to encode
+     * @param writer optional attachment persistence callback
+     * @return canonical JSON object
+     */
+    public static JsonObject toJson(Message message, AttachmentWriter writer) {
         Objects.requireNonNull(message, "message");
         if (message instanceof UserMessage user) {
             return JsonObject.builder()
                     .put("type", "user")
-                    .put("content", contentToJson(user.content()))
+                    .put("content", contentToJson(user.content(), writer))
                     .put("timestamp", user.timestamp().toString())
                     .build();
         }
         if (message instanceof AssistantMessage assistant) {
             return JsonObject.builder()
                     .put("type", "assistant")
-                    .put("content", contentToJson(assistant.content()))
+                    .put("content", contentToJson(assistant.content(), writer))
                     .put("api", assistant.api())
                     .put("provider", assistant.provider())
                     .put("model", assistant.model())
@@ -69,7 +88,7 @@ public final class MessageCodec {
                     .put("type", "tool-result")
                     .put("toolCallId", result.toolCallId())
                     .put("toolName", result.toolName())
-                    .put("content", contentToJson(result.content()))
+                    .put("content", contentToJson(result.content(), writer))
                     .put("isError", result.isError())
                     .put("timestamp", result.timestamp().toString())
                     .put("duration", result.duration().toString())
@@ -88,20 +107,35 @@ public final class MessageCodec {
         throw JaException.protocolError("Unsupported message type: " + message.getClass().getName());
     }
 
-    /** Decodes a persisted message and translates malformed data into a protocol failure. */
+    /** Decodes a persisted message with inline attachments and translates malformed data into a protocol failure. */
     public static Message fromJson(JsonValue value) {
+        return fromJson(value, null);
+    }
+
+    /**
+     * Decodes a persisted message, materializing attachment references through the supplied resolver.
+     *
+     * <p>Inline {@code image} and {@code document} blocks remain directly decodable for backward
+     * compatibility. Encountering an {@code attachment} reference without a resolver fails fast
+     * instead of silently dropping payload data.
+     *
+     * @param value persisted message JSON
+     * @param resolver optional attachment resolver for {@code type=attachment} blocks
+     * @return decoded message
+     */
+    public static Message fromJson(JsonValue value, AttachmentResolver resolver) {
         try {
             JsonObject object = requireObject(value, "message");
             String type = requiredString(object, "type");
             return switch (type) {
                 case "user" -> new UserMessage(
-                        contentFromJson(requiredArray(object, "content")),
+                        contentFromJson(requiredArray(object, "content"), resolver),
                         Instant.parse(requiredString(object, "timestamp")));
-                case "assistant" -> decodeAssistant(object);
+                case "assistant" -> decodeAssistant(object, resolver);
                 case "tool-result" -> new ToolResultMessage(
                         requiredString(object, "toolCallId"),
                         requiredString(object, "toolName"),
-                        contentFromJson(requiredArray(object, "content")),
+                        contentFromJson(requiredArray(object, "content"), resolver),
                         requiredBoolean(object, "isError"),
                         Instant.parse(requiredString(object, "timestamp")),
                         Duration.parse(requiredString(object, "duration")));
@@ -116,9 +150,9 @@ public final class MessageCodec {
     }
 
     /** Decodes assistant metadata and usage while retaining nullable provider fields. */
-    private static AssistantMessage decodeAssistant(JsonObject object) {
+    private static AssistantMessage decodeAssistant(JsonObject object, AttachmentResolver resolver) {
         return new AssistantMessage(
-                contentFromJson(requiredArray(object, "content")),
+                contentFromJson(requiredArray(object, "content"), resolver),
                 requiredString(object, "api"),
                 requiredString(object, "provider"),
                 requiredString(object, "model"),
@@ -142,8 +176,8 @@ public final class MessageCodec {
                 Instant.parse(requiredString(object, "timestamp")));
     }
 
-    /** Encodes all content blocks in their original order. */
-    private static JsonArray contentToJson(List<ContentBlock> content) {
+    /** Encodes all content blocks in their original order, optionally externalizing attachments. */
+    private static JsonArray contentToJson(List<ContentBlock> content, AttachmentWriter writer) {
         List<JsonValue> values = new ArrayList<>();
         for (ContentBlock block : content) {
             if (block instanceof TextContent text) {
@@ -159,12 +193,30 @@ public final class MessageCodec {
                         .put("thinkingSignature", nullable(thinking.thinkingSignature()))
                         .put("redacted", thinking.redacted())
                         .build());
-            } else if (block instanceof ImageContent image) {
-                values.add(JsonObject.builder()
-                        .put("type", "image")
-                        .put("base64Data", image.base64Data())
-                        .put("mimeType", image.mimeType())
-                        .build());
+            } else if (block instanceof AttachmentContent attachment) {
+                if (writer != null) {
+                    AttachmentRef reference = writer.write(attachment);
+                    if (reference == null) {
+                        throw JaException.protocolError("AttachmentWriter returned null reference");
+                    }
+                    values.add(attachmentRefToJson(reference));
+                } else if (attachment instanceof ImageContent image) {
+                    values.add(JsonObject.builder()
+                            .put("type", "image")
+                            .put("base64Data", image.base64Data())
+                            .put("mimeType", image.mimeType())
+                            .build());
+                } else if (attachment instanceof DocumentContent document) {
+                    values.add(JsonObject.builder()
+                            .put("type", "document")
+                            .put("base64Data", document.base64Data())
+                            .put("mimeType", document.mimeType())
+                            .put("fileName", document.fileName())
+                            .build());
+                } else {
+                    throw JaException.protocolError(
+                            "Unsupported attachment type: " + attachment.getClass().getName());
+                }
             } else if (block instanceof ToolCall call) {
                 values.add(JsonObject.builder()
                         .put("type", "tool-call")
@@ -180,8 +232,8 @@ public final class MessageCodec {
         return JsonArray.of(values);
     }
 
-    /** Decodes content blocks at the persistence trust boundary. */
-    private static List<ContentBlock> contentFromJson(JsonArray array) {
+    /** Decodes content blocks at the persistence trust boundary, resolving external references when needed. */
+    private static List<ContentBlock> contentFromJson(JsonArray array, AttachmentResolver resolver) {
         List<ContentBlock> content = new ArrayList<>();
         for (JsonValue value : array.values()) {
             JsonObject object = requireObject(value, "content block");
@@ -195,6 +247,25 @@ public final class MessageCodec {
                         requiredBoolean(object, "redacted")));
                 case "image" -> content.add(new ImageContent(
                         requiredString(object, "base64Data"), requiredString(object, "mimeType")));
+                case "document" -> content.add(new DocumentContent(
+                        requiredString(object, "base64Data"),
+                        requiredString(object, "mimeType"),
+                        requiredString(object, "fileName")));
+                case "attachment" -> {
+                    AttachmentRef reference = attachmentRefFromJson(object);
+                    if (resolver == null) {
+                        throw JaException.protocolError(
+                                "AttachmentResolver is required to materialize attachment reference: "
+                                        + reference.attachmentId());
+                    }
+                    AttachmentContent resolved = resolver.resolve(reference);
+                    if (resolved == null) {
+                        throw JaException.protocolError(
+                                "AttachmentResolver returned null for attachment reference: "
+                                        + reference.attachmentId());
+                    }
+                    content.add(resolved);
+                }
                 case "tool-call" -> content.add(new ToolCall(
                         requiredString(object, "id"),
                         requiredString(object, "name"),
@@ -206,8 +277,78 @@ public final class MessageCodec {
         return List.copyOf(content);
     }
 
+    /**
+     * Extracts attachment metadata references from persisted message JSON without loading payloads.
+     *
+     * <p>Only {@code type=attachment} blocks contribute references; inline legacy blocks are ignored
+     * because they carry no durable attachment identity. Results preserve content-block order.
+     *
+     * @param messageJson persisted message JSON
+     * @return immutable attachment references in encounter order
+     */
+    public static List<AttachmentRef> extractAttachmentRefs(JsonValue messageJson) {
+        if (!(messageJson instanceof JsonObject object)) {
+            throw JaException.protocolError("Expected message JSON object");
+        }
+        JsonValue content = object.get("content");
+        if (content == null || content instanceof JsonNull || content instanceof JsonString) {
+            return List.of();
+        }
+        if (!(content instanceof JsonArray array)) {
+            throw JaException.protocolError("Expected message content array");
+        }
+        List<AttachmentRef> references = new ArrayList<>();
+        for (JsonValue value : array.values()) {
+            JsonObject block = requireObject(value, "content block");
+            String type = requiredString(block, "type");
+            if ("attachment".equals(type)) {
+                references.add(attachmentRefFromJson(block));
+            }
+        }
+        return List.copyOf(references);
+    }
+
+    /** Encodes one durable attachment reference into canonical persisted JSON. */
+    private static JsonObject attachmentRefToJson(AttachmentRef reference) {
+        Objects.requireNonNull(reference, "reference");
+        return JsonObject.builder()
+                .put("type", "attachment")
+                .put("attachmentId", reference.attachmentId())
+                .put("modality", reference.modality().name())
+                .put("mimeType", reference.mimeType())
+                .put("fileName", nullable(reference.fileName()))
+                .put("sizeBytes", reference.sizeBytes())
+                .put("sha256", reference.sha256())
+                .build();
+    }
+
+    /** Decodes and validates one durable attachment reference without resolving binary content. */
+    private static AttachmentRef attachmentRefFromJson(JsonObject object) {
+        try {
+            String modalityName = requiredString(object, "modality");
+            MediaModality modality;
+            try {
+                modality = MediaModality.valueOf(modalityName);
+            } catch (IllegalArgumentException error) {
+                throw JaException.protocolError("Unknown attachment modality: " + modalityName, error);
+            }
+            return new AttachmentRef(
+                    requiredString(object, "attachmentId"),
+                    modality,
+                    requiredString(object, "mimeType"),
+                    nullableString(object, "fileName"),
+                    requiredLong(object, "sizeBytes"),
+                    requiredString(object, "sha256"));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid attachment reference: " + error.getMessage(), error);
+        }
+    }
+
     /** Encodes all usage components, including subset accounting fields. */
-    private static JsonObject usageToJson(Usage usage) {
+    public static JsonObject usageToJson(Usage usage) {
+        Objects.requireNonNull(usage, "usage");
         return JsonObject.builder()
                 .put("inputTokens", usage.inputTokens())
                 .put("outputTokens", usage.outputTokens())
@@ -219,7 +360,8 @@ public final class MessageCodec {
     }
 
     /** Decodes exact non-negative usage values. */
-    private static Usage usageFromJson(JsonObject object) {
+    public static Usage usageFromJson(JsonObject object) {
+        Objects.requireNonNull(object, "usage");
         return new Usage(
                 requiredLong(object, "inputTokens"),
                 requiredLong(object, "outputTokens"),

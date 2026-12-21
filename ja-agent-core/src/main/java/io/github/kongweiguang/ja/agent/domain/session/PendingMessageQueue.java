@@ -42,6 +42,27 @@ public class PendingMessageQueue {
         return List.copyOf(drained);
     }
 
+    /** Returns an immutable snapshot of pending messages without draining the queue. */
+    public synchronized List<UserMessage> snapshot() {
+        return List.copyOf(messages);
+    }
+
+    /**
+     * Replaces the queue contents with the supplied messages in order.
+     *
+     * <p>The input is validated completely before the existing queue is cleared so a malformed
+     * restore never loses pending messages.
+     */
+    public synchronized void restore(List<UserMessage> restored) {
+        Objects.requireNonNull(restored, "restored");
+        List<UserMessage> validated = new ArrayList<>(restored.size());
+        for (UserMessage message : restored) {
+            validated.add(Objects.requireNonNull(message, "message"));
+        }
+        messages.clear();
+        messages.addAll(validated);
+    }
+
     /** Removes every pending message. */
     public synchronized void clear() {
         messages.clear();

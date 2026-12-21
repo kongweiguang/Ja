@@ -9,7 +9,6 @@ import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
 import io.github.kongweiguang.ja.agent.domain.session.EntryType;
-import io.github.kongweiguang.ja.agent.domain.session.MessageCodec;
 import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.domain.session.SessionTree;
@@ -73,7 +72,7 @@ public final class DefaultCompactionStrategy implements CompactionStrategy {
         Objects.requireNonNull(budget, "budget");
         Objects.requireNonNull(cancellation, "cancellation");
         List<SessionEntry> path = tree.activePath();
-        List<Message> currentMessages = contextProjection.project(tree);
+        List<Message> currentMessages = contextProjection.projectForCompaction(tree);
         long tokensBefore = tokenEstimator.estimateMessages(currentMessages);
         long threshold = (long) (budget.usableInputTokens() * budget.autoCompactThreshold());
         if (!force && tokensBefore < threshold) {
@@ -129,7 +128,7 @@ public final class DefaultCompactionStrategy implements CompactionStrategy {
             if (entry.type() != EntryType.MESSAGE) {
                 continue;
             }
-            Message message = MessageCodec.fromJson(entry.payload());
+            Message message = ContextProjection.decodePersistedMessage(entry.payload(), null, false);
             if (message instanceof AssistantMessage assistant) {
                 pending.addAll(assistant.toolCalls());
                 continue;
@@ -145,7 +144,7 @@ public final class DefaultCompactionStrategy implements CompactionStrategy {
         return pending.isEmpty();
     }
 
-    /** Projects the removed prefix so earlier compaction summaries participate in the next summary. */
+    /** Projects the removed prefix without loading attachments so summaries never embed binary payloads. */
     private List<Message> projectPrefix(SessionTree tree, List<SessionEntry> path, int cutIndex) {
         SessionSnapshot current = tree.snapshot();
         SessionSnapshot prefixSnapshot = new SessionSnapshot(
@@ -157,7 +156,7 @@ public final class DefaultCompactionStrategy implements CompactionStrategy {
                 current.createdAt(),
                 current.updatedAt());
         SessionTree prefix = new SessionTree(prefixSnapshot, path.subList(0, cutIndex));
-        return contextProjection.project(prefix);
+        return contextProjection.projectForCompaction(prefix);
     }
 
     /** Returns user-message entry indexes after the latest compaction. */
@@ -166,20 +165,21 @@ public final class DefaultCompactionStrategy implements CompactionStrategy {
         for (int index = previousCompaction + 1; index < path.size(); index++) {
             SessionEntry entry = path.get(index);
             if (entry.type() == EntryType.MESSAGE
-                    && MessageCodec.fromJson(entry.payload()) instanceof UserMessage) {
+                    && ContextProjection.decodePersistedMessage(entry.payload(), null, false)
+                            instanceof UserMessage) {
                 indexes.add(index);
             }
         }
         return indexes;
     }
 
-    /** Decodes message entries in a range for retained-token estimation. */
+    /** Decodes message entries in a range for retained-token estimation without loading attachments. */
     private static List<Message> decodeRange(List<SessionEntry> path, int start, int end) {
         List<Message> messages = new ArrayList<>();
         for (int index = start; index < end; index++) {
             SessionEntry entry = path.get(index);
             if (entry.type() == EntryType.MESSAGE) {
-                messages.add(MessageCodec.fromJson(entry.payload()));
+                messages.add(ContextProjection.decodePersistedMessage(entry.payload(), null, false));
             }
         }
         return ContextProjection.closeToolPairs(messages);

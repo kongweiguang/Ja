@@ -81,7 +81,11 @@ final class JdbcTestSupport {
     static int count(DataSource dataSource, String table) throws SQLException {
         if (!table.equals(JdbcSessionSchema.SESSION_TABLE)
                 && !table.equals(JdbcSessionSchema.ENTRY_TABLE)
-                && !table.equals(JdbcSessionSchema.OPERATION_TABLE)) {
+                && !table.equals(JdbcSessionSchema.OPERATION_TABLE)
+                && !table.equals(JdbcSessionSchema.RUN_TABLE)
+                && !table.equals(JdbcSessionSchema.APPROVAL_BATCH_TABLE)
+                && !table.equals(JdbcSessionSchema.APPROVAL_REQUEST_TABLE)
+                && !table.equals(JdbcSessionSchema.ATTACHMENT_TABLE)) {
             throw new IllegalArgumentException("Unknown test table");
         }
         try (Connection connection = dataSource.getConnection();

@@ -71,6 +71,16 @@ public abstract class AbstractStreamingProvider implements ModelProvider {
     protected abstract StreamParser createParser(
             CompletionRequest request, AssistantMessageAccumulator accumulator);
 
+    /**
+     * Validates request-only constraints before credentials, stream events, or HTTP attempts.
+     *
+     * <p>Subclasses override this hook so unsupported media and structured-output capability
+     * mismatches fail with zero network traffic and no partial visible output.
+     */
+    protected void validateRequest(CompletionRequest request) {
+        // Most adapters have no request-level preflight beyond constructor validation.
+    }
+
     /** Returns the codec for protocol request and argument mapping. */
     protected final JsonCodec codec() {
         return codec;
@@ -110,6 +120,7 @@ public abstract class AbstractStreamingProvider implements ModelProvider {
         AssistantMessageAccumulator accumulator = new AssistantMessageAccumulator(request, stream);
         try {
             requestCancellation.throwIfCancelled();
+            validateRequest(request);
             String credential = resolveCredential(request);
             accumulator.start();
             int attempt = 1;

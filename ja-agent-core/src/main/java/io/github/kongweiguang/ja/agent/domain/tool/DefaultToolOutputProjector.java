@@ -3,11 +3,12 @@ package io.github.kongweiguang.ja.agent.domain.tool;
 
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
+import io.github.kongweiguang.ja.ai.domain.model.AttachmentContent;
 import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
-import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.ThinkingContent;
 import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
@@ -77,7 +78,7 @@ public final class DefaultToolOutputProjector implements ToolOutputProjector {
                 .put("tailBytes", utf8Length(cropped.tail()))
                 .build();
         return new ToolResult(
-                List.of(TextContent.of(projected)),
+                withCroppedText(result.content(), projected),
                 detailsWithTruncation(result.details(), truncation),
                 result.isError(),
                 result.terminate(),
@@ -113,22 +114,54 @@ public final class DefaultToolOutputProjector implements ToolOutputProjector {
         return new CroppedText(original, "");
     }
 
-    /** Flattens content only for measurement and exceptional cropping; small results remain untouched. */
+    /** Replaces textual blocks with the cropped text while preserving every attachment block verbatim. */
+    private static List<ContentBlock> withCroppedText(
+            List<ContentBlock> originalContent, String projectedText) {
+        List<ContentBlock> projected = new ArrayList<>(originalContent.size() + 1);
+        boolean textInserted = false;
+        for (ContentBlock block : originalContent) {
+            if (block instanceof AttachmentContent) {
+                projected.add(block);
+                continue;
+            }
+            if (!textInserted) {
+                projected.add(TextContent.of(projectedText));
+                textInserted = true;
+            }
+        }
+        if (!textInserted) {
+            projected.add(TextContent.of(projectedText));
+        }
+        return List.copyOf(projected);
+    }
+
+    /**
+     * Flattens textual blocks only for measurement and exceptional cropping.
+     *
+     * <p>Binary attachments never enter the measured text so their base64 bodies cannot inflate
+     * budgets, leak into logs, or be corrupted into truncated pseudo-text. Small results remain
+     * untouched by returning the original instance before this projection is ever built.
+     */
     private static String flatten(List<ContentBlock> content) {
         StringBuilder text = new StringBuilder();
         for (ContentBlock block : content) {
+            if (block instanceof AttachmentContent) {
+                continue;
+            }
+            String rendered;
+            if (block instanceof TextContent textContent) {
+                rendered = textContent.text();
+            } else if (block instanceof ThinkingContent thinking) {
+                rendered = thinking.thinking();
+            } else if (block instanceof ToolCall call) {
+                rendered = call.name() + ' ' + call.arguments();
+            } else {
+                continue;
+            }
             if (!text.isEmpty()) {
                 text.append('\n');
             }
-            if (block instanceof TextContent textContent) {
-                text.append(textContent.text());
-            } else if (block instanceof ThinkingContent thinking) {
-                text.append(thinking.thinking());
-            } else if (block instanceof ImageContent image) {
-                text.append(image.base64Data());
-            } else if (block instanceof ToolCall call) {
-                text.append(call.name()).append(' ').append(call.arguments());
-            }
+            text.append(rendered);
         }
         return text.toString();
     }
