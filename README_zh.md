@@ -97,15 +97,15 @@ flowchart TB
 | --- | --- | --- |
 | `ja-ai` | `io.github.kongweiguang:ja-ai:1.0.0` | 厂商中立的模型、消息、多模态附件、领域 JSON 与有界背压 `EventStream`；基于 OkHttp `4.12.0` 与 Jackson `2.19.4` 的主流流式协议适配器。 |
 | `ja-agent-core` | `io.github.kongweiguang:ja-agent-core:1.0.0` | Agent 运行时：Pi 双层循环、`SteeringQueue` / `FollowUpQueue`、树形会话 + CAS、统一挂起/HITL 审批、结构化输出、子任务委派、中间件/守卫、上下文压缩与 Memory/JSONL 存储。零 Spring / Micrometer 依赖。 |
-| `extensions/ja-agent-store-jdbc` | `io.github.kongweiguang:ja-agent-store-jdbc:1.0.0` | 多租户 JDBC `AgentStore` 实现（10 张 `ja_*` 表），含事务 CAS、运行租约、二进制附件与完整 Schema / 排序规则校验（支持 PostgreSQL 16、MySQL 8.4、H2）。 |
-| `extensions/ja-agent-mcp` | `io.github.kongweiguang:ja-agent-mcp:1.0.0` | Streamable HTTP MCP 客户端与远程工具 `AgentExtension`，支持懒发现与单服务故障隔离。 |
-| `extensions/ja-agent-skills` | `io.github.kongweiguang:ja-agent-skills:1.0.0` | 可插拔 `SKILL.md` 源（文件系统 / Classpath / 内存），支持 `SkillScope` 多租户隔离、`SkillsExtension.scoped(...)` 动态目录注入与 `read_skill` 按需读取全文。 |
-| `extensions/ja-agent-skills-jdbc` | `io.github.kongweiguang:ja-agent-skills-jdbc:1.0.0` | 单表 `ja_skill` JDBC `SkillSource`（`JdbcSkillSource`）、幂等建表与排序规则校验（`JdbcSkillSchema`）及读写分离的 `JdbcSkillWriter`（支持 H2 / PostgreSQL 16 / MySQL 8.4 `utf8mb4_0900_bin`）。 |
-| `extensions/ja-agent-workspace` | `io.github.kongweiguang:ja-agent-workspace:1.0.0` | 纯 JDK `Workspace` SPI、`LocalWorkspaceProvider`（`SANDBOXED`/`ROOTED`、SHA-256 `SessionKey` 隔离、默认关闭本地命令）与单一策略来源的 `WorkspaceExtension(provider)`。 |
-| `extensions/ja-agent-sandbox-docker` | `io.github.kongweiguang:ja-agent-sandbox-docker:1.0.0` | 零重依赖 Docker CLI 沙箱后端（默认 `network=none`、资源限额、位置参数安全文件操作、断连/超时转 `OUTCOME_UNKNOWN`）。 |
-| `extensions/ja-agent-observability` | `io.github.kongweiguang:ja-agent-observability:1.0.0` | 可选 Micrometer 指标与 `Observation` 中间件，低基数标签与活跃/待审批 Gauge 统计。 |
-| `starters/ja-agent-spring-boot-starter` | `io.github.kongweiguang:ja-agent-spring-boot-starter:1.0.0` | Spring Boot `3.5.14` 自动装配 `AgentRuntime`、默认 Memory/JSONL `AgentStore`、`@JaTool` Bean 扫描、收集宿主声明的 `AgentStore`/`AgentExtension`/`AgentMiddleware`/`ToolGuardrail` Bean，以及支持断线重连的 `AgentSseBridge`。 |
-| `starters/ja-agent-solon-starter` | `io.github.kongweiguang:ja-agent-solon-starter:1.0.0` | Solon `4.1.1` SPI 插件自动装配、显式 `ja.agent.*` `Props` 绑定、`@JaTool` Bean 扫描、收集宿主声明的 `AgentStore`/`AgentExtension` Bean，以及 `solon-web-sse` `AgentSseBridge`。 |
+| `extensions/ja-agent-store-jdbc` | `io.github.kongweiguang:ja-agent-store-jdbc:1.0.0` | 多租户 JDBC `AgentStore` 实现（`ja_schema_version` + 10 张存储表），含事务 CAS、运行租约、持久化取消意图、复合游标、`ddlScript(JdbcDialect)`、二进制附件与完整 Schema / 排序规则校验（支持 PostgreSQL 16、MySQL 8.4、H2）。 |
+| `extensions/ja-agent-mcp` | `io.github.kongweiguang:ja-agent-mcp:1.0.0` | Streamable HTTP 与 stdio MCP 客户端及远程工具 `AgentExtension`，支持懒发现、`DispatchState` / `OUTCOME_UNKNOWN` 映射、`McpEndpointPolicy` SSRF 校验、带引用计数的 Session LRU+TTL、`tools/list_changed` 刷新联动与配置脱敏。 |
+| `extensions/ja-agent-skills` | `io.github.kongweiguang:ja-agent-skills:1.0.0` | 可插拔 `SKILL.md` 源（文件系统 / Classpath / 内存），支持 `SkillScope` 多租户隔离、`SkillsExtension.scoped(...)`、`onSnapshotChanged` 刷新监听、动态目录注入与 `read_skill` 按需读取全文。 |
+| `extensions/ja-agent-skills-jdbc` | `io.github.kongweiguang:ja-agent-skills-jdbc:1.0.0` | 单表 `ja_skill` JDBC `SkillSource`（`JdbcSkillSource`）、版本化建表与校验（`JdbcSkillSchema`，含 `ja_schema_version` 与 `ddlScript(Dialect)`）及读写分离的 `JdbcSkillWriter`（支持 H2 / PostgreSQL 16 / MySQL 8.4 `utf8mb4_0900_bin`）。 |
+| `extensions/ja-agent-workspace` | `io.github.kongweiguang:ja-agent-workspace:1.0.0` | 纯 JDK `Workspace` SPI、`LocalWorkspaceProvider`（`SANDBOXED`/`ROOTED`、SHA-256 `SessionKey` 隔离、`maxScannedEntries` 有界扫描、默认关闭本地命令）与单一策略来源的 `WorkspaceExtension(provider)`。 |
+| `extensions/ja-agent-sandbox-docker` | `io.github.kongweiguang:ja-agent-sandbox-docker:1.0.0` | 零重依赖 Docker CLI 沙箱后端（`DockerSecurityPolicy` 默认 `--cap-drop=ALL`/`no-new-privileges`/`--pids-limit=256`、默认 `network=none`、`ja.namespace`/`ja.owner` 标签、引用计数复用、断连/超时转 `OUTCOME_UNKNOWN`）。 |
+| `extensions/ja-agent-observability` | `io.github.kongweiguang:ja-agent-observability:1.0.0` | 可选 Micrometer 指标（含租约续期失败、恢复扫描/积压、准入等待、SSE、MCP 与沙箱运维指标）、`Observation` 中间件、低基数标签与 `OtelExecutionTraceBridge`。 |
+| `starters/ja-agent-spring-boot-starter` | `io.github.kongweiguang:ja-agent-spring-boot-starter:1.0.0` | Spring Boot `3.5.14` 自动装配 `AgentRuntime`、Memory/JSONL/JDBC `AgentStore`、`ModelRouteResolver`、`@JaTool` Bean 扫描、可选 `OtelExecutionTraceBridge`、Actuator `JaAgentHealthIndicator` 以及支持断线重连的 `AgentSseBridge`。 |
+| `starters/ja-agent-solon-starter` | `io.github.kongweiguang:ja-agent-solon-starter:1.0.0` | Solon `4.1.1` SPI 插件自动装配、显式 `ja.agent.*` `Props` 绑定（Memory/JSONL/JDBC、`temperature`、`http.*`、`sse.max-timeout`、三态 `autoRecovery`）、`ModelRouteResolver`、`@JaTool` Bean 扫描、可选 `OtelExecutionTraceBridge` 以及 `solon-web-sse` `AgentSseBridge`。 |
 | `ja-agent-testkit` | `io.github.kongweiguang:ja-agent-testkit:1.0.0` | `test` scope 确定性测试工具集（`ScriptedModelScenario`、`RecordingTool`、`ApprovalScenario`、`ManualClock`、`FaultInjectingStore`、`StoreContract`）。 |
 
 > 父 POM（`io.github.kongweiguang:ja-parent:1.0.0`）、独立 `ja-bom` 加上以上 **12 个库模块**（共 **14 个 Reactor 工程**）构成完整构建，业务按需引入即可。
@@ -238,9 +238,9 @@ try (AgentRuntime runtime = Ja.agent().model(ModelRef.mock("quickstart")).build(
 
 接入真实大模型时，只需将 `ModelRef.mock("quickstart")` 替换为 `ModelRef.openAi("gpt-4.1-mini")`（读取 `OPENAI_API_KEY`）、`ModelRef.anthropic("claude-sonnet-4-5")`（读取 `ANTHROPIC_API_KEY`）或 `ModelRef.openAiCompatible(...)`（支持 DeepSeek 及任意 OpenAI 兼容网关）。一次性短调用可直接使用 `Ja.quickChat(model, prompt)`。
 
-### 2. Spring Boot Starter（`@JaTool` + 可重连 SSE）
+### 2. Spring Boot Starter（`@JaTool` + 创建与 SSE 重连分离）
 
-引入 `ja-agent-spring-boot-starter` 与 Spring Web MVC 后，Starter 自动装配共享 `AgentRuntime`（默认 Memory 或 JSONL `AgentStore`），扫描 Spring Bean 中的 `@JaTool` 方法，收集宿主声明的 `AgentStore` / `AgentExtension` / `AgentMiddleware` / `ToolGuardrail` Bean 并提供 `AgentSseBridge`：
+引入 `ja-agent-spring-boot-starter` 与 Spring Web MVC 后，Starter 自动装配共享 `AgentRuntime`（默认 Memory，支持 JSONL 与可选 JDBC `AgentStore`），通过 `ModelRouteResolver` 解析默认凭据（`credential-id` 默认为 `null`），扫描 Spring Bean 中的 `@JaTool` 方法，收集宿主声明的 `AgentStore` / `AgentExtension` / `AgentMiddleware` / `ToolGuardrail` Bean，按需装配 `OtelExecutionTraceBridge` 与 Actuator `JaAgentHealthIndicator`，并提供 `AgentSseBridge`：
 
 ```java
 import io.github.kongweiguang.ja.agent.tool.JaTool;
@@ -256,42 +256,99 @@ public class TimeTools {
 }
 ```
 
+建议将**创建运行**（`POST /runs`，通过 `operationKey` 保证幂等）与**订阅/重连 SSE**（`GET /runs/{runId}/events`，基于双游标 `Last-Event-ID`）明确分离：
+
 ```java
 import io.github.kongweiguang.ja.agent.AgentRuntime;
 import io.github.kongweiguang.ja.agent.run.AgentRun;
+import io.github.kongweiguang.ja.agent.run.RunKey;
+import io.github.kongweiguang.ja.agent.run.RunRequest;
+import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.spring.web.AgentSseBridge;
 import java.time.Duration;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 @RestController
-public class ChatController {
+public class RunController {
     private final AgentRuntime runtime;
     private final AgentSseBridge sseBridge;
 
-    public ChatController(AgentRuntime runtime, AgentSseBridge sseBridge) {
+    public RunController(AgentRuntime runtime, AgentSseBridge sseBridge) {
         this.runtime = runtime;
         this.sseBridge = sseBridge;
     }
 
-    @PostMapping(path = "/chat", consumes = MediaType.TEXT_PLAIN_VALUE,
-            produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter chat(
-            @RequestBody String prompt,
+    public record CreateRunRequest(String sessionId, String prompt, String operationKey) {}
+    public record CreateRunResponse(String sessionId, String runId, String state) {}
+
+    // 1. 幂等创建并启动 Run（立即返回 runId，不把运行生命周期绑定到 HTTP 连接）
+    @PostMapping("/runs")
+    public ResponseEntity<CreateRunResponse> createRun(@RequestBody CreateRunRequest request) {
+        SessionKey sessionKey = new SessionKey("tenant-acme", "user-42", request.sessionId());
+        AgentRun<String> run = runtime.openSession(sessionKey).start(RunRequest.<String>builder()
+                .text(request.prompt())
+                .operationKey(request.operationKey())
+                .build());
+        return ResponseEntity.accepted()
+                .body(new CreateRunResponse(run.sessionId(), run.runId(), run.state().name()));
+    }
+
+    // 2. 使用双游标 Last-Event-ID（journalCursor:streamEpoch:liveSequence）订阅或断线重连
+    // 帧载荷携带 deliveryMode: REPLAY | LIVE
+    @GetMapping(path = "/runs/{runId}/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter streamRun(
+            @PathVariable String runId,
+            @RequestParam String sessionId,
             @RequestHeader(name = "Last-Event-ID", required = false) String lastEventId) {
-        AgentRun<String> run = runtime.openSession().prompt(prompt);
-        return sseBridge.bridge(run, lastEventId, Duration.ofMinutes(5));
+        RunKey runKey = new RunKey(new SessionKey("tenant-acme", "user-42", sessionId), runId);
+        return sseBridge.bridge(runKey, lastEventId, Duration.ofMinutes(5));
     }
 }
 ```
 
-客户端断线重连时，传入 `RunKey`（或 `AgentRun<?>`）与 `Last-Event-ID` 即可无缝续传。SSE 连接断开或超时只会释放当前订阅，**绝不会中止后台运行中的 `AgentRun`**。
+SSE 连接断开或超时只会释放当前订阅，**绝不会中止后台运行中的 `AgentRun`**。若创建请求抛出 `RUN_ADMISSION_OUTCOME_UNKNOWN`（`C0409`），**禁止**更换 `operationKey` 盲目重试，应按原 `operationKey` 核对结果。
 
-接入 JDBC 持久化或 Skills 扩展时，只需在宿主应用中显式声明 Bean，Starter 会自动注入：
+引入 `ja-agent-store-jdbc` 与 `DataSource` 后，可通过配置直接启用 JDBC 持久化与生产传输参数：
+
+```yaml
+ja:
+  agent:
+    model:
+      api: openai-completions
+      name: gpt-4.1-mini
+      temperature: 0.2
+      # credential-id 默认为 null，由 ModelRouteResolver 按协议与规范化官方 Origin 解析
+    store:
+      type: jdbc
+      auto-install-schema: false # 生产默认仅校验 Schema，DDL 建议显式安装
+    # auto-recovery 为三态 Boolean：未配置时 JDBC 默认 true，其余默认 false
+    sse:
+      max-timeout: 10m
+    http:
+      connect-timeout: 10s
+      read-timeout: 120s
+      write-timeout: 30s
+      max-requests: 128
+      max-requests-per-host: 64
+      max-idle-connections: 16
+      keep-alive-duration: 5m
+    pending-queue:
+      max-items: 64
+      max-bytes: 2097152
+    budget:
+      cost-policy: track-if-available # 配置 max-cost 时自动升级为 REQUIRE_PRICING
+```
+
+如需自定义装配，也可显式声明 `AgentStore` 或 `SkillsExtension` Bean：
 
 ```java
 @Bean
@@ -306,9 +363,9 @@ public SkillsExtension skillsExtension() {
 }
 ```
 
-### 3. Solon Starter（`@JaTool` + 可重连 SSE）
+### 3. Solon Starter（`@JaTool` + 创建与 SSE 重连分离）
 
-引入 `ja-agent-solon-starter`（如需 SSE 端点再引入可选 `org.noear:solon-web-sse`）后，Solon 通过 `META-INF/solon/` 自动加载 `JaAgentSolonPlugin`，绑定 `ja.agent.*` 配置、扫描 `@Component` 中的 `@JaTool` 方法、收集宿主声明的 `AgentStore` / `AgentExtension` Bean 并装配 `AgentSseBridge`：
+引入 `ja-agent-solon-starter`（如需 SSE 端点再引入可选 `org.noear:solon-web-sse`）后，Solon 通过 `META-INF/solon/` 自动加载 `JaAgentSolonPlugin`，显式绑定 `ja.agent.*` 配置（含 `store.type=jdbc`、`model.temperature`、`http.*`、`sse.max-timeout` 与三态 `auto-recovery`），扫描 `@Component` 中的 `@JaTool` 方法、收集宿主声明的 `AgentStore` / `AgentExtension` Bean、按需装配 `OtelExecutionTraceBridge`，并提供 `AgentSseBridge`：
 
 ```java
 import io.github.kongweiguang.ja.agent.tool.JaTool;
@@ -327,28 +384,52 @@ public class TimeTools {
 ```java
 import io.github.kongweiguang.ja.agent.AgentRuntime;
 import io.github.kongweiguang.ja.agent.run.AgentRun;
+import io.github.kongweiguang.ja.agent.run.RunKey;
+import io.github.kongweiguang.ja.agent.run.RunRequest;
+import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.solon.web.AgentSseBridge;
 import java.time.Duration;
+import org.noear.solon.annotation.Body;
 import org.noear.solon.annotation.Controller;
+import org.noear.solon.annotation.Get;
 import org.noear.solon.annotation.Header;
 import org.noear.solon.annotation.Inject;
 import org.noear.solon.annotation.Mapping;
+import org.noear.solon.annotation.Param;
+import org.noear.solon.annotation.Path;
 import org.noear.solon.annotation.Post;
 import org.noear.solon.web.sse.SseEmitter;
 
 @Controller
-public class ChatController {
+public class RunController {
     @Inject
     private AgentRuntime runtime;
 
     @Inject
     private AgentSseBridge sseBridge;
 
+    public record CreateRunRequest(String sessionId, String prompt, String operationKey) {}
+    public record CreateRunResponse(String sessionId, String runId, String state) {}
+
     @Post
-    @Mapping("/chat")
-    public SseEmitter chat(String prompt, @Header("Last-Event-ID") String lastEventId) {
-        AgentRun<String> run = runtime.openSession().prompt(prompt);
-        return sseBridge.bridge(run, lastEventId, Duration.ofMinutes(5));
+    @Mapping("/runs")
+    public CreateRunResponse createRun(@Body CreateRunRequest request) {
+        SessionKey sessionKey = new SessionKey("tenant-acme", "user-42", request.sessionId());
+        AgentRun<String> run = runtime.openSession(sessionKey).start(RunRequest.<String>builder()
+                .text(request.prompt())
+                .operationKey(request.operationKey())
+                .build());
+        return new CreateRunResponse(run.sessionId(), run.runId(), run.state().name());
+    }
+
+    @Get
+    @Mapping("/runs/{runId}/events")
+    public SseEmitter streamRun(
+            @Path("runId") String runId,
+            @Param("sessionId") String sessionId,
+            @Header("Last-Event-ID") String lastEventId) {
+        RunKey runKey = new RunKey(new SessionKey("tenant-acme", "user-42", sessionId), runId);
+        return sseBridge.bridge(runKey, lastEventId, Duration.ofMinutes(5));
     }
 }
 ```
@@ -473,6 +554,41 @@ IncidentReport report = result.value();
 </details>
 
 <details>
+<summary><strong>优雅排空、持久化取消与 <code>CostPolicy</code></strong></summary>
+
+```java
+import io.github.kongweiguang.ja.agent.governance.CostPolicy;
+import io.github.kongweiguang.ja.agent.governance.PendingQueuePolicy;
+import io.github.kongweiguang.ja.agent.governance.RunBudget;
+import io.github.kongweiguang.ja.agent.run.DrainResult;
+import io.github.kongweiguang.ja.agent.run.ProfileRunRequest;
+import io.github.kongweiguang.ja.agent.store.CancelRequest;
+import io.github.kongweiguang.ja.agent.store.CancelResult;
+import io.github.kongweiguang.ja.ai.http.OkHttpTransportOptions;
+import java.time.Duration;
+
+// 核心传输默认参数：10s 连接 / 120s 读 / 30s 写 / 无 callTimeout / 128 并发 / 64 单主机 / 16 空闲 / 5m 保活
+OkHttpTransportOptions httpOptions = OkHttpTransportOptions.defaults();
+
+// 有界队列与显式定价策略（配置 maxCost 时自动升级为 REQUIRE_PRICING）
+PendingQueuePolicy queuePolicy = PendingQueuePolicy.defaults(); // 64 条，2 MiB
+RunBudget budget = RunBudget.builder().costPolicy(CostPolicy.REQUIRE_PRICING).build();
+
+// 使用 Profile 默认合同类型安全启动
+var profileRun = session.startWithProfileDefaults(ProfileRunRequest.of("default", userMessage));
+
+// 持久化取消区分意图已落盘（CANCEL_REQUESTED）与终态已确认（CANCELLED）
+CancelResult cancel = store.requestCancel(new CancelRequest(runKey, "cancel-op-1", "operator", "user requested"));
+
+// 两阶段优雅排空：RuntimeState 依次经过 RUNNING -> DRAINING -> CLOSING -> CLOSED
+DrainResult drained = runtime.drain(Duration.ofSeconds(15));
+```
+
+自定义 `ModelProvider` 应实现三参 `stream(CompletionRequest, CancellationToken, ModelEventSink)`，使核心运行时经由可靠内部通道接收模型事件，避免受 256 条历史队列容量影响。两参重载默认委托 `ModelEventSink.noop()`。
+
+</details>
+
+<details>
 <summary><strong>MCP 服务、懒加载 <code>SKILL.md</code>、Workspace 与 Micrometer 可观测性</strong></summary>
 
 ```java
@@ -542,7 +658,7 @@ try (McpExtension mcp = new McpExtension(
 
 常规 `verify` 在未配置外部数据库连接串时会自动跳过 `ExternalJdbcDatabaseIT` 与 `ExternalJdbcSkillIT`。
 
-> **警告**：外部集成测试在每条测试前会删除并重建全部 10 张 `ja_*` 表及 `ja_skill` 表，务必仅指向**可随时销毁的测试数据库**，并显式传入 `-Dja.jdbc.it.allowReset=true`。
+> **警告**：外部集成测试在每条测试前会删除并重建 `ja_schema_version` 及全部 10 张存储表（以及 `ja_skill` 表），务必仅指向**可随时销毁的测试数据库**，并显式传入 `-Dja.jdbc.it.allowReset=true`。
 
 ```bash
 ./mvnw --batch-mode -pl extensions/ja-agent-store-jdbc,extensions/ja-agent-skills-jdbc -am verify \
@@ -561,8 +677,8 @@ MySQL 8.4 将 `-Dja.jdbc.it.dialect=MYSQL` 且 `-Dja.jdbc.it.url='jdbc:mysql://1
 
 ## CI 与发版
 
-- **CI**（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）：在 **Ubuntu、Windows、macOS** 三系统以 Temurin JDK 21 运行全量 `verify`，并在独立服务容器上真实执行 **PostgreSQL 16（DB03）** 与 **MySQL 8.4（DB04）** 集成测试（覆盖 `ja-agent-store-jdbc` 与 `ja-agent-skills-jdbc`）。
-- **发版**（[`.github/workflows/publish.yml`](.github/workflows/publish.yml)）：推送 `v*` 标签（或手动触发 `dry_run` 预演）后，先通过真实 PostgreSQL 16 / MySQL 8.4 门禁，校验标签与 POM 版本一致及全部 **50 个** PGP `.asc` 签名，再通过 `-Possrh` 自动发布至 Maven Central 并创建 GitHub Release。
+- **CI**（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）：在 **Ubuntu、Windows、macOS** 三系统以 Temurin JDK 21 运行全量 `verify`，并在独立服务容器上真实执行 **PostgreSQL 16（DB03）** 与 **MySQL 8.4（DB04）** 集成测试，强制校验 `skipped == 0`（`ExternalJdbcDatabaseIT >= 8`、`ExternalJdbcSkillIT >= 3`，以及仅 MySQL 运行的 `ExternalMysqlSkillCollationIT >= 1`）。
+- **发版**（[`.github/workflows/publish.yml`](.github/workflows/publish.yml)）：推送 `v*` 标签（或手动触发 `dry_run` 预演）后，先通过真实 PostgreSQL 16 / MySQL 8.4 门禁，校验标签与 POM 版本一致，并对全部 **50 个** PGP `.asc` 签名执行真实 `gpg --batch --no-tty --verify` 与 SHA-256 校验和清单验证，再通过 `-Possrh` 自动发布至 Maven Central 并创建 GitHub Release。
 
 ## 参考应用与历史分支
 

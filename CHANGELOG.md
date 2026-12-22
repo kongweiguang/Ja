@@ -4,6 +4,36 @@ All notable changes to Ja are documented here. This project follows [Keep a Chan
 
 <!-- @author kongweiguang -->
 
+## [1.0.0] - 2026-12-22
+
+Production-hardening release across runtime lifecycle, durable storage, model streaming, authoritative event delivery, extensions, starters, and release CI.
+
+### Added
+
+- **Runtime lifecycle & governance**: Added `RuntimeState` (`RUNNING`, `DRAINING`, `CLOSING`, `CLOSED`), two-phase graceful `AgentRuntime.drain(Duration)` returning `DrainResult`, internal `RunDispatcher` / `ExecutionSegment` / `RunReconciler` / `StoredRunResultResolver`, `ExecutionAdmissionController.tryAcquireRun(String)` with wait-aware reference-counted tenant cleanup, bounded `PendingQueuePolicy` (default `64` items / `2 MiB`), `CostPolicy` (`TRACK_IF_AVAILABLE`, `REQUIRE_PRICING`) with reservation-phase `BudgetTracker.reserveModel` / `reserveTools`, `RunFingerprints`, `AgentSession.startWithProfileDefaults(ProfileRunRequest)`, and `JaErrorCode.RUN_ADMISSION_OUTCOME_UNKNOWN` (`C0409`).
+- **Durable cancellation, cursors & schema versioning**: Added `CancellationIntent`, `CancelRequest`, `CancelResult`, `LeaseStatus` (`RENEWED`, `CANCEL_REQUESTED`, `FENCE_LOST`), `RenewResult`, `RunStatus`, `RecoveryCursor`, `DueSuspensionCursor`, and `RetentionBatchResult`; extended `RunExecutionStore` (`renew -> RenewResult`, `requestCancel`, `findRunStatuses`, `findRecoverable(..., RecoveryCursor)`), `SuspensionStore` (`findDue(..., DueSuspensionCursor)`), `SessionMaintenanceStore` (`purgeArchivedSessionsBefore(Instant, int)`), `CommitResult.appendedEvents`, and `SubRunExecutor.cancelChild -> CancelResult`. Added `ja_schema_version` (`component='agent-store'` / `'agent-skills'`, `schema_version=1`), `JdbcAgentSchema.ddlScript(JdbcDialect)`, `JdbcSkillSchema.ddlScript(Dialect)`, and unified `StoreContract` in `ja-agent-testkit`.
+- **AI transport, streaming & retry contracts**: Added `ModelEventSink` with 3-arg `ModelProvider.stream(CompletionRequest, CancellationToken, ModelEventSink)` (2-arg default delegates to `ModelEventSink.noop()`), `OkHttpTransportOptions` (defaults `10s / 120s / 30s / null / 128 / 64 / 16 / 5m`), `RetryPolicy.evaluate(RetryContext) -> RetryDecision` (honoring `maxRetryAfterWait`, injected jitter, and remaining deadline), and nullable `ToolCall.thoughtSignature` for protocol replay without leaking to user SSE.
+- **Authoritative event delivery**: Added `DeliveryMode` (`REPLAY`, `LIVE`), `LiveRunEvent(runKey, streamEpoch, liveSequence, journalCursor, event)`, `JournalCatchUpCoordinator`, and `EventDeliveryOptions(subscriberBufferSize, replayPageSize, journalPollInterval, heartbeatInterval, maxSubscriptionLifetime)`.
+- **Security, isolation & observability**: Added sealed `ToolOrigin` (`Local`, `Extension`, `Mcp`) via `AgentTool.origin()`, MCP `DispatchState` (`NOT_SENT`, `MAY_HAVE_BEEN_SENT`, `RESPONSE_RECEIVED`), `McpTransportException`, `McpEndpointPolicy`, `McpExtension.onSnapshotChanged(Runnable)`, `WorkspacePolicy.maxScannedEntries` (`DEFAULT_MAX_SCANNED_ENTRIES = 10_000`), `DockerSecurityPolicy` (`--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--pids-limit=256`, bounded tmpfs for `readOnlyRootfs`, `ja.namespace` / `ja.owner` labels), `SkillsExtension.onSnapshotChanged(Runnable)`, `OtelExecutionTraceBridge` auto-configuration across virtual threads, and 7 low-cardinality Micrometer operational metrics (`ja.agent.lease.renew.failures`, `ja.agent.recovery.scan.duration`, `ja.agent.recovery.backlog`, `ja.agent.admission.wait`, `ja.agent.sse.subscriptions.active`, `ja.agent.mcp.sessions.active`, `ja.agent.sandbox.containers.active`).
+- **Starter & release hardening**: Added `ModelRouteResolver` (protocol + canonical official origin), `ja.agent.store.type=jdbc` with `auto-install-schema=false` default, tri-state `Boolean autoRecovery` (defaults to `true` for `StoreType.JDBC`, `false` otherwise), `model.temperature`, `http.*`, `sse.max-timeout`, `pending-queue.*`, `budget.cost-policy`, and Spring Actuator `JaAgentHealthIndicator`. Split `ExternalMysqlSkillCollationIT` for MySQL-only CI checks with `skipped == 0` gates (`ExternalJdbcDatabaseIT >= 8`, `ExternalJdbcSkillIT >= 3`, `ExternalMysqlSkillCollationIT >= 1`), and upgraded `publish.yml` to run real `gpg --batch --no-tty --verify` and deterministic SHA-256 manifests over all `50` release `.asc` signatures.
+
+### Changed
+
+- `RunProfileSnapshot` now persists effective `maxTokens` and `temperature` across suspend/resume and recovery.
+- `RunBudget` automatically promotes `effectiveCostPolicy()` to `REQUIRE_PRICING` whenever `maxCost` is configured, failing fast if pricing is unavailable.
+- Starter `ModelProperties.credentialId` now defaults to `null`; summary models no longer silently inherit primary credentials across differing protocols or origins.
+- `OkHttpStreamableTransport` disables HTTP redirects by default and applies `McpEndpointPolicy`; `McpServerConfig.toString()` redacts header values.
+- `StreamableHttpMcpClient` manages sessions with a reference-counted bounded LRU + TTL cache, `StdioMcpTransport` enforces write timeouts/cancellation and single-frame byte limits, and `DockerWorkspaceProvider` manages reusable containers with per-session locking, reference counting, TTL, and tainted-container eviction.
+
+### Fixed
+
+- Decoupled `DefaultEventStream` terminal signaling from the 256-event history buffer so late subscribers do not falsely trigger `SlowSubscriberException`.
+- Required an explicit terminal `finishReason` in `GoogleGeminiProvider`, reporting premature EOF as `C0200` (`PROTOCOL_ERROR`) instead of executing truncated tool calls.
+- Kept execution leases renewed during `CANCEL_REQUESTED`, allowed confirmed non-`SAFE` tool results to commit before closing, kept parallel batches in `OUTCOME_UNKNOWN` until all unknown intents are resolved, and prevented silent replay when cancellation and `OUTCOME_UNKNOWN` coexist.
+- Continued `EventDelivery` replay past historically recovered `run.suspended` and `tool.outcome_unknown` events until reaching current authoritative DB state.
+- Fixed `RunRecoveryScanner` scan-boundary stability, refreshed `clock.instant()` per `claim`, and decoupled lightweight due-suspension scheduling from full recovery scans.
+- Enforced `RunBudget.deadline` / `maxActiveDuration` cancellation timers during `CALL_MODEL` and `ModelSummaryGenerator` calls, and clamped command timeouts in both `LocalCommandExecutor` and `DockerCommandExecutor`.
+
 ## [0.3.2] - 2026-12-22
 
 ### Added

@@ -117,15 +117,15 @@ flowchart TB
 | --- | --- | --- |
 | `ja-ai` | `io.github.kongweiguang:ja-ai:1.0.0` | Provider-neutral model, message, multimodal attachment, domain JSON, and bounded backpressure `EventStream` APIs; OpenAI Completions, OpenAI Responses, Anthropic Messages, Gemini, and Mock adapters over OkHttp `4.12.0` and Jackson `2.19.4`. |
 | `ja-agent-core` | `io.github.kongweiguang:ja-agent-core:1.0.0` | Agent runtime: Pi dual-loop execution, `SteeringQueue` / `FollowUpQueue`, Tree Session + CAS, unified suspension/HITL workflow, typed `OutputContract<T>`, sub-run delegation, middleware/guardrails, compaction, and Memory/JSONL stores. Zero Spring/Micrometer deps. |
-| `extensions/ja-agent-store-jdbc` | `io.github.kongweiguang:ja-agent-store-jdbc:1.0.0` | Multi-tenant JDBC `AgentStore` adapter (10 `ja_*` tables) with transactions, CAS optimistic locking, run leases, binary attachments, and schema verification for PostgreSQL 16, MySQL 8.4, and H2. |
-| `extensions/ja-agent-mcp` | `io.github.kongweiguang:ja-agent-mcp:1.0.0` | Streamable HTTP Model Context Protocol (MCP) client and remote-tool `AgentExtension` with lazy discovery and per-server fault isolation. |
-| `extensions/ja-agent-skills` | `io.github.kongweiguang:ja-agent-skills:1.0.0` | Pluggable `SKILL.md` sources (filesystem, classpath, in-memory) with `SkillScope`, `SkillsExtension.scoped(...)`, lazy directory prompt injection, and on-demand `read_skill` loading. |
-| `extensions/ja-agent-skills-jdbc` | `io.github.kongweiguang:ja-agent-skills-jdbc:1.0.0` | Single-table `ja_skill` JDBC `SkillSource` (`JdbcSkillSource`), schema installer/verifier (`JdbcSkillSchema`), and separate admin `JdbcSkillWriter` over JDK `DataSource` (H2, PostgreSQL 16, MySQL 8.4 `utf8mb4_0900_bin`). |
-| `extensions/ja-agent-workspace` | `io.github.kongweiguang:ja-agent-workspace:1.0.0` | Pure-JDK `Workspace` SPI, `LocalWorkspaceProvider` (`SANDBOXED`/`ROOTED`, SHA-256 `SessionKey` isolation, commands disabled by default), and approval-aware `WorkspaceExtension(provider)`. |
-| `extensions/ja-agent-sandbox-docker` | `io.github.kongweiguang:ja-agent-sandbox-docker:1.0.0` | Zero-heavy-dependency CLI-backed Docker sandbox (`DockerWorkspaceProvider`, `network=none` default, resource limits, positional-arg POSIX file ops, `OUTCOME_UNKNOWN` mapping). |
-| `extensions/ja-agent-observability` | `io.github.kongweiguang:ja-agent-observability:1.0.0` | Optional Micrometer Metrics and `Observation` middleware with low-cardinality tags and active/waiting run gauges. |
-| `starters/ja-agent-spring-boot-starter` | `io.github.kongweiguang:ja-agent-spring-boot-starter:1.0.0` | Spring Boot `3.5.14` auto-configuration for `AgentRuntime`, Memory/JSONL `AgentStore`, `@JaTool` bean scanning, SPI bean collection (host-declared `AgentStore`, `AgentExtension`, `AgentMiddleware`, `ToolGuardrail`), and reconnectable `AgentSseBridge`. |
-| `starters/ja-agent-solon-starter` | `io.github.kongweiguang:ja-agent-solon-starter:1.0.0` | Solon `4.1.1` SPI plugin auto-configuration, explicit `ja.agent.*` `Props` binding, `@JaTool` bean scanning, SPI bean collection (host-declared `AgentStore`, `AgentExtension`, etc.), and reconnectable `solon-web-sse` `AgentSseBridge`. |
+| `extensions/ja-agent-store-jdbc` | `io.github.kongweiguang:ja-agent-store-jdbc:1.0.0` | Multi-tenant JDBC `AgentStore` adapter (`ja_schema_version` + 10 store tables) with transactions, CAS optimistic locking, run leases, durable cancellation intents, composite cursors, `ddlScript(JdbcDialect)`, binary attachments, and schema verification for PostgreSQL 16, MySQL 8.4, and H2. |
+| `extensions/ja-agent-mcp` | `io.github.kongweiguang:ja-agent-mcp:1.0.0` | Streamable HTTP and stdio Model Context Protocol (MCP) client and remote-tool `AgentExtension` with lazy discovery, `DispatchState` / `OUTCOME_UNKNOWN` mapping, SSRF `McpEndpointPolicy`, ref-counted session LRU+TTL, `tools/list_changed` refresh notifications, and redacted config output. |
+| `extensions/ja-agent-skills` | `io.github.kongweiguang:ja-agent-skills:1.0.0` | Pluggable `SKILL.md` sources (filesystem, classpath, in-memory) with `SkillScope`, `SkillsExtension.scoped(...)`, `onSnapshotChanged` refresh hooks, lazy directory prompt injection, and on-demand `read_skill` loading. |
+| `extensions/ja-agent-skills-jdbc` | `io.github.kongweiguang:ja-agent-skills-jdbc:1.0.0` | Single-table `ja_skill` JDBC `SkillSource` (`JdbcSkillSource`), versioned schema installer/verifier (`JdbcSkillSchema` with `ja_schema_version` and `ddlScript(Dialect)`), and separate admin `JdbcSkillWriter` over JDK `DataSource` (H2, PostgreSQL 16, MySQL 8.4 `utf8mb4_0900_bin`). |
+| `extensions/ja-agent-workspace` | `io.github.kongweiguang:ja-agent-workspace:1.0.0` | Pure-JDK `Workspace` SPI, `LocalWorkspaceProvider` (`SANDBOXED`/`ROOTED`, SHA-256 `SessionKey` isolation, bounded `maxScannedEntries`, commands disabled by default), and approval-aware `WorkspaceExtension(provider)`. |
+| `extensions/ja-agent-sandbox-docker` | `io.github.kongweiguang:ja-agent-sandbox-docker:1.0.0` | Zero-heavy-dependency CLI-backed Docker sandbox (`DockerWorkspaceProvider`, `DockerSecurityPolicy` with `--cap-drop=ALL`/`no-new-privileges`/`--pids-limit=256`, `network=none` default, `ja.namespace`/`ja.owner` labels, ref-counted reuse, `OUTCOME_UNKNOWN` mapping). |
+| `extensions/ja-agent-observability` | `io.github.kongweiguang:ja-agent-observability:1.0.0` | Optional Micrometer metrics (including lease, recovery, admission wait, SSE, MCP, and sandbox operational metrics), `Observation` middleware, low-cardinality tags, and `OtelExecutionTraceBridge`. |
+| `starters/ja-agent-spring-boot-starter` | `io.github.kongweiguang:ja-agent-spring-boot-starter:1.0.0` | Spring Boot `3.5.14` auto-configuration for `AgentRuntime`, Memory/JSONL/JDBC `AgentStore`, `ModelRouteResolver`, `@JaTool` bean scanning, optional `OtelExecutionTraceBridge`, Spring Actuator `JaAgentHealthIndicator`, and reconnectable `AgentSseBridge`. |
+| `starters/ja-agent-solon-starter` | `io.github.kongweiguang:ja-agent-solon-starter:1.0.0` | Solon `4.1.1` SPI plugin auto-configuration, explicit `ja.agent.*` `Props` binding (Memory/JSONL/JDBC, `temperature`, `http.*`, `sse.max-timeout`, tri-state `autoRecovery`), `ModelRouteResolver`, `@JaTool` bean scanning, optional `OtelExecutionTraceBridge`, and reconnectable `solon-web-sse` `AgentSseBridge`. |
 | `ja-agent-testkit` | `io.github.kongweiguang:ja-agent-testkit:1.0.0` | Test-scope deterministic DSL (`ScriptedModelScenario`, `RecordingTool`, `ApprovalScenario`, `ManualClock`, `FaultInjectingStore`, `StoreContract`). |
 
 > The parent POM (`io.github.kongweiguang:ja-parent:1.0.0`), standalone `ja-bom`, and these **12** library modules (**14** reactor projects total) form the complete reactor. Add only the modules your service needs.
@@ -265,11 +265,13 @@ For a real model route, swap `ModelRef.mock("quickstart")` with `ModelRef.openAi
 (using `OPENAI_API_KEY`), `ModelRef.anthropic("claude-sonnet-4-5")` (using `ANTHROPIC_API_KEY`), or
 an OpenAI-compatible endpoint. `Ja.quickChat(model, prompt)` is available for one-shot calls.
 
-### 2. Spring Boot Starter (`@JaTool` + Reconnectable SSE)
+### 2. Spring Boot Starter (`@JaTool` + Separate Create & Reconnectable SSE)
 
 Add `ja-agent-spring-boot-starter` and Spring Web MVC. The starter creates a shared `AgentRuntime`
-(defaulting to Memory or JSONL `AgentStore`), scans Spring beans for `@JaTool` methods, collects any
-host-declared `AgentStore` / `AgentExtension` / `AgentMiddleware` / `ToolGuardrail` beans, and
+(defaulting to Memory, with JSONL and optional JDBC `AgentStore`), resolves default credentials via
+`ModelRouteResolver` (leaving `credential-id` `null` by default), scans Spring beans for `@JaTool`
+methods, collects host-declared `AgentStore` / `AgentExtension` / `AgentMiddleware` / `ToolGuardrail`
+beans, wires `OtelExecutionTraceBridge` and Actuator `JaAgentHealthIndicator` when present, and
 provides `AgentSseBridge`:
 
 ```java
@@ -286,45 +288,102 @@ public class TimeTools {
 }
 ```
 
+Keep **run creation** (`POST /runs`, idempotent by `operationKey`) strictly separate from **SSE
+subscription & reconnect** (`GET /runs/{runId}/events`, dual-cursor `Last-Event-ID`):
+
 ```java
 import io.github.kongweiguang.ja.agent.AgentRuntime;
 import io.github.kongweiguang.ja.agent.run.AgentRun;
+import io.github.kongweiguang.ja.agent.run.RunKey;
+import io.github.kongweiguang.ja.agent.run.RunRequest;
+import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.spring.web.AgentSseBridge;
 import java.time.Duration;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 @RestController
-public class ChatController {
+public class RunController {
     private final AgentRuntime runtime;
     private final AgentSseBridge sseBridge;
 
-    public ChatController(AgentRuntime runtime, AgentSseBridge sseBridge) {
+    public RunController(AgentRuntime runtime, AgentSseBridge sseBridge) {
         this.runtime = runtime;
         this.sseBridge = sseBridge;
     }
 
-    @PostMapping(path = "/chat", consumes = MediaType.TEXT_PLAIN_VALUE,
-            produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter chat(
-            @RequestBody String prompt,
+    public record CreateRunRequest(String sessionId, String prompt, String operationKey) {}
+    public record CreateRunResponse(String sessionId, String runId, String state) {}
+
+    // 1. Create / start run idempotently (returns runId immediately; never binds run life to HTTP).
+    @PostMapping("/runs")
+    public ResponseEntity<CreateRunResponse> createRun(@RequestBody CreateRunRequest request) {
+        SessionKey sessionKey = new SessionKey("tenant-acme", "user-42", request.sessionId());
+        AgentRun<String> run = runtime.openSession(sessionKey).start(RunRequest.<String>builder()
+                .text(request.prompt())
+                .operationKey(request.operationKey())
+                .build());
+        return ResponseEntity.accepted()
+                .body(new CreateRunResponse(run.sessionId(), run.runId(), run.state().name()));
+    }
+
+    // 2. Subscribe or reconnect with dual-cursor Last-Event-ID (journalCursor:streamEpoch:liveSequence).
+    // Frames include deliveryMode: REPLAY | LIVE.
+    @GetMapping(path = "/runs/{runId}/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter streamRun(
+            @PathVariable String runId,
+            @RequestParam String sessionId,
             @RequestHeader(name = "Last-Event-ID", required = false) String lastEventId) {
-        AgentRun<String> run = runtime.openSession().prompt(prompt);
-        return sseBridge.bridge(run, lastEventId, Duration.ofMinutes(5));
+        RunKey runKey = new RunKey(new SessionKey("tenant-acme", "user-42", sessionId), runId);
+        return sseBridge.bridge(runKey, lastEventId, Duration.ofMinutes(5));
     }
 }
 ```
 
-To reconnect, pass the `RunKey` (or retained `AgentRun<?>`) and the client's `Last-Event-ID` header
-to `bridge(run, lastEventId, timeout)`. Disconnecting or timing out an SSE connection releases only
-that subscription and **never aborts the background run**.
+Disconnecting or timing out an SSE connection releases only that subscription and **never aborts the
+background run**. If run creation throws `RUN_ADMISSION_OUTCOME_UNKNOWN` (`C0409`), do **not** retry
+with a new `operationKey`; reconcile by looking up the original `operationKey`.
 
-To plug in JDBC persistence or Skills, simply declare them as Spring beans — the starter picks them
-up automatically:
+To enable JDBC persistence via configuration, add `ja-agent-store-jdbc` and a `DataSource`, then set:
+
+```yaml
+ja:
+  agent:
+    model:
+      api: openai-completions
+      name: gpt-4.1-mini
+      temperature: 0.2
+      # credential-id defaults to null and resolves via ModelRouteResolver for official origins
+    store:
+      type: jdbc
+      auto-install-schema: false # verify schema at startup; install DDL explicitly in prod
+    # auto-recovery is tri-state: omitted/null defaults to true for JDBC, false otherwise
+    sse:
+      max-timeout: 10m
+    http:
+      connect-timeout: 10s
+      read-timeout: 120s
+      write-timeout: 30s
+      max-requests: 128
+      max-requests-per-host: 64
+      max-idle-connections: 16
+      keep-alive-duration: 5m
+    pending-queue:
+      max-items: 64
+      max-bytes: 2097152
+    budget:
+      cost-policy: track-if-available # promoted to REQUIRE_PRICING automatically when max-cost is set
+```
+
+You can also declare `AgentStore` or `SkillsExtension` as explicit Spring beans to customize setup:
 
 ```java
 @Bean
@@ -339,12 +398,13 @@ public SkillsExtension skillsExtension() {
 }
 ```
 
-### 3. Solon Starter (`@JaTool` + Reconnectable SSE)
+### 3. Solon Starter (`@JaTool` + Separate Create & Reconnectable SSE)
 
 Add `ja-agent-solon-starter` (and optional `org.noear:solon-web-sse` for SSE endpoints). Solon
-discovers `JaAgentSolonPlugin` automatically via `META-INF/solon/`, binds `ja.agent.*` from `Props`,
-scans `@Component` beans for `@JaTool` methods, collects any host-declared `AgentStore` /
-`AgentExtension` beans, and registers `AgentSseBridge`:
+discovers `JaAgentSolonPlugin` automatically via `META-INF/solon/`, binds `ja.agent.*` from `Props`
+(including `store.type=jdbc`, `model.temperature`, `http.*`, `sse.max-timeout`, and tri-state
+`auto-recovery`), scans `@Component` beans for `@JaTool` methods, collects host-declared `AgentStore` /
+`AgentExtension` beans, wires `OtelExecutionTraceBridge` when present, and registers `AgentSseBridge`:
 
 ```java
 import io.github.kongweiguang.ja.agent.tool.JaTool;
@@ -363,28 +423,52 @@ public class TimeTools {
 ```java
 import io.github.kongweiguang.ja.agent.AgentRuntime;
 import io.github.kongweiguang.ja.agent.run.AgentRun;
+import io.github.kongweiguang.ja.agent.run.RunKey;
+import io.github.kongweiguang.ja.agent.run.RunRequest;
+import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.solon.web.AgentSseBridge;
 import java.time.Duration;
+import org.noear.solon.annotation.Body;
 import org.noear.solon.annotation.Controller;
+import org.noear.solon.annotation.Get;
 import org.noear.solon.annotation.Header;
 import org.noear.solon.annotation.Inject;
 import org.noear.solon.annotation.Mapping;
+import org.noear.solon.annotation.Param;
+import org.noear.solon.annotation.Path;
 import org.noear.solon.annotation.Post;
 import org.noear.solon.web.sse.SseEmitter;
 
 @Controller
-public class ChatController {
+public class RunController {
     @Inject
     private AgentRuntime runtime;
 
     @Inject
     private AgentSseBridge sseBridge;
 
+    public record CreateRunRequest(String sessionId, String prompt, String operationKey) {}
+    public record CreateRunResponse(String sessionId, String runId, String state) {}
+
     @Post
-    @Mapping("/chat")
-    public SseEmitter chat(String prompt, @Header("Last-Event-ID") String lastEventId) {
-        AgentRun<String> run = runtime.openSession().prompt(prompt);
-        return sseBridge.bridge(run, lastEventId, Duration.ofMinutes(5));
+    @Mapping("/runs")
+    public CreateRunResponse createRun(@Body CreateRunRequest request) {
+        SessionKey sessionKey = new SessionKey("tenant-acme", "user-42", request.sessionId());
+        AgentRun<String> run = runtime.openSession(sessionKey).start(RunRequest.<String>builder()
+                .text(request.prompt())
+                .operationKey(request.operationKey())
+                .build());
+        return new CreateRunResponse(run.sessionId(), run.runId(), run.state().name());
+    }
+
+    @Get
+    @Mapping("/runs/{runId}/events")
+    public SseEmitter streamRun(
+            @Path("runId") String runId,
+            @Param("sessionId") String sessionId,
+            @Header("Last-Event-ID") String lastEventId) {
+        RunKey runKey = new RunKey(new SessionKey("tenant-acme", "user-42", sessionId), runId);
+        return sseBridge.bridge(runKey, lastEventId, Duration.ofMinutes(5));
     }
 }
 ```
@@ -509,6 +593,44 @@ IncidentReport report = result.value();
 </details>
 
 <details>
+<summary><strong>Graceful drain, durable cancellation &amp; <code>CostPolicy</code></strong></summary>
+
+```java
+import io.github.kongweiguang.ja.agent.governance.CostPolicy;
+import io.github.kongweiguang.ja.agent.governance.PendingQueuePolicy;
+import io.github.kongweiguang.ja.agent.governance.RunBudget;
+import io.github.kongweiguang.ja.agent.run.DrainResult;
+import io.github.kongweiguang.ja.agent.run.ProfileRunRequest;
+import io.github.kongweiguang.ja.agent.store.CancelRequest;
+import io.github.kongweiguang.ja.agent.store.CancelResult;
+import io.github.kongweiguang.ja.ai.http.OkHttpTransportOptions;
+import java.time.Duration;
+
+// Core transport defaults: 10s connect / 120s read / 30s write / no call cap / 128 req / 64 host / 16 idle / 5m keep-alive
+OkHttpTransportOptions httpOptions = OkHttpTransportOptions.defaults();
+
+// Bounded queues and explicit cost policy (REQUIRE_PRICING is promoted automatically when maxCost is set)
+PendingQueuePolicy queuePolicy = PendingQueuePolicy.defaults(); // 64 items, 2 MiB
+RunBudget budget = RunBudget.builder().costPolicy(CostPolicy.REQUIRE_PRICING).build();
+
+// Profile-default typed execution
+var profileRun = session.startWithProfileDefaults(ProfileRunRequest.of("default", userMessage));
+
+// Durable cancellation distinguishes accepted intent (CANCEL_REQUESTED) from terminal state (CANCELLED)
+CancelResult cancel = store.requestCancel(new CancelRequest(runKey, "cancel-op-1", "operator", "user requested"));
+
+// Two-phase graceful drain transitions RuntimeState: RUNNING -> DRAINING -> CLOSING -> CLOSED
+DrainResult drained = runtime.drain(Duration.ofSeconds(15));
+```
+
+Custom `ModelProvider` implementations should override the 3-arg
+`stream(CompletionRequest, CancellationToken, ModelEventSink)` overload so internal model events
+never drop behind a bounded 256-item subscriber buffer. The 2-arg overload defaults to
+`ModelEventSink.noop()`.
+
+</details>
+
+<details>
 <summary><strong>MCP, lazy <code>SKILL.md</code> / JDBC Skills, Workspace, Docker Sandbox &amp; Observability</strong></summary>
 
 ```java
@@ -597,9 +719,9 @@ tests, runs **Checkstyle** and **SpotBugs** quality gates, enforces dependency b
 Ordinary `verify` skips `ExternalJdbcDatabaseIT` and `ExternalJdbcSkillIT` when no external JDBC
 URL is configured.
 
-> **Warning:** These integration tests drop and recreate all 10 `ja_*` tables (plus `ja_skill`)
-> before every test method. Always target a **disposable** test database and pass
-> `-Dja.jdbc.it.allowReset=true` explicitly.
+> **Warning:** These integration tests drop and recreate `ja_schema_version` plus all 10 store
+> tables (and `ja_skill`) before every test method. Always target a **disposable** test database and
+> pass `-Dja.jdbc.it.allowReset=true` explicitly.
 
 ```bash
 ./mvnw --batch-mode -pl extensions/ja-agent-store-jdbc,extensions/ja-agent-skills-jdbc -am verify \
@@ -622,11 +744,13 @@ For MySQL 8.4, set `-Dja.jdbc.it.dialect=MYSQL` and
 - **CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs full `verify` (unit tests,
   Checkstyle, SpotBugs, sources, Javadoc) on **Ubuntu, Windows, and macOS** with Temurin JDK 21,
   plus dedicated service-container integration jobs against **PostgreSQL 16 (DB03)** and
-  **MySQL 8.4 (DB04)** covering both `ja-agent-store-jdbc` and `ja-agent-skills-jdbc`.
+  **MySQL 8.4 (DB04)** covering `ExternalJdbcDatabaseIT` (`>= 8`), `ExternalJdbcSkillIT` (`>= 3`),
+  and MySQL-only `ExternalMysqlSkillCollationIT` (`>= 1`) with `skipped == 0`.
 - **Release** ([`.github/workflows/publish.yml`](.github/workflows/publish.yml)) triggers on `v*`
   tags (or manual `workflow_dispatch` dry-run), gates on PostgreSQL 16 and MySQL 8.4 integration
-  tests, verifies tag/POM alignment and all **50** PGP `.asc` signatures, publishes to Maven Central
-  via `-Possrh`, and creates a GitHub Release.
+  tests, verifies tag/POM alignment, runs real `gpg --batch --no-tty --verify` and deterministic
+  SHA-256 manifest checks across all **50** PGP `.asc` signatures, publishes to Maven Central via
+  `-Possrh`, and creates a GitHub Release.
 
 ## Reference Application
 

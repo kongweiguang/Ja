@@ -58,6 +58,14 @@ Use this skill whenever writing, refactoring, or reviewing code built on **Ja** 
 | `new OkHttpTransport()` typed as `AutoCloseable` via `HttpTransport` | `HttpTransport` does NOT extend `AutoCloseable`; keep the `OkHttpTransport` reference to close it |
 | `new JaException(code, msg, ...)` | Use static factories such as `JaException.invalidArgument(...)`, `JaException.internalError(...)` |
 | Spring `org.springframework.web.servlet...SseEmitter` in Solon | Solon uses **`org.noear.solon.web.sse.SseEmitter`** (optional `solon-web-sse`) |
+| Single `POST /chat` returning SSE that starts a run | Split **`POST /runs`** (idempotent by `operationKey`, returns `runId`) from **`GET /runs/{runId}/events`** (dual-cursor `Last-Event-ID`, `deliveryMode: REPLAY \| LIVE`) |
+| Overriding 2-arg `ModelProvider.stream(request, cancel)` for custom providers | Override 3-arg **`stream(request, cancel, ModelEventSink)`** so internal model events never drop behind bounded subscriber queues |
+| Retrying with a fresh `operationKey` after `C0409` (`RUN_ADMISSION_OUTCOME_UNKNOWN`) | Never switch `operationKey`; reconcile by looking up the original `operationKey` |
+| Assuming `requestCancel(...)` means terminal `CANCELLED` | Inspect **`CancelResult`** (`state`, `newlyRequested`, `terminal`) and handle `CANCEL_REQUESTED` separately from `CANCELLED` |
+| Relying on `ModelProperties.credentialId` defaulting to a provider key | `credentialId` defaults to `null`; **`ModelRouteResolver`** resolves official origins only and never silently inherits primary credentials across origins/protocols |
+| Passing `JdbcDialect` to `JdbcSkillSchema.ddlScript(...)` | `JdbcAgentSchema.ddlScript(JdbcDialect)` vs **`JdbcSkillSchema.ddlScript(Dialect)`** |
+| Setting `maxCost` on `RunBudget` without pricing | **`RunBudget.effectiveCostPolicy()`** promotes to **`CostPolicy.REQUIRE_PRICING`** and fails fast when pricing is missing |
+| Guessing tool source from name prefixes | Use sealed **`ToolOrigin`** (`Local` / `Extension` / `Mcp`) via **`AgentTool.origin()`** |
 
 ---
 
@@ -69,15 +77,15 @@ Group ID for all modules: `io.github.kongweiguang`.
 | --- | --- | --- |
 | Model & streaming | `ja-ai` | `ModelRef`, `Message`, `AttachmentLimits`, `JsonObject`, `EventStream`, OpenAI Completions / Responses / Anthropic / Gemini / Mock adapters |
 | Core runtime | `ja-agent-core` | `Ja`, `AgentRuntime`, `AgentSession`, `AgentRun`, `@JaTool`, `ToolGuardrail`, `AgentMiddleware`, Tree Session, unified Suspension/HITL, `OutputContracts`, Sub-runs, Memory & JSONL stores |
-| JDBC persistence | `ja-agent-store-jdbc` | Multi-tenant PostgreSQL 16 / MySQL 8.4 / H2 `JdbcAgentStore` & `JdbcAgentSchema` (10 `ja_*` tables) |
-| MCP client | `ja-agent-mcp` | Streamable HTTP `McpExtension` with lazy discovery and per-server fault isolation |
-| Skills catalog | `ja-agent-skills` | `SkillsExtension` (single-tenant and `scoped(SkillCatalogResolver)`) loading `SKILL.md` lazily via `read_skill` |
-| JDBC Skills | `ja-agent-skills-jdbc` | Single-table `ja_skill` `JdbcSkillSource`, `JdbcSkillSchema`, and separate admin `JdbcSkillWriter` over JDK `DataSource` |
-| Workspace | `ja-agent-workspace` | Pure-JDK `Workspace` SPI, `LocalWorkspaceProvider` (`SANDBOXED`/`ROOTED`, commands off by default), and `WorkspaceExtension(provider)` |
-| Docker Sandbox | `ja-agent-sandbox-docker` | Zero-heavy-dependency Docker CLI sandbox (`DockerWorkspaceProvider`, `network=none` default, `OUTCOME_UNKNOWN` mapping) |
-| Observability | `ja-agent-observability` | `JaObservability.middleware(...)` for Micrometer metrics, `Observation`, and optional OTel bridge |
-| Spring Boot Starter | `ja-agent-spring-boot-starter` | Spring Boot `3.5.14` auto-config (`AgentRuntime`, Memory/JSONL `AgentStore`), `@JaTool` scan, SPI bean collection, `AgentSseBridge` |
-| Solon Starter | `ja-agent-solon-starter` | Solon `4.1.1` SPI plugin auto-config, explicit `Props` binding, `@JaTool` scan, SPI bean collection, `solon-web-sse` `AgentSseBridge` |
+| JDBC persistence | `ja-agent-store-jdbc` | Multi-tenant PostgreSQL 16 / MySQL 8.4 / H2 `JdbcAgentStore` & `JdbcAgentSchema` (`ja_schema_version` + 10 store tables, `ddlScript(JdbcDialect)`) |
+| MCP client | `ja-agent-mcp` | Streamable HTTP & stdio `McpExtension` with lazy discovery, `DispatchState`/`OUTCOME_UNKNOWN`, SSRF `McpEndpointPolicy`, ref-counted session LRU+TTL, and `onSnapshotChanged` |
+| Skills catalog | `ja-agent-skills` | `SkillsExtension` (single-tenant and `scoped(SkillCatalogResolver)`) with `onSnapshotChanged` refresh hooks, loading `SKILL.md` lazily via `read_skill` |
+| JDBC Skills | `ja-agent-skills-jdbc` | Single-table `ja_skill` `JdbcSkillSource`, `JdbcSkillSchema` (`ja_schema_version`, `ddlScript(Dialect)`), and separate admin `JdbcSkillWriter` over JDK `DataSource` |
+| Workspace | `ja-agent-workspace` | Pure-JDK `Workspace` SPI, `LocalWorkspaceProvider` (`SANDBOXED`/`ROOTED`, `maxScannedEntries`, commands off by default), and `WorkspaceExtension(provider)` |
+| Docker Sandbox | `ja-agent-sandbox-docker` | Zero-heavy-dependency Docker CLI sandbox (`DockerWorkspaceProvider`, `DockerSecurityPolicy`, `network=none` default, `ja.namespace`/`ja.owner` labels, `OUTCOME_UNKNOWN` mapping) |
+| Observability | `ja-agent-observability` | `JaObservability.middleware(...)` for low-cardinality Micrometer metrics (including lease, recovery, admission, SSE, MCP, and sandbox gauges/timers), `Observation`, and `OtelExecutionTraceBridge` |
+| Spring Boot Starter | `ja-agent-spring-boot-starter` | Spring Boot `3.5.14` auto-config (`AgentRuntime`, Memory/JSONL/JDBC `AgentStore`), `ModelRouteResolver`, `@JaTool` scan, `OtelExecutionTraceBridge`, `JaAgentHealthIndicator`, `AgentSseBridge` |
+| Solon Starter | `ja-agent-solon-starter` | Solon `4.1.1` SPI plugin auto-config, explicit `Props` binding (Memory/JSONL/JDBC, `temperature`, `http.*`, `sse.max-timeout`, tri-state `autoRecovery`), `ModelRouteResolver`, `@JaTool` scan, `OtelExecutionTraceBridge`, `solon-web-sse` `AgentSseBridge` |
 | Testkit | `ja-agent-testkit` | `test`-scope `ScriptedModelScenario`, `RecordingTool`, `ApprovalScenario`, `ManualClock`, `FaultInjectingStore`, `StoreContract` |
 
 Core libraries (`ja-ai`, `ja-agent-core`) have **zero Spring, Solon, or Micrometer dependencies**.
@@ -312,7 +320,7 @@ ChildRunHandle<String> child = session.spawnChild(parentRunId, ChildRunRequest.i
 String childSummary = child.result().toCompletableFuture().join().summaryText();
 ```
 
-### 7. Spring Boot 3.5 Starter
+### 7. Spring Boot 3.5 Starter (Separate Create & SSE Reconnect)
 
 Dependency: `io.github.kongweiguang:ja-agent-spring-boot-starter:1.0.0` (+ `spring-boot-starter-web` for SSE).
 
@@ -324,79 +332,149 @@ ja:
       name: deepseek-chat
       api: openai-completions
       endpoint: https://api.deepseek.com/v1/chat/completions
-      credential-id: DEEPSEEK_API_KEY
+      credential-id: DEEPSEEK_API_KEY # default is null (ModelRouteResolver handles official origins)
+      temperature: 0.2
+    store:
+      type: jdbc # MEMORY (default) | JSONL | JDBC (requires ja-agent-store-jdbc + DataSource)
+      auto-install-schema: false # verify schema at startup; install DDL explicitly in prod
+    # auto-recovery: omitted/null defaults to true for JDBC, false otherwise
+    sse:
+      max-timeout: 10m
+    http:
+      connect-timeout: 10s
+      read-timeout: 120s
+      write-timeout: 30s
+      max-requests: 128
+      max-requests-per-host: 64
+      max-idle-connections: 16
+      keep-alive-duration: 5m
+    pending-queue:
+      max-items: 64
+      max-bytes: 2097152
+    budget:
+      cost-policy: track-if-available # auto-promoted to REQUIRE_PRICING when max-cost is set
 ```
 
 ```java
 @RestController
-public class ChatController {
+public class RunController {
     private final AgentRuntime runtime;
     private final AgentSseBridge sseBridge;
 
-    public ChatController(AgentRuntime runtime, AgentSseBridge sseBridge) {
+    public RunController(AgentRuntime runtime, AgentSseBridge sseBridge) {
         this.runtime = runtime;
         this.sseBridge = sseBridge;
     }
 
-    @PostMapping(path = "/chat", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter chat(
-            @RequestBody String prompt,
+    public record CreateRunRequest(String sessionId, String prompt, String operationKey) {}
+    public record CreateRunResponse(String sessionId, String runId, String state) {}
+
+    // 1. Create / start run idempotently by operationKey.
+    // On C0409 (RUN_ADMISSION_OUTCOME_UNKNOWN), never switch operationKey — query the original key.
+    @PostMapping("/runs")
+    public ResponseEntity<CreateRunResponse> createRun(@RequestBody CreateRunRequest request) {
+        SessionKey sessionKey = new SessionKey("tenant-acme", "user-42", request.sessionId());
+        AgentRun<String> run = runtime.openSession(sessionKey).start(RunRequest.<String>builder()
+                .text(request.prompt())
+                .operationKey(request.operationKey())
+                .build());
+        return ResponseEntity.accepted()
+                .body(new CreateRunResponse(run.sessionId(), run.runId(), run.state().name()));
+    }
+
+    // 2. Subscribe or reconnect with dual-cursor Last-Event-ID (journalCursor:streamEpoch:liveSequence).
+    // Wire frames carry deliveryMode: REPLAY | LIVE.
+    @GetMapping(path = "/runs/{runId}/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter streamRun(
+            @PathVariable String runId,
+            @RequestParam String sessionId,
             @RequestHeader(name = "Last-Event-ID", required = false) String lastEventId) {
-        AgentRun<String> run = runtime.openSession().prompt(prompt);
-        return sseBridge.bridge(run, lastEventId, Duration.ofMinutes(5));
+        RunKey runKey = new RunKey(new SessionKey("tenant-acme", "user-42", sessionId), runId);
+        return sseBridge.bridge(runKey, lastEventId, Duration.ofMinutes(5));
     }
 }
 ```
 
-### 8. Solon 4.1 Starter
+### 8. Solon 4.1 Starter (Separate Create & SSE Reconnect)
 
 Dependency: `io.github.kongweiguang:ja-agent-solon-starter:1.0.0` (+ optional `org.noear:solon-web-sse:4.1.1` for SSE).
 
 ```java
 @Controller
-public class ChatController {
+public class RunController {
     @Inject
     private AgentRuntime runtime;
 
     @Inject
     private AgentSseBridge sseBridge;
 
+    public record CreateRunRequest(String sessionId, String prompt, String operationKey) {}
+    public record CreateRunResponse(String sessionId, String runId, String state) {}
+
     @Post
-    @Mapping("/chat")
-    public SseEmitter chat(String prompt, @Header("Last-Event-ID") String lastEventId) {
-        AgentRun<String> run = runtime.openSession().prompt(prompt);
-        return sseBridge.bridge(run, lastEventId, Duration.ofMinutes(5));
+    @Mapping("/runs")
+    public CreateRunResponse createRun(@Body CreateRunRequest request) {
+        SessionKey sessionKey = new SessionKey("tenant-acme", "user-42", request.sessionId());
+        AgentRun<String> run = runtime.openSession(sessionKey).start(RunRequest.<String>builder()
+                .text(request.prompt())
+                .operationKey(request.operationKey())
+                .build());
+        return new CreateRunResponse(run.sessionId(), run.runId(), run.state().name());
+    }
+
+    @Get
+    @Mapping("/runs/{runId}/events")
+    public SseEmitter streamRun(
+            @Path("runId") String runId,
+            @Param("sessionId") String sessionId,
+            @Header("Last-Event-ID") String lastEventId) {
+        RunKey runKey = new RunKey(new SessionKey("tenant-acme", "user-42", sessionId), runId);
+        return sseBridge.bridge(runKey, lastEventId, Duration.ofMinutes(5));
     }
 }
 ```
 
-### 9. Production Companion Modules
+### 9. Production Companion Modules & Hardening APIs
 
 ```java
-// JDBC AgentStore (PostgreSQL 16 / MySQL 8.4 utf8mb4_0900_bin / H2)
+// JDBC AgentStore (ja_schema_version + 10 store tables; PG16 / MySQL 8.4 utf8mb4_0900_bin / H2)
 JdbcAgentSchema.install(dataSource);
+String agentDdl = JdbcAgentSchema.ddlScript(JdbcDialect.POSTGRESQL);
 JdbcAgentStore store = new JdbcAgentStore(dataSource);
 
-// MCP (Streamable HTTP)
+// Durable cancellation & lease renewal (RenewResult: RENEWED | CANCEL_REQUESTED | FENCE_LOST)
+CancelResult cancel = store.requestCancel(new CancelRequest(runKey, "cancel-op-1", "operator", "user cancel"));
+
+// Profile-default typed run & graceful two-phase drain (RUNNING -> DRAINING -> CLOSING -> CLOSED)
+AgentRun<?> profileRun = session.startWithProfileDefaults(ProfileRunRequest.of("default", userMessage));
+DrainResult drained = runtime.drain(Duration.ofSeconds(15));
+
+// Transport, queue, and cost policy defaults
+OkHttpTransportOptions httpOptions = OkHttpTransportOptions.defaults(); // 10s/120s/30s/null/128/64/16/5m
+PendingQueuePolicy queuePolicy = PendingQueuePolicy.defaults(); // 64 items, 2 MiB
+RunBudget budget = RunBudget.builder().costPolicy(CostPolicy.REQUIRE_PRICING).build();
+
+// MCP (Streamable HTTP; redirects disabled by default; optional McpEndpointPolicy SSRF guard)
 McpExtension mcp = new McpExtension(new McpServerConfig("docs", URI.create("https://mcp.example.com/mcp")));
 
-// Skills (lazy SKILL.md directory + read_skill tool)
+// Skills (lazy SKILL.md directory + read_skill tool + refresh hook)
 SkillsExtension skills = new SkillsExtension(new FileSystemSkillSource("fs", Path.of("skills")));
 
-// JDBC Skills (single table ja_skill)
+// JDBC Skills (ja_schema_version + single table ja_skill)
 JdbcSkillSchema.install(dataSource);
+String skillDdl = JdbcSkillSchema.ddlScript(JdbcSkillSchema.Dialect.POSTGRESQL);
 JdbcSkillSource skillSource = new JdbcSkillSource(dataSource, new SkillScope("tenant-acme", "default"));
 JdbcSkillWriter skillWriter = new JdbcSkillWriter(dataSource, new SkillScope("tenant-acme", "default"));
 
-// Pure-JDK Local Workspace (commands disabled by default)
+// Pure-JDK Local Workspace (maxScannedEntries=10_000 default, commands disabled by default)
 var workspace = LocalWorkspaceProvider.sandboxed(Path.of(".ja-workspaces"), WorkspacePolicy.defaults());
 WorkspaceExtension workspaceExt = new WorkspaceExtension(workspace);
 
-// Docker Sandbox (network=none by default)
+// Docker Sandbox (DockerSecurityPolicy defaults: --cap-drop=ALL, no-new-privileges, --pids-limit=256, network=none)
 var docker = new DockerWorkspaceProvider(DockerSandboxOptions.builder("alpine:3.20").build());
 WorkspaceExtension dockerExt = new WorkspaceExtension(docker);
 
-// Micrometer Observability
+// Micrometer Observability (low-cardinality tags + operational gauges/timers)
 AgentMiddleware metrics = JaObservability.middleware(meterRegistry);
 ```
 
