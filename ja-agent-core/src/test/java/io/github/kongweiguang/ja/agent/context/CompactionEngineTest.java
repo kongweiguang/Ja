@@ -771,6 +771,74 @@ class CompactionEngineTest {
         assertTrue(elapsedMillis < 2_000L, "Expected prompt TTFT abort, took " + elapsedMillis + "ms");
     }
 
+    /** Verifies P1-09: empty TextDelta frames do not disarm the TTFT watchdog. */
+    @Test
+    void modelSummaryGeneratorIgnoresEmptyTextDeltaForTtftWatchdog() {
+        assertEmptyDeltaDoesNotDisarmTtftWatchdog(false);
+    }
+
+    /** Verifies P1-09: empty ThinkingDelta frames do not disarm the TTFT watchdog. */
+    @Test
+    void modelSummaryGeneratorIgnoresEmptyThinkingDeltaForTtftWatchdog() {
+        assertEmptyDeltaDoesNotDisarmTtftWatchdog(true);
+    }
+
+    /** Runs a stalled summary stream emitting only Start and an empty delta and asserts prompt TTFT timeout. */
+    private void assertEmptyDeltaDoesNotDisarmTtftWatchdog(boolean thinkingDelta) {
+        AtomicBoolean fallbackInvoked = new AtomicBoolean();
+        SummaryGenerator trackingFallback = messages -> {
+            fallbackInvoked.set(true);
+            return "fallback should not run on empty-delta TTFT timeout";
+        };
+        AssistantMessage partial = assistantWithUsage("", StopReason.STOP, Usage.ZERO);
+        ModelProvider stalledProvider = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                sink.accept(new AssistantMessageEvent.Start(partial));
+                if (thinkingDelta) {
+                    sink.accept(new AssistantMessageEvent.ThinkingDelta(0, "", partial));
+                } else {
+                    sink.accept(new AssistantMessageEvent.TextDelta(0, "", partial));
+                }
+                return new DefaultEventStream<>();
+            }
+        };
+        ModelSummaryGenerator generator = new ModelSummaryGenerator(
+                stalledProvider, ModelRef.mock("summary-empty-delta"), ThinkingLevel.OFF, trackingFallback, 2);
+        DefaultCompactionStrategy strategy = new DefaultCompactionStrategy(estimator, generator);
+        List<SessionEntry> entries = List.of(
+                entry("u1", null, 1, UserMessage.text("old ".repeat(60))),
+                entry("a1", "u1", 2, assistant("ans ".repeat(60))),
+                entry("u2", "a1", 3, UserMessage.text("new")),
+                entry("a2", "u2", 4, assistant("done")));
+        ContextPolicy policy = ContextPolicy.fromBudget(new ContextBudget(2_000, 100, 0.50, 1));
+
+        long startNanos = System.nanoTime();
+        JaException timeout = assertThrows(
+                JaException.class,
+                () -> strategy.compact(
+                        treeOf(entries, 4, "a2"),
+                        policy,
+                        CompactionRequest.manual(),
+                        0L,
+                        1_500L,
+                        EstimateSource.HEURISTIC,
+                        null,
+                        Instant.now().plusSeconds(10L),
+                        Duration.ofMillis(80L),
+                        CancellationToken.none()));
+        long elapsedMillis = Duration.ofNanos(System.nanoTime() - startNanos).toMillis();
+        assertEquals(JaErrorCode.NETWORK_TIMEOUT, timeout.errorCode());
+        assertFalse(fallbackInvoked.get());
+        assertTrue(elapsedMillis < 2_000L, "Expected prompt TTFT abort, took " + elapsedMillis + "ms");
+    }
+
     /** Verifies P1-R8: summary provider receives request deadline and stops retry when Retry-After exceeds it. */
     @Test
     void modelSummaryGeneratorPropagatesDeadlineAndStopsRetryBeyondRemainingDeadline() {

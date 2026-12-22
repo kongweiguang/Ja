@@ -60,6 +60,8 @@ public final class RunTransitionRules {
     public static final String EVENT_RUN_CANCEL_REQUESTED = "run.cancel_requested";
     /** Canonical journal event type emitted when a run transitions directly to {@code CANCELLED}. */
     public static final String EVENT_RUN_CANCELLED = "run.cancelled";
+    /** Canonical journal event type emitted when a run transitions to {@code OUTCOME_UNKNOWN}. */
+    public static final String EVENT_RUN_OUTCOME_UNKNOWN = "run.outcome_unknown";
 
     private static final Comparator<ToolIntent> INTENT_ORDER =
             Comparator.comparing(ToolIntent::batchId).thenComparingInt(ToolIntent::callIndex);
@@ -156,6 +158,38 @@ public final class RunTransitionRules {
             payload.put("reason", reason);
         }
         return new JournalEventDraft("tool.outcome_unknown", null, payload.build());
+    }
+
+    /**
+     * Builds the canonical {@code run.outcome_unknown} journal draft carrying the batch id,
+     * {@code OUTCOME_UNKNOWN} state, outstanding tool-call ids, and structured unknown-intent
+     * coordinates for durable audit and client reconciliation.
+     */
+    public static JournalEventDraft runOutcomeUnknownDraft(
+            String batchId, List<ToolIntent> unknownIntents) {
+        String safeBatchId = (batchId == null || batchId.isBlank()) ? "" : batchId;
+        List<ToolIntent> safeIntents = unknownIntents == null ? List.of() : unknownIntents;
+        List<JsonValue> toolCallIds = new ArrayList<>(safeIntents.size());
+        List<JsonValue> intentEntries = new ArrayList<>(safeIntents.size());
+        for (ToolIntent intent : safeIntents) {
+            if (intent == null) {
+                continue;
+            }
+            toolCallIds.add(new JsonString(intent.toolCallId()));
+            intentEntries.add(JsonObject.builder()
+                    .put("callIndex", intent.callIndex())
+                    .put("toolCallId", intent.toolCallId())
+                    .put("toolName", intent.toolName())
+                    .put("executionKey", intent.executionKey())
+                    .build());
+        }
+        JsonObject payload = JsonObject.builder()
+                .put("batchId", safeBatchId)
+                .put("state", RunState.OUTCOME_UNKNOWN.name())
+                .put("toolCallIds", JsonArray.of(toolCallIds))
+                .put("unknownIntents", JsonArray.of(intentEntries))
+                .build();
+        return new JournalEventDraft(EVENT_RUN_OUTCOME_UNKNOWN, null, payload);
     }
 
     /** Verifies the session header matches the caller's expected optimistic-lock version. */

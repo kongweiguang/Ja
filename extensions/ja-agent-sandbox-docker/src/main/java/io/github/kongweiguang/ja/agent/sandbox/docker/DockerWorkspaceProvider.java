@@ -614,9 +614,9 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
      * <p>The keep-alive script is a fixed POSIX literal with zero interpolated input so container
      * startup stays immune to shell injection across Alpine, Debian, and Ubuntu images. When
      * {@code reservedSlot} is {@code true}, the caller holds one {@code creatingContainers} slot
-     * that remains held on normal return and is either released (confirmed absent or deterministic
-     * failure) or atomically transferred into {@code pendingRemovals} (unconfirmed ambiguous failure)
-     * before any exception propagates.
+     * that remains held on normal return and is either released (removal or absence confirmed) or
+     * atomically transferred into {@code pendingRemovals} (unconfirmed failure) before any
+     * exception propagates.
      */
     private String createContainer(
             String containerName,
@@ -702,7 +702,7 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
                         null);
             }
             if (result.exitCode() != 0) {
-                releaseReservedSlot(reservedSlot);
+                finishAmbiguousCreate(containerName, reservedSlot);
                 accounted = true;
                 throw WorkspaceException.ioFailure(
                         "Failed to create Docker sandbox container '" + containerName

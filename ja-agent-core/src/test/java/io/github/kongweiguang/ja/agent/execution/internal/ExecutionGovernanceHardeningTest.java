@@ -65,15 +65,18 @@ import io.github.kongweiguang.ja.agent.store.command.CommitResult;
 import io.github.kongweiguang.ja.agent.store.command.RunCommit;
 import io.github.kongweiguang.ja.agent.store.command.StartRunCommand;
 import io.github.kongweiguang.ja.agent.store.local.InMemoryAgentStore;
+import io.github.kongweiguang.ja.agent.store.transition.RunTransitionRules;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalPolicy;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.DefaultToolOutputProjector;
 import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.tool.ToolCatalog;
+import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolFlags;
 import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
+import io.github.kongweiguang.ja.agent.tool.ToolOutcomeUnknownException;
 import io.github.kongweiguang.ja.agent.tool.ToolOutputProjector;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
@@ -946,13 +949,13 @@ class ExecutionGovernanceHardeningTest {
         assertEquals(List.of(true, false), outcomes);
     }
 
-    /** P1-R2 + P1-R5: throwing and null-returning projectors isolate raw receipts across journal, live, and recovery. */
+    /** P1-R2 + P1-R5 + P1-02: throwing and null-returning projectors isolate raw receipts and exception messages. */
     @Test
     void projectorFailureAndNullReturnIsolateRawReceiptFromJournalLiveAndRecovery() {
         String privateSuccessMarker = "PRIVATE_MARKER_SECRET_999";
         String oversizedReceipt = privateSuccessMarker + "-" + "R".repeat(512);
         ToolOutputProjector throwingProjector = (ctx, tool, result) -> {
-            throw new IllegalStateException("projector boom");
+            throw new IllegalStateException("leaked: " + privateSuccessMarker);
         };
         ToolOutputProjector nullProjector = (ctx, tool, result) -> null;
 
@@ -960,13 +963,340 @@ class ExecutionGovernanceHardeningTest {
                 "s-iso-throw", "r-iso-throw", "exec-iso-throw", oversizedReceipt, false, throwingProjector);
         verifyProjectorIsolation(
                 "s-iso-null", "r-iso-null", "exec-iso-null", oversizedReceipt, false, nullProjector);
+        String privateErrorMarker = "PRIVATE_ERROR_MARKER_888";
+        ToolOutputProjector throwingErrorProjector = (ctx, tool, result) -> {
+            throw new IllegalStateException("leaked: " + privateErrorMarker);
+        };
+        verifyProjectorIsolation(
+                "s-iso-throw-err",
+                "r-iso-throw-err",
+                "exec-iso-throw-err",
+                privateErrorMarker + "-" + "E".repeat(512),
+                true,
+                throwingErrorProjector);
         verifyProjectorIsolation(
                 "s-iso-null-err",
                 "r-iso-null-err",
                 "exec-iso-null-err",
-                "PRIVATE_ERROR_MARKER_888-" + "E".repeat(512),
+                privateErrorMarker + "-" + "E".repeat(512),
                 true,
                 nullProjector);
+    }
+
+    /** P1-05: multi-tool OUTCOME_UNKNOWN commits canonical run.outcome_unknown atomically after tool milestones. */
+    @Test
+    void multiToolOutcomeUnknownCommitsCanonicalRunMilestoneAfterToolEvents() {
+        InMemoryAgentStore store = new InMemoryAgentStore(FIXED_CLOCK);
+        SessionKey session = new SessionKey("t", "u", "s-multi-unknown");
+        RunKey runKey = RunKey.of(session, "r-multi-unknown");
+        String batchId = "b-multi-unknown";
+
+        AgentTool unknownTool = new AgentTool() {
+            @Override
+            public ToolDefinition definition() {
+                return new ToolDefinition(
+                        "risky_transfer", "desc", JsonObject.builder().put("type", "object").build());
+            }
+
+            @Override
+            public ToolFlags flags() {
+                return ToolFlags.builder().readOnly(false).replayPolicy(ReplayPolicy.NEVER).build();
+            }
+
+            @Override
+            public CompletionStage<ToolResult> execute(
+                    ToolCallContext context,
+                    JsonObject arguments,
+                    CancellationToken cancellation,
+                    ToolUpdateSink updates) {
+                return CompletableFuture.failedFuture(new ToolOutcomeUnknownException("gateway timeout"));
+            }
+        };
+        AtomicInteger secondToolRuns = new AtomicInteger();
+        AgentTool succeedingTool = sideEffectTool("record_audit", secondToolRuns, "audit-ok");
+
+        ToolIntent intentA = new ToolIntent(
+                runKey,
+                batchId,
+                0,
+                "call-a",
+                "risky_transfer",
+                JsonObject.empty(),
+                ToolBatchPreflight.computeToolFingerprint(unknownTool, ApprovalPolicy.defaults()),
+                ReplayPolicy.NEVER,
+                "exec-a",
+                ToolIntentState.PREPARED,
+                0,
+                0L,
+                null,
+                null,
+                null,
+                BASE_TIME,
+                ToolOrigin.local());
+        ToolIntent intentB = new ToolIntent(
+                runKey,
+                batchId,
+                1,
+                "call-b",
+                "record_audit",
+                JsonObject.empty(),
+                ToolBatchPreflight.computeToolFingerprint(succeedingTool, ApprovalPolicy.defaults()),
+                ReplayPolicy.NEVER,
+                "exec-b",
+                ToolIntentState.PREPARED,
+                0,
+                0L,
+                null,
+                null,
+                null,
+                BASE_TIME,
+                ToolOrigin.local());
+
+        ToolExecutionPolicy sequential = new ToolExecutionPolicy(
+                Duration.ofSeconds(30L), ToolExecutionMode.SEQUENTIAL, 1, 1);
+        ExecutionFence fence = prepareExecuteToolsRun(
+                store,
+                session,
+                runKey,
+                ModelRef.mock("m"),
+                RunBudget.unlimited(),
+                sequential,
+                batchId,
+                List.of(intentA, intentB));
+
+        List<AgentEvent> liveEvents = new ArrayList<>();
+        List<Long> liveCursors = new ArrayList<>();
+        ToolCatalog catalog = new ToolCatalog().register(unknownTool).register(succeedingTool).freeze();
+        AtomicReference<AgentResult<?>> terminal = new AtomicReference<>();
+        RunEngine engine = newSimpleRunEngine(
+                store,
+                neverCalledProvider(),
+                ContextPolicy.defaults(),
+                noOpCompaction(),
+                OperationalMetrics.noop());
+        RunEngine.RunHandle handle = recordingHandle(
+                runKey, catalog, terminal, CancellationToken.none(), RunEngine.StopCause.NONE, liveEvents, liveCursors);
+
+        engine.advance(new ExecutionSegment(handle, fence, null, null, null));
+
+        assertEquals(1, secondToolRuns.get());
+        assertNull(terminal.get());
+        assertEquals(RunState.OUTCOME_UNKNOWN, store.findRun(runKey).orElseThrow().state());
+
+        List<JournalEvent> journalEvents = store.readAfter(runKey, 0L, 50).stream()
+                .filter(event -> Set.of(
+                                "tool.outcome_unknown",
+                                "tool.execution_end",
+                                RunTransitionRules.EVENT_RUN_OUTCOME_UNKNOWN)
+                        .contains(event.eventType()))
+                .toList();
+        assertEquals(
+                List.of(
+                        "tool.outcome_unknown",
+                        "tool.execution_end",
+                        RunTransitionRules.EVENT_RUN_OUTCOME_UNKNOWN),
+                journalEvents.stream().map(JournalEvent::eventType).toList());
+        assertEquals("call-a", journalEvents.get(0).payload().getString("toolCallId"));
+        assertEquals("call-b", journalEvents.get(1).payload().getString("toolCallId"));
+        assertEquals(batchId, journalEvents.get(2).payload().getString("batchId"));
+        assertEquals("OUTCOME_UNKNOWN", journalEvents.get(2).payload().getString("state"));
+        assertTrue(journalEvents.get(2).payload().get("toolCallIds").toString().contains("call-a"));
+        assertFalse(journalEvents.get(2).payload().get("toolCallIds").toString().contains("call-b"));
+
+        List<Integer> liveIndices = new ArrayList<>();
+        for (int i = 0; i < liveEvents.size(); i++) {
+            AgentEvent event = liveEvents.get(i);
+            if (event instanceof AgentEvent.ToolOutcomeUnknown
+                    || event instanceof AgentEvent.ToolExecutionEnd
+                    || event instanceof AgentEvent.RunOutcomeUnknown) {
+                liveIndices.add(i);
+            }
+        }
+        assertEquals(3, liveIndices.size());
+        AgentEvent.ToolOutcomeUnknown liveUnknown =
+                (AgentEvent.ToolOutcomeUnknown) liveEvents.get(liveIndices.get(0));
+        AgentEvent.ToolExecutionEnd liveEnd =
+                (AgentEvent.ToolExecutionEnd) liveEvents.get(liveIndices.get(1));
+        AgentEvent.RunOutcomeUnknown liveRunUnknown =
+                (AgentEvent.RunOutcomeUnknown) liveEvents.get(liveIndices.get(2));
+        assertEquals("call-a", liveUnknown.toolCallId());
+        assertEquals("call-b", liveEnd.toolCallId());
+        assertEquals(batchId, liveRunUnknown.batchId());
+        assertEquals(List.of("call-a"), liveRunUnknown.toolCallIds());
+        assertEquals(journalEvents.get(0).cursor(), liveCursors.get(liveIndices.get(0)));
+        assertEquals(journalEvents.get(1).cursor(), liveCursors.get(liveIndices.get(1)));
+        assertEquals(journalEvents.get(2).cursor(), liveCursors.get(liveIndices.get(2)));
+    }
+
+    /** P1-06: cancel-close and budget-exhaustion-close persist durable tool.execution_end before live emit. */
+    @Test
+    void cancelAndBudgetExhaustionClosePersistToolEndBeforeLiveEmission() {
+        verifyBatchCloseCommitsBeforeLiveEmit(true);
+        verifyBatchCloseCommitsBeforeLiveEmit(false);
+    }
+
+    private static void verifyBatchCloseCommitsBeforeLiveEmit(boolean cancelPath) {
+        String suffix = cancelPath ? "cancel-close" : "budget-close";
+        InMemoryAgentStore store = new InMemoryAgentStore(FIXED_CLOCK);
+        SessionKey session = new SessionKey("t", "u", "s-" + suffix);
+        RunKey runKey = RunKey.of(session, "r-" + suffix);
+        String batchId = "b-" + suffix;
+
+        AtomicInteger calls = new AtomicInteger();
+        AgentTool toolA = sideEffectTool("tool_a", calls, "ok-a");
+        AgentTool toolB = sideEffectTool("tool_b", calls, "ok-b");
+        ToolIntent intentA = new ToolIntent(
+                runKey,
+                batchId,
+                0,
+                "call-a",
+                "tool_a",
+                JsonObject.empty(),
+                ToolBatchPreflight.computeToolFingerprint(toolA, ApprovalPolicy.defaults()),
+                ReplayPolicy.NEVER,
+                "exec-a",
+                ToolIntentState.PREPARED,
+                0,
+                0L,
+                null,
+                null,
+                null,
+                BASE_TIME,
+                ToolOrigin.local());
+        ToolIntent intentB = new ToolIntent(
+                runKey,
+                batchId,
+                1,
+                "call-b",
+                "tool_b",
+                JsonObject.empty(),
+                ToolBatchPreflight.computeToolFingerprint(toolB, ApprovalPolicy.defaults()),
+                ReplayPolicy.NEVER,
+                "exec-b",
+                ToolIntentState.PREPARED,
+                0,
+                0L,
+                null,
+                null,
+                null,
+                BASE_TIME,
+                ToolOrigin.local());
+
+        RunBudget budget = cancelPath
+                ? RunBudget.unlimited()
+                : RunBudget.builder().maxToolCalls(1).build();
+        ExecutionFence fence = prepareExecuteToolsRun(
+                store,
+                session,
+                runKey,
+                ModelRef.mock("m"),
+                budget,
+                ToolExecutionPolicy.defaults(),
+                batchId,
+                List.of(intentA, intentB));
+
+        List<AgentEvent.ToolExecutionEnd> liveEnds = new ArrayList<>();
+        List<Long> liveEndCursors = new ArrayList<>();
+        List<Boolean> durableBeforeEmit = new ArrayList<>();
+        AtomicReference<AgentResult<?>> terminal = new AtomicReference<>();
+        ToolCatalog catalog = new ToolCatalog().register(toolA).register(toolB).freeze();
+        RunEngine engine = newSimpleRunEngine(
+                store,
+                neverCalledProvider(),
+                ContextPolicy.defaults(),
+                noOpCompaction(),
+                OperationalMetrics.noop());
+
+        try (CancellationTokenSource cts = new CancellationTokenSource()) {
+            if (cancelPath) {
+                cts.cancel("User requested cancellation");
+            }
+            RunEngine.RunHandle handle = new RunEngine.RunHandle() {
+                @Override
+                public RunKey runKey() {
+                    return runKey;
+                }
+
+                @Override
+                public CancellationToken cancellation() {
+                    return cancelPath ? cts : CancellationToken.none();
+                }
+
+                @Override
+                public RunEngine.StopCause stopCause() {
+                    return cancelPath ? RunEngine.StopCause.USER_CANCEL : RunEngine.StopCause.NONE;
+                }
+
+                @Override
+                public void transitionState(RunState target) {
+                    // Ignored in focused unit test.
+                }
+
+                @Override
+                public void emit(AgentEvent event) {
+                    emit(event, null);
+                }
+
+                @Override
+                public void emit(AgentEvent event, Long journalCursor) {
+                    if (event instanceof AgentEvent.ToolExecutionEnd end) {
+                        boolean presentInJournal = journalCursor != null
+                                && store.readAfter(runKey, 0L, 100).stream()
+                                        .anyMatch(je -> "tool.execution_end".equals(je.eventType())
+                                                && je.cursor() == journalCursor
+                                                && end.toolCallId().equals(
+                                                        je.payload().getString("toolCallId")));
+                        durableBeforeEmit.add(presentInJournal);
+                        liveEnds.add(end);
+                        liveEndCursors.add(journalCursor);
+                    }
+                }
+
+                @Override
+                public void complete(AgentResult<?> result) {
+                    terminal.set(result);
+                }
+
+                @Override
+                public List<UserMessage> drainSteering(QueueDrainMode mode) {
+                    return List.of();
+                }
+
+                @Override
+                public List<UserMessage> drainFollowUp(QueueDrainMode mode) {
+                    return List.of();
+                }
+
+                @Override
+                public OutputContract<?> outputContract() {
+                    return null;
+                }
+
+                @Override
+                public ToolCatalog currentToolCatalog() {
+                    return catalog;
+                }
+            };
+            engine.advance(new ExecutionSegment(handle, fence, null, null, null));
+        }
+
+        assertEquals(0, calls.get());
+        assertEquals(2, liveEnds.size());
+        assertEquals(List.of(true, true), durableBeforeEmit);
+        List<JournalEvent> journalEnds = store.readAfter(runKey, 0L, 100).stream()
+                .filter(je -> "tool.execution_end".equals(je.eventType()))
+                .toList();
+        assertEquals(2, journalEnds.size());
+        assertEquals(
+                journalEnds.stream().map(JournalEvent::cursor).toList(),
+                liveEndCursors);
+        ToolIntentState expectedIntentState =
+                cancelPath ? ToolIntentState.CANCELLED : ToolIntentState.REJECTED;
+        assertTrue(store.findAllIntents(runKey).stream()
+                .allMatch(intent -> intent.state() == expectedIntentState));
+        assertEquals(
+                cancelPath ? RunState.CANCELLED : RunState.FAILED,
+                terminal.get().state());
     }
 
     /** P1-R5: terminal USER_CANCEL commits canonical run.cancelled rather than run.failed. */
@@ -1258,6 +1588,196 @@ class ExecutionGovernanceHardeningTest {
             @Override
             public void onOutcome(ToolIntent updatedIntent) {
                 persistedOutcome.set(updatedIntent);
+            }
+        };
+    }
+
+    private static ExecutionFence prepareExecuteToolsRun(
+            InMemoryAgentStore store,
+            SessionKey sessionKey,
+            RunKey runKey,
+            ModelRef model,
+            RunBudget budget,
+            ToolExecutionPolicy execPolicy,
+            String batchId,
+            List<ToolIntent> preparedIntents) {
+        store.create(sessionKey, "test", Map.of());
+        SessionEntry userEntry = SessionEntry.message(
+                "msg-1",
+                sessionKey.sessionId(),
+                null,
+                1L,
+                UserMessage.text("Trigger execute-tools test"),
+                BASE_TIME);
+        RunProfile profile = RunProfile.builder("p", model)
+                .defaultBudget(budget)
+                .toolExecutionPolicy(execPolicy)
+                .build();
+        RunProfileSnapshot snapshot = RunProfileSnapshot.fromProfile(
+                profile, "1.0", "fp-p", sessionKey);
+        ExecutionFence fence = new ExecutionFence("node-a", 1L, BASE_TIME.plusSeconds(60L));
+        StoredRun run = new StoredRun(
+                runKey,
+                RunState.ACCEPTED,
+                ExecutionPhase.PREPARE_TURN,
+                0L,
+                fence,
+                userEntry.id(),
+                null,
+                snapshot,
+                RunAccounting.ZERO,
+                null,
+                null,
+                null,
+                null,
+                0,
+                null,
+                null,
+                null,
+                BASE_TIME,
+                BASE_TIME,
+                null);
+        RunCheckpoint cp = new RunCheckpoint(
+                runKey,
+                0L,
+                ExecutionPhase.PREPARE_TURN,
+                0,
+                userEntry.id(),
+                null,
+                null,
+                snapshot,
+                TurnSnapshot.initial(0),
+                RunAccounting.ZERO,
+                OutputProgress.none(),
+                PendingQueues.empty());
+        store.start(new StartRunCommand(
+                sessionKey,
+                0L,
+                null,
+                EntryBatch.single(userEntry),
+                run,
+                cp,
+                "op-" + runKey.runId(),
+                "fp-" + runKey.runId(),
+                fence,
+                List.of()));
+        StoredRun currentRun = store.findRun(runKey).orElseThrow();
+        String tip = store.readActive(sessionKey).session().tipEntryId();
+        for (ExecutionPhase step : List.of(ExecutionPhase.CALL_MODEL, ExecutionPhase.PREPARE_TOOLS)) {
+            RunCheckpoint stepCheckpoint = new RunCheckpoint(
+                    runKey,
+                    currentRun.revision() + 1L,
+                    step,
+                    0,
+                    tip,
+                    null,
+                    null,
+                    currentRun.profile(),
+                    TurnSnapshot.initial(0),
+                    RunAccounting.ZERO,
+                    OutputProgress.none(),
+                    PendingQueues.empty());
+            currentRun = store.commit(new RunCommit.AdvancePhase(
+                    runKey,
+                    currentRun.revision(),
+                    tip,
+                    fence,
+                    step,
+                    RunState.RUNNING,
+                    stepCheckpoint,
+                    List.of())).run();
+        }
+        RunCheckpoint prepareCheckpoint = new RunCheckpoint(
+                runKey,
+                currentRun.revision() + 1L,
+                ExecutionPhase.EXECUTE_TOOLS,
+                0,
+                tip,
+                tip,
+                batchId,
+                currentRun.profile(),
+                TurnSnapshot.initial(0),
+                RunAccounting.ZERO,
+                OutputProgress.none(),
+                PendingQueues.empty());
+        store.commit(new RunCommit.PrepareToolBatch(
+                runKey,
+                currentRun.revision(),
+                tip,
+                fence,
+                EntryBatch.of(List.of()),
+                preparedIntents,
+                null,
+                currentRun.state(),
+                ExecutionPhase.EXECUTE_TOOLS,
+                prepareCheckpoint,
+                List.of()));
+        return fence;
+    }
+
+    private static RunEngine.RunHandle recordingHandle(
+            RunKey runKey,
+            ToolCatalog catalog,
+            AtomicReference<AgentResult<?>> terminal,
+            CancellationToken cancellation,
+            RunEngine.StopCause stopCause,
+            List<AgentEvent> liveEvents,
+            List<Long> liveCursors) {
+        return new RunEngine.RunHandle() {
+            @Override
+            public RunKey runKey() {
+                return runKey;
+            }
+
+            @Override
+            public CancellationToken cancellation() {
+                return cancellation;
+            }
+
+            @Override
+            public RunEngine.StopCause stopCause() {
+                return stopCause;
+            }
+
+            @Override
+            public void transitionState(RunState target) {
+                // Ignored in focused unit test.
+            }
+
+            @Override
+            public void emit(AgentEvent event) {
+                emit(event, null);
+            }
+
+            @Override
+            public void emit(AgentEvent event, Long journalCursor) {
+                liveEvents.add(event);
+                liveCursors.add(journalCursor);
+            }
+
+            @Override
+            public void complete(AgentResult<?> result) {
+                terminal.set(result);
+            }
+
+            @Override
+            public List<UserMessage> drainSteering(QueueDrainMode mode) {
+                return List.of();
+            }
+
+            @Override
+            public List<UserMessage> drainFollowUp(QueueDrainMode mode) {
+                return List.of();
+            }
+
+            @Override
+            public OutputContract<?> outputContract() {
+                return null;
+            }
+
+            @Override
+            public ToolCatalog currentToolCatalog() {
+                return catalog;
             }
         };
     }

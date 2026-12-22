@@ -28,9 +28,9 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -55,9 +55,15 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
     private static final int CHARS_PER_TOKEN_ESTIMATE = 3;
     private static final int MIN_CHUNK_CHARS = 400;
     /** Single shared daemon scheduler solely for non-blocking per-attempt TTFT watchdogs. */
-    private static final ScheduledExecutorService TTFT_SCHEDULER =
-            Executors.newSingleThreadScheduledExecutor(
-                    Thread.ofPlatform().daemon(true).name("ja-summary-ttft-", 0L).factory());
+    private static final ScheduledExecutorService TTFT_SCHEDULER = createTtftScheduler();
+
+    /** Creates the daemon TTFT watchdog scheduler with cancelled-task removal enabled. */
+    private static ScheduledExecutorService createTtftScheduler() {
+        ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(
+                1, Thread.ofPlatform().daemon(true).name("ja-summary-ttft-", 0L).factory());
+        executor.setRemoveOnCancelPolicy(true);
+        return executor;
+    }
 
     private static final String INITIAL_SCHEMA_PROMPT = """
             Summarize the conversation transcript into concise continuation Markdown.
@@ -508,7 +514,8 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
                 ttftFutureRef.set(future);
             }
             ModelEventSink sink = event -> {
-                if (isEffectiveOutput(event) && firstOutputSeen.compareAndSet(false, true)) {
+                if (EffectiveModelOutput.isEffectiveOutput(event)
+                        && firstOutputSeen.compareAndSet(false, true)) {
                     ScheduledFuture<?> future = ttftFutureRef.getAndSet(null);
                     if (future != null) {
                         future.cancel(false);
@@ -570,21 +577,6 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
                 future.cancel(false);
             }
         }
-    }
-
-    /**
-     * Identifies meaningful streamed output events that satisfy the TTFT watchdog.
-     * Keepalive, no-op, and {@code Start} events intentionally return {@code false} so stalled
-     * streams cannot starve the watchdog indefinitely.
-     */
-    private static boolean isEffectiveOutput(AssistantMessageEvent event) {
-        return event instanceof AssistantMessageEvent.TextDelta
-                || event instanceof AssistantMessageEvent.ThinkingDelta
-                || event instanceof AssistantMessageEvent.ToolCallStart
-                || event instanceof AssistantMessageEvent.ToolCallDelta
-                || event instanceof AssistantMessageEvent.ToolCallEnd
-                || event instanceof AssistantMessageEvent.Done
-                || event instanceof AssistantMessageEvent.Error;
     }
 
     /** Marks a non-null reservation as unknown usage when the tracker is present. */

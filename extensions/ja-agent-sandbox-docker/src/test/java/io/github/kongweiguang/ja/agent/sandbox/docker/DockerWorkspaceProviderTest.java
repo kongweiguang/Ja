@@ -443,12 +443,16 @@ class DockerWorkspaceProviderTest {
 
     @Test
     void capacityLimitEnforcedWhenAllContainersActiveAndRecoversOnceDaemonRecovers() {
+        List<List<String>> calls = new CopyOnWriteArrayList<>();
         AtomicInteger runCount = new AtomicInteger();
         AtomicBoolean failNextRun = new AtomicBoolean(false);
         AtomicBoolean daemonDown = new AtomicBoolean(false);
+        AtomicReference<String> failedRunName = new AtomicReference<>();
         DockerCliRunner fake = (argv, stdin, timeout, maxBytes, cancel) -> {
+            calls.add(List.copyOf(argv));
             if ("run".equals(argv.get(1))) {
                 if (failNextRun.getAndSet(false)) {
+                    failedRunName.set(valueAfterFlag(argv, "--name"));
                     return new DockerCliRunner.DockerCliResult(
                             1,
                             new byte[0],
@@ -460,6 +464,17 @@ class DockerWorkspaceProviderTest {
                 String out = "cap-cid-" + runCount.incrementAndGet() + "\n";
                 return new DockerCliRunner.DockerCliResult(
                         0, out.getBytes(StandardCharsets.UTF_8), new byte[0], false, false, Duration.ZERO);
+            }
+            if (("rm".equals(argv.get(1)) || "inspect".equals(argv.get(1)))
+                    && failedRunName.get() != null
+                    && argv.contains(failedRunName.get())) {
+                return new DockerCliRunner.DockerCliResult(
+                        1,
+                        new byte[0],
+                        ("Error: No such container: " + failedRunName.get()).getBytes(StandardCharsets.UTF_8),
+                        false,
+                        false,
+                        Duration.ZERO);
             }
             if (("rm".equals(argv.get(1)) || "inspect".equals(argv.get(1))) && daemonDown.get()) {
                 return new DockerCliRunner.DockerCliResult(
@@ -480,11 +495,12 @@ class DockerWorkspaceProviderTest {
         try (DockerWorkspaceProvider provider = new DockerWorkspaceProvider(options, fake)) {
             assertEquals(0, provider.activeContainerCount());
 
-            // Failed creation releases its reserved capacity slot.
+            // Nonzero docker run releases capacity once cleanup confirms "No such container".
             failNextRun.set(true);
             assertThrows(
                     WorkspaceException.class,
                     () -> provider.acquire(context("t1", "u1", "s-fail"), CancellationToken.none()));
+            assertTrue(calls.contains(List.of("docker", "rm", "-f", failedRunName.get())));
             assertEquals(0, provider.activeContainerCount());
 
             Workspace ws1 = provider.acquire(context("t1", "u1", "s1"), CancellationToken.none());
@@ -652,6 +668,167 @@ class DockerWorkspaceProviderTest {
             }
             assertTrue(calls.contains(List.of("docker", "inspect", ambiguousName.get())));
             assertEquals(2, runCount.get());
+            failRm.set(false);
+            provider.close();
+            assertEquals(0, provider.activeContainerCount());
+        }
+    }
+
+    @Test
+    void nonzeroExitAfterCreateRetainsCapacityUntilRmSucceedsOrInspectConfirmsAbsent() {
+        DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20")
+                .maxReusableContainers(1)
+                .build();
+
+        // Recovery path 1: docker rm -f succeeds after initial cleanup and inspect failures.
+        List<List<String>> calls = new CopyOnWriteArrayList<>();
+        AtomicInteger runCount = new AtomicInteger();
+        AtomicBoolean failRun = new AtomicBoolean(true);
+        AtomicBoolean failRm = new AtomicBoolean(true);
+        AtomicBoolean failInspect = new AtomicBoolean(true);
+        AtomicReference<String> failedName = new AtomicReference<>();
+        DockerCliRunner rmRecoveryFake = (argv, stdin, timeout, maxBytes, cancel) -> {
+            calls.add(List.copyOf(argv));
+            if ("run".equals(argv.get(1))) {
+                runCount.incrementAndGet();
+                if (failRun.getAndSet(false)) {
+                    failedName.set(valueAfterFlag(argv, "--name"));
+                    return new DockerCliRunner.DockerCliResult(
+                            127,
+                            new byte[0],
+                            "executable file not found".getBytes(StandardCharsets.UTF_8),
+                            false,
+                            false,
+                            Duration.ZERO);
+                }
+                return new DockerCliRunner.DockerCliResult(
+                        0, "rm-recovered-cid\n".getBytes(StandardCharsets.UTF_8), new byte[0], false, false, Duration.ZERO);
+            }
+            if ("rm".equals(argv.get(1)) && failRm.get()) {
+                return new DockerCliRunner.DockerCliResult(
+                        1,
+                        new byte[0],
+                        "Error response from daemon: cannot remove container".getBytes(StandardCharsets.UTF_8),
+                        false,
+                        false,
+                        Duration.ZERO);
+            }
+            if ("inspect".equals(argv.get(1)) && failInspect.get()) {
+                return new DockerCliRunner.DockerCliResult(
+                        1,
+                        new byte[0],
+                        "cannot connect to the docker daemon".getBytes(StandardCharsets.UTF_8),
+                        false,
+                        false,
+                        Duration.ZERO);
+            }
+            return new DockerCliRunner.DockerCliResult(
+                    0, new byte[0], new byte[0], false, false, Duration.ZERO);
+        };
+
+        try (DockerWorkspaceProvider provider = new DockerWorkspaceProvider(options, rmRecoveryFake)) {
+            WorkspaceException runErr = assertThrows(
+                    WorkspaceException.class,
+                    () -> provider.acquire(context("t1", "u1", "s1"), CancellationToken.none()));
+            assertTrue(runErr.getMessage().contains("exitCode=127"));
+            assertTrue(calls.contains(List.of("docker", "rm", "-f", failedName.get())));
+            assertTrue(calls.contains(List.of("docker", "inspect", failedName.get())));
+            assertEquals(1, provider.activeContainerCount());
+
+            // While rm and inspect both fail, pendingRemovals keeps the slot reserved across acquires.
+            WorkspaceException exhausted = assertThrows(
+                    WorkspaceException.class,
+                    () -> provider.acquire(context("t1", "u1", "s2"), CancellationToken.none()));
+            assertEquals(JaErrorCode.INVALID_ARGUMENT, exhausted.errorCode());
+            assertEquals(1, runCount.get());
+            assertEquals(1, provider.activeContainerCount());
+
+            // Once docker rm -f succeeds, capacity is reclaimed automatically.
+            failRm.set(false);
+            try (Workspace ws = provider.acquire(context("t1", "u1", "s2"), CancellationToken.none())) {
+                assertEquals("rm-recovered-cid", ((DockerWorkspace) ws).containerId());
+            }
+            assertEquals(2, runCount.get());
+            assertEquals(1, provider.activeContainerCount());
+            provider.close();
+            assertEquals(0, provider.activeContainerCount());
+        }
+
+        // Recovery path 2: docker rm -f keeps failing, then docker inspect confirms "No such object".
+        calls.clear();
+        runCount.set(0);
+        failRun.set(true);
+        failRm.set(true);
+        failedName.set(null);
+        AtomicBoolean inspectReportsAbsent = new AtomicBoolean(false);
+        DockerCliRunner inspectRecoveryFake = (argv, stdin, timeout, maxBytes, cancel) -> {
+            calls.add(List.copyOf(argv));
+            if ("run".equals(argv.get(1))) {
+                runCount.incrementAndGet();
+                if (failRun.getAndSet(false)) {
+                    failedName.set(valueAfterFlag(argv, "--name"));
+                    return new DockerCliRunner.DockerCliResult(
+                            127,
+                            new byte[0],
+                            "executable file not found".getBytes(StandardCharsets.UTF_8),
+                            false,
+                            false,
+                            Duration.ZERO);
+                }
+                return new DockerCliRunner.DockerCliResult(
+                        0,
+                        "inspect-recovered-cid\n".getBytes(StandardCharsets.UTF_8),
+                        new byte[0],
+                        false,
+                        false,
+                        Duration.ZERO);
+            }
+            if ("rm".equals(argv.get(1)) && failRm.get()) {
+                return new DockerCliRunner.DockerCliResult(
+                        1,
+                        new byte[0],
+                        "Error response from daemon: conflict".getBytes(StandardCharsets.UTF_8),
+                        false,
+                        false,
+                        Duration.ZERO);
+            }
+            if ("inspect".equals(argv.get(1)) && inspectReportsAbsent.get()) {
+                return new DockerCliRunner.DockerCliResult(
+                        1,
+                        new byte[0],
+                        ("Error: No such object: " + argv.get(2)).getBytes(StandardCharsets.UTF_8),
+                        false,
+                        false,
+                        Duration.ZERO);
+            }
+            return new DockerCliRunner.DockerCliResult(
+                    0, new byte[0], new byte[0], false, false, Duration.ZERO);
+        };
+
+        try (DockerWorkspaceProvider provider = new DockerWorkspaceProvider(options, inspectRecoveryFake)) {
+            WorkspaceException runErr = assertThrows(
+                    WorkspaceException.class,
+                    () -> provider.acquire(context("t1", "u1", "s1"), CancellationToken.none()));
+            assertTrue(runErr.getMessage().contains("exitCode=127"));
+            assertEquals(1, provider.activeContainerCount());
+
+            // Exit 0 from docker inspect does not confirm absence, so capacity stays reserved.
+            WorkspaceException exhausted = assertThrows(
+                    WorkspaceException.class,
+                    () -> provider.acquire(context("t1", "u1", "s2"), CancellationToken.none()));
+            assertEquals(JaErrorCode.INVALID_ARGUMENT, exhausted.errorCode());
+            assertEquals(1, runCount.get());
+            assertEquals(1, provider.activeContainerCount());
+
+            // Positive absence confirmation from docker inspect releases capacity for s2.
+            inspectReportsAbsent.set(true);
+            try (Workspace ws = provider.acquire(context("t1", "u1", "s2"), CancellationToken.none())) {
+                assertEquals("inspect-recovered-cid", ((DockerWorkspace) ws).containerId());
+            }
+            assertTrue(calls.contains(List.of("docker", "rm", "-f", failedName.get())));
+            assertTrue(calls.contains(List.of("docker", "inspect", failedName.get())));
+            assertEquals(2, runCount.get());
+            assertEquals(1, provider.activeContainerCount());
             failRm.set(false);
             provider.close();
             assertEquals(0, provider.activeContainerCount());

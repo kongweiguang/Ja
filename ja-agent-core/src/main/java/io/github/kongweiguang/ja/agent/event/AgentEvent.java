@@ -57,6 +57,7 @@ public sealed interface AgentEvent permits
         AgentEvent.SuspensionItemResolved,
         AgentEvent.RunSuspended,
         AgentEvent.RunResumed,
+        AgentEvent.RunOutcomeUnknown,
         AgentEvent.BudgetUpdated,
         AgentEvent.LoopGuardTriggered,
         AgentEvent.OutputCorrectionRequested,
@@ -117,6 +118,7 @@ public sealed interface AgentEvent permits
             case SuspensionItemResolved ignored -> "suspension.item_resolved";
             case RunSuspended ignored -> "run.suspended";
             case RunResumed ignored -> "run.resumed";
+            case RunOutcomeUnknown ignored -> "run.outcome_unknown";
             case BudgetUpdated ignored -> "budget.updated";
             case LoopGuardTriggered ignored -> "loop_guard.triggered";
             case OutputCorrectionRequested ignored -> "output.correction_requested";
@@ -597,6 +599,24 @@ public sealed interface AgentEvent permits
             requireRunKey(runKey);
             requireNonBlank(reason, "reason");
             requireNonNegative(turnIndex, "turnIndex");
+        }
+    }
+
+    /**
+     * Emitted when a run enters {@link RunState#OUTCOME_UNKNOWN} due to unresolved tool outcomes
+     * requiring operator reconciliation before execution can continue.
+     *
+     * @param runKey tenant-scoped run identity
+     * @param batchId owning tool batch identifier
+     * @param toolCallIds immutable list of outstanding tool-call identifiers awaiting resolution
+     */
+    record RunOutcomeUnknown(RunKey runKey, String batchId, List<String> toolCallIds)
+            implements AgentEvent {
+        /** Validates run identity, non-blank batch id, and freezes outstanding tool-call ids. */
+        public RunOutcomeUnknown {
+            requireRunKey(runKey);
+            requireNonBlank(batchId, "batchId");
+            toolCallIds = toolCallIds == null ? List.of() : List.copyOf(toolCallIds);
         }
     }
 

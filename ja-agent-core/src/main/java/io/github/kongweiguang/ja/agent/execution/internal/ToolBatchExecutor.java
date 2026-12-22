@@ -26,6 +26,7 @@ import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
 import io.github.kongweiguang.ja.agent.tool.ToolOutcomeUnknownException;
 import io.github.kongweiguang.ja.agent.tool.ToolOutputProjector;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
+import io.github.kongweiguang.ja.agent.tool.ToolResultProjections;
 import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
 import io.github.kongweiguang.ja.agent.trace.ExecutionTraceBridge;
 import io.github.kongweiguang.ja.agent.trace.TraceContext;
@@ -33,9 +34,7 @@ import io.github.kongweiguang.ja.agent.trace.TraceScope;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.error.SensitiveDataSanitizer;
-import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.model.AssistantMessage;
-import io.github.kongweiguang.ja.ai.model.TextContent;
 import io.github.kongweiguang.ja.ai.model.ToolCall;
 import io.github.kongweiguang.ja.ai.model.ToolResultMessage;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
@@ -387,7 +386,7 @@ public final class ToolBatchExecutor {
                 try {
                     completed.add(awaitFuture(
                             runKey, plan, future, batchCancellation, batchAbortedByFence, events, lifecycle));
-                } catch (IntentFenceLostException | IntentPersistenceException error) {
+                } catch (IntentFenceLostException | IntentPersistenceException | SessionConflictException error) {
                     batchAbort = error;
                     batchAbortedByFence.set(true);
                     batchCancellation.cancel(abortReason(error));
@@ -455,7 +454,7 @@ public final class ToolBatchExecutor {
             }
             return executeExecutable(
                     runKey, plan, policy, batchCancellation, batchAbortedByFence, callerTrace, events, lifecycle);
-        } catch (IntentFenceLostException | IntentPersistenceException abort) {
+        } catch (IntentFenceLostException | IntentPersistenceException | SessionConflictException abort) {
             // Set the abort flag and cancel the shared batch token BEFORE releasing the
             // semaphore so queued sibling tasks wake up observing aborted state and never dispatch.
             batchAbortedByFence.set(true);
@@ -895,70 +894,53 @@ public final class ToolBatchExecutor {
             ToolResult rawResult,
             BiConsumer<AgentEvent, Long> events,
             IntentLifecycleListener lifecycle) {
-        ToolResult result = rawResult;
-        boolean processingFailed = false;
-        String safeProcessingError = null;
+        Duration duration = rawResult.duration();
+        ToolResult timedRawResult = rawResult.withDuration(duration);
+        ToolResult afterMiddleware = timedRawResult;
+        boolean middlewareFailed = false;
         try {
             for (AgentMiddleware middleware : middlewares) {
-                result = Objects.requireNonNull(
-                        middleware.afterToolCall(callContext, tool, runningIntent.arguments(), result),
+                afterMiddleware = Objects.requireNonNull(
+                        middleware.afterToolCall(callContext, tool, runningIntent.arguments(), afterMiddleware),
                         "afterToolCall result");
             }
-            ToolResult projected = outputProjector.project(callContext, tool, result);
-            if (projected == null) {
-                throw new IllegalStateException("outputProjector returned null");
-            }
-            result = projected;
         } catch (IntentFenceLostException | IntentPersistenceException | SessionConflictException fatal) {
             throw fatal;
         } catch (RuntimeException error) {
-            processingFailed = true;
-            safeProcessingError = safeError("Tool result processing failed: " + safeMessage(error));
+            middlewareFailed = true;
+            // Omit error.getMessage() so sensitive receipt fragments never leak into logs or model output.
             LOGGER.warn(
-                    "Tool result processing failed after confirmed {} outcome for tool '{}' "
-                            + "(executionKey={}): {}",
-                    rawResult.isError() ? "FAILED" : "SUCCEEDED",
+                    "Tool afterToolCall middleware failed after confirmed {} outcome for tool '{}' "
+                            + "(executionKey={}, errorType={})",
+                    timedRawResult.isError() ? "FAILED" : "SUCCEEDED",
                     runningIntent.toolName(),
                     runningIntent.executionKey(),
-                    safeMessage(error));
+                    error.getClass().getSimpleName());
         }
-        Duration duration = rawResult.duration();
-        ToolResult persistedRawResult = rawResult.withDuration(duration);
         ToolResult projectedResult;
-        if (processingFailed) {
-            if (rawResult.isError()) {
-                projectedResult = ToolResult.error(safeProcessingError)
-                        .withTerminate(rawResult.terminate())
-                        .withDuration(duration);
-            } else {
-                JsonObject diagnostic = JsonObject.builder()
-                        .put("executionKey", runningIntent.executionKey())
-                        .put("businessOutcome", "SUCCEEDED")
-                        .put("processingError", safeProcessingError)
-                        .build();
-                projectedResult = ToolResult.of(
-                        List.of(TextContent.of(
-                                "Tool '"
-                                        + runningIntent.toolName()
-                                        + "' succeeded (executionKey="
-                                        + runningIntent.executionKey()
-                                        + "), but result projection failed: "
-                                        + safeProcessingError)),
-                        diagnostic,
-                        false,
-                        rawResult.terminate(),
-                        duration);
-            }
+        if (middlewareFailed) {
+            projectedResult = ToolResultProjections.safeDiagnosticResult(
+                    runningIntent.executionKey(),
+                    timedRawResult.isError(),
+                    timedRawResult.terminate(),
+                    duration);
         } else {
-            projectedResult = result.withDuration(duration);
+            ToolResultProjections.ProjectedOutcome projected = ToolResultProjections.projectSafely(
+                    outputProjector,
+                    callContext,
+                    tool,
+                    runningIntent.toolName(),
+                    runningIntent.executionKey(),
+                    afterMiddleware);
+            projectedResult = projected.projectedResult().withDuration(duration);
         }
         Instant now = clock.instant();
         // Always derive durable intent state from the raw tool outcome so post-call middleware or
         // projector errors never flip a committed business success into FAILED.
         ToolIntentState terminalState =
-                rawResult.isError() ? ToolIntentState.FAILED : ToolIntentState.SUCCEEDED;
+                timedRawResult.isError() ? ToolIntentState.FAILED : ToolIntentState.SUCCEEDED;
         ToolIntent completedIntent = withState(
-                runningIntent, terminalState, persistedRawResult, projectedResult, now);
+                runningIntent, terminalState, timedRawResult, projectedResult, now);
         emitToolExecutionEnd(events, lifecycle, runKey, completedIntent, projectedResult);
         ToolResultMessage message = new ToolResultMessage(
                 completedIntent.toolCallId(),
@@ -1302,7 +1284,7 @@ public final class ToolBatchExecutor {
 
     /** Formats the cancellation reason for a parallel-batch abort exception. */
     private static String abortReason(RuntimeException error) {
-        return error instanceof IntentFenceLostException
+        return (error instanceof IntentFenceLostException || error instanceof SessionConflictException)
                 ? "Execution fence lost in parallel tool batch"
                 : "Intent persistence failure in parallel tool batch";
     }

@@ -92,6 +92,30 @@ public final class RunReconciler {
             Consumer<ReconciledTerminal> onTerminal,
             Consumer<RunStatus> onCancelRequested,
             Consumer<RunKey> onSuspendedCheck) {
+        return reconcile(runKeys, onTerminal, onCancelRequested, onSuspendedCheck, null);
+    }
+
+    /**
+     * Reconciles a collection of locally held non-terminal run keys using batched lightweight
+     * status queries, performing zero store IO when {@code runKeys} is empty.
+     *
+     * @param runKeys locally held non-terminal run keys to inspect
+     * @param onTerminal invoked with the resolved durable result when the store reports a terminal
+     *     state
+     * @param onCancelRequested optional callback invoked when a non-terminal run has a persisted
+     *     cancellation intent
+     * @param onSuspendedCheck optional callback invoked for non-terminal {@code SUSPENDED} runs so
+     *     ready batches are resumed even when {@code autoRecovery=false}
+     * @param onMissingRun optional callback invoked only after an authoritative {@code findRun}
+     *     confirms a run omitted from batch status results is absent
+     * @return number of runs reconciled to a terminal state
+     */
+    public int reconcile(
+            Collection<RunKey> runKeys,
+            Consumer<ReconciledTerminal> onTerminal,
+            Consumer<RunStatus> onCancelRequested,
+            Consumer<RunKey> onSuspendedCheck,
+            Consumer<RunKey> onMissingRun) {
         Objects.requireNonNull(onTerminal, "onTerminal");
         if (runKeys == null || runKeys.isEmpty()) {
             return 0;
@@ -114,6 +138,9 @@ public final class RunReconciler {
             for (RunKey runKey : chunk) {
                 RunStatus status = statuses.get(runKey);
                 if (status == null) {
+                    if (onMissingRun != null) {
+                        confirmMissingAndNotify(runKey, onMissingRun);
+                    }
                     continue;
                 }
                 if (status.isTerminal()) {
@@ -146,6 +173,20 @@ public final class RunReconciler {
             }
         }
         return reconciled;
+    }
+
+    /** Confirms absence authoritatively via {@code findRun} before notifying missing-run handlers. */
+    private void confirmMissingAndNotify(RunKey runKey, Consumer<RunKey> onMissingRun) {
+        try {
+            if (runStore.findRun(runKey).isEmpty()) {
+                onMissingRun.accept(runKey);
+            }
+        } catch (RuntimeException error) {
+            LOGGER.debug(
+                    "Authoritative missing-run check failed for {}: {}",
+                    runKey,
+                    safeMessage(error));
+        }
     }
 
     /** Loads the full durable record and decodes its terminal result before notifying the caller. */

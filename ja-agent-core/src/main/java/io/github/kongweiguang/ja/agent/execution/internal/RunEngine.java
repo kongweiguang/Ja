@@ -21,6 +21,7 @@ import io.github.kongweiguang.ja.agent.context.CompactionStrategy;
 import io.github.kongweiguang.ja.agent.context.CompactionTrigger;
 import io.github.kongweiguang.ja.agent.context.ContextPolicy;
 import io.github.kongweiguang.ja.agent.context.ContextUsage;
+import io.github.kongweiguang.ja.agent.context.EffectiveModelOutput;
 import io.github.kongweiguang.ja.agent.context.PromptSection;
 import io.github.kongweiguang.ja.agent.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.execution.ExecutionPhase;
@@ -1264,19 +1265,8 @@ public final class RunEngine {
             // consumed toolCalls budget nor double-counts the resolved intent on resume.
             RunAccounting accounting =
                     settleToolCalls(segment, toolReservation, outcome.intents(), executableAttempts);
-            RunCheckpoint blockedCheckpoint =
-                    withAccounting(segment.checkpoint, accounting, segment.run.revision() + 1L);
-            segment.commit(new RunCommit.AdvancePhase(
-                    segment.runKey,
-                    segment.run.revision(),
-                    segment.session.tipEntryId(),
-                    segment.lease.currentFence(),
-                    ExecutionPhase.EXECUTE_TOOLS,
-                    RunState.OUTCOME_UNKNOWN,
-                    blockedCheckpoint,
-                    List.of()));
-            segment.handle.transitionState(RunState.OUTCOME_UNKNOWN);
-            segment.finished = true;
+            commitAndEmitRunOutcomeUnknown(
+                    segment, ExecutionPhase.EXECUTE_TOOLS, batchId, outcome.intents(), accounting);
             return;
         }
 
@@ -1972,9 +1962,14 @@ public final class RunEngine {
             } else if (event instanceof AssistantMessageEvent.Error errorEvent) {
                 sinkError.set(errorEvent.cause());
             }
-            if (marksVisibleOutput(event)) {
+            if (EffectiveModelOutput.isEffectiveOutput(event)) {
                 firstOutputSeen.set(true);
-                visibleOutputEmitted.set(true);
+                // Keep Done/Error from marking visible output so pre-content failures still qualify
+                // for retry, overflow compaction recovery, failover, and pre-bill reservation release.
+                if (!(event instanceof AssistantMessageEvent.Done)
+                        && !(event instanceof AssistantMessageEvent.Error)) {
+                    visibleOutputEmitted.set(true);
+                }
             }
             segment.handle.emit(new AgentEvent.MessageDelta(segment.runKey, attemptId, event));
         };
@@ -2054,18 +2049,6 @@ public final class RunEngine {
             }
         }, delayNanos, TimeUnit.NANOSECONDS);
         return () -> future.cancel(false);
-    }
-
-    /** Returns true once any non-empty content or tool call has been streamed to observers. */
-    private static boolean marksVisibleOutput(AssistantMessageEvent event) {
-        return switch (event) {
-            case AssistantMessageEvent.TextDelta text -> !text.delta().isEmpty();
-            case AssistantMessageEvent.ThinkingDelta thinking -> !thinking.delta().isEmpty();
-            case AssistantMessageEvent.ToolCallStart ignored -> true;
-            case AssistantMessageEvent.ToolCallDelta ignored -> true;
-            case AssistantMessageEvent.ToolCallEnd ignored -> true;
-            default -> false;
-        };
     }
 
     /** Releases pre-send rejections and marks ambiguous in-flight failures as unknown usage. */
@@ -2449,18 +2432,6 @@ public final class RunEngine {
         return unknown;
     }
 
-    /** Persists an intent outcome transition and returns the updated immutable record. */
-    private ToolIntent persistAndReturnIntentState(
-            SegmentState segment,
-            ToolIntent intent,
-            ToolIntentState targetState,
-            ToolResult result,
-            Instant now) {
-        commitIntentResult(segment, intent, targetState, result, intent.projectedResult(), List.of());
-        return copyIntent(
-                intent, targetState, intent.attempt(), result, intent.projectedResult(), now);
-    }
-
     /** Commits one fenced {@link RunCommit.CommitToolIntentResult} carrying optional milestone drafts. */
     private CommitResult commitIntentResult(
             SegmentState segment,
@@ -2544,7 +2515,10 @@ public final class RunEngine {
             @Override
             public CommitResult onOutcome(ToolIntent updatedIntent, List<JournalEventDraft> events) {
                 if (segment.lease.isFenceLost()) {
-                    return null;
+                    throw new SessionConflictException(
+                            segment.runKey.sessionKey().sessionId(),
+                            "Execution fence lost before persisting outcome for tool '"
+                                    + updatedIntent.toolName() + "'");
                 }
                 List<JournalEventDraft> drafts = events == null ? List.of() : events;
                 try {
@@ -2822,8 +2796,11 @@ public final class RunEngine {
             SegmentState segment, List<ToolIntent> intents) {
         Instant now = deps.clock().instant();
         ToolCatalog toolCatalog = ensureTurnCatalog(segment).toolCatalog();
+        String batchId = segment.checkpoint.batchId() != null && !segment.checkpoint.batchId().isBlank()
+                ? segment.checkpoint.batchId()
+                : (intents.isEmpty() ? "unknown" : intents.getFirst().batchId());
         List<ToolIntent> closedIntents = new ArrayList<>(intents.size());
-        List<ToolIntent> newlyClosed = new ArrayList<>();
+        List<PendingToolClose> newlyClosed = new ArrayList<>();
         List<Message> closedMessages = new ArrayList<>(intents.size());
         boolean hasOutcomeUnknown = false;
         for (ToolIntent intent : intents) {
@@ -2862,9 +2839,8 @@ public final class RunEngine {
                     ? ToolIntentState.FAILED
                     : ToolIntentState.CANCELLED;
             ToolIntent updated = copyIntent(intent, targetState, intent.attempt(), error, now);
-            emitToolClosed(segment, updated, error);
             closedIntents.add(updated);
-            newlyClosed.add(updated);
+            newlyClosed.add(new PendingToolClose(intent, updated, error));
             closedMessages.add(new ToolResultMessage(
                     updated.toolCallId(),
                     updated.toolName(),
@@ -2874,24 +2850,13 @@ public final class RunEngine {
                     Duration.ZERO));
         }
         if (hasOutcomeUnknown) {
-            for (ToolIntent closed : newlyClosed) {
-                persistAndReturnIntentState(
-                        segment, closed, closed.state(), closed.result(), now);
+            for (PendingToolClose pending : newlyClosed) {
+                persistAndEmitToolClosed(
+                        segment, pending.original(), pending.updated().state(), pending.result(), now);
             }
             RunAccounting accounting = segment.budgetTracker.snapshot(segment.currentActiveDuration());
-            RunCheckpoint blockedCheckpoint =
-                    withAccounting(segment.checkpoint, accounting, segment.run.revision() + 1L);
-            segment.commit(new RunCommit.AdvancePhase(
-                    segment.runKey,
-                    segment.run.revision(),
-                    segment.session.tipEntryId(),
-                    segment.lease.currentFence(),
-                    ExecutionPhase.EXECUTE_TOOLS,
-                    RunState.OUTCOME_UNKNOWN,
-                    blockedCheckpoint,
-                    List.of()));
-            segment.handle.transitionState(RunState.OUTCOME_UNKNOWN);
-            segment.finished = true;
+            commitAndEmitRunOutcomeUnknown(
+                    segment, ExecutionPhase.EXECUTE_TOOLS, batchId, closedIntents, accounting);
             return;
         }
         List<SessionEntry> entries = buildMessageEntries(segment, closedMessages);
@@ -2912,7 +2877,8 @@ public final class RunEngine {
         RunState cancelState = segment.run.state().canTransitionTo(RunState.CANCELLED)
                 ? segment.run.state()
                 : RunState.CANCEL_REQUESTED;
-        segment.commit(new RunCommit.CommitToolBatch(
+        List<JournalEventDraft> endDrafts = buildToolCloseDrafts(newlyClosed);
+        CommitResult committed = segment.commit(new RunCommit.CommitToolBatch(
                 segment.runKey,
                 segment.run.revision(),
                 segment.session.tipEntryId(),
@@ -2923,10 +2889,11 @@ public final class RunEngine {
                 ExecutionPhase.FINALIZE_RUN,
                 nextCheckpoint,
                 accounting,
-                List.of(),
+                endDrafts,
                 cancelState,
                 JaErrorCode.CANCELLED.code(),
                 "Operation aborted"));
+        emitToolClosesAfterCommit(segment, committed, newlyClosed);
         segment.markCancelled("Operation aborted");
     }
 
@@ -2975,6 +2942,7 @@ public final class RunEngine {
                 return;
             }
             boolean hasUnknownIntent = false;
+            List<ToolIntent> unknownIntents = new ArrayList<>();
             String batchId = segment.checkpoint.batchId();
             if (batchId != null && !batchId.isBlank()) {
                 List<ToolIntent> intents = deps.runExecutionStore().findIntents(segment.runKey, batchId);
@@ -2983,11 +2951,13 @@ public final class RunEngine {
                 for (ToolIntent intent : intents) {
                     if (intent.state() == ToolIntentState.OUTCOME_UNKNOWN) {
                         hasUnknownIntent = true;
+                        unknownIntents.add(intent);
                     } else if (intent.state() == ToolIntentState.RUNNING
                             && !isSafeToCloseInFlightIntent(intent, toolCatalog)) {
-                        persistAndEmitOutcomeUnknown(
+                        ToolIntent unknown = persistAndEmitOutcomeUnknown(
                                 segment, intent, safeError(cause.getMessage()), now);
                         hasUnknownIntent = true;
+                        unknownIntents.add(unknown);
                     }
                 }
             }
@@ -3027,19 +2997,8 @@ public final class RunEngine {
                 return;
             }
             RunAccounting accounting = segment.budgetTracker.snapshot(segment.currentActiveDuration());
-            RunCheckpoint blockedCheckpoint =
-                    withAccounting(segment.checkpoint, accounting, segment.run.revision() + 1L);
-            segment.commit(new RunCommit.AdvancePhase(
-                    segment.runKey,
-                    segment.run.revision(),
-                    segment.session.tipEntryId(),
-                    segment.lease.currentFence(),
-                    segment.checkpoint.phase(),
-                    RunState.OUTCOME_UNKNOWN,
-                    blockedCheckpoint,
-                    List.of()));
-            segment.handle.transitionState(RunState.OUTCOME_UNKNOWN);
-            segment.finished = true;
+            commitAndEmitRunOutcomeUnknown(
+                    segment, segment.checkpoint.phase(), batchId, unknownIntents, accounting);
         } catch (RuntimeException parkError) {
             LOGGER.warn(
                     "Failed to park run {} as OUTCOME_UNKNOWN; leaving checkpoint intact for recovery: {}",
@@ -3262,19 +3221,103 @@ public final class RunEngine {
         return null;
     }
 
+    /** Extracts the committed journal cursor for {@code tool.execution_end} matching {@code toolCallId}. */
+    private static Long cursorForToolExecutionEnd(CommitResult committed, String toolCallId) {
+        if (committed == null || committed.appendedEvents().isEmpty()) {
+            return null;
+        }
+        for (JournalEvent event : committed.appendedEvents()) {
+            if ("tool.execution_end".equals(event.eventType())
+                    && Objects.equals(toolCallId, event.payload().getString("toolCallId"))) {
+                return event.cursor();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Atomically advances the run to {@link RunState#OUTCOME_UNKNOWN} together with the canonical
+     * {@code run.outcome_unknown} milestone draft, then emits {@link AgentEvent.RunOutcomeUnknown}
+     * strictly after commit confirmation with the exact committed journal cursor.
+     */
+    private void commitAndEmitRunOutcomeUnknown(
+            SegmentState segment,
+            ExecutionPhase phase,
+            String batchId,
+            List<ToolIntent> batchIntents,
+            RunAccounting accounting) {
+        List<ToolIntent> unknownIntents = batchIntents.stream()
+                .filter(intent -> intent.state() == ToolIntentState.OUTCOME_UNKNOWN)
+                .toList();
+        List<String> unknownToolCallIds = unknownIntents.stream()
+                .map(ToolIntent::toolCallId)
+                .toList();
+        String safeBatchId = (batchId == null || batchId.isBlank()) ? "unknown" : batchId;
+        RunCheckpoint blockedCheckpoint =
+                withAccounting(segment.checkpoint, accounting, segment.run.revision() + 1L);
+        JournalEventDraft runUnknownDraft =
+                RunTransitionRules.runOutcomeUnknownDraft(safeBatchId, unknownIntents);
+        CommitResult committed = segment.commit(new RunCommit.AdvancePhase(
+                segment.runKey,
+                segment.run.revision(),
+                segment.session.tipEntryId(),
+                segment.lease.currentFence(),
+                phase,
+                RunState.OUTCOME_UNKNOWN,
+                blockedCheckpoint,
+                List.of(runUnknownDraft)));
+        segment.handle.transitionState(RunState.OUTCOME_UNKNOWN);
+        segment.handle.emit(
+                new AgentEvent.RunOutcomeUnknown(segment.runKey, safeBatchId, unknownToolCallIds),
+                cursorForEvent(committed, RunTransitionRules.EVENT_RUN_OUTCOME_UNKNOWN));
+        segment.finished = true;
+    }
+
+    /** Builds canonical {@code tool.execution_end} drafts for batch-committed intent closures. */
+    private static List<JournalEventDraft> buildToolCloseDrafts(List<PendingToolClose> newlyClosed) {
+        if (newlyClosed.isEmpty()) {
+            return List.of();
+        }
+        List<JournalEventDraft> drafts = new ArrayList<>(newlyClosed.size());
+        for (PendingToolClose pending : newlyClosed) {
+            ToolIntent updated = pending.updated();
+            drafts.add(milestoneDraft(
+                    "tool.execution_end",
+                    null,
+                    AgentEventWireCodec.encodeToolExecutionEndPayload(
+                            updated.toolCallId(),
+                            updated.toolName(),
+                            updated.executionKey(),
+                            pending.result())));
+        }
+        return drafts;
+    }
+
+    /** Emits live {@code tool.execution_end} events strictly after their batch commit succeeds. */
+    private static void emitToolClosesAfterCommit(
+            SegmentState segment,
+            CommitResult committed,
+            List<PendingToolClose> newlyClosed) {
+        for (PendingToolClose pending : newlyClosed) {
+            ToolIntent updated = pending.updated();
+            segment.handle.emit(
+                    new AgentEvent.ToolExecutionEnd(
+                            segment.runKey,
+                            updated.toolCallId(),
+                            updated.toolName(),
+                            updated.executionKey(),
+                            pending.result()),
+                    cursorForToolExecutionEnd(committed, updated.toolCallId()));
+        }
+    }
+
     /** Formats a {@link ChildWaitResult} using the shared bounded JSON encoder. */
     private static JsonObject formatChildWaitResult(ChildWaitResult childWait) {
         return SubRunToolSupport.encodeChildWaitResult(childWait);
     }
 
-    /** Emits a terminal tool event for an intent closed outside {@link ToolBatchExecutor}. */
-    private static void emitToolClosed(SegmentState segment, ToolIntent intent, ToolResult result) {
-        segment.handle.emit(new AgentEvent.ToolExecutionEnd(
-                segment.runKey,
-                intent.toolCallId(),
-                intent.toolName(),
-                intent.executionKey(),
-                result));
+    /** Pairs pre-transition and closed intent snapshots for post-commit milestone emission. */
+    private record PendingToolClose(ToolIntent original, ToolIntent updated, ToolResult result) {
     }
 
     /**
@@ -3344,9 +3387,12 @@ public final class RunEngine {
             SegmentState segment, List<ToolIntent> intents, String reason) {
         Instant now = deps.clock().instant();
         ToolCatalog toolCatalog = ensureTurnCatalog(segment).toolCatalog();
+        String batchId = segment.checkpoint.batchId() != null && !segment.checkpoint.batchId().isBlank()
+                ? segment.checkpoint.batchId()
+                : (intents.isEmpty() ? "unknown" : intents.getFirst().batchId());
         String safeMessage = safeError(defaultReason(reason, "Tool call budget exceeded"));
         List<ToolIntent> closedIntents = new ArrayList<>(intents.size());
-        List<ToolIntent> newlyClosed = new ArrayList<>();
+        List<PendingToolClose> newlyClosed = new ArrayList<>();
         List<Message> closedMessages = new ArrayList<>(intents.size());
         boolean hasOutcomeUnknown = false;
         for (ToolIntent intent : intents) {
@@ -3385,9 +3431,8 @@ public final class RunEngine {
                     ? ToolIntentState.FAILED
                     : ToolIntentState.REJECTED;
             ToolIntent updated = copyIntent(intent, targetState, intent.attempt(), rejectedResult, now);
-            emitToolClosed(segment, updated, rejectedResult);
             closedIntents.add(updated);
-            newlyClosed.add(updated);
+            newlyClosed.add(new PendingToolClose(intent, updated, rejectedResult));
             closedMessages.add(new ToolResultMessage(
                     updated.toolCallId(),
                     updated.toolName(),
@@ -3397,24 +3442,13 @@ public final class RunEngine {
                     Duration.ZERO));
         }
         if (hasOutcomeUnknown) {
-            for (ToolIntent closed : newlyClosed) {
-                persistAndReturnIntentState(
-                        segment, closed, closed.state(), closed.result(), now);
+            for (PendingToolClose pending : newlyClosed) {
+                persistAndEmitToolClosed(
+                        segment, pending.original(), pending.updated().state(), pending.result(), now);
             }
             RunAccounting accounting = segment.budgetTracker.snapshot(segment.currentActiveDuration());
-            RunCheckpoint blockedCheckpoint =
-                    withAccounting(segment.checkpoint, accounting, segment.run.revision() + 1L);
-            segment.commit(new RunCommit.AdvancePhase(
-                    segment.runKey,
-                    segment.run.revision(),
-                    segment.session.tipEntryId(),
-                    segment.lease.currentFence(),
-                    ExecutionPhase.EXECUTE_TOOLS,
-                    RunState.OUTCOME_UNKNOWN,
-                    blockedCheckpoint,
-                    List.of()));
-            segment.handle.transitionState(RunState.OUTCOME_UNKNOWN);
-            segment.finished = true;
+            commitAndEmitRunOutcomeUnknown(
+                    segment, ExecutionPhase.EXECUTE_TOOLS, batchId, closedIntents, accounting);
             return true;
         }
         List<SessionEntry> entries = buildMessageEntries(segment, closedMessages);
@@ -3432,7 +3466,8 @@ public final class RunEngine {
                 accounting,
                 segment.checkpoint.output(),
                 segment.checkpoint.queues());
-        segment.commit(new RunCommit.CommitToolBatch(
+        List<JournalEventDraft> endDrafts = buildToolCloseDrafts(newlyClosed);
+        CommitResult committed = segment.commit(new RunCommit.CommitToolBatch(
                 segment.runKey,
                 segment.run.revision(),
                 segment.session.tipEntryId(),
@@ -3443,10 +3478,11 @@ public final class RunEngine {
                 ExecutionPhase.FINALIZE_RUN,
                 nextCheckpoint,
                 accounting,
-                List.of(),
+                endDrafts,
                 segment.run.state(),
                 JaErrorCode.BUDGET_EXCEEDED.code(),
                 safeMessage));
+        emitToolClosesAfterCommit(segment, committed, newlyClosed);
         return false;
     }
 

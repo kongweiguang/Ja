@@ -144,6 +144,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -276,6 +277,7 @@ public final class AgentRuntime implements AutoCloseable {
     private final ExecutorService toolExecutor;
     private final ScheduledExecutorService deadlineScheduler;
     private final ScheduledExecutorService reconcileScheduler;
+    private final ScheduledThreadPoolExecutor compactionDeadlineScheduler;
     private final ConcurrentHashMap<String, ScheduledFuture<?>> scheduledDeadlines =
             new ConcurrentHashMap<>();
     private final ConcurrentLinkedQueue<PendingChildDispatch<?>> pendingChildDispatches =
@@ -414,6 +416,10 @@ public final class AgentRuntime implements AutoCloseable {
                 Thread.ofVirtual().name("ja-deadline-", 0L).factory());
         reconcileScheduler = Executors.newSingleThreadScheduledExecutor(
                 Thread.ofVirtual().name("ja-reconcile-", 0L).factory());
+        compactionDeadlineScheduler = new ScheduledThreadPoolExecutor(
+                1,
+                Thread.ofPlatform().daemon(true).name("ja-compaction-deadline-", 0L).factory());
+        compactionDeadlineScheduler.setRemoveOnCancelPolicy(true);
         subRunExecutor = new DefaultSubRunExecutor(
                 store,
                 store,
@@ -544,6 +550,25 @@ public final class AgentRuntime implements AutoCloseable {
     public AgentSession openSession(SessionKey key) {
         ensureOpen();
         Objects.requireNonNull(key, "key");
+        return openSessionInternal(key);
+    }
+
+    /**
+     * Opens or creates the session facade for a child run that already passed the runtime drain
+     * barrier and was durably admitted, allowing dispatch handoff to finish if {@code DRAINING}
+     * starts concurrently while still rejecting {@code CLOSING}/{@code CLOSED}.
+     */
+    AgentSession openSessionForAdmittedChild(SessionKey key) {
+        RuntimeState current = runtimeState.get();
+        if (current == RuntimeState.CLOSING || current == RuntimeState.CLOSED) {
+            throw JaException.executionRejected("Agent runtime is " + current);
+        }
+        Objects.requireNonNull(key, "key");
+        return openSessionInternal(key);
+    }
+
+    /** Shared session facade lookup/creation helper keeping cache LRU accounting consistent. */
+    private AgentSession openSessionInternal(SessionKey key) {
         AgentSession session = sessions.computeIfAbsent(key, requested -> {
             Optional<SessionSnapshot> existing = store.find(requested);
             if (existing.isEmpty()) {
@@ -1348,10 +1373,13 @@ public final class AgentRuntime implements AutoCloseable {
             scheduledDeadlines.clear();
             deadlineScheduler.shutdownNow();
             reconcileScheduler.shutdownNow();
+            compactionDeadlineScheduler.shutdownNow();
             executor.shutdownNow();
             toolExecutor.shutdownNow();
             awaitExecutorTermination("ja-deadline", deadlineScheduler, startNanos, budgetNanos);
             awaitExecutorTermination("ja-reconcile", reconcileScheduler, startNanos, budgetNanos);
+            awaitExecutorTermination(
+                    "ja-compaction-deadline", compactionDeadlineScheduler, startNanos, budgetNanos);
             awaitExecutorTermination("ja-run", executor, startNanos, budgetNanos);
             awaitExecutorTermination("ja-tool-invoke", toolExecutor, startNanos, budgetNanos);
             closeQuietly("eventDelivery", eventDelivery::close);
@@ -1407,13 +1435,35 @@ public final class AgentRuntime implements AutoCloseable {
             }
 
             @Override
+            public AutoCloseable beginChildAdmission() {
+                inFlightAdmissions.incrementAndGet();
+                if (runtimeState.get() != RuntimeState.RUNNING) {
+                    inFlightAdmissions.decrementAndGet();
+                    throw JaException.executionRejected(
+                            "Agent runtime is not accepting new child runs (draining or closing)");
+                }
+                AtomicBoolean released = new AtomicBoolean();
+                return () -> {
+                    if (released.compareAndSet(false, true)) {
+                        inFlightAdmissions.decrementAndGet();
+                    }
+                };
+            }
+
+            @Override
+            public boolean acceptsNewWork() {
+                return runtimeState.get() == RuntimeState.RUNNING;
+            }
+
+            @Override
             public <T> CompletionStage<ChildRunResult<T>> startChildSessionRun(
                     ChildRunAdmission admission,
                     UserMessage taskMessage,
                     RunProfileSnapshot effectiveProfile,
                     OutputContract<T> output,
                     CancellationTokenSource childCancellation) {
-                AgentSession childSession = openSession(admission.snapshot().key());
+                AgentSession childSession =
+                        openSessionForAdmittedChild(admission.snapshot().key());
                 return childSession.startChildRun(
                         admission, taskMessage, effectiveProfile, output, childCancellation);
             }
@@ -1879,7 +1929,8 @@ public final class AgentRuntime implements AutoCloseable {
             PendingChildDispatch<T> pending,
             ExecutionAdmissionController.AdmissionPermit runPermit) {
         try {
-            AgentSession childSession = openSession(pending.admission().snapshot().key());
+            AgentSession childSession =
+                    openSessionForAdmittedChild(pending.admission().snapshot().key());
             CompletionStage<ChildRunResult<T>> stage = childSession.startChildRunWithPermit(
                     pending.admission(),
                     pending.effectiveProfile(),
@@ -1917,7 +1968,10 @@ public final class AgentRuntime implements AutoCloseable {
         try {
             Optional<StoredRun> storedOpt = store.findRun(childKey);
             if (storedOpt.isEmpty()) {
-                pending.future().completeExceptionally(JaException.cancelled("Runtime shutting down"));
+                pending.future().completeExceptionally(JaException.runAdmissionOutcomeUnknown(
+                        "Runtime shut down and durable record for queued child run '"
+                                + childKey.runId() + "' is missing; reconcile before retrying",
+                        null));
                 return;
             }
             StoredRun stored = storedOpt.get();
@@ -2494,7 +2548,9 @@ public final class AgentRuntime implements AutoCloseable {
                 inFlightAdmissions::incrementAndGet,
                 inFlightAdmissions::decrementAndGet,
                 costEstimator,
-                ttftTimeout);
+                ttftTimeout,
+                toolOutputProjector,
+                compactionDeadlineScheduler);
     }
 
     /** Logs pre-claim recovery rejections with sanitized diagnostics. */

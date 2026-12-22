@@ -21,9 +21,6 @@ import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.tool.ToolCatalog;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.error.SensitiveDataSanitizer;
-import io.github.kongweiguang.ja.ai.json.JsonObject;
-import io.github.kongweiguang.ja.ai.json.JsonString;
-import io.github.kongweiguang.ja.ai.json.JsonValue;
 import io.github.kongweiguang.ja.ai.model.Usage;
 import io.github.kongweiguang.ja.ai.model.UserMessage;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
@@ -649,11 +646,6 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
                         || "run.failed".equals(type)
                         || "message.end".equals(type)) {
                     pendingCommittedCursors.put(type, journalEvent.cursor());
-                } else if ("tool.execution_end".equals(type)
-                        || "tool.outcome_unknown".equals(type)) {
-                    String toolCallId = extractToolCallId(journalEvent.payload());
-                    String key = toolCallId != null ? type + ":" + toolCallId : type;
-                    pendingCommittedCursors.put(key, journalEvent.cursor());
                 }
             }
         }
@@ -697,6 +689,24 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
      */
     @Override
     public void complete(AgentResult<?> result) {
+        completeInternal(result, true);
+    }
+
+    /**
+     * Completes a duplicate/sibling observer handle without publishing a second terminal envelope
+     * onto {@link LiveEventChannel}.
+     */
+    void completeSilently(AgentResult<?> result) {
+        completeInternal(result, false);
+    }
+
+    /**
+     * Transitions this handle to terminal state, runs {@code terminalCallback}, completes the
+     * replayable stream, and optionally publishes to {@link LiveEventChannel}.
+     *
+     * @return {@code true} when this invocation won the terminal CAS and transitioned the handle
+     */
+    boolean completeInternal(AgentResult<?> result, boolean publishLive) {
         Objects.requireNonNull(result, "result");
         if (!runKey.equals(result.runKey())) {
             throw JaException.invalidArgument("AgentResult runKey does not match run handle");
@@ -704,7 +714,7 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
         @SuppressWarnings("unchecked")
         AgentResult<T> typedResult = (AgentResult<T>) result;
         if (observationFailed.get() || !terminalResult.compareAndSet(null, typedResult)) {
-            return;
+            return false;
         }
         forceTerminalState(typedResult.state());
         if (terminalCallback != null) {
@@ -717,8 +727,11 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
         AgentEvent terminalEvent = terminalEventFor(runKey, typedResult);
         synchronized (publishLock) {
             events.complete(terminalEvent, typedResult);
-            publishToLiveChannel(terminalEvent, null);
+            if (publishLive) {
+                publishToLiveChannel(terminalEvent, null);
+            }
         }
+        return true;
     }
 
     /**
@@ -843,9 +856,13 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
      * Caller must hold {@link #publishLock}.
      */
     private void publishToLiveChannel(AgentEvent event, Long explicitJournalCursor) {
-        Long journalCursor = explicitJournalCursor != null
-                ? explicitJournalCursor
-                : takePendingCommittedCursor(event);
+        Long journalCursor;
+        if (explicitJournalCursor != null) {
+            clearPendingCommittedCursor(event);
+            journalCursor = explicitJournalCursor;
+        } else {
+            journalCursor = takePendingCommittedCursor(event);
+        }
         if (liveEventChannel == null) {
             return;
         }
@@ -865,11 +882,7 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
      */
     private Long takePendingCommittedCursor(AgentEvent event) {
         String eventType = AgentEvent.eventType(event);
-        String toolCallId = switch (event) {
-            case AgentEvent.ToolExecutionEnd end -> end.toolCallId();
-            case AgentEvent.ToolOutcomeUnknown unknown -> unknown.toolCallId();
-            default -> null;
-        };
+        String toolCallId = extractEventToolCallId(event);
         if (toolCallId != null) {
             Long keyed = pendingCommittedCursors.remove(eventType + ":" + toolCallId);
             if (keyed != null) {
@@ -879,16 +892,27 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
         return pendingCommittedCursors.remove(eventType);
     }
 
-    /** Extracts a non-blank {@code toolCallId} string from a committed journal payload when present. */
-    private static String extractToolCallId(JsonObject payload) {
-        if (payload == null) {
-            return null;
+    /**
+     * Removes any stale queued cursor matching {@code event} when an explicit transactional cursor
+     * supersedes it so subsequent events never inherit an obsolete cursor.
+     * Caller must hold {@link #publishLock}.
+     */
+    private void clearPendingCommittedCursor(AgentEvent event) {
+        String eventType = AgentEvent.eventType(event);
+        String toolCallId = extractEventToolCallId(event);
+        if (toolCallId != null) {
+            pendingCommittedCursors.remove(eventType + ":" + toolCallId);
         }
-        JsonValue value = payload.get("toolCallId");
-        if (value instanceof JsonString string && !string.value().isBlank()) {
-            return string.value();
-        }
-        return null;
+        pendingCommittedCursors.remove(eventType);
+    }
+
+    /** Extracts {@code toolCallId} for tool-scoped milestone events, or {@code null} otherwise. */
+    private static String extractEventToolCallId(AgentEvent event) {
+        return switch (event) {
+            case AgentEvent.ToolExecutionEnd end -> end.toolCallId();
+            case AgentEvent.ToolOutcomeUnknown unknown -> unknown.toolCallId();
+            default -> null;
+        };
     }
 
     /** Constructs the canonical terminal lifecycle event matching {@code result.state()}. */

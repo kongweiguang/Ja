@@ -12,6 +12,8 @@ import io.github.kongweiguang.ja.agent.run.RunState;
 import io.github.kongweiguang.ja.agent.session.EntryBatch;
 import io.github.kongweiguang.ja.agent.session.SessionConflictException;
 import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
+import io.github.kongweiguang.ja.agent.store.JournalEvent;
+import io.github.kongweiguang.ja.agent.store.RunEventJournal;
 import io.github.kongweiguang.ja.agent.store.RunExecutionStore;
 import io.github.kongweiguang.ja.agent.store.SessionStore;
 import io.github.kongweiguang.ja.agent.store.StoredOperation;
@@ -19,6 +21,7 @@ import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.store.command.CommitResult;
 import io.github.kongweiguang.ja.agent.store.command.RunCommit;
 import io.github.kongweiguang.ja.agent.store.command.StartRunCommand;
+import io.github.kongweiguang.ja.agent.store.transition.RunTransitionRules;
 import io.github.kongweiguang.ja.agent.trace.ExecutionTraceBridge;
 import io.github.kongweiguang.ja.agent.trace.TraceContext;
 import io.github.kongweiguang.ja.agent.trace.TraceScope;
@@ -399,7 +402,13 @@ public final class RunDispatcher {
                     errorCode,
                     safeReason,
                     null,
-                    List.of()));
+                    List.of(RunTransitionRules.terminalMilestoneDraft(
+                            RunState.FAILED,
+                            errorCode,
+                            safeReason,
+                            "Dispatch failure",
+                            null,
+                            null))));
             return DispatchFailureOutcome.DURABLY_FAILED;
         } catch (SessionConflictException conflict) {
             LOGGER.warn(
@@ -482,8 +491,14 @@ public final class RunDispatcher {
                         LOGGER.debug(
                                 "Recovered ambiguously acknowledged start for run {} owned by this attempt; proceeding to dispatch",
                                 found.runId());
+                        List<JournalEvent> appendedEvents = List.of();
+                        long watermark = 0L;
+                        if (runStore instanceof RunEventJournal journal) {
+                            appendedEvents = journal.readAfter(found.key(), 0L, 10);
+                            watermark = journal.highWatermark(found.key());
+                        }
                         return new CommitResult(
-                                header.get(), found, checkpoint, 0L, List.of(), false);
+                                header.get(), found, checkpoint, watermark, appendedEvents, false);
                     }
                     return new CommitResult(
                             header.get(), found, checkpoint, 0L, List.of(), true);

@@ -239,6 +239,27 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
         }
 
         /**
+         * Acquires the runtime's graceful-drain admission barrier before policy checks, durable
+         * child admission, or dispatch handoff begin.
+         *
+         * @return idempotent closeable releasing the admission barrier when {@code spawn} exits
+         */
+        default AutoCloseable beginChildAdmission() {
+            return () -> {
+                // Optional barrier implemented by AgentRuntime.
+            };
+        }
+
+        /**
+         * Returns {@code true} while the runtime accepts new child runs (not draining or closing).
+         *
+         * @return {@code true} when new child admissions are permitted
+         */
+        default boolean acceptsNewWork() {
+            return true;
+        }
+
+        /**
          * Interrupts local child execution for graceful runtime shutdown by marking shutdown intent
          * before cancelling the handle token, preserving recoverable durable state.
          *
@@ -273,6 +294,27 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
             throw JaException.cancelled(cancelMessage(effectiveParentCancel.reason()));
         }
 
+        AutoCloseable admissionBarrier = Objects.requireNonNull(
+                adapter.beginChildAdmission(), "beginChildAdmission returned null");
+        try {
+            if (!adapter.acceptsNewWork()) {
+                throw JaException.executionRejected(
+                        "Agent runtime is not accepting new child runs (draining or closing)");
+            }
+            return spawnWithAdmission(
+                    parentRun, parentProfile, parentDepth, request, effectiveParentCancel);
+        } finally {
+            closeRegistration(admissionBarrier);
+        }
+    }
+
+    /** Executes validated child admission and dispatch handoff while holding the drain barrier. */
+    private <T> ChildRunHandle<T> spawnWithAdmission(
+            RunKey parentRun,
+            RunProfileSnapshot parentProfile,
+            int parentDepth,
+            ChildRunRequest<T> request,
+            CancellationToken effectiveParentCancel) {
         // Verify parent state (including durable cancellation intent on RUNNING parents)
         // before allocating child storage or freezing context.
         Instant now = clock.instant();
@@ -460,17 +502,7 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
         CompletableFuture<ChildRunResult<T>> managedStage = new CompletableFuture<>();
         rawStage.whenComplete((result, error) -> {
             if (error != null) {
-                Throwable root = unwrap(error);
-                if (isUnresolvedChildOutcome(childRunKey, root)) {
-                    cleanupChild(childRunKey, active);
-                    managedStage.completeExceptionally(
-                            toUnresolvedOutcomeException(childRunKey, root));
-                    return;
-                }
-                ChildRunResult<T> outcome = failedResult(childRunKey, root);
-                cleanupChild(childRunKey, active);
-                safeNotifyChildEnded(parentRun, outcome);
-                managedStage.complete(outcome);
+                handleChildStageFailure(parentRun, childRunKey, active, error, managedStage);
                 return;
             }
             if (result == null
@@ -1152,20 +1184,6 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
         return JaException.internalError(message, null);
     }
 
-    /** Wraps an abnormal child completion into an explicit failed result. */
-    private static <T> ChildRunResult<T> failedResult(RunKey childRunKey, Throwable error) {
-        Throwable root = unwrap(error);
-        JaException failure = root instanceof JaException ja
-                ? ja
-                : JaException.internalError(
-                        SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(root), MAX_ERROR_LENGTH),
-                        root);
-        RunState state = failure.errorCode() == JaErrorCode.CANCELLED
-                ? RunState.CANCELLED
-                : RunState.FAILED;
-        return new ChildRunResult<>(childRunKey, state, null, null, null, failure);
-    }
-
     /** Prepends an explicit background summary block while preserving all task content blocks. */
     private static UserMessage composeTaskMessage(ChildRunRequest<?> request) {
         String background = request.backgroundSummary();
@@ -1262,25 +1280,51 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
     }
 
     /**
-     * Returns {@code true} when a child failure represents an unresolved outcome ({@code C0409} or
-     * non-terminal durable record) that must never be converted into a fake {@code FAILED} result
-     * or premature {@code SubRunEnded} event.
+     * Authoritatively resolves a failed child completion stage across the three durable outcomes:
+     * confirmed durable terminal restores the real {@link ChildRunResult} (and emits
+     * {@code SubRunEnded}); confirmed non-terminal or missing/unreadable durable records propagate
+     * {@code C0409} without fabricating a terminal state or emitting {@code SubRunEnded}.
      */
-    private boolean isUnresolvedChildOutcome(RunKey childRunKey, Throwable root) {
-        if (root instanceof JaException ja
-                && ja.errorCode() == JaErrorCode.RUN_ADMISSION_OUTCOME_UNKNOWN) {
-            return true;
-        }
+    private <T> void handleChildStageFailure(
+            RunKey parentRun,
+            RunKey childRunKey,
+            ActiveChild active,
+            Throwable error,
+            CompletableFuture<ChildRunResult<T>> managedStage) {
+        Throwable root = unwrap(error);
+        Optional<StoredRun> storedOpt;
         try {
-            Optional<StoredRun> stored = lookupRun(childRunKey);
-            return stored.isPresent() && !stored.get().state().isTerminal();
+            storedOpt = lookupRun(childRunKey);
         } catch (RuntimeException lookupError) {
             LOGGER.debug(
                     "Unable to verify durable terminal state for child run {}: {}",
                     childRunKey.runId(),
                     SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(lookupError), 256));
-            return true;
+            cleanupChild(childRunKey, active);
+            JaException unknown = toUnresolvedOutcomeException(childRunKey, root);
+            unknown.addSuppressed(lookupError);
+            managedStage.completeExceptionally(unknown);
+            return;
         }
+        if (storedOpt.isEmpty()) {
+            cleanupChild(childRunKey, active);
+            managedStage.completeExceptionally(JaException.runAdmissionOutcomeUnknown(
+                    "Child run '" + childRunKey.runId()
+                            + "' durable record is missing after failure; reconcile before retrying",
+                    root));
+            return;
+        }
+        StoredRun stored = storedOpt.get();
+        if (!stored.state().isTerminal()) {
+            cleanupChild(childRunKey, active);
+            managedStage.completeExceptionally(toUnresolvedOutcomeException(childRunKey, root));
+            return;
+        }
+        @SuppressWarnings("unchecked")
+        ChildRunResult<T> resolved = (ChildRunResult<T>) toChildRunResult(stored);
+        cleanupChild(childRunKey, active);
+        safeNotifyChildEnded(parentRun, resolved);
+        managedStage.complete(resolved);
     }
 
     /** Preserves {@code C0409} directly or wraps other unresolved failures as {@code C0409}. */

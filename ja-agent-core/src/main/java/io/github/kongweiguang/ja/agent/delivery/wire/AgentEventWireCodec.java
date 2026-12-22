@@ -508,6 +508,11 @@ public final class AgentEventWireCodec {
                     .put("reason", sanitizeDiagnostic(e.reason()))
                     .put("turnIndex", e.turnIndex())
                     .build();
+            case AgentEvent.RunOutcomeUnknown e -> JsonObject.builder()
+                    .put("batchId", e.batchId())
+                    .put("state", "OUTCOME_UNKNOWN")
+                    .put("toolCallIds", stringListToJson(e.toolCallIds()))
+                    .build();
             case AgentEvent.BudgetUpdated e -> JsonObject.builder()
                     .put("accounting", accountingToJson(e.accounting()))
                     .put("budget", budgetToJson(e.budget()))

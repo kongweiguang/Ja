@@ -25,6 +25,7 @@ import io.github.kongweiguang.ja.agent.store.RecoveryCursor;
 import io.github.kongweiguang.ja.agent.store.RenewResult;
 import io.github.kongweiguang.ja.agent.store.RetentionBatchResult;
 import io.github.kongweiguang.ja.agent.store.RunStatus;
+import io.github.kongweiguang.ja.agent.store.codec.StoreRecordCodec;
 import io.github.kongweiguang.ja.agent.store.command.ChildRunAdmission;
 import io.github.kongweiguang.ja.agent.store.command.CommitResult;
 import io.github.kongweiguang.ja.agent.context.CompactionPayload;
@@ -1953,6 +1954,121 @@ public abstract class StoreContract {
         Assertions.assertTrue(store.find(postCutoffParent).isPresent());
         Assertions.assertTrue(store.find(boundaryParent).isPresent());
         Assertions.assertTrue(store.find(boundaryChild).isPresent());
+    }
+
+    /**
+     * Verifies {@link RunCommit.CommitToolIntentResult} persists raw {@code result} and bounded
+     * {@code projectedResult} separately, preserves legacy 9-argument commits without a projected
+     * result, and round-trips both fields through {@link StoreRecordCodec} (P2-03).
+     */
+    @Test
+    void commitToolIntentResultPreservesRawAndProjectedSeparatelyAndSupportsLegacyEnvelope() {
+        SessionKey key = SessionKey.of("s-projected-result");
+        store.create(key, "Projected Result", Map.of());
+        RunKey runKey = RunKey.of(key, "r-projected-result");
+        ExecutionFence fence = liveFence("owner-1", 1L, 300L);
+        CommitResult started = startRun(
+                key, 0L, null, userEntry("e-1", key, null, 1L, "run tools"), runKey, fence, "op-proj");
+
+        CommitResult callModel = store.commit(new RunCommit.AdvancePhase(
+                runKey,
+                started.run().revision(),
+                "e-1",
+                fence,
+                ExecutionPhase.CALL_MODEL,
+                RunState.RUNNING,
+                checkpoint(runKey, 1L, ExecutionPhase.CALL_MODEL, "e-1", started.run().profile()),
+                List.of()));
+        CommitResult prepareTools = store.commit(new RunCommit.AdvancePhase(
+                runKey,
+                callModel.run().revision(),
+                "e-1",
+                fence,
+                ExecutionPhase.PREPARE_TOOLS,
+                RunState.RUNNING,
+                checkpoint(runKey, 2L, ExecutionPhase.PREPARE_TOOLS, "e-1", started.run().profile()),
+                List.of()));
+
+        String batchId = "b-proj";
+        ToolIntent prepared0 = new ToolIntent(
+                runKey, batchId, 0, "tc-proj-0", "fetch_receipt", JsonObject.empty(), "fp-proj-0",
+                ReplayPolicy.SAFE, "ek-proj-0", ToolIntentState.PREPARED, 0, fence.generation(),
+                null, null, null, T0);
+        ToolIntent prepared1 = new ToolIntent(
+                runKey, batchId, 1, "tc-proj-1", "legacy_tool", JsonObject.empty(), "fp-proj-1",
+                ReplayPolicy.SAFE, "ek-proj-1", ToolIntentState.PREPARED, 0, fence.generation(),
+                null, null, null, T0);
+        CommitResult step = store.commit(new RunCommit.PrepareToolBatch(
+                runKey,
+                prepareTools.run().revision(),
+                "e-1",
+                fence,
+                EntryBatch.of(List.of()),
+                List.of(prepared0, prepared1),
+                null,
+                RunState.RUNNING,
+                ExecutionPhase.EXECUTE_TOOLS,
+                checkpointWithBatch(runKey, 3L, ExecutionPhase.EXECUTE_TOOLS, "e-1", batchId, started.run().profile()),
+                List.of()));
+
+        step = store.commit(new RunCommit.RecordToolIntentRunning(
+                runKey, step.run().revision(), "e-1", fence, batchId, 0, 1, List.of()));
+        step = store.commit(new RunCommit.RecordToolIntentRunning(
+                runKey, step.run().revision(), "e-1", fence, batchId, 1, 1, List.of()));
+
+        String privateMarker = "PRIVATE_RECEIPT_MARKER_XYZ";
+        String safeDiagnostic = "projected-safe-diagnostic";
+        String legacyText = "legacy-result";
+
+        step = store.commit(new RunCommit.CommitToolIntentResult(
+                runKey,
+                step.run().revision(),
+                "e-1",
+                fence,
+                batchId,
+                0,
+                ToolIntentState.SUCCEEDED,
+                ToolResult.text(privateMarker),
+                List.of(),
+                ToolResult.text(safeDiagnostic)));
+        store.commit(new RunCommit.CommitToolIntentResult(
+                runKey,
+                step.run().revision(),
+                "e-1",
+                fence,
+                batchId,
+                1,
+                ToolIntentState.SUCCEEDED,
+                ToolResult.text(legacyText),
+                List.of()));
+
+        List<ToolIntent> allIntents = store.findAllIntents(runKey);
+        Assertions.assertEquals(2, allIntents.size());
+        ToolIntent intent0 = allIntents.stream()
+                .filter(intent -> intent.callIndex() == 0)
+                .findFirst()
+                .orElseThrow();
+        ToolIntent intent1 = allIntents.stream()
+                .filter(intent -> intent.callIndex() == 1)
+                .findFirst()
+                .orElseThrow();
+
+        Assertions.assertEquals(privateMarker, intent0.result().text());
+        Assertions.assertNotNull(intent0.projectedResult());
+        Assertions.assertEquals(safeDiagnostic, intent0.projectedResult().text());
+        Assertions.assertFalse(intent0.projectedResult().text().contains(privateMarker));
+        Assertions.assertEquals(safeDiagnostic, intent0.effectiveProjectedResult().text());
+
+        Assertions.assertEquals(legacyText, intent1.result().text());
+        Assertions.assertNull(intent1.projectedResult());
+        Assertions.assertEquals(legacyText, intent1.effectiveProjectedResult().text());
+
+        ToolIntent decoded0 = StoreRecordCodec.toolIntentFromJson(StoreRecordCodec.toolIntentToJson(intent0));
+        Assertions.assertEquals(intent0.result(), decoded0.result());
+        Assertions.assertEquals(intent0.projectedResult(), decoded0.projectedResult());
+        Assertions.assertEquals(privateMarker, decoded0.result().text());
+        Assertions.assertNotNull(decoded0.projectedResult());
+        Assertions.assertEquals(safeDiagnostic, decoded0.projectedResult().text());
     }
 
     /** Starts a run using the contract's canonical profile and initial checkpoint fixtures. */

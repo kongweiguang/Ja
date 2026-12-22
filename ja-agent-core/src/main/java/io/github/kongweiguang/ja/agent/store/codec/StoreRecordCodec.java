@@ -933,7 +933,9 @@ public final class StoreRecordCodec {
                 .put("state", intent.state().name())
                 .put("attempt", intent.attempt())
                 .put("generation", intent.generation())
-                .put("result", intent.result() == null ? JsonNull.INSTANCE : toolResultToJson(intent.result()))
+                .put("result", intent.result() == null
+                        ? JsonNull.INSTANCE
+                        : MessageCodec.encodeIntentResultEnvelope(intent.result(), intent.projectedResult()))
                 .put("resolutionActor", nullable(intent.resolutionActor()))
                 .put("resolutionReason", nullable(intent.resolutionReason()))
                 .put("updatedAt", intent.updatedAt().toString())
@@ -946,6 +948,9 @@ public final class StoreRecordCodec {
         JsonObject object = requireObject(value, "toolIntent");
         try {
             JsonValue result = object.get("result");
+            MessageCodec.DecodedIntentResult decodedResult = isAbsent(result)
+                    ? null
+                    : MessageCodec.decodeIntentResultEnvelope(requireObject(result, "result"));
             JsonValue originValue = object.get("origin");
             ToolOrigin origin = isAbsent(originValue) ? ToolOrigin.local() : toolOriginFromJson(originValue);
             return new ToolIntent(
@@ -961,11 +966,12 @@ public final class StoreRecordCodec {
                     parseEnum(ToolIntentState.class, requiredString(object, "state"), "tool intent state"),
                     requiredInt(object, "attempt"),
                     requiredLong(object, "generation"),
-                    isAbsent(result) ? null : toolResultFromJson(result),
+                    decodedResult == null ? null : decodedResult.result(),
                     nullableString(object, "resolutionActor"),
                     nullableString(object, "resolutionReason"),
                     Instant.parse(requiredString(object, "updatedAt")),
-                    origin);
+                    origin,
+                    decodedResult == null ? null : decodedResult.projectedResult());
         } catch (JaException error) {
             throw error;
         } catch (RuntimeException error) {
