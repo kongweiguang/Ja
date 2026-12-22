@@ -2,8 +2,13 @@
 
 # Ja
 
+<p align="left">
+  <strong>English</strong> | <a href="README_zh.md">简体中文</a> · <a href="https://kongweiguang.github.io/ja-docs/">📖 Documentation</a>
+</p>
+
 [![CI](https://github.com/kongweiguang/Ja/actions/workflows/ci.yml/badge.svg)](https://github.com/kongweiguang/Ja/actions/workflows/ci.yml)
 [![Maven Central](https://img.shields.io/maven-central/v/io.github.kongweiguang/ja-agent-core.svg?label=Maven%20Central)](https://central.sonatype.com/artifact/io.github.kongweiguang/ja-agent-core)
+[![Docs](https://img.shields.io/badge/Docs-ja--docs-6366f1.svg)](https://kongweiguang.github.io/ja-docs/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![JDK](https://img.shields.io/badge/JDK-21%2B-blue.svg)](#requirements)
 [![Modules](https://img.shields.io/badge/Modules-7-blue.svg)](#modules)

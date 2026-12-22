@@ -1,0 +1,422 @@
+<!-- @author kongweiguang -->
+
+# Ja（驾）
+
+<p align="left">
+  <a href="README.md">English</a> | <strong>简体中文</strong> · <a href="https://kongweiguang.github.io/ja-docs/">📖 在线文档</a>
+</p>
+
+[![CI](https://github.com/kongweiguang/Ja/actions/workflows/ci.yml/badge.svg)](https://github.com/kongweiguang/Ja/actions/workflows/ci.yml)
+[![Maven Central](https://img.shields.io/maven-central/v/io.github.kongweiguang/ja-agent-core.svg?label=Maven%20Central)](https://central.sonatype.com/artifact/io.github.kongweiguang/ja-agent-core)
+[![Docs](https://img.shields.io/badge/Docs-ja--docs-6366f1.svg)](https://kongweiguang.github.io/ja-docs/)
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+[![JDK](https://img.shields.io/badge/JDK-21%2B-blue.svg)](#环境要求)
+[![Modules](https://img.shields.io/badge/Modules-7-blue.svg)](#模块总览)
+[![Release](https://img.shields.io/github/v/release/kongweiguang/Ja)](https://github.com/kongweiguang/Ja/releases/latest)
+
+**极简、纯 Java 21 的后端 AI Agent 运行时框架，汲取 Pi 双层循环与树形会话设计精髓。**
+
+**Ja** 将 Pi 的极简运行时哲学——双层 Agent 循环、只追加树形会话（Tree Session）、Steering / Follow-up 双队列与 `SKILL.md` 懒加载——带入纯 Java 21 服务端生态：**零 Rust、零 Node.js、零厂商 SDK 绑定**。模型协议、会话存储、工具守卫、人工审批（HITL）、强类型结构化输出、子任务委派、MCP 服务与可观测性均以清晰的 DDD 端口按需组合。
+
+核心库（`ja-ai`、`ja-agent-core`）**不依赖 Spring 或 Micrometer**；可选扩展模块提供 PostgreSQL / MySQL / H2 多租户 JDBC 持久化、Streamable HTTP MCP 客户端、懒加载 `SKILL.md` 目录、Micrometer 可观测性以及支持断线重连 SSE 的 Spring Boot 3.5 Starter。
+
+[为什么选择 Ja？](#为什么选择-ja) · [整体架构](#整体架构) · [模块总览](#模块总览) · [安装依赖](#安装依赖) · [快速开始](#快速开始) · [进阶示例](#进阶示例) · [核心不变量](#运行时与并发不变量) · [构建与测试](#构建与测试) · [在线文档](https://kongweiguang.github.io/ja-docs/)
+
+---
+
+## 为什么选择 Ja？
+
+| 方案 | 适用场景 |
+| --- | --- |
+| 原始厂商 LLM SDK | 简单单轮对话，不包含持久化会话、工具批处理、审批挂起与恢复能力 |
+| Python / Node Agent 框架 | 接受在 Java 后端旁额外部署跨语言进程与 IPC 边界的多语言技术栈 |
+| 重型一体化 AI 平台 | 将 Web 框架、向量库与厂商 SDK 强绑定在一起的重量级平台 |
+| **`Ja`** | **需要轻量化、可审计、多租户隔离、具备 HITL 审批、强类型结构化输出、子任务协作且零厂商 SDK 绑定的纯 Java 21 后端服务** |
+
+## 整体架构
+
+```mermaid
+flowchart TB
+    subgraph App["应用接入层"]
+        Direct["纯 Java API（Ja.agent() / AgentRuntime）"]
+        Starter["ja-agent-spring-boot-starter（@JaTool · AgentSseBridge · 自动装配）"]
+    end
+
+    subgraph Core["ja-agent-core（DDD Agent 核心运行时）"]
+        Loop["Pi 双层循环（工具批 + SteeringQueue / FollowUpQueue）"]
+        Session["树形会话 + CAS（SessionKey 租户隔离 · branch · compact）"]
+        HITL["HITL 人工审批（两段式 Preflight · 参数冻结 · 挂起与恢复）"]
+        Output["强类型结构化输出（AUTO / NATIVE_SCHEMA / TOOL_FALLBACK + 自纠错）"]
+        SubRun["子任务协作（冻结上下文种子 · 深度与并发准入控制）"]
+        Guard["中间件责任链 · ToolGuardrail · 大输出头尾裁剪保护"]
+    end
+
+    subgraph AI["ja-ai（厂商中立模型与流式层）"]
+        Protocols["OpenAI Completions · OpenAI Responses · Anthropic Messages · Mock"]
+        Stream["有界背压 EventStream · 多模态 AttachmentPolicy"]
+        Infra["HttpTransport（OkHttp 4.12）· 领域 JsonValue（Jackson 2.19）"]
+    end
+
+    subgraph Ext["可选生态扩展模块"]
+        JDBC["ja-agent-store-jdbc（PostgreSQL 16 · MySQL 8.4 · H2）"]
+        MCP["ja-agent-mcp（Streamable HTTP MCP 客户端）"]
+        Skills["ja-agent-skills（懒加载 SKILL.md 目录 + read_skill）"]
+        Obs["ja-agent-observability（Micrometer 指标与 Observation）"]
+    end
+
+    Direct --> Core
+    Starter --> Core
+    Core --> AI
+    Core <--> JDBC
+    Core <--> MCP
+    Core <--> Skills
+    Core <--> Obs
+```
+
+### 核心特性
+
+- **纯 Java 21，零厂商 SDK 锁定**：基于 JDK 21 虚拟线程、Record、Sealed Interface、OkHttp `4.12.0`、Jackson `2.19.4` 与 NetworkNT JSON Schema `1.5.9`；Maven Enforcer 显式禁止混入厂商 AI SDK 与 Jackson 3。
+- **三大主流流式协议原生适配**：内置 **OpenAI Chat Completions**（兼容 DeepSeek 及各类兼容网关）、**OpenAI Responses** 与 **Anthropic Messages** 原生 SSE 适配器，具备流式工具身份强校验与畸形参数重放恢复机制。
+- **HITL 人工审批挂起与恢复**：守卫先于审批批创建执行；需要审批的工具批冻结参数、零副作用持久挂起，人工批准或拒绝后无缝恢复同一 `AgentRun`。
+- **强类型结构化输出**：通过 `OutputContract<T>` 结合 Draft 2020-12 JSON Schema 校验并解码为 Java Record/POJO，支持 `AUTO` / `NATIVE_SCHEMA` / `TOOL_FALLBACK` 及有界自纠错。
+- **原生多模态与附件预算**：支持图片、PDF 与文本文档，执行 MIME + 魔数校验、单文件与单轮字节预算，以及按租户隔离的二进制持久化。
+- **多租户树形会话 + CAS 乐观锁**：全部数据（会话、节点、运行、审批、幂等键、附件）均按 `SessionKey(tenantId, userId, sessionId)` 物理隔离，支持 Memory、JSONL 与 JDBC（PostgreSQL 16、MySQL 8.4 `utf8mb4_0900_bin`、H2）。
+- **子任务协作（Sub-run）**：从冻结的父上下文种子派生独立子会话，受持久化深度与并发准入限制约束。
+
+## 模块总览
+
+| 模块 | Maven 坐标 | 职责定位 |
+| --- | --- | --- |
+| `ja-ai` | `io.github.kongweiguang:ja-ai:0.3.0` | 厂商中立的模型、消息、多模态附件、领域 JSON 与有界背压 `EventStream`；基于 OkHttp `4.12.0` 与 Jackson `2.19.4` 的三大流式协议适配器。 |
+| `ja-agent-core` | `io.github.kongweiguang:ja-agent-core:0.3.0` | DDD Agent 运行时：Pi 双层循环、`SteeringQueue` / `FollowUpQueue`、树形会话 + CAS、HITL 审批挂起/恢复、结构化输出、子任务委派、中间件/守卫、上下文压缩与 Memory/JSONL 存储。零 Spring / Micrometer 依赖。 |
+| `ja-agent-store-jdbc` | `io.github.kongweiguang:ja-agent-store-jdbc:0.3.0` | 多租户 JDBC `SessionStore` 与 `ApprovalStore` 实现，含事务 CAS、运行租约、二进制附件与完整 Schema 校验（支持 PostgreSQL 16、MySQL 8.4、H2）。 |
+| `ja-agent-mcp` | `io.github.kongweiguang:ja-agent-mcp:0.3.0` | Streamable HTTP MCP 客户端与远程工具 `AgentExtension`，支持懒发现与单服务故障隔离。 |
+| `ja-agent-skills` | `io.github.kongweiguang:ja-agent-skills:0.3.0` | 可插拔 `SKILL.md` 源（文件系统 / Classpath / 内存），目录级懒注入提示词并通过 `read_skill` 按需读取全文。 |
+| `ja-agent-observability` | `io.github.kongweiguang:ja-agent-observability:0.3.0` | 可选 Micrometer 指标与 `Observation` 中间件，低基数标签与活跃/待审批 Gauge 统计。 |
+| `ja-agent-spring-boot-starter` | `io.github.kongweiguang:ja-agent-spring-boot-starter:0.3.0` | Spring Boot `3.5.14` 自动装配、`@JaTool` Bean 扫描、JDBC/Skills/可观测性自动装配，以及支持断线重连与密钥递归脱敏的 `AgentSseBridge`。 |
+
+> 父 POM（`io.github.kongweiguang:ja-parent:0.3.0`）加上以上 7 个库模块构成完整 Reactor，业务按需引入即可。
+
+## 安装依赖
+
+### Maven
+
+```xml
+<!-- 纯 Java 独立接入核心运行时（无需 Spring） -->
+<dependency>
+  <groupId>io.github.kongweiguang</groupId>
+  <artifactId>ja-agent-core</artifactId>
+  <version>0.3.0</version>
+</dependency>
+
+<!-- 或接入 Spring Boot 3.5 Starter（自动引入 ja-ai + ja-agent-core + 自动装配） -->
+<dependency>
+  <groupId>io.github.kongweiguang</groupId>
+  <artifactId>ja-agent-spring-boot-starter</artifactId>
+  <version>0.3.0</version>
+</dependency>
+
+<!-- 按需引入的可选生态模块 -->
+<dependency>
+  <groupId>io.github.kongweiguang</groupId>
+  <artifactId>ja-agent-store-jdbc</artifactId>
+  <version>0.3.0</version>
+</dependency>
+<dependency>
+  <groupId>io.github.kongweiguang</groupId>
+  <artifactId>ja-agent-mcp</artifactId>
+  <version>0.3.0</version>
+</dependency>
+<dependency>
+  <groupId>io.github.kongweiguang</groupId>
+  <artifactId>ja-agent-skills</artifactId>
+  <version>0.3.0</version>
+</dependency>
+<dependency>
+  <groupId>io.github.kongweiguang</groupId>
+  <artifactId>ja-agent-observability</artifactId>
+  <version>0.3.0</version>
+</dependency>
+```
+
+### Gradle（Kotlin DSL）
+
+```kotlin
+dependencies {
+    implementation("io.github.kongweiguang:ja-agent-core:0.3.0")
+    // 可选扩展模块：
+    // implementation("io.github.kongweiguang:ja-agent-spring-boot-starter:0.3.0")
+    // implementation("io.github.kongweiguang:ja-agent-store-jdbc:0.3.0")
+    // implementation("io.github.kongweiguang:ja-agent-mcp:0.3.0")
+    // implementation("io.github.kongweiguang:ja-agent-skills:0.3.0")
+    // implementation("io.github.kongweiguang:ja-agent-observability:0.3.0")
+}
+```
+
+### Gradle（Groovy DSL）
+
+```groovy
+dependencies {
+    implementation 'io.github.kongweiguang:ja-agent-core:0.3.0'
+    // 可选扩展模块：
+    // implementation 'io.github.kongweiguang:ja-agent-spring-boot-starter:0.3.0'
+    // implementation 'io.github.kongweiguang:ja-agent-store-jdbc:0.3.0'
+    // implementation 'io.github.kongweiguang:ja-agent-mcp:0.3.0'
+    // implementation 'io.github.kongweiguang:ja-agent-skills:0.3.0'
+    // implementation 'io.github.kongweiguang:ja-agent-observability:0.3.0'
+}
+```
+
+## 环境要求
+
+- **JDK 21+**：使用 `--release 21` 编译，**无需开启 `--enable-preview`**。
+- **托管依赖基线**：OkHttp `4.12.0`、Jackson `2.19.4`、NetworkNT JSON Schema `1.5.9`、SLF4J `2.0.17`、Spring Boot `3.5.14`（仅 Starter）与 Micrometer（仅可观测性模块）。
+- **日志绑定**：核心库仅依赖 `slf4j-api`，应用按需引入日志实现（如 `logback-classic`）。
+
+## 快速开始
+
+### 1. 五行代码快速运行（零凭据 Mock）
+
+```java
+import io.github.kongweiguang.ja.agent.Ja;
+import io.github.kongweiguang.ja.agent.application.AgentRuntime;
+import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
+import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
+import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
+
+try (AgentRuntime runtime = Ja.agent().model(ModelRef.mock("quickstart")).build()) {
+    AgentRun run = runtime.openSession().prompt("Hello from Ja");
+    AgentResult result = run.result().toCompletableFuture().join();
+    System.out.println(result.finalMessage().text());
+}
+```
+
+接入真实大模型时，只需将 `ModelRef.mock("quickstart")` 替换为 `ModelRef.openAi("gpt-4.1-mini")`（读取 `OPENAI_API_KEY`）、`ModelRef.anthropic("claude-sonnet-4-5")`（读取 `ANTHROPIC_API_KEY`）或 `ModelRef.openAiCompatible(...)`（支持 DeepSeek 及任意 OpenAI 兼容网关）。一次性短调用可直接使用 `Ja.quickChat(model, prompt)`。
+
+### 2. Spring Boot Starter（`@JaTool` + 可重连 SSE）
+
+引入 `ja-agent-spring-boot-starter` 与 Spring Web MVC 后，Starter 自动装配共享 `AgentRuntime`，扫描 Spring Bean 中的 `@JaTool` 方法并提供 `AgentSseBridge`：
+
+```java
+import io.github.kongweiguang.ja.agent.domain.tool.JaTool;
+import java.time.Instant;
+import org.springframework.stereotype.Component;
+
+@Component
+public class TimeTools {
+    @JaTool(name = "current_time", description = "获取当前 UTC 时间", readOnly = true)
+    public String currentTime() {
+        return Instant.now().toString();
+    }
+}
+```
+
+```java
+import io.github.kongweiguang.ja.agent.application.AgentRuntime;
+import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
+import io.github.kongweiguang.ja.spring.web.AgentSseBridge;
+import java.time.Duration;
+import org.springframework.http.MediaType;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+
+@RestController
+public class ChatController {
+    private final AgentRuntime runtime;
+    private final AgentSseBridge sseBridge;
+
+    public ChatController(AgentRuntime runtime, AgentSseBridge sseBridge) {
+        this.runtime = runtime;
+        this.sseBridge = sseBridge;
+    }
+
+    @PostMapping(path = "/chat", consumes = MediaType.TEXT_PLAIN_VALUE,
+            produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter chat(@RequestBody String prompt) {
+        AgentRun run = runtime.openSession().prompt(prompt);
+        return sseBridge.bridge(run, 0, Duration.ofMinutes(5));
+    }
+}
+```
+
+客户端断线重连时，保留同一 `AgentRun` 并传入上次收到的 `afterSequence` 即可无缝续传。SSE 连接断开或超时只会释放当前连接，**绝不会中止后台运行中的 `AgentRun`**。
+
+> 更多完整指南（HITL 审批、结构化输出、多模态附件、子任务协作、PostgreSQL/MySQL 持久化、MCP、Skills、可观测性与上生产最佳实践），请访问 **[Ja 官方使用文档](https://kongweiguang.github.io/ja-docs/)**。
+
+## 进阶示例
+
+<details>
+<summary><strong>多租户 JDBC 持久化（PostgreSQL / MySQL / H2）</strong></summary>
+
+```java
+import io.github.kongweiguang.ja.agent.Ja;
+import io.github.kongweiguang.ja.agent.application.AgentRuntime;
+import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
+import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
+import io.github.kongweiguang.ja.store.jdbc.JdbcSessionSchema;
+import io.github.kongweiguang.ja.store.jdbc.JdbcSessionStore;
+import javax.sql.DataSource;
+
+JdbcSessionSchema.install(dataSource); // 幂等建表与完整约束校验
+JdbcSessionStore store = new JdbcSessionStore(dataSource);
+
+try (AgentRuntime runtime = Ja.agent()
+        .model(ModelRef.openAi("gpt-4.1-mini"))
+        .sessionStore(store)
+        .build()) {
+    SessionKey key = new SessionKey("tenant-acme", "user-42", "session-001");
+    var session = runtime.openSession(key);
+    var run = session.prompt("总结我们最新版本的改动。");
+    System.out.println(run.result().toCompletableFuture().join().finalMessage().text());
+}
+```
+
+</details>
+
+<details>
+<summary><strong>HITL 人工审批挂起与恢复</strong></summary>
+
+```java
+import io.github.kongweiguang.ja.agent.Ja;
+import io.github.kongweiguang.ja.agent.application.AgentRuntime;
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalPolicy;
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalSubmission;
+import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
+
+try (AgentRuntime runtime = Ja.agent()
+        .model(ModelRef.openAi("gpt-4.1-mini"))
+        .toolsFromObject(myRefundTools)
+        .approvalPolicy(ApprovalPolicy.defaults())
+        .build()) {
+    var session = runtime.openSession();
+    var run = session.prompt("为订单 ORD-1024 退款 128.00 元，原因：商品运输破损。");
+    run.result().toCompletableFuture().join();
+
+    session.pendingApprovals().ifPresent(batch -> {
+        // 展示 batch.requests() 交由人工审批，再恢复同一运行：
+        ApprovalSubmission submission = /* 构造对应审批批次的批准或拒绝决策 */;
+        var resumed = session.resume(submission, "operator-alice");
+        System.out.println(resumed.result().toCompletableFuture().join().finalMessage().text());
+    });
+}
+```
+
+</details>
+
+<details>
+<summary><strong>强类型结构化输出（<code>OutputContract&lt;T&gt;</code>）</strong></summary>
+
+```java
+import io.github.kongweiguang.ja.agent.domain.output.OutputContract;
+import io.github.kongweiguang.ja.agent.domain.output.OutputStrategyMode;
+import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
+import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
+
+record IncidentReport(String severity, String summary) {}
+
+OutputContract<IncidentReport> contract = new OutputContract<>(
+        "incident_report_v1",
+        IncidentReport.class,
+        incidentSchemaJsonObject,
+        OutputStrategyMode.AUTO, // 协议支持时走 NATIVE_SCHEMA，否则自动降级 TOOL_FALLBACK
+        2);
+
+var structuredRun = session.promptStructured(
+        UserMessage.text("分析本次订单超时故障。"), contract);
+IncidentReport report = structuredRun.structuredResult().toCompletableFuture().join().value();
+```
+
+</details>
+
+<details>
+<summary><strong>MCP 服务、懒加载 <code>SKILL.md</code> 与 Micrometer 可观测性</strong></summary>
+
+```java
+import io.github.kongweiguang.ja.agent.Ja;
+import io.github.kongweiguang.ja.agent.application.AgentRuntime;
+import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
+import io.github.kongweiguang.ja.mcp.application.McpExtension;
+import io.github.kongweiguang.ja.mcp.domain.McpServerConfig;
+import io.github.kongweiguang.ja.observability.JaObservability;
+import io.github.kongweiguang.ja.skills.application.SkillsExtension;
+import io.github.kongweiguang.ja.skills.infrastructure.FileSystemSkillSource;
+import io.micrometer.core.instrument.MeterRegistry;
+import java.net.URI;
+import java.nio.file.Path;
+
+try (McpExtension mcp = new McpExtension(
+             new McpServerConfig("docs", URI.create("http://localhost:8090/mcp")));
+     AgentRuntime runtime = Ja.agent()
+             .model(ModelRef.openAi("gpt-4.1-mini"))
+             .extension(mcp)
+             .extension(new SkillsExtension(new FileSystemSkillSource(Path.of("skills"))))
+             .middleware(JaObservability.middleware(meterRegistry))
+             .build()) {
+    // 已同时挂载 MCP 远程工具、懒加载 SKILL.md 目录与 Micrometer 指标采集。
+}
+```
+
+</details>
+
+## 运行时与并发不变量
+
+1. **单 Session 串行、跨 Session 并行**：核心无 `ThreadLocal` 隐式状态，`RunContext`、`ToolCallContext` 与 `CancellationToken` 在 JDK 21 虚拟线程间显式传递。
+2. **Pi 双层循环与双队列分离**：内层处理工具批与 `SteeringQueue` 即时引导，外层自然结束时排空 `FollowUpQueue`（均支持 `ALL` / `ONE_AT_A_TIME`）。
+3. **两段式工具批与原序落盘**：按模型原始顺序完成校验、守卫、`beforeToolCall` 与审批冻结；全批并发安全时以虚拟线程并行执行，结果严格按原序落盘。
+4. **截断禁执行**：`StopReason.LENGTH` 绝不执行工具调用，而是返回结构化错误交回模型处理。
+5. **中止协议闭合**：取消后自动为所有未执行调用补齐中止 `ToolResultMessage`，不留悬空 `toolCall`。
+6. **大输出头尾裁剪保护**：单工具结果默认上限 64 KiB / 2,000 行，超限执行 UTF-8 安全的头尾裁剪（尊重 `prunable = false`）。
+7. **Tree Session + CAS 乐观锁**：节点只追加；`branch(entryId)` 仅移动 `tip` 指针不复制历史；版本冲突以 `SessionConflictException`（`A0409`）显式拒绝。
+8. **有界背压、断线保活与脱敏**：每个订阅者拥有独立有界队列（慢消费者隔离退出，不阻塞生产者）；SSE 断线不取消后台运行；对外事件递归脱敏密钥。
+
+## 构建与测试
+
+仅需 JDK 21 与内置 Maven Wrapper 即可离线完成全量构建与静态检查：
+
+```bash
+./mvnw --batch-mode clean verify
+```
+
+```powershell
+.\mvnw.cmd --batch-mode clean verify
+```
+
+`verify` 将编译全部 8 个 Reactor 工程（`--release 21`），运行 830+ 单元测试，执行 **Checkstyle** 与 **SpotBugs** 静态质量门禁与 **Maven Enforcer** 依赖边界检查，并产出主 JAR、`-sources.jar` 与 `-javadoc.jar`。
+
+### 外部 PostgreSQL / MySQL 集成测试（DB03 / DB04）
+
+常规 `verify` 在未配置外部数据库连接串时会自动跳过 `ExternalJdbcDatabaseIT`。
+
+> **警告**：`ExternalJdbcDatabaseIT` 在每条测试前会删除并重建全部 7 张 `ja_*` 表，务必仅指向**可随时销毁的测试数据库**，并显式传入 `-Dja.jdbc.it.allowReset=true`。
+
+```bash
+./mvnw --batch-mode -pl ja-agent-store-jdbc -am verify \
+  -DskipUTs=true \
+  -Dcheckstyle.skip=true \
+  -Dspotbugs.skip=true \
+  -Dmaven.javadoc.skip=true \
+  -Dja.jdbc.it.allowReset=true \
+  -Dja.jdbc.it.url=jdbc:postgresql://127.0.0.1:5432/ja_test \
+  -Dja.jdbc.it.username=ja \
+  -Dja.jdbc.it.password=ja_password \
+  -Dja.jdbc.it.dialect=POSTGRESQL
+```
+
+MySQL 8.4 将 `-Dja.jdbc.it.dialect=MYSQL` 且 `-Dja.jdbc.it.url='jdbc:mysql://127.0.0.1:3306/ja_test?useSSL=false&allowPublicKeyRetrieval=true'` 即可。
+
+## CI 与发版
+
+- **CI**（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）：在 **Ubuntu、Windows、macOS** 三系统以 Temurin JDK 21 运行全量 `verify`，并在独立服务容器上真实执行 **PostgreSQL 16（DB03）** 与 **MySQL 8.4（DB04）** 集成测试。
+- **发版**（[`.github/workflows/publish.yml`](.github/workflows/publish.yml)）：推送 `v*` 标签（或手动触发 `dry_run` 预演）后，先通过真实 PostgreSQL 16 / MySQL 8.4 门禁，校验标签与 POM 版本一致及全部 29 个 PGP `.asc` 签名，再通过 `-Possrh` 自动发布至 Maven Central 并创建 GitHub Release。
+
+## 参考应用与历史分支
+
+- **官方文档站点**：[https://kongweiguang.github.io/ja-docs/](https://kongweiguang.github.io/ja-docs/)（源码位于 [`kongweiguang/ja-docs`](https://github.com/kongweiguang/ja-docs)）
+- **参考应用**：`ja-agent-demo` 作为独立的 Spring Boot 3.5 + React 19 参考应用维护，保证本仓库保持纯粹的 Java 库形态。
+- **历史桌面/CLI 版本**：完整归档保留在 [`old`](https://github.com/kongweiguang/Ja/tree/old) 分支。
+
+## 开源协议
+
+Copyright 2026 kongweiguang / Ja Contributors. 基于 [Apache License, Version 2.0](LICENSE) 开源。详见 [NOTICE](NOTICE) 与 [CHANGELOG](CHANGELOG.md)。
