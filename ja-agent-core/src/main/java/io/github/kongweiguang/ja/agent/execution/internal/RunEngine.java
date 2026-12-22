@@ -1489,6 +1489,18 @@ public final class RunEngine {
                                 ? jsonObject
                                 : segment.run.terminalResultJson()))
                 : null;
+        if (terminalJson == null
+                && segment.run.terminalResultJson() != null
+                && "manual_compaction".equals(segment.run.terminalResultJson().getString("kind"))) {
+            // Preserve durable manual-compaction metadata across non-COMPLETED terminal transitions.
+            JsonObject.Builder preserved = JsonObject.builder();
+            segment.run.terminalResultJson().fields().forEach(preserved::put);
+            String compactionStatus = targetState == RunState.CANCELLED
+                    ? "CANCELLED"
+                    : (targetState == RunState.FAILED ? "FAILED" : "COMPLETED");
+            preserved.put("status", compactionStatus);
+            terminalJson = preserved.build();
+        }
         Instant completedAt = deps.clock().instant();
         StoredRun terminalRun = new StoredRun(
                 segment.runKey,
@@ -2129,6 +2141,7 @@ public final class RunEngine {
         List<ToolResultMessage> closedResults = List.of();
         ExecutionPhase nextPhase;
         RunState targetState = segment.run.state();
+        List<ToolIntent> unexecutedClosedIntents = List.of();
         if (syntheticOutputOnly) {
             Instant ackTime = deps.clock().instant();
             List<ToolResultMessage> acks = new ArrayList<>(assistant.toolCalls().size());
@@ -2148,7 +2161,8 @@ public final class RunEngine {
             String reason = "Model stopped with " + assistant.stopReason().name()
                     + "; tool call was not executed";
             ToolBatchExecutor.BatchOutcome closed = deps.toolBatchExecutor().failNotExecuted(
-                    segment.runKey, assistant, reason, segment.handle::emit);
+                    segment.runKey, assistant, reason);
+            unexecutedClosedIntents = closed.intents();
             closedResults = closed.messages();
             toAppend.addAll(closedResults);
             if (assistant.stopReason() == StopReason.ABORTED || segment.isCancelled()) {
@@ -2203,7 +2217,16 @@ public final class RunEngine {
                 accounting,
                 segment.checkpoint.output(),
                 remainingQueues);
-        segment.commit(new RunCommit.CommitModelResponse(
+        List<JournalEventDraft> responseEvents = new ArrayList<>();
+        responseEvents.add(milestoneDraft(
+                "message.end",
+                assistantEntryId,
+                JsonObject.builder()
+                        .put("attemptId", attemptId)
+                        .put("stopReason", assistant.stopReason().name())
+                        .build()));
+        responseEvents.addAll(buildUnexecutedToolCloseDrafts(unexecutedClosedIntents));
+        CommitResult committed = segment.commit(new RunCommit.CommitModelResponse(
                 segment.runKey,
                 segment.run.revision(),
                 segment.session.tipEntryId(),
@@ -2213,13 +2236,8 @@ public final class RunEngine {
                 nextPhase,
                 nextCheckpoint,
                 accounting,
-                List.of(milestoneDraft(
-                        "message.end",
-                        assistantEntryId,
-                        JsonObject.builder()
-                                .put("attemptId", attemptId)
-                                .put("stopReason", assistant.stopReason().name())
-                                .build()))));
+                responseEvents));
+        emitUnexecutedToolClosesAfterCommit(segment, committed, unexecutedClosedIntents);
         segment.pendingTurnMessages = List.of();
         segment.consumingFollowUp = false;
         segment.lastAssistantMessage = assistant;
@@ -2742,7 +2760,7 @@ public final class RunEngine {
     private void closeUnexecutedBatchAndFinalize(
             SegmentState segment, AssistantMessage assistant, String reason, boolean cancelled) {
         ToolBatchExecutor.BatchOutcome closed = deps.toolBatchExecutor().failNotExecuted(
-                segment.runKey, assistant, reason, segment.handle::emit);
+                segment.runKey, assistant, reason);
         List<SessionEntry> entries = buildMessageEntries(segment, closed.messages());
         RunAccounting accounting = segment.budgetTracker.snapshot(segment.currentActiveDuration());
         ExecutionPhase nextPhase = cancelled ? ExecutionPhase.FINALIZE_RUN : ExecutionPhase.FINALIZE_TURN;
@@ -2766,7 +2784,8 @@ public final class RunEngine {
                 : null;
         String errorCode = cancelled ? JaErrorCode.CANCELLED.code() : null;
         String errorMessage = cancelled ? safeError(defaultReason(reason, "Operation aborted")) : null;
-        segment.commit(new RunCommit.CommitToolBatch(
+        List<JournalEventDraft> closeDrafts = buildUnexecutedToolCloseDrafts(closed.intents());
+        CommitResult committed = segment.commit(new RunCommit.CommitToolBatch(
                 segment.runKey,
                 segment.run.revision(),
                 segment.session.tipEntryId(),
@@ -2777,10 +2796,11 @@ public final class RunEngine {
                 nextPhase,
                 nextCheckpoint,
                 accounting,
-                List.of(),
+                closeDrafts,
                 targetState,
                 errorCode,
                 errorMessage));
+        emitUnexecutedToolClosesAfterCommit(segment, committed, closed.intents());
         if (cancelled) {
             segment.markCancelled(reason);
         }
@@ -3308,6 +3328,51 @@ public final class RunEngine {
                             updated.executionKey(),
                             pending.result()),
                     cursorForToolExecutionEnd(committed, updated.toolCallId()));
+        }
+    }
+
+    /** Builds canonical {@code tool.execution_end} drafts for unexecuted tool-call closures. */
+    private static List<JournalEventDraft> buildUnexecutedToolCloseDrafts(List<ToolIntent> intents) {
+        if (intents.isEmpty()) {
+            return List.of();
+        }
+        List<JournalEventDraft> drafts = new ArrayList<>(intents.size());
+        for (ToolIntent intent : intents) {
+            ToolResult result = intent.effectiveProjectedResult();
+            if (result == null) {
+                continue;
+            }
+            drafts.add(milestoneDraft(
+                    "tool.execution_end",
+                    null,
+                    AgentEventWireCodec.encodeToolExecutionEndPayload(
+                            intent.toolCallId(),
+                            intent.toolName(),
+                            intent.executionKey(),
+                            result)));
+        }
+        return drafts;
+    }
+
+    /**
+     * Emits live {@code tool.execution_end} events for unexecuted tool calls strictly after their
+     * enclosing commit succeeds, paired with each event's committed journal cursor.
+     */
+    private static void emitUnexecutedToolClosesAfterCommit(
+            SegmentState segment, CommitResult committed, List<ToolIntent> intents) {
+        for (ToolIntent intent : intents) {
+            ToolResult result = intent.effectiveProjectedResult();
+            if (result == null) {
+                continue;
+            }
+            segment.handle.emit(
+                    new AgentEvent.ToolExecutionEnd(
+                            segment.runKey,
+                            intent.toolCallId(),
+                            intent.toolName(),
+                            intent.executionKey(),
+                            result),
+                    cursorForToolExecutionEnd(committed, intent.toolCallId()));
         }
     }
 

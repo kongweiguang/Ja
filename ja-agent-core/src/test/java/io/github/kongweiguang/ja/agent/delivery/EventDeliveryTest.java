@@ -16,6 +16,7 @@ import io.github.kongweiguang.ja.agent.store.RunEventJournal;
 import io.github.kongweiguang.ja.agent.store.RunExecutionStore;
 import io.github.kongweiguang.ja.agent.store.RunStatus;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
+import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import io.github.kongweiguang.ja.ai.json.JsonCodec;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
@@ -155,12 +156,13 @@ class EventDeliveryTest {
                 sink.eventTypes());
     }
 
-    /** A run still in {@code OUTCOME_UNKNOWN} at {@code highWatermark} closes cleanly after emitting it. */
+    /** A run still in {@code OUTCOME_UNKNOWN} at {@code highWatermark} closes on {@code run.outcome_unknown}. */
     @Test
     void stopsAtOutcomeUnknownWhenAuthoritativelyStillUnknownAtWatermark() throws Exception {
         FakeJournal journal = new FakeJournal(RunState.OUTCOME_UNKNOWN);
         journal.append(RUN_KEY, "run.started");
         journal.append(RUN_KEY, "tool.outcome_unknown");
+        journal.append(RUN_KEY, "run.outcome_unknown");
 
         InMemoryLiveEventChannel channel = new InMemoryLiveEventChannel();
         AgentEventWireCodec codec = new AgentEventWireCodec(JSON_CODEC);
@@ -182,7 +184,104 @@ class EventDeliveryTest {
             assertTrue(sink.awaitComplete(Duration.ofSeconds(5)));
         }
 
-        assertEquals(List.of("run.started", "tool.outcome_unknown"), sink.eventTypes());
+        assertEquals(
+                List.of("run.started", "tool.outcome_unknown", "run.outcome_unknown"),
+                sink.eventTypes());
+    }
+
+    /**
+     * P1-D: per-tool {@code tool.outcome_unknown} is non-blocking audit evidence on both replay
+     * and live paths; only authoritative {@code run.outcome_unknown} terminates the stream.
+     */
+    @Test
+    void toolOutcomeUnknownDoesNotTerminateStreamWhileSiblingContinues() throws Exception {
+        // 1. Replay path: tool.outcome_unknown even with authoritative OUTCOME_UNKNOWN continues
+        // through sibling tool.execution_end until run.outcome_unknown closes the stream.
+        FakeJournal replayJournal = new FakeJournal(RunState.OUTCOME_UNKNOWN);
+        replayJournal.append(RUN_KEY, "run.started");
+        replayJournal.append(RUN_KEY, "tool.outcome_unknown");
+        replayJournal.append(RUN_KEY, "tool.execution_end");
+        replayJournal.append(RUN_KEY, "run.outcome_unknown");
+
+        InMemoryLiveEventChannel replayChannel = new InMemoryLiveEventChannel();
+        AgentEventWireCodec codec = new AgentEventWireCodec(JSON_CODEC);
+        RecordingSink replaySink = new RecordingSink();
+        try (EventDelivery delivery = new EventDelivery(
+                replayJournal,
+                stubRunStore(replayJournal),
+                replayChannel,
+                codec,
+                EventDeliveryOptions.defaults(),
+                11L);
+                DeliverySubscription ignored = delivery.open(
+                        RUN_KEY,
+                        DeliveryCursor.START,
+                        replaySink,
+                        Duration.ofSeconds(5),
+                        Duration.ofSeconds(5))) {
+            assertTrue(replaySink.awaitComplete(Duration.ofSeconds(5)));
+        }
+        assertEquals(
+                List.of(
+                        "run.started",
+                        "tool.outcome_unknown",
+                        "tool.execution_end",
+                        "run.outcome_unknown"),
+                replaySink.eventTypes());
+
+        // 2. Live path: tool.outcome_unknown never closes the stream even when authoritative state
+        // already flipped to OUTCOME_UNKNOWN; sibling tool.execution_end still arrives before
+        // run.outcome_unknown cleanly ends the stream.
+        FakeJournal liveJournal = new FakeJournal(RunState.RUNNING);
+        liveJournal.append(RUN_KEY, "run.started"); // cursor 1
+        InMemoryLiveEventChannel liveChannel = new InMemoryLiveEventChannel();
+        EventDeliveryOptions options = new EventDeliveryOptions(
+                32, 100, Duration.ofSeconds(5), Duration.ofSeconds(5), Duration.ofSeconds(10));
+        RecordingSink liveSink = new RecordingSink();
+
+        try (EventDelivery delivery = new EventDelivery(
+                liveJournal, stubRunStore(liveJournal), liveChannel, codec, options, 22L);
+                DeliverySubscription ignored = delivery.open(
+                        RUN_KEY,
+                        DeliveryCursor.START,
+                        liveSink,
+                        Duration.ofSeconds(5),
+                        Duration.ofSeconds(5))) {
+            awaitUntil(() -> liveSink.frames.size() >= 1);
+
+            liveJournal.setState(RUN_KEY, RunState.OUTCOME_UNKNOWN);
+            liveJournal.append(RUN_KEY, "tool.outcome_unknown"); // cursor 2
+            liveChannel.publish(RUN_KEY, new LiveRunEvent(
+                    RUN_KEY, 22L, 1L, 2L,
+                    new AgentEvent.ToolOutcomeUnknown(
+                            RUN_KEY, "b1", 0, "c1", "write_db", "exec-1", "timeout")));
+
+            liveJournal.append(RUN_KEY, "tool.execution_end"); // cursor 3
+            liveChannel.publish(RUN_KEY, new LiveRunEvent(
+                    RUN_KEY, 22L, 2L, 3L,
+                    new AgentEvent.ToolExecutionEnd(
+                            RUN_KEY, "c2", "read_info", "exec-2", ToolResult.text("sibling-ok"))));
+
+            awaitUntil(() -> liveSink.eventTypes().contains("tool.execution_end"));
+            assertFalse(
+                    liveSink.completed.getCount() == 0L,
+                    "tool.outcome_unknown must not close the live stream before run.outcome_unknown");
+
+            liveJournal.append(RUN_KEY, "run.outcome_unknown"); // cursor 4
+            liveChannel.publish(RUN_KEY, new LiveRunEvent(
+                    RUN_KEY, 22L, 3L, 4L,
+                    new AgentEvent.RunOutcomeUnknown(RUN_KEY, "b1", List.of("c1"))));
+
+            assertTrue(liveSink.awaitComplete(Duration.ofSeconds(5)));
+        }
+
+        assertEquals(
+                List.of(
+                        "run.started",
+                        "tool.outcome_unknown",
+                        "tool.execution_end",
+                        "run.outcome_unknown"),
+                liveSink.eventTypes());
     }
 
     /** Exact {@code journalCursor} deduplication drops duplicate live milestones while keeping deltas. */

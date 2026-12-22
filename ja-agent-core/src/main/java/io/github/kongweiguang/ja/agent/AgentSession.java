@@ -9,6 +9,7 @@ import io.github.kongweiguang.ja.agent.execution.internal.RecoveryValidator;
 import io.github.kongweiguang.ja.agent.execution.internal.RunDispatcher;
 import io.github.kongweiguang.ja.agent.execution.internal.RunEngine;
 import io.github.kongweiguang.ja.agent.execution.internal.RunReconciler;
+import io.github.kongweiguang.ja.agent.execution.internal.SegmentLease;
 import io.github.kongweiguang.ja.agent.execution.internal.StoredRunResultResolver;
 import io.github.kongweiguang.ja.agent.execution.internal.ToolBatchPreflight;
 import io.github.kongweiguang.ja.agent.governance.PendingQueuePolicy;
@@ -26,6 +27,7 @@ import io.github.kongweiguang.ja.agent.context.CompactionOutcome;
 import io.github.kongweiguang.ja.agent.context.CompactionRequest;
 import io.github.kongweiguang.ja.agent.context.CompactionStatus;
 import io.github.kongweiguang.ja.agent.context.CompactionStrategy;
+import io.github.kongweiguang.ja.agent.context.CompactionTrigger;
 import io.github.kongweiguang.ja.agent.context.ContextPolicy;
 import io.github.kongweiguang.ja.agent.context.ContextUsage;
 import io.github.kongweiguang.ja.agent.context.PromptSection;
@@ -108,7 +110,10 @@ import io.github.kongweiguang.ja.ai.media.ValidatedAttachment;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.error.SensitiveDataSanitizer;
+import io.github.kongweiguang.ja.ai.json.JsonBoolean;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
+import io.github.kongweiguang.ja.ai.json.JsonString;
+import io.github.kongweiguang.ja.ai.json.JsonValue;
 import io.github.kongweiguang.ja.ai.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.model.AttachmentContent;
 import io.github.kongweiguang.ja.ai.model.ContentBlock;
@@ -183,6 +188,9 @@ public final class AgentSession implements AutoCloseable {
     private static final int MAX_ABORT_CAS_ATTEMPTS = 3;
     private static final String PROFILE_VERSION = "1.0";
     private static final String COMPACT_OPERATION_PREFIX = "ja-compact:";
+    private static final String MANUAL_COMPACTION_KIND = "manual_compaction";
+    private static final Duration COMPACTION_REPLAY_WAIT_CAP = Duration.ofSeconds(30L);
+    private static final long COMPACTION_REPLAY_POLL_MILLIS = 25L;
 
     private final SessionKey key;
     private final SessionDependencies deps;
@@ -208,6 +216,8 @@ public final class AgentSession implements AutoCloseable {
     private DefaultAgentRun<?> activeRun;
     private SessionLifecycle.SessionPermit activePermit;
     private ExecutionSegment activeSegment;
+    /** Set under {@link #stateLock} once shutdown starts so late registrations settle immediately. */
+    private boolean closingOrClosed;
 
     /** Deferred per-run signals replayed once the active segment releases its local permit. */
     private enum PendingSignal {
@@ -626,6 +636,8 @@ public final class AgentSession implements AutoCloseable {
             DefaultAgentRun<?> restored = restoredTerminalRun(stored, contract);
             return Optional.of(restored);
         }
+        DefaultAgentRun<?> snapshot;
+        boolean settleForShutdown = false;
         synchronized (stateLock) {
             DefaultAgentRun<?> existing = liveOrSuspendedLocked(runId);
             if (existing != null) {
@@ -635,12 +647,19 @@ public final class AgentSession implements AutoCloseable {
             if (cached != null) {
                 return Optional.of(cached);
             }
-            DefaultAgentRun<?> snapshot = DefaultAgentRun.restoredSnapshot(
+            snapshot = DefaultAgentRun.restoredSnapshot(
                     stored, contract, deps.liveEventChannel(), deps.streamEpoch(), deps.clock(), this::abortHandle);
-            reconcilableRunsById.put(runId, snapshot);
-            registerObserverLocked(snapshot);
-            return Optional.of(snapshot);
+            if (closingOrClosed || lifecycle.isClosed()) {
+                settleForShutdown = true;
+            } else {
+                reconcilableRunsById.put(runId, snapshot);
+                registerObserverLocked(snapshot);
+            }
         }
+        if (settleForShutdown) {
+            snapshot.failObservation(shutdownObservationError());
+        }
+        return Optional.of(snapshot);
     }
 
     /** Reconstructs a terminal run handle with restored {@code finalMessage} and decoded DTO. */
@@ -838,11 +857,12 @@ public final class AgentSession implements AutoCloseable {
     }
 
     /**
-     * Manually compacts an idle session under a scoped {@link SessionLifecycle.SessionPermit}.
+     * Manually compacts an idle session under a scoped {@link SessionLifecycle.SessionPermit} and
+     * a durable entryless {@code StartRunCommand} reservation.
      *
-     * <p>Holding the permit in a {@code try}-with-resources block spanning active-path reads,
-     * summarization, and durable commit eliminates the P0-1 manual compaction lock leak even if any
-     * step throws before summarization begins.
+     * <p>Reserving durable ownership before calling {@link CompactionStrategy#compact} guarantees
+     * cross-node exclusivity, lease heartbeats, truthful crash recovery ({@code FAILED/C0409} with
+     * {@code unknownUsagePresent=true}), and exact replay outcomes without re-invoking providers.
      */
     public CompactionOutcome compact(CompactionRequest request) {
         Objects.requireNonNull(request, "request");
@@ -850,21 +870,48 @@ public final class AgentSession implements AutoCloseable {
                 lifecycle.acquire(SessionLifecycle.Operation.COMPACT)) {
             reconcileLocalHandles();
             ensureNoOpenSuspension();
-            SessionReadView readView = deps.sessionStore().readActive(key);
-            SessionTree tree = deps.sessionStore().readTree(key);
-            SessionSnapshot expectedSnapshot = readView.session();
             String callerOperationKey = request.operationKey() != null
                     ? OperationKeys.requireValidOperationKey(request.operationKey())
                     : null;
             String fingerprint = compactionRequestFingerprint(request);
+            RunProfile profile = deps.defaultProfile();
+            long startNanos = System.nanoTime();
+            Instant startedAt = deps.clock().instant();
+            BudgetTracker budgetTracker = new BudgetTracker(
+                    profile.defaultBudget(),
+                    RunAccounting.ZERO,
+                    deps.costEstimator(),
+                    deps.clock(),
+                    startedAt);
+            Optional<Duration> remainingBudget = budgetTracker.remainingBudgetDuration(Duration.ZERO);
             if (callerOperationKey != null) {
-                Optional<CompactionOutcome> replayed =
-                        tryReplayManualCompaction(callerOperationKey, fingerprint, tree);
-                if (replayed.isPresent()) {
-                    return replayed.get();
+                Optional<StoredOperation> existingOpOpt =
+                        deps.runStore().findOperation(key, callerOperationKey);
+                if (existingOpOpt.isPresent()) {
+                    StoredOperation bound = existingOpOpt.get();
+                    if (!bound.requestFingerprint().equals(fingerprint)) {
+                        throw new SessionConflictException(
+                                key.sessionId(),
+                                "Compaction operation key '" + callerOperationKey
+                                        + "' was already bound with a different request fingerprint");
+                    }
+                    StoredRun existingRun = deps.runStore()
+                            .findRun(RunKey.of(key, bound.runId()))
+                            .orElseThrow(() -> JaException.runAdmissionOutcomeUnknown(
+                                    "Compaction operation key '" + callerOperationKey
+                                            + "' is bound to missing run '" + bound.runId() + "'",
+                                    null));
+                    return resolveReplayedManualCompaction(
+                            existingRun, callerOperationKey, remainingBudget, permit.cancellation());
                 }
             }
-            RunProfile profile = deps.defaultProfile();
+            if (remainingBudget.isPresent()
+                    && (remainingBudget.get().isZero() || remainingBudget.get().isNegative())) {
+                throw JaException.budgetExceeded("Manual compaction exceeded budget deadline");
+            }
+            SessionReadView readView = deps.sessionStore().readActive(key);
+            SessionTree tree = deps.sessionStore().readTree(key);
+            SessionSnapshot expectedSnapshot = readView.session();
             String systemPrompt = effectiveSystemPrompt(profile);
             List<PromptSection> promptSections = resolvePromptSections(profile);
             List<ToolDefinition> tools = deps.toolCatalogSupplier().get().tools().stream()
@@ -885,30 +932,98 @@ public final class AgentSession implements AutoCloseable {
                     promptSections,
                     tools,
                     0L);
-            long startNanos = System.nanoTime();
-            Instant startedAt = deps.clock().instant();
-            BudgetTracker budgetTracker = new BudgetTracker(
-                    profile.defaultBudget(),
-                    RunAccounting.ZERO,
-                    deps.costEstimator(),
-                    deps.clock(),
-                    startedAt);
-            Optional<Duration> remainingBudget = budgetTracker.remainingBudgetDuration(Duration.ZERO);
-            if (remainingBudget.isPresent()
-                    && (remainingBudget.get().isZero() || remainingBudget.get().isNegative())) {
-                throw JaException.budgetExceeded("Manual compaction exceeded budget deadline");
+            String compactionRunId = UUID.randomUUID().toString();
+            RunKey compactionRunKey = RunKey.of(key, compactionRunId);
+            String operationKey = callerOperationKey != null
+                    ? callerOperationKey
+                    : COMPACT_OPERATION_PREFIX + compactionRunId;
+            RunProfileSnapshot profileSnapshot = RunProfileSnapshot.fromProfile(
+                    profile,
+                    PROFILE_VERSION,
+                    RunFingerprints.profile(profile),
+                    key,
+                    deps.maxTokens(),
+                    deps.temperature());
+            ExecutionFence initialFence = new ExecutionFence(
+                    deps.instanceId(), 0L, startedAt.plus(deps.leaseDuration()));
+            RunAccounting initialAccounting = RunAccounting.ZERO.withUnknownUsage();
+            JsonObject inProgressMetadata = encodeManualCompactionMetadata(
+                    request.trigger(), "IN_PROGRESS", null, false);
+            StoredRun startRun = new StoredRun(
+                    compactionRunKey,
+                    RunState.RUNNING,
+                    ExecutionPhase.FINALIZE_RUN,
+                    0L,
+                    initialFence,
+                    null,
+                    null,
+                    profileSnapshot,
+                    initialAccounting,
+                    null,
+                    null,
+                    null,
+                    null,
+                    0,
+                    JaErrorCode.RUN_ADMISSION_OUTCOME_UNKNOWN.code(),
+                    "Manual compaction interrupted before completion; outcome and usage unknown",
+                    inProgressMetadata,
+                    startedAt,
+                    startedAt,
+                    null);
+            RunCheckpoint startCheckpoint = new RunCheckpoint(
+                    compactionRunKey,
+                    0L,
+                    ExecutionPhase.FINALIZE_RUN,
+                    0,
+                    expectedSnapshot.tipEntryId(),
+                    null,
+                    null,
+                    profileSnapshot,
+                    TurnSnapshot.initial(0),
+                    initialAccounting,
+                    OutputProgress.none(),
+                    PendingQueues.empty());
+            JsonObject startedPayload = JsonObject.builder()
+                    .put("trigger", request.trigger().name())
+                    .put("status", "IN_PROGRESS")
+                    .build();
+            CommitResult started = deps.runStore().start(new StartRunCommand(
+                    key,
+                    expectedSnapshot.version(),
+                    expectedSnapshot.tipEntryId(),
+                    EntryBatch.of(List.of()),
+                    startRun,
+                    startCheckpoint,
+                    operationKey,
+                    fingerprint,
+                    initialFence,
+                    List.of(new JournalEventDraft(
+                            "context.compaction_started",
+                            null,
+                            startedPayload))));
+            if (started.idempotentReplay()) {
+                return resolveReplayedManualCompaction(
+                        started.run(), callerOperationKey, remainingBudget, permit.cancellation());
             }
             Instant deadlineInstant = remainingBudget
                     .map(remaining -> startedAt.plus(remaining))
                     .orElse(null);
             AtomicBoolean deadlineFired = new AtomicBoolean();
             int modelCallsBefore = budgetTracker.snapshot(Duration.ZERO).modelCalls();
-            CompactionOutcome outcome;
-            try (CancellationTokenSource compactionCancel = new CancellationTokenSource()) {
+            try (CancellationTokenSource compactionCancel = new CancellationTokenSource();
+                    SegmentLease lease = SegmentLease.startNew(
+                            deps.runStore(),
+                            started.run().key(),
+                            started.run().fence(),
+                            deps.leaseDuration(),
+                            deps.clock(),
+                            () -> compactionCancel.cancel("Manual compaction lease lost"),
+                            intent -> compactionCancel.cancel(normalizeAbortReason(intent.reason())))) {
                 AutoCloseable parentLink = permit.cancellation().onCancel(
                         () -> compactionCancel.cancel(permit.cancellation().reason()));
                 ScheduledFuture<?> deadlineTimer = scheduleCompactionDeadline(
                         remainingBudget.orElse(null), deadlineFired, compactionCancel);
+                CompactionOutcome outcome;
                 try {
                     outcome = deps.compactionStrategy().compact(
                             tree,
@@ -923,35 +1038,85 @@ public final class AgentSession implements AutoCloseable {
                             compactionCancel);
                 } catch (JaException error) {
                     Duration elapsed = Duration.ofNanos(Math.max(0L, System.nanoTime() - startNanos));
-                    RunAccounting accounting = budgetTracker.snapshot(elapsed);
+                    RunAccounting accounting = snapshotCompactionAccounting(
+                            budgetTracker, elapsed, modelCallsBefore, deadlineFired.get());
                     if (deadlineFired.get()) {
-                        persistBillableCompactionIfNeeded(
-                                expectedSnapshot,
-                                request,
-                                callerOperationKey,
-                                fingerprint,
-                                CompactionOutcome.cancelled(
-                                        "Manual compaction exceeded budget deadline", Usage.ZERO, elapsed),
-                                accounting,
-                                true);
-                        throw JaException.of(
+                        JaException budgetError = JaException.of(
                                 JaErrorCode.BUDGET_EXCEEDED,
                                 false,
                                 null,
                                 null,
                                 "Manual compaction exceeded budget deadline",
                                 error);
-                    }
-                    if (hasBillableCompactionAccounting(accounting)) {
-                        persistBillableCompactionIfNeeded(
-                                expectedSnapshot,
+                        finishManualCompactionSuppressingSecondary(
+                                started,
+                                startCheckpoint,
                                 request,
-                                callerOperationKey,
-                                fingerprint,
-                                CompactionOutcome.failed(extractMessage(error), Usage.ZERO, elapsed),
+                                null,
+                                CompactionOutcome.failed(
+                                        "Manual compaction exceeded budget deadline",
+                                        Usage.ZERO,
+                                        elapsed),
                                 accounting,
-                                false);
+                                true,
+                                lease.currentFence(),
+                                budgetError);
+                        throw budgetError;
                     }
+                    CompactionOutcome failureOutcome = error.errorCode() == JaErrorCode.CANCELLED
+                            ? CompactionOutcome.cancelled(extractMessage(error), Usage.ZERO, elapsed)
+                            : CompactionOutcome.failed(extractMessage(error), Usage.ZERO, elapsed);
+                    finishManualCompactionSuppressingSecondary(
+                            started,
+                            startCheckpoint,
+                            request,
+                            null,
+                            failureOutcome,
+                            accounting,
+                            false,
+                            lease.currentFence(),
+                            error);
+                    throw error;
+                } catch (RuntimeException error) {
+                    Duration elapsed = Duration.ofNanos(Math.max(0L, System.nanoTime() - startNanos));
+                    RunAccounting accounting = snapshotCompactionAccounting(
+                            budgetTracker, elapsed, modelCallsBefore, deadlineFired.get());
+                    if (deadlineFired.get()) {
+                        JaException budgetError = JaException.of(
+                                JaErrorCode.BUDGET_EXCEEDED,
+                                false,
+                                null,
+                                null,
+                                "Manual compaction exceeded budget deadline",
+                                error);
+                        finishManualCompactionSuppressingSecondary(
+                                started,
+                                startCheckpoint,
+                                request,
+                                null,
+                                CompactionOutcome.failed(
+                                        "Manual compaction exceeded budget deadline",
+                                        Usage.ZERO,
+                                        elapsed),
+                                accounting,
+                                true,
+                                lease.currentFence(),
+                                budgetError);
+                        throw budgetError;
+                    }
+                    CompactionOutcome failureOutcome = compactionCancel.isCancelled()
+                            ? CompactionOutcome.cancelled(extractMessage(error), Usage.ZERO, elapsed)
+                            : CompactionOutcome.failed(extractMessage(error), Usage.ZERO, elapsed);
+                    finishManualCompactionSuppressingSecondary(
+                            started,
+                            startCheckpoint,
+                            request,
+                            null,
+                            failureOutcome,
+                            accounting,
+                            false,
+                            lease.currentFence(),
+                            error);
                     throw error;
                 } finally {
                     if (deadlineTimer != null) {
@@ -963,49 +1128,72 @@ public final class AgentSession implements AutoCloseable {
                         LOGGER.debug("Failed to close compaction cancellation link", ignored);
                     }
                 }
-            }
-            Duration elapsed = Duration.ofNanos(Math.max(0L, System.nanoTime() - startNanos));
-            // Only record summary usage when the strategy did not already settle against the tracker.
-            if (budgetTracker.snapshot(elapsed).modelCalls() == modelCallsBefore
-                    && outcome.summaryUsage() != null
-                    && outcome.summaryUsage().totalTokens() > 0) {
-                budgetTracker.recordCompactionUsage(profile.defaultModel(), outcome.summaryUsage());
-            }
-            RunAccounting accounting = budgetTracker.snapshot(elapsed);
-            if (deadlineFired.get()) {
-                persistBillableCompactionIfNeeded(
-                        expectedSnapshot,
+                Duration elapsed = Duration.ofNanos(Math.max(0L, System.nanoTime() - startNanos));
+                // Only record summary usage when the strategy did not already settle against the tracker.
+                if (budgetTracker.snapshot(elapsed).modelCalls() == modelCallsBefore
+                        && outcome.summaryUsage() != null
+                        && outcome.summaryUsage().totalTokens() > 0) {
+                    budgetTracker.recordCompactionUsage(profile.defaultModel(), outcome.summaryUsage());
+                }
+                RunAccounting accounting = snapshotCompactionAccounting(
+                        budgetTracker, elapsed, modelCallsBefore, deadlineFired.get());
+                if (deadlineFired.get()) {
+                    JaException budgetError = JaException.budgetExceeded(
+                            "Manual compaction exceeded budget deadline");
+                    finishManualCompactionSuppressingSecondary(
+                            started,
+                            startCheckpoint,
+                            request,
+                            null,
+                            CompactionOutcome.failed(
+                                    "Manual compaction exceeded budget deadline",
+                                    Usage.ZERO,
+                                    elapsed),
+                            accounting,
+                            true,
+                            lease.currentFence(),
+                            budgetError);
+                    throw budgetError;
+                }
+                if (!outcome.isApplied()) {
+                    finishManualCompactionAttempt(
+                            started,
+                            startCheckpoint,
+                            request,
+                            null,
+                            outcome,
+                            accounting,
+                            false,
+                            lease.currentFence());
+                    return outcome;
+                }
+                if (permit.cancellation().isCancelled()) {
+                    String reason = normalizeAbortReason(permit.cancellation().reason());
+                    JaException cancelled = JaException.cancelled(reason);
+                    finishManualCompactionSuppressingSecondary(
+                            started,
+                            startCheckpoint,
+                            request,
+                            null,
+                            CompactionOutcome.cancelled(reason, Usage.ZERO, elapsed),
+                            accounting,
+                            false,
+                            lease.currentFence(),
+                            cancelled);
+                    throw cancelled;
+                }
+                finishManualCompactionAttempt(
+                        started,
+                        startCheckpoint,
                         request,
-                        callerOperationKey,
-                        fingerprint,
+                        outcome.payload(),
                         outcome,
                         accounting,
-                        true);
-                throw JaException.budgetExceeded("Manual compaction exceeded budget deadline");
-            }
-            if (!outcome.isApplied()) {
-                persistBillableCompactionIfNeeded(
-                        expectedSnapshot,
-                        request,
-                        callerOperationKey,
-                        fingerprint,
-                        outcome,
-                        accounting,
-                        false);
+                        false,
+                        lease.currentFence());
+                contextManager.invalidateAnchor();
                 return outcome;
             }
-            permit.cancellation().throwIfCancelled();
-            commitManualCompactionAttempt(
-                    expectedSnapshot,
-                    outcome.payload(),
-                    request,
-                    callerOperationKey,
-                    fingerprint,
-                    outcome,
-                    accounting,
-                    false);
-            contextManager.invalidateAnchor();
-            return outcome;
         }
     }
 
@@ -1162,6 +1350,7 @@ public final class AgentSession implements AutoCloseable {
         List<DefaultAgentRun<?>> reconcilable;
         List<DefaultAgentRun<?>> observers = new ArrayList<>();
         synchronized (stateLock) {
+            closingOrClosed = true;
             active = activeRun;
             suspended = new ArrayList<>(suspendedRunsById.values());
             suspendedRunsById.clear();
@@ -1216,6 +1405,30 @@ public final class AgentSession implements AutoCloseable {
         } finally {
             lifecycle.markClosed();
             synchronized (stateLock) {
+                if (activeRun != null && activeRun != active) {
+                    if (active == null) {
+                        active = activeRun;
+                    } else if (!containsIdentity(observers, activeRun)) {
+                        observers.add(activeRun);
+                    }
+                }
+                for (DefaultAgentRun<?> run : suspendedRunsById.values()) {
+                    if (!containsIdentity(suspended, run)) {
+                        suspended.add(run);
+                    }
+                }
+                for (DefaultAgentRun<?> run : reconcilableRunsById.values()) {
+                    if (!containsIdentity(reconcilable, run)) {
+                        reconcilable.add(run);
+                    }
+                }
+                for (List<DefaultAgentRun<?>> list : observersByRunId.values()) {
+                    for (DefaultAgentRun<?> observer : list) {
+                        if (!containsIdentity(observers, observer)) {
+                            observers.add(observer);
+                        }
+                    }
+                }
                 activeRun = null;
                 activePermit = null;
                 activeSegment = null;
@@ -1231,6 +1444,13 @@ public final class AgentSession implements AutoCloseable {
         }
     }
 
+    /** Creates the standard {@code C0409} error used when shutdown ends local observation. */
+    private static JaException shutdownObservationError() {
+        return JaException.runAdmissionOutcomeUnknown(
+                "Runtime shut down while run remained non-terminal; recover or query durable state",
+                null);
+    }
+
     /**
      * Fails every remaining non-terminal local observer handle with {@code C0409} during shutdown
      * so public {@code result()} and child futures settle cleanly while durable rows remain intact.
@@ -1240,9 +1460,7 @@ public final class AgentSession implements AutoCloseable {
             List<DefaultAgentRun<?>> suspended,
             List<DefaultAgentRun<?>> reconcilable,
             List<DefaultAgentRun<?>> observers) {
-        JaException shutdownError = JaException.runAdmissionOutcomeUnknown(
-                "Runtime shut down while run remained non-terminal; recover or query durable state",
-                null);
+        JaException shutdownError = shutdownObservationError();
         List<DefaultAgentRun<?>> all = new ArrayList<>();
         if (active != null) {
             all.add(active);
@@ -1876,9 +2094,9 @@ public final class AgentSession implements AutoCloseable {
         }
     }
 
-    /** Completes and evicts all locally registered observer handles once durable termination is confirmed. */
+    /** Completes and evicts local observers silently once peer durable termination is confirmed. */
     private void applyReconciledTerminal(RunReconciler.ReconciledTerminal terminal) {
-        completeAllObservers(terminal.storedRun().key(), terminal.result(), null);
+        completeAllObserversSilently(terminal.storedRun().key(), terminal.result());
     }
 
     /** Propagates an externally persisted {@code CancellationIntent} to a locally held handle. */
@@ -2022,30 +2240,36 @@ public final class AgentSession implements AutoCloseable {
                     }
                 },
                 (held, error) -> reconcileUnexpectedExecutionFailure(run, error),
-                (held, error, outcome) -> handlePostPersistDispatchFailure(run, error, outcome),
+                (held, error, report) -> handlePostPersistDispatchFailure(run, error, report),
                 held -> onSegmentExited(run, held.sessionPermit()));
     }
 
     /**
      * Handles post-persist executor rejection according to the authoritative durable outcome,
-     * keeping unresolved handles reconcilable instead of fabricating a local {@code FAILED} result.
+     * preserving compensation commit accounting and keeping unresolved handles reconcilable.
      */
     private void handlePostPersistDispatchFailure(
             DefaultAgentRun<?> run,
             Throwable error,
-            RunDispatcher.DispatchFailureOutcome outcome) {
+            RunDispatcher.DispatchFailureReport report) {
+        RunDispatcher.DispatchFailureOutcome outcome = report.outcome();
         switch (outcome) {
-            case DURABLY_FAILED -> completeFailedUnexpectedly(run, error);
+            case DURABLY_FAILED -> {
+                if (report.compensationCommit() != null) {
+                    completeFromCompensationCommit(run, report.compensationCommit(), error);
+                } else {
+                    completeFailedUnexpectedly(run, error);
+                }
+            }
             case ALREADY_TERMINAL -> reconcileOrCompleteTerminal(run, error);
             case RECOVERABLE, OWNERSHIP_LOST, OUTCOME_UNKNOWN -> {
-                synchronized (stateLock) {
-                    reconcilableRunsById.put(run.runId(), run);
-                    registerObserverLocked(run);
+                boolean settled = retainReconcilableOrFailForShutdown(run);
+                if (!settled) {
+                    LOGGER.warn(
+                            "Retaining reconcilable non-terminal handle for run {} after dispatch failure (outcome={})",
+                            run.runId(),
+                            outcome);
                 }
-                LOGGER.warn(
-                        "Retaining reconcilable non-terminal handle for run {} after dispatch failure (outcome={})",
-                        run.runId(),
-                        outcome);
             }
             default -> throw new IllegalStateException(
                     "Unhandled dispatch failure outcome: " + outcome);
@@ -2062,21 +2286,16 @@ public final class AgentSession implements AutoCloseable {
                     completeFromStoredTerminal(run, stored, extractMessage(error));
                     return;
                 }
-                synchronized (stateLock) {
-                    reconcilableRunsById.put(run.runId(), run);
-                    registerObserverLocked(run);
+                if (!retainReconcilableOrFailForShutdown(run)) {
+                    LOGGER.warn(
+                            "Unexpected execution error for non-terminal run {} (durable state={}); retaining reconcilable handle",
+                            run.runId(),
+                            stored.state());
                 }
-                LOGGER.warn(
-                        "Unexpected execution error for non-terminal run {} (durable state={}); retaining reconcilable handle",
-                        run.runId(),
-                        stored.state());
                 return;
             }
         } catch (RuntimeException readError) {
-            synchronized (stateLock) {
-                reconcilableRunsById.put(run.runId(), run);
-                registerObserverLocked(run);
-            }
+            retainReconcilableOrFailForShutdown(run);
             LOGGER.warn(
                     "Unable to verify durable state after execution error for run {}: {}",
                     run.runId(),
@@ -2101,10 +2320,7 @@ public final class AgentSession implements AutoCloseable {
                 return;
             }
         } catch (RuntimeException readError) {
-            synchronized (stateLock) {
-                reconcilableRunsById.put(run.runId(), run);
-                registerObserverLocked(run);
-            }
+            retainReconcilableOrFailForShutdown(run);
             LOGGER.debug(
                     "Failed loading already-terminal run {} after dispatch failure: {}",
                     run.runId(),
@@ -2112,10 +2328,28 @@ public final class AgentSession implements AutoCloseable {
                             extractMessage(readError), MAX_DIAGNOSTIC_CHARS));
             return;
         }
+        retainReconcilableOrFailForShutdown(run);
+    }
+
+    /**
+     * Retains a non-terminal handle for reconciliation, or immediately settles it with {@code C0409}
+     * if session shutdown has already started.
+     */
+    private boolean retainReconcilableOrFailForShutdown(DefaultAgentRun<?> run) {
+        boolean settleForShutdown;
         synchronized (stateLock) {
-            reconcilableRunsById.put(run.runId(), run);
-            registerObserverLocked(run);
+            if (closingOrClosed || lifecycle.isClosed()) {
+                settleForShutdown = true;
+            } else {
+                settleForShutdown = false;
+                reconcilableRunsById.put(run.runId(), run);
+                registerObserverLocked(run);
+            }
         }
+        if (settleForShutdown) {
+            run.failObservation(shutdownObservationError());
+        }
+        return settleForShutdown;
     }
 
     /**
@@ -2171,55 +2405,172 @@ public final class AgentSession implements AutoCloseable {
     }
 
     /**
-     * Checks whether a caller-supplied compaction {@code operationKey} was already committed,
-     * throwing {@link SessionConflictException} on fingerprint drift and returning an idempotent
-     * outcome without invoking the provider when matching.
+     * Resolves a replayed manual compaction operation strictly from durable state with zero
+     * provider calls, waiting boundedly if the owning attempt is still in progress.
      */
-    private Optional<CompactionOutcome> tryReplayManualCompaction(
-            String callerOperationKey, String fingerprint, SessionTree tree) {
-        Optional<StoredOperation> existingOpOpt = deps.runStore().findOperation(key, callerOperationKey);
-        if (existingOpOpt.isEmpty()) {
-            return Optional.empty();
+    private CompactionOutcome resolveReplayedManualCompaction(
+            StoredRun initialStored,
+            String callerOperationKey,
+            Optional<Duration> remainingBudget,
+            CancellationToken cancellation) {
+        StoredRun stored = initialStored;
+        boolean hasCompactionMeta = isManualCompactionMetadata(stored.terminalResultJson());
+        if (!hasCompactionMeta) {
+            if (stored.finalEntryId() == null) {
+                throw new SessionConflictException(
+                        key.sessionId(),
+                        "Operation key '" + callerOperationKey
+                                + "' is already bound to a non-compaction run");
+            }
+            SessionTree tree = deps.sessionStore().readTree(key);
+            Optional<SessionEntry> entryOpt = tree.findEntry(stored.finalEntryId());
+            if (entryOpt.isEmpty() || entryOpt.get().type() != EntryType.COMPACTION) {
+                throw new SessionConflictException(
+                        key.sessionId(),
+                        "Operation key '" + callerOperationKey
+                                + "' is already bound to a non-compaction run");
+            }
         }
-        StoredOperation bound = existingOpOpt.get();
-        if (!bound.requestFingerprint().equals(fingerprint)) {
-            throw new SessionConflictException(
-                    key.sessionId(),
-                    "Compaction operation key '" + callerOperationKey
-                            + "' was already bound with a different request fingerprint");
-        }
-        Optional<StoredRun> storedRunOpt = deps.runStore().findRun(RunKey.of(key, bound.runId()));
-        if (storedRunOpt.isPresent()) {
-            StoredRun storedRun = storedRunOpt.get();
-            if (storedRun.finalEntryId() != null) {
-                Optional<SessionEntry> entryOpt = tree.findEntry(storedRun.finalEntryId());
-                if (entryOpt.isPresent()) {
-                    SessionEntry entry = entryOpt.get();
-                    if (entry.type() != EntryType.COMPACTION) {
-                        throw new SessionConflictException(
-                                key.sessionId(),
-                                "Operation key '" + callerOperationKey
-                                        + "' is already bound to a non-compaction run");
-                    }
-                    CompactionPayload payload = CompactionPayload.fromJson(entry.payload());
-                    return Optional.of(CompactionOutcome.applied(payload, Usage.ZERO, Duration.ZERO));
+        if (!stored.state().isTerminal()) {
+            Duration maxWait = remainingBudget
+                    .map(d -> d.compareTo(COMPACTION_REPLAY_WAIT_CAP) < 0
+                            ? d
+                            : COMPACTION_REPLAY_WAIT_CAP)
+                    .orElse(COMPACTION_REPLAY_WAIT_CAP);
+            long deadlineNanos = System.nanoTime() + Math.max(0L, safeToNanos(maxWait));
+            while (!stored.state().isTerminal()) {
+                if (cancellation.isCancelled()) {
+                    throw JaException.cancelled(normalizeAbortReason(cancellation.reason()));
                 }
-            }
-            if (storedRun.state() == RunState.FAILED) {
-                return Optional.of(CompactionOutcome.failed(
-                        storedRun.errorMessage() == null ? "Compaction failed" : storedRun.errorMessage(),
-                        Usage.ZERO,
-                        Duration.ZERO));
-            }
-            if (storedRun.state() == RunState.CANCELLED) {
-                return Optional.of(CompactionOutcome.cancelled(
-                        storedRun.errorMessage() == null ? "Compaction cancelled" : storedRun.errorMessage(),
-                        Usage.ZERO,
-                        Duration.ZERO));
+                long remainingNanos = deadlineNanos - System.nanoTime();
+                if (remainingNanos <= 0L) {
+                    throw JaException.runAdmissionOutcomeUnknown(
+                            "Manual compaction run '" + stored.runId()
+                                    + "' is still " + stored.state() + "; reconcile before retrying",
+                            null);
+                }
+                long sleepMillis = Math.min(
+                        COMPACTION_REPLAY_POLL_MILLIS,
+                        Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNanos)));
+                try {
+                    Thread.sleep(sleepMillis);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw JaException.cancelled(
+                            "Interrupted while waiting for manual compaction outcome", interrupted);
+                }
+                stored = deps.runStore().findRun(stored.key())
+                        .orElseThrow(() -> JaException.runAdmissionOutcomeUnknown(
+                                "Manual compaction run '" + initialStored.runId()
+                                        + "' disappeared while awaiting completion",
+                                null));
             }
         }
-        return Optional.of(CompactionOutcome.skipped(
-                CompactionOutcome.SkipReason.ALREADY_COMPACTED, Usage.ZERO, Duration.ZERO));
+        JsonObject meta = isManualCompactionMetadata(stored.terminalResultJson())
+                ? stored.terminalResultJson()
+                : null;
+        boolean deadlineExceeded = meta != null && optionalJsonBoolean(meta, "deadlineExceeded");
+        String status = meta != null ? optionalJsonString(meta, "status") : null;
+        String reason = meta != null ? optionalJsonString(meta, "reason") : null;
+        Usage usage = stored.accounting().consumedUsage();
+        if (deadlineExceeded || JaErrorCode.BUDGET_EXCEEDED.code().equals(stored.errorCode())) {
+            String message = reason != null
+                    ? reason
+                    : (stored.errorMessage() != null
+                            ? stored.errorMessage()
+                            : "Manual compaction exceeded budget deadline");
+            throw JaException.budgetExceeded(message);
+        }
+        if ("APPLIED".equals(status) || (status == null && stored.finalEntryId() != null)) {
+            if (stored.finalEntryId() == null) {
+                throw JaException.runAdmissionOutcomeUnknown(
+                        "Manual compaction run '" + stored.runId()
+                                + "' reports APPLIED without a compaction entry",
+                        null);
+            }
+            SessionTree tree = deps.sessionStore().readTree(key);
+            Optional<SessionEntry> entryOpt = tree.findEntry(stored.finalEntryId());
+            if (entryOpt.isEmpty()) {
+                throw JaException.runAdmissionOutcomeUnknown(
+                        "Manual compaction entry '" + stored.finalEntryId() + "' is missing",
+                        null);
+            }
+            SessionEntry entry = entryOpt.get();
+            if (entry.type() != EntryType.COMPACTION) {
+                throw new SessionConflictException(
+                        key.sessionId(),
+                        "Operation key '" + callerOperationKey
+                                + "' is already bound to a non-compaction run");
+            }
+            CompactionPayload payload = CompactionPayload.fromJson(entry.payload());
+            return CompactionOutcome.applied(payload, usage, Duration.ZERO);
+        }
+        if ("SKIPPED".equals(status)) {
+            return CompactionOutcome.skipped(reason, usage, Duration.ZERO);
+        }
+        if ("CANCELLED".equals(status) || stored.state() == RunState.CANCELLED) {
+            String message = reason != null
+                    ? reason
+                    : (stored.errorMessage() != null
+                            ? stored.errorMessage()
+                            : "Manual compaction cancelled");
+            return CompactionOutcome.cancelled(message, usage, Duration.ZERO);
+        }
+        if ("FAILED".equals(status) || stored.state() == RunState.FAILED) {
+            String message = reason != null
+                    ? reason
+                    : (stored.errorMessage() != null
+                            ? stored.errorMessage()
+                            : "Manual compaction failed");
+            return CompactionOutcome.failed(message, usage, Duration.ZERO);
+        }
+        throw JaException.runAdmissionOutcomeUnknown(
+                "Manual compaction run '" + stored.runId()
+                        + "' terminated with unrecognized status '" + status
+                        + "' (state=" + stored.state() + ")",
+                null);
+    }
+
+    /** Encodes the canonical durable metadata JSON persisted on manual compaction runs. */
+    private static JsonObject encodeManualCompactionMetadata(
+            CompactionTrigger trigger, String status, String reason, boolean deadlineExceeded) {
+        JsonObject.Builder builder = JsonObject.builder()
+                .put("kind", MANUAL_COMPACTION_KIND)
+                .put("trigger", trigger.name())
+                .put("status", status);
+        if (reason == null || reason.isBlank()) {
+            builder.putNull("reason");
+        } else {
+            builder.put("reason", SensitiveDataSanitizer.sanitizeDiagnostic(reason, MAX_DIAGNOSTIC_CHARS));
+        }
+        builder.put("deadlineExceeded", deadlineExceeded);
+        return builder.build();
+    }
+
+    /** Returns {@code true} only when {@code json} bears the canonical manual compaction marker. */
+    private static boolean isManualCompactionMetadata(JsonObject json) {
+        return json != null && MANUAL_COMPACTION_KIND.equals(optionalJsonString(json, "kind"));
+    }
+
+    /** Reads an optional string field without failing on unexpected JSON value types. */
+    private static String optionalJsonString(JsonObject json, String field) {
+        JsonValue value = json.get(field);
+        return value instanceof JsonString string ? string.value() : null;
+    }
+
+    /** Reads an optional boolean field without failing on unexpected JSON value types. */
+    private static boolean optionalJsonBoolean(JsonObject json, String field) {
+        JsonValue value = json.get(field);
+        return value instanceof JsonBoolean bool && bool.value();
+    }
+
+    /** Converts a duration to nanoseconds without overflowing {@code long}. */
+    private static long safeToNanos(Duration duration) {
+        try {
+            return duration.toNanos();
+        } catch (ArithmeticException overflow) {
+            return Long.MAX_VALUE;
+        }
     }
 
     /** Schedules an active total-deadline timer cancelling manual compaction summary streams. */
@@ -2247,196 +2598,163 @@ public final class AgentSession implements AutoCloseable {
         }
     }
 
-    /** Returns {@code true} when a compaction attempt consumed model calls or tokens or left unknown usage. */
-    private static boolean hasBillableCompactionAccounting(RunAccounting accounting) {
-        return accounting != null
-                && (accounting.modelCalls() > 0
-                        || accounting.unknownUsagePresent()
-                        || accounting.consumedUsage().totalTokens() > 0);
+    /**
+     * Snapshots budget accounting for a manual compaction exit, flagging unknown usage whenever an
+     * unclosed reservation or deadline interruption prevented exact settlement.
+     */
+    private static RunAccounting snapshotCompactionAccounting(
+            BudgetTracker budgetTracker,
+            Duration elapsed,
+            int modelCallsBefore,
+            boolean deadlineFired) {
+        RunAccounting accounting = budgetTracker.snapshot(elapsed);
+        if (accounting.reservedUsage().totalTokens() > 0L) {
+            return accounting.withUnknownUsage();
+        }
+        if (deadlineFired
+                && !accounting.unknownUsagePresent()
+                && accounting.modelCalls() == modelCallsBefore
+                && accounting.consumedUsage().totalTokens() == 0L) {
+            return accounting.withUnknownUsage();
+        }
+        return accounting;
     }
 
-    /** Persists non-applied compaction runs strictly when they incurred billable or unknown usage. */
-    private void persistBillableCompactionIfNeeded(
-            SessionSnapshot expectedSnapshot,
+    /** Finalizes a manual compaction run while attaching any secondary finish failure as suppressed. */
+    private void finishManualCompactionSuppressingSecondary(
+            CommitResult started,
+            RunCheckpoint startCheckpoint,
             CompactionRequest request,
-            String callerOperationKey,
-            String fingerprint,
+            CompactionPayload payload,
             CompactionOutcome outcome,
             RunAccounting accounting,
-            boolean deadlineExceeded) {
-        if (!hasBillableCompactionAccounting(accounting)) {
-            return;
+            boolean deadlineExceeded,
+            ExecutionFence activeFence,
+            Throwable primaryError) {
+        try {
+            finishManualCompactionAttempt(
+                    started,
+                    startCheckpoint,
+                    request,
+                    payload,
+                    outcome,
+                    accounting,
+                    deadlineExceeded,
+                    activeFence);
+        } catch (RuntimeException finishError) {
+            primaryError.addSuppressed(finishError);
         }
-        commitManualCompactionAttempt(
-                expectedSnapshot,
-                null,
-                request,
-                callerOperationKey,
-                fingerprint,
-                outcome,
-                accounting,
-                deadlineExceeded);
     }
 
     /**
-     * Commits a manual compaction attempt atomically. Only applied compactions append a
-     * {@link SessionEntry#compaction} boundary; billable non-applied attempts commit an empty
-     * {@link EntryBatch} so accounting and idempotency persist without shifting the session tip.
+     * Finalizes a previously reserved manual compaction run. Only applied compactions append a
+     * {@link SessionEntry#compaction} boundary inside {@link RunCommit.FinishRun}; every other
+     * exit path commits an empty batch with exact accounting and canonical metadata.
      */
-    private void commitManualCompactionAttempt(
-            SessionSnapshot expectedSnapshot,
-            CompactionPayload payload,
+    private void finishManualCompactionAttempt(
+            CommitResult started,
+            RunCheckpoint startCheckpoint,
             CompactionRequest request,
-            String callerOperationKey,
-            String fingerprint,
+            CompactionPayload payload,
             CompactionOutcome outcome,
             RunAccounting accounting,
-            boolean deadlineExceeded) {
+            boolean deadlineExceeded,
+            ExecutionFence activeFence) {
         RunAccounting effectiveAccounting = accounting == null ? RunAccounting.ZERO : accounting;
-        Instant now = deps.clock().instant();
-        String compactionRunId = UUID.randomUUID().toString();
-        RunKey compactionRunKey = RunKey.of(key, compactionRunId);
+        StoredRun active = started.run();
+        RunKey compactionRunKey = active.key();
+        SessionSnapshot currentSession = started.session();
+        ExecutionFence effectiveFence = activeFence != null ? activeFence : active.fence();
+        Instant finishTime = deps.clock().instant();
         boolean applied = payload != null;
         EntryBatch entryBatch;
         String compactionEntryId;
-        String nextTipEntryId;
         if (applied) {
             compactionEntryId = UUID.randomUUID().toString();
             SessionEntry entry = SessionEntry.compaction(
                     compactionEntryId,
                     sessionId(),
-                    expectedSnapshot.tipEntryId(),
-                    Math.addExact(expectedSnapshot.version(), 1L),
+                    currentSession.tipEntryId(),
+                    Math.addExact(currentSession.version(), 1L),
                     payload,
-                    now);
+                    finishTime);
             entryBatch = EntryBatch.single(entry);
-            nextTipEntryId = compactionEntryId;
         } else {
             compactionEntryId = null;
             entryBatch = EntryBatch.of(List.of());
-            nextTipEntryId = expectedSnapshot.tipEntryId();
         }
-        RunProfileSnapshot profileSnapshot = RunProfileSnapshot.fromProfile(
-                deps.defaultProfile(),
-                PROFILE_VERSION,
-                RunFingerprints.profile(deps.defaultProfile()),
-                key,
-                deps.maxTokens(),
-                deps.temperature());
-        ExecutionFence fence = new ExecutionFence(
-                deps.instanceId(), 0L, now.plus(deps.leaseDuration()));
-        StoredRun startRun = new StoredRun(
-                compactionRunKey,
-                RunState.RUNNING,
-                ExecutionPhase.FINALIZE_RUN,
-                0L,
-                fence,
-                compactionEntryId,
-                compactionEntryId,
-                profileSnapshot,
-                effectiveAccounting,
-                null,
-                null,
-                null,
-                null,
-                0,
-                null,
-                null,
-                null,
-                now,
-                now,
-                null);
-        RunCheckpoint checkpoint = new RunCheckpoint(
-                compactionRunKey,
-                0L,
-                ExecutionPhase.FINALIZE_RUN,
-                0,
-                nextTipEntryId,
-                null,
-                null,
-                profileSnapshot,
-                TurnSnapshot.initial(0),
-                effectiveAccounting,
-                OutputProgress.none(),
-                PendingQueues.empty());
-        String operationKey = callerOperationKey != null
-                ? callerOperationKey
-                : COMPACT_OPERATION_PREFIX + compactionRunId;
         CompactionStatus effectiveStatus = deadlineExceeded
                 ? CompactionStatus.FAILED
                 : outcome.status();
-        JsonObject.Builder eventPayload = JsonObject.builder()
-                .put("trigger", request.trigger().name())
-                .put("status", effectiveStatus.name());
-        if (deadlineExceeded) {
-            eventPayload.put("reason", "Manual compaction exceeded budget deadline");
-        } else if (outcome.reason() != null) {
-            eventPayload.put("reason", outcome.reason());
-        }
-        CommitResult started = deps.runStore().start(new StartRunCommand(
-                key,
-                expectedSnapshot.version(),
-                expectedSnapshot.tipEntryId(),
-                entryBatch,
-                startRun,
-                checkpoint,
-                operationKey,
-                fingerprint,
-                fence,
-                List.of(new JournalEventDraft(
-                        "context.compaction_ended",
-                        compactionEntryId,
-                        eventPayload.build()))));
-        if (started.idempotentReplay()) {
-            return;
-        }
-        StoredRun active = started.run();
         RunState terminalState;
         String errorCode = null;
         String errorMessage = null;
+        String metadataReason;
         if (deadlineExceeded) {
             terminalState = RunState.FAILED;
             errorCode = JaErrorCode.BUDGET_EXCEEDED.code();
             errorMessage = "Manual compaction exceeded budget deadline";
+            metadataReason = errorMessage;
         } else if (effectiveStatus == CompactionStatus.FAILED) {
             terminalState = RunState.FAILED;
             errorCode = JaErrorCode.INTERNAL_ERROR.code();
             errorMessage = outcome.reason() == null
                     ? "Manual compaction failed"
                     : SensitiveDataSanitizer.sanitizeDiagnostic(outcome.reason(), MAX_DIAGNOSTIC_CHARS);
+            metadataReason = errorMessage;
         } else if (effectiveStatus == CompactionStatus.CANCELLED) {
             terminalState = RunState.CANCELLED;
             errorCode = JaErrorCode.CANCELLED.code();
             errorMessage = outcome.reason() == null
                     ? "Manual compaction cancelled"
                     : SensitiveDataSanitizer.sanitizeDiagnostic(outcome.reason(), MAX_DIAGNOSTIC_CHARS);
+            metadataReason = errorMessage;
         } else {
             terminalState = RunState.COMPLETED;
+            metadataReason = outcome.reason();
         }
-        if (terminalState == RunState.CANCELLED && !active.state().canTransitionTo(RunState.CANCELLED)) {
+        if (terminalState == RunState.CANCELLED
+                && !active.state().canTransitionTo(RunState.CANCELLED)) {
             RunCheckpoint cancelCp = buildTransitionCheckpoint(
-                    compactionRunKey, active, checkpoint, nextTipEntryId, ExecutionPhase.FINALIZE_RUN);
+                    compactionRunKey,
+                    active,
+                    startCheckpoint,
+                    currentSession.tipEntryId(),
+                    ExecutionPhase.FINALIZE_RUN);
             active = deps.runStore().commit(new RunCommit.AdvancePhase(
                     compactionRunKey,
                     active.revision(),
-                    nextTipEntryId,
-                    active.fence(),
+                    currentSession.tipEntryId(),
+                    effectiveFence,
                     ExecutionPhase.FINALIZE_RUN,
                     RunState.CANCEL_REQUESTED,
                     cancelCp,
                     List.of())).run();
         }
-        Instant finishTime = deps.clock().instant();
+        JsonObject terminalMeta = encodeManualCompactionMetadata(
+                request.trigger(), effectiveStatus.name(), metadataReason, deadlineExceeded);
+        JsonObject.Builder eventPayload = JsonObject.builder()
+                .put("trigger", request.trigger().name())
+                .put("status", effectiveStatus.name());
+        if (metadataReason != null && !metadataReason.isBlank()) {
+            eventPayload.put(
+                    "reason",
+                    SensitiveDataSanitizer.sanitizeDiagnostic(metadataReason, MAX_DIAGNOSTIC_CHARS));
+        }
+        if (deadlineExceeded) {
+            eventPayload.put("deadlineExceeded", true);
+        }
+        Instant completedAt = deps.clock().instant();
         StoredRun terminal = new StoredRun(
                 compactionRunKey,
                 terminalState,
                 ExecutionPhase.FINALIZE_RUN,
                 Math.addExact(active.revision(), 1L),
                 null,
-                active.firstEntryId(),
+                compactionEntryId,
                 compactionEntryId,
                 active.profile(),
-                active.accounting(),
+                effectiveAccounting,
                 null,
                 null,
                 null,
@@ -2444,21 +2762,24 @@ public final class AgentSession implements AutoCloseable {
                 0,
                 errorCode,
                 errorMessage,
-                null,
+                terminalMeta,
                 active.createdAt(),
-                finishTime,
-                finishTime);
+                completedAt,
+                completedAt);
         deps.runStore().commit(new RunCommit.FinishRun(
                 compactionRunKey,
                 active.revision(),
-                nextTipEntryId,
-                active.fence(),
-                EntryBatch.of(List.of()),
+                currentSession.tipEntryId(),
+                effectiveFence,
+                entryBatch,
                 terminal,
                 errorCode,
                 errorMessage,
-                null,
-                List.of()));
+                terminalMeta,
+                List.of(new JournalEventDraft(
+                        "context.compaction_ended",
+                        compactionEntryId,
+                        eventPayload.build()))));
     }
 
     /** Creates a live typed run handle wired to session queues, tool catalog, prompt framing, and callbacks. */
@@ -2621,7 +2942,7 @@ public final class AgentSession implements AutoCloseable {
                 if (run.terminalResult() != null) {
                     cacheTerminalLocked(run);
                 }
-            } else if (!shuttingDown) {
+            } else if (!shuttingDown && !closingOrClosed) {
                 if (run.state() == RunState.SUSPENDED || run.state() == RunState.OUTCOME_UNKNOWN) {
                     suspendedRunsById.put(run.runId(), run);
                     reconcilableRunsById.remove(run.runId());
@@ -2663,7 +2984,7 @@ public final class AgentSession implements AutoCloseable {
             segmentToRelease = activeRun == run ? activeSegment : null;
             toRelease = detachActivePermitLocked(run);
             suspended = run.state() == RunState.SUSPENDED;
-            if (!shuttingDown && (suspended || !run.state().isTerminal())) {
+            if (!shuttingDown && !closingOrClosed && (suspended || !run.state().isTerminal())) {
                 suspendedRunsById.put(run.runId(), run);
                 registerObserverLocked(run);
             }
@@ -3385,6 +3706,42 @@ public final class AgentSession implements AutoCloseable {
                 || currentFence.generation() > attemptedFence.generation();
     }
 
+    /** Completes observers using the real durable compensation commit accounting and journal cursors. */
+    private void completeFromCompensationCommit(
+            DefaultAgentRun<?> run, CommitResult commit, Throwable error) {
+        if (run.state().isTerminal()) {
+            return;
+        }
+        StoredRun committed = commit.run();
+        JaException failure = error instanceof JaException jaError
+                ? jaError
+                : JaException.internalError(
+                        committed.errorMessage() != null
+                                ? committed.errorMessage()
+                                : extractMessage(error),
+                        error);
+        String safeReason = committed.errorMessage() != null
+                ? SensitiveDataSanitizer.sanitizeDiagnostic(
+                        committed.errorMessage(), MAX_DIAGNOSTIC_CHARS)
+                : SensitiveDataSanitizer.sanitizeDiagnostic(
+                        extractMessage(failure), MAX_DIAGNOSTIC_CHARS);
+        RunAccounting accounting = committed.accounting() != null
+                ? committed.accounting()
+                : RunAccounting.ZERO;
+        AgentResult<Object> result = new AgentResult<>(
+                committed.key(),
+                committed.state(),
+                null,
+                null,
+                accounting.consumedUsage(),
+                accounting,
+                accounting.turnCount(),
+                accounting.activeDuration(),
+                failure,
+                safeReason);
+        completeAllObservers(committed.key(), result, run, commit.appendedEvents());
+    }
+
     /** Completes all local observers as failed when durable failure is confirmed. */
     private void completeFailedUnexpectedly(DefaultAgentRun<?> run, Throwable error) {
         if (run.state().isTerminal()) {
@@ -3411,7 +3768,7 @@ public final class AgentSession implements AutoCloseable {
 
     /** Registers a non-terminal handle under {@code stateLock}, deduplicated by object identity. */
     private void registerObserverLocked(DefaultAgentRun<?> run) {
-        if (run == null || run.state().isTerminal()) {
+        if (run == null || run.state().isTerminal() || closingOrClosed || lifecycle.isClosed()) {
             return;
         }
         List<DefaultAgentRun<?>> observers =
@@ -3487,6 +3844,21 @@ public final class AgentSession implements AutoCloseable {
         deps.admissionController().releaseRun(runKey);
     }
 
+    /**
+     * Completes all local observers for {@code runKey} without publishing to the live channel
+     * because a peer runtime already committed and published the authoritative terminal event.
+     */
+    private void completeAllObserversSilently(RunKey runKey, AgentResult<?> terminalResult) {
+        List<DefaultAgentRun<?>> observers;
+        synchronized (stateLock) {
+            observers = drainObserversLocked(runKey.runId(), null, true);
+        }
+        for (DefaultAgentRun<?> observer : observers) {
+            observer.completeSilently(terminalResult);
+        }
+        deps.admissionController().releaseRun(runKey);
+    }
+
     /** Ends local observation exceptionally on all registered handles without fabricating terminal state. */
     private void completeExceptionallyAllObservers(
             RunKey runKey, Throwable error, DefaultAgentRun<?> primary) {
@@ -3539,22 +3911,31 @@ public final class AgentSession implements AutoCloseable {
         }
         // Register non-terminal replay handles with the reconciler so callers awaiting result()
         // converge automatically once the owning worker completes or cancels the durable run.
+        DefaultAgentRun<T> snapshot;
+        boolean settleForShutdown = false;
         synchronized (stateLock) {
             DefaultAgentRun<?> existing = liveOrSuspendedLocked(stored.runId());
             if (existing != null) {
                 return (AgentRun<T>) existing;
             }
-            DefaultAgentRun<T> snapshot = DefaultAgentRun.restoredSnapshot(
+            snapshot = DefaultAgentRun.restoredSnapshot(
                     stored,
                     contract,
                     deps.liveEventChannel(),
                     deps.streamEpoch(),
                     deps.clock(),
                     this::abortHandle);
-            reconcilableRunsById.put(stored.runId(), snapshot);
-            registerObserverLocked(snapshot);
-            return snapshot;
+            if (closingOrClosed || lifecycle.isClosed()) {
+                settleForShutdown = true;
+            } else {
+                reconcilableRunsById.put(stored.runId(), snapshot);
+                registerObserverLocked(snapshot);
+            }
         }
+        if (settleForShutdown) {
+            snapshot.failObservation(shutdownObservationError());
+        }
+        return snapshot;
     }
 
     /** Returns a live active, suspended, or reconcilable run handle without inspecting terminal LRU. */

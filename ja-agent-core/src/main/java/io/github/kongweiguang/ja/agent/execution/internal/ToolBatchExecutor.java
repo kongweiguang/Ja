@@ -212,19 +212,19 @@ public final class ToolBatchExecutor {
 
     /**
      * Closes every visible tool call from a truncated, aborted, or errored assistant message
-     * without dispatching any tool code.
+     * without dispatching any tool code or emitting live events.
+     *
+     * <p>Remains strictly side-effect-free so callers persist the returned intents and
+     * {@code tool.execution_end} journal drafts inside the enclosing store commit before emitting
+     * live events with their committed journal cursors.
      */
     public BatchOutcome failNotExecuted(
             RunKey runKey,
             AssistantMessage assistantMessage,
-            String reason,
-            Consumer<AgentEvent> eventConsumer) {
+            String reason) {
         Objects.requireNonNull(runKey, "runKey");
         Objects.requireNonNull(assistantMessage, "assistantMessage");
         Objects.requireNonNull(reason, "reason");
-        Consumer<AgentEvent> events = eventConsumer == null ? event -> {
-            // Event observer omitted.
-        } : eventConsumer;
         Instant now = clock.instant();
         List<ToolCall> calls = assistantMessage.toolCalls();
         List<CompletedCall> completed = new ArrayList<>(calls.size());
@@ -252,8 +252,6 @@ public final class ToolBatchExecutor {
                     message,
                     now,
                     ToolOrigin.local());
-            events.accept(new AgentEvent.ToolExecutionEnd(
-                    runKey, call.id(), call.name(), executionKey, result));
             ToolResultMessage toolMessage = new ToolResultMessage(
                     call.id(), call.name(), result.content(), true, now, result.duration());
             completed.add(new CompletedCall(intent, null, result, toolMessage));

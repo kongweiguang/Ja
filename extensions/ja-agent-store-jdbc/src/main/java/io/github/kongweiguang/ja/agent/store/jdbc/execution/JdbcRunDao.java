@@ -236,13 +236,9 @@ public final class JdbcRunDao {
         }
     }
 
-    /** Inserts a newly admitted durable run row, requiring non-null {@code first_entry_id}. */
+    /** Inserts a newly admitted durable run row; {@code first_entry_id} is nullable for entryless runs. */
     public void insertRun(Connection connection, StoredRun run) throws SQLException {
         Objects.requireNonNull(run, "run");
-        if (run.firstEntryId() == null) {
-            throw JaException.invalidArgument(
-                    "Run '" + run.runId() + "' requires a non-null firstEntryId for JDBC storage");
-        }
         try (PreparedStatement statement = connection.prepareStatement(INSERT_RUN)) {
             JdbcValues.bindRunKey(statement, 1, run.key());
             statement.setString(5, run.state().name());
@@ -252,7 +248,7 @@ public final class JdbcRunDao {
             JdbcValues.setNullableString(statement, 8, fence == null ? null : fence.ownerId());
             statement.setLong(9, fence == null ? 0L : fence.generation());
             JdbcValues.setNullableInstantMs(statement, 10, fence == null ? null : fence.leaseUntil());
-            statement.setString(11, run.firstEntryId());
+            JdbcValues.setNullableString(statement, 11, run.firstEntryId());
             JdbcValues.setNullableString(statement, 12, run.finalEntryId());
             JdbcValues.setNullableString(statement, 13, run.parentSessionId());
             JdbcValues.setNullableString(statement, 14, run.parentRunId());
@@ -282,13 +278,12 @@ public final class JdbcRunDao {
         }
     }
 
-    /** Updates mutable run columns while preserving the monotonic fencing {@code generation}. */
+    /**
+     * Updates mutable run columns while preserving the monotonic fencing {@code generation};
+     * {@code first_entry_id} is nullable for entryless accounting-only runs.
+     */
     public void updateRun(Connection connection, StoredRun run, long generation) throws SQLException {
         Objects.requireNonNull(run, "run");
-        if (run.firstEntryId() == null) {
-            throw JaException.invalidArgument(
-                    "Run '" + run.runId() + "' requires a non-null firstEntryId for JDBC storage");
-        }
         ExecutionFence fence = run.fence();
         // Never allow a caller-supplied fence (for example a restart resolution token) to regress
         // the monotonic fencing generation counter stored on ja_run.
@@ -300,7 +295,7 @@ public final class JdbcRunDao {
             JdbcValues.setNullableString(statement, 4, fence == null ? null : fence.ownerId());
             statement.setLong(5, persistedGeneration);
             JdbcValues.setNullableInstantMs(statement, 6, fence == null ? null : fence.leaseUntil());
-            statement.setString(7, run.firstEntryId());
+            JdbcValues.setNullableString(statement, 7, run.firstEntryId());
             JdbcValues.setNullableString(statement, 8, run.finalEntryId());
             statement.setString(9, codec.encodeRunAccounting(run.accounting()));
             JdbcValues.setNullableString(

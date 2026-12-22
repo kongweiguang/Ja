@@ -352,10 +352,6 @@ public final class JdbcAgentStore implements AgentStore {
             String firstEntryId = incoming.firstEntryId() != null
                     ? incoming.firstEntryId()
                     : (entries.isEmpty() ? null : entries.getFirst().id());
-            if (firstEntryId == null) {
-                throw JaException.invalidArgument(
-                        "Run '" + incoming.runId() + "' requires a non-null firstEntryId");
-            }
             StoredRun storedRun = new StoredRun(
                     incoming.key(),
                     incoming.state(),

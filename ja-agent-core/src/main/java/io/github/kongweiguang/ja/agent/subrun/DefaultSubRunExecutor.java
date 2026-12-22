@@ -14,6 +14,7 @@ import io.github.kongweiguang.ja.agent.output.OutputContract;
 import io.github.kongweiguang.ja.agent.profile.RunFingerprints;
 import io.github.kongweiguang.ja.agent.profile.RunProfile;
 import io.github.kongweiguang.ja.agent.profile.RunProfileSnapshot;
+import io.github.kongweiguang.ja.agent.run.AgentResult;
 import io.github.kongweiguang.ja.agent.run.ExecutionFence;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
@@ -54,6 +55,7 @@ import io.github.kongweiguang.ja.ai.model.MediaModality;
 import io.github.kongweiguang.ja.ai.model.Message;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.model.TextContent;
+import io.github.kongweiguang.ja.ai.model.Usage;
 import io.github.kongweiguang.ja.ai.model.UserMessage;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.CancellationTokenSource;
@@ -174,6 +176,19 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
          * @return run record when present
          */
         Optional<StoredRun> findRun(RunKey runKey);
+
+        /**
+         * Reconstructs a typed terminal {@link AgentResult} from durable state using the caller's
+         * output contract so peer-completed or acknowledgment-loss children restore real DTO values.
+         *
+         * @param stored confirmed terminal durable run record
+         * @param output optional structured output contract requested for the child
+         * @param <T> decoded terminal output type
+         * @return resolved typed terminal result
+         */
+        default <T> AgentResult<T> resolveTerminalRun(StoredRun stored, OutputContract<T> output) {
+            throw new UnsupportedOperationException("resolveTerminalRun not implemented");
+        }
 
         /**
          * Returns the parent run's live cooperative cancellation token for long-lived async child
@@ -469,14 +484,30 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
             closeRegistration(explicitCancelReg);
             closeCancellation(childCancellation);
             String reason = cancelMessage(triggered.reason());
-            if (cancelForwarded.compareAndSet(false, true)) {
-                if (adapter.isShutdownCancellation(parentRun)) {
+            if (adapter.isShutdownCancellation(parentRun) || !adapter.acceptsNewWork()) {
+                if (cancelForwarded.compareAndSet(false, true)) {
                     adapter.interruptLocalForShutdown(childRunKey, reason);
-                } else {
-                    safeAbortRun(childRunKey, reason);
                 }
+                throw JaException.runAdmissionOutcomeUnknown(
+                        "Child run '" + childRunKey.runId()
+                                + "' was durably admitted before forced shutdown; reconcile or recover before retrying",
+                        null);
+            }
+            if (cancelForwarded.compareAndSet(false, true)) {
+                safeAbortRun(childRunKey, reason);
             }
             throw JaException.cancelled(reason);
+        }
+        if (!adapter.acceptsNewWork() || adapter.isShutdownCancellation(parentRun)) {
+            closeRegistration(liveCancelReg);
+            closeRegistration(explicitCancelReg);
+            closeCancellation(childCancellation);
+            adapter.interruptLocalForShutdown(
+                    childRunKey, "Runtime shutting down before child dispatch");
+            throw JaException.runAdmissionOutcomeUnknown(
+                    "Child run '" + childRunKey.runId()
+                            + "' was durably admitted before forced shutdown; reconcile or recover before retrying",
+                    null);
         }
 
         ActiveChild active = new ActiveChild(
@@ -495,14 +526,24 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
                     "startChildSessionRun returned null");
         } catch (RuntimeException error) {
             cleanupChild(childRunKey, active);
+            if (adapter.isShutdownCancellation(parentRun) || !adapter.acceptsNewWork()) {
+                adapter.interruptLocalForShutdown(
+                        childRunKey, "Runtime shutting down before child dispatch");
+                throw JaException.runAdmissionOutcomeUnknown(
+                        "Child run '" + childRunKey.runId()
+                                + "' was durably admitted before forced shutdown; reconcile or recover before retrying",
+                        error);
+            }
             safeAbortRun(childRunKey, "Failed to start child run");
+            verifyOrCancelFailedChildStart(parentRun, childRunKey, childRunId, error);
             throw error;
         }
 
         CompletableFuture<ChildRunResult<T>> managedStage = new CompletableFuture<>();
         rawStage.whenComplete((result, error) -> {
             if (error != null) {
-                handleChildStageFailure(parentRun, childRunKey, active, error, managedStage);
+                handleChildStageFailure(
+                        parentRun, childRunKey, active, request.output(), error, managedStage);
                 return;
             }
             if (result == null
@@ -1281,7 +1322,7 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
 
     /**
      * Authoritatively resolves a failed child completion stage across the three durable outcomes:
-     * confirmed durable terminal restores the real {@link ChildRunResult} (and emits
+     * confirmed durable terminal restores the typed {@link ChildRunResult} (and emits
      * {@code SubRunEnded}); confirmed non-terminal or missing/unreadable durable records propagate
      * {@code C0409} without fabricating a terminal state or emitting {@code SubRunEnded}.
      */
@@ -1289,6 +1330,7 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
             RunKey parentRun,
             RunKey childRunKey,
             ActiveChild active,
+            OutputContract<T> output,
             Throwable error,
             CompletableFuture<ChildRunResult<T>> managedStage) {
         Throwable root = unwrap(error);
@@ -1320,11 +1362,73 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
             managedStage.completeExceptionally(toUnresolvedOutcomeException(childRunKey, root));
             return;
         }
-        @SuppressWarnings("unchecked")
-        ChildRunResult<T> resolved = (ChildRunResult<T>) toChildRunResult(stored);
+        AgentResult<T> resolvedResult = adapter.resolveTerminalRun(stored, output);
+        String summary = resolvedResult.finalMessage() != null
+                ? resolvedResult.finalMessage().text()
+                : (stored.state() == RunState.COMPLETED ? extractSummaryText(stored) : null);
+        Usage usage = resolvedResult.usage() != null
+                ? resolvedResult.usage()
+                : stored.accounting().consumedUsage();
+        ChildRunResult<T> resolved = new ChildRunResult<>(
+                stored.key(),
+                stored.state(),
+                summary,
+                resolvedResult.value(),
+                usage,
+                resolvedResult.failure());
         cleanupChild(childRunKey, active);
         safeNotifyChildEnded(parentRun, resolved);
         managedStage.complete(resolved);
+    }
+
+    /**
+     * Falls back to a durable {@code requestCancel} when a non-shutdown start failure had no cached
+     * child session, and converts any missing or non-terminal durable child into {@code C0409}.
+     */
+    private void verifyOrCancelFailedChildStart(
+            RunKey parentRun, RunKey childRunKey, String childRunId, RuntimeException error) {
+        try {
+            Optional<StoredRun> durable = lookupRun(childRunKey);
+            if (durable.isPresent() && !durable.get().state().isTerminal()) {
+                try {
+                    runStore.requestCancel(new CancelRequest(
+                            childRunKey,
+                            "subrun-start-failed:" + childRunId,
+                            "subrun:" + parentRun.runId(),
+                            "Failed to start child run"));
+                } catch (RuntimeException cancelError) {
+                    LOGGER.warn(
+                            "Failed fallback durable cancel for child run {}: {}",
+                            childRunKey.runId(),
+                            SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(cancelError), 256));
+                    error.addSuppressed(cancelError);
+                }
+                durable = lookupRun(childRunKey);
+            }
+            if (durable.isEmpty() || !durable.get().state().isTerminal()) {
+                throw JaException.runAdmissionOutcomeUnknown(
+                        "Child run '" + childRunKey.runId()
+                                + "' failed to start and remains non-terminal or missing; reconcile before retrying",
+                        error);
+            }
+        } catch (JaException ja) {
+            if (ja.errorCode() == JaErrorCode.RUN_ADMISSION_OUTCOME_UNKNOWN) {
+                throw ja;
+            }
+            JaException unknown = JaException.runAdmissionOutcomeUnknown(
+                    "Child run '" + childRunKey.runId()
+                            + "' failed to start and durable outcome could not be verified; reconcile before retrying",
+                    error);
+            unknown.addSuppressed(ja);
+            throw unknown;
+        } catch (RuntimeException lookupError) {
+            JaException unknown = JaException.runAdmissionOutcomeUnknown(
+                    "Child run '" + childRunKey.runId()
+                            + "' failed to start and durable outcome could not be verified; reconcile before retrying",
+                    error);
+            unknown.addSuppressed(lookupError);
+            throw unknown;
+        }
     }
 
     /** Preserves {@code C0409} directly or wraps other unresolved failures as {@code C0409}. */

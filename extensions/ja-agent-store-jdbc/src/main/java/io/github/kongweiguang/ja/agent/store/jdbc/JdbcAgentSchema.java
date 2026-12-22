@@ -169,7 +169,8 @@ public final class JdbcAgentSchema {
             varchar("owner_id", ACTOR_WIDTH, true),
             bigintWithDefault("generation", "0"),
             bigint("lease_until_ms", true),
-            varchar("first_entry_id", ENTRY_ID_WIDTH, false),
+            // Nullable to support entryless accounting-only runs (for example, billable non-applied compactions).
+            varchar("first_entry_id", ENTRY_ID_WIDTH, true),
             varchar("final_entry_id", ENTRY_ID_WIDTH, true),
             varchar("parent_session_id", SESSION_ID_WIDTH, true),
             varchar("parent_run_id", RUN_ID_WIDTH, true),

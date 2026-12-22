@@ -172,18 +172,29 @@ public final class RunDispatcher {
         OUTCOME_UNKNOWN
     }
 
+    /**
+     * Authoritative reconciliation report produced when a post-persist executor dispatch fails.
+     *
+     * @param outcome authoritative durable reconciliation outcome
+     * @param compensationCommit committed {@code FinishRun} result when {@code outcome} is
+     *     {@link DispatchFailureOutcome#DURABLY_FAILED}, or {@code null} otherwise
+     */
+    public record DispatchFailureReport(
+            DispatchFailureOutcome outcome, CommitResult compensationCommit) {
+    }
+
     /** Callback notified when executor submission fails after durable run admission. */
     @FunctionalInterface
     public interface DispatchFailureHandler {
         /**
-         * Handles a post-persist dispatch failure alongside the confirmed durable outcome.
+         * Handles a post-persist dispatch failure alongside the confirmed durable report.
          *
          * @param segment failed execution segment
          * @param error throwable thrown by executor submission
-         * @param outcome authoritative durable reconciliation outcome
+         * @param report authoritative durable reconciliation outcome and optional compensation commit
          */
         void onDispatchFailure(
-                ExecutionSegment segment, Throwable error, DispatchFailureOutcome outcome);
+                ExecutionSegment segment, Throwable error, DispatchFailureReport report);
     }
 
     /**
@@ -211,7 +222,8 @@ public final class RunDispatcher {
                 segment,
                 postAdvance,
                 onFailure,
-                (failedSegment, error, outcome) -> {
+                (failedSegment, error, report) -> {
+                    DispatchFailureOutcome outcome = report.outcome();
                     if (outcome == DispatchFailureOutcome.DURABLY_FAILED
                             || outcome == DispatchFailureOutcome.ALREADY_TERMINAL) {
                         onFailure.accept(failedSegment, error);
@@ -222,13 +234,13 @@ public final class RunDispatcher {
 
     /**
      * Submits {@code segment} onto the shared virtual-thread executor with an explicit
-     * {@link DispatchFailureHandler} receiving the authoritative {@link DispatchFailureOutcome} on
+     * {@link DispatchFailureHandler} receiving the authoritative {@link DispatchFailureReport} on
      * post-persist submission rejection.
      *
      * @param segment initialized execution segment owning its permits and captured trace context
      * @param postAdvance invoked after {@link RunEngine#advance(ExecutionSegment)} returns normally
      * @param onExecutionFailure invoked when an unexpected throwable escapes {@link RunEngine#advance}
-     * @param onDispatchFailure invoked on pre-start executor rejection with the reconciled outcome
+     * @param onDispatchFailure invoked on pre-start executor rejection with the reconciled report
      * @param onExited invoked once in {@code finally} after permits have been released
      */
     public void dispatch(
@@ -246,10 +258,11 @@ public final class RunDispatcher {
             executor.execute(() -> runSegment(segment, postAdvance, onExecutionFailure, onExited));
         } catch (RuntimeException error) {
             boolean hadRunPermit = segment.runPermit() != null;
-            DispatchFailureOutcome outcome = commitPostPersistDispatchFailure(
+            DispatchFailureReport report = commitPostPersistDispatchFailure(
                     segment.handle().runKey(), segment.fence(), error);
+            DispatchFailureOutcome outcome = report.outcome();
             try {
-                onDispatchFailure.onDispatchFailure(segment, error, outcome);
+                onDispatchFailure.onDispatchFailure(segment, error, report);
             } finally {
                 segment.close();
                 try {
@@ -328,29 +341,30 @@ public final class RunDispatcher {
 
     /**
      * Commits durable {@code FAILED} after an executor rejection only when this segment still owns
-     * the unexpired fence and no tool side effect has started, returning an explicit outcome so
-     * callers never publish a fake local terminal result when durable state disagrees.
+     * the unexpired fence and no tool side effect has started, returning an explicit report carrying
+     * the outcome and (when committed) the {@link CommitResult} so callers never publish a fake
+     * local terminal result or lose the committed journal cursor.
      */
-    private DispatchFailureOutcome commitPostPersistDispatchFailure(
+    private DispatchFailureReport commitPostPersistDispatchFailure(
             RunKey runKey, ExecutionFence fence, Throwable error) {
         try {
             Optional<StoredRun> storedOpt = runStore.findRun(runKey);
             if (storedOpt.isEmpty()) {
-                return DispatchFailureOutcome.RECOVERABLE;
+                return new DispatchFailureReport(DispatchFailureOutcome.RECOVERABLE, null);
             }
             StoredRun stored = storedOpt.get();
             if (stored.state().isTerminal()) {
-                return DispatchFailureOutcome.ALREADY_TERMINAL;
+                return new DispatchFailureReport(DispatchFailureOutcome.ALREADY_TERMINAL, null);
             }
             if (stored.state() == RunState.OUTCOME_UNKNOWN) {
-                return DispatchFailureOutcome.OUTCOME_UNKNOWN;
+                return new DispatchFailureReport(DispatchFailureOutcome.OUTCOME_UNKNOWN, null);
             }
             Instant now = clock.instant();
             if (fence == null
                     || stored.fence() == null
                     || !stored.fence().matches(fence.ownerId(), fence.generation())
                     || stored.fence().isExpiredAt(now)) {
-                return DispatchFailureOutcome.OWNERSHIP_LOST;
+                return new DispatchFailureReport(DispatchFailureOutcome.OWNERSHIP_LOST, null);
             }
             RunCheckpoint checkpoint = runStore.findCheckpoint(runKey).orElse(null);
             if (checkpoint != null && checkpoint.batchId() != null) {
@@ -358,13 +372,13 @@ public final class RunDispatcher {
                     if (intent.state() != ToolIntentState.PREPARED
                             && intent.state() != ToolIntentState.REJECTED
                             && intent.state() != ToolIntentState.CANCELLED) {
-                        return DispatchFailureOutcome.OUTCOME_UNKNOWN;
+                        return new DispatchFailureReport(DispatchFailureOutcome.OUTCOME_UNKNOWN, null);
                     }
                 }
             }
             Optional<SessionSnapshot> headerOpt = sessionStore.find(runKey.sessionKey());
             if (headerOpt.isEmpty()) {
-                return DispatchFailureOutcome.RECOVERABLE;
+                return new DispatchFailureReport(DispatchFailureOutcome.RECOVERABLE, null);
             }
             String errorCode = error instanceof RejectedExecutionException
                     ? JaErrorCode.EXECUTION_REJECTED.code()
@@ -392,7 +406,7 @@ public final class RunDispatcher {
                     now,
                     now,
                     stored.cancellation());
-            runStore.commit(new RunCommit.FinishRun(
+            CommitResult committed = runStore.commit(new RunCommit.FinishRun(
                     runKey,
                     stored.revision(),
                     headerOpt.get().tipEntryId(),
@@ -409,19 +423,19 @@ public final class RunDispatcher {
                             "Dispatch failure",
                             null,
                             null))));
-            return DispatchFailureOutcome.DURABLY_FAILED;
+            return new DispatchFailureReport(DispatchFailureOutcome.DURABLY_FAILED, committed);
         } catch (SessionConflictException conflict) {
             LOGGER.warn(
                     "Post-persist dispatch failure lost ownership for run {}: {}",
                     runKey.runId(),
                     safeMessage(conflict));
-            return classifyAfterConflict(runKey);
+            return new DispatchFailureReport(classifyAfterConflict(runKey), null);
         } catch (RuntimeException commitError) {
             LOGGER.warn(
                     "Failed recording post-persist dispatch failure for run {}: {}",
                     runKey.runId(),
                     safeMessage(commitError));
-            return DispatchFailureOutcome.RECOVERABLE;
+            return new DispatchFailureReport(DispatchFailureOutcome.RECOVERABLE, null);
         }
     }
 

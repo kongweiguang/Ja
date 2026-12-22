@@ -37,7 +37,7 @@ import java.util.concurrent.locks.LockSupport;
  *       {@link JournalCatchUpCoordinator} before replaying durable history so neither local live
  *       events nor cross-node journal commits can be missed during catch-up.</li>
  *   <li>Replays durable milestones in bounded pages tagged with {@link DeliveryMode#REPLAY}. Wait
- *       milestones ({@code run.suspended}, {@code tool.outcome_unknown}) close the stream only when
+ *       milestones ({@code run.suspended}, {@code run.outcome_unknown}) close the stream only when
  *       replay has caught up to the journal high watermark and the authoritative run state is still
  *       matching that waiting state.</li>
  *   <li>Deduplicates persisted live milestones in O(1) memory strictly by monotonic
@@ -281,11 +281,17 @@ public final class EventDelivery implements AutoCloseable {
         catchUpCoordinator.close();
     }
 
-    /** Returns the wait state corresponding to a non-terminal paused journal or live event type. */
+    /**
+     * Returns the wait state corresponding to a non-terminal parked journal or live event type.
+     *
+     * <p>Only run-level {@code run.outcome_unknown} closes the stream; per-tool
+     * {@code tool.outcome_unknown} is non-blocking audit evidence because sibling tools in the
+     * same batch may still be executing.
+     */
     private static RunState waitStateForEventType(String eventType) {
         return switch (eventType) {
             case "run.suspended" -> RunState.SUSPENDED;
-            case "tool.outcome_unknown" -> RunState.OUTCOME_UNKNOWN;
+            case "run.outcome_unknown" -> RunState.OUTCOME_UNKNOWN;
             default -> null;
         };
     }

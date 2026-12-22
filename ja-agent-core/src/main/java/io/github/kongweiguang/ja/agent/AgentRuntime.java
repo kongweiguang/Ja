@@ -1474,6 +1474,11 @@ public final class AgentRuntime implements AutoCloseable {
             }
 
             @Override
+            public <T> AgentResult<T> resolveTerminalRun(StoredRun stored, OutputContract<T> output) {
+                return resultResolver.resolve(stored, output);
+            }
+
+            @Override
             public CancellationToken parentRunCancellation(RunKey parentRun) {
                 AgentSession cached = sessions.get(parentRun.sessionKey());
                 if (cached == null) {

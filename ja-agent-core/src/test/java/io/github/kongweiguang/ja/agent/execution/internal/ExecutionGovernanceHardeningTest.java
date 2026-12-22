@@ -50,6 +50,7 @@ import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
 import io.github.kongweiguang.ja.agent.run.TurnContext;
 import io.github.kongweiguang.ja.agent.session.EntryBatch;
+import io.github.kongweiguang.ja.agent.session.SessionConflictException;
 import io.github.kongweiguang.ja.agent.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.session.SessionReadView;
@@ -108,6 +109,8 @@ import io.github.kongweiguang.ja.ai.stream.CancellationTokenSource;
 import io.github.kongweiguang.ja.ai.stream.DefaultEventStream;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
 import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Duration;
@@ -123,6 +126,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -1332,6 +1336,198 @@ class ExecutionGovernanceHardeningTest {
         assertFalse(eventTypes.contains("run.failed"), "CANCELLED must not emit run.failed");
     }
 
+    /**
+     * P1-E: cancellation at PREPARE_TOOLS persists {@code tool.execution_end} before emitting live
+     * events with matching journal cursors, and emits zero live events on commit conflict.
+     */
+    @Test
+    void prepareToolsCancelEmitsUnexecutedToolEndsOnlyAfterCommit() {
+        // 1. Success path: durable journal rows exist before live emit and share exact cursors.
+        InMemoryAgentStore okStore = new InMemoryAgentStore(FIXED_CLOCK);
+        SessionKey okSession = new SessionKey("t", "u", "s-prep-cancel-ok");
+        RunKey okRunKey = RunKey.of(okSession, "r-prep-cancel-ok");
+        AssistantMessage assistantWithCalls = new AssistantMessage(
+                List.of(
+                        ToolCall.of("call-p1", "tool_one", JsonObject.empty()),
+                        ToolCall.of("call-p2", "tool_two", JsonObject.empty())),
+                ModelApi.MOCK,
+                "mock",
+                "m",
+                null,
+                Usage.ZERO,
+                StopReason.TOOL_USE,
+                null,
+                BASE_TIME,
+                Duration.ZERO);
+        ExecutionFence okFence = prepareAtPrepareToolsPhase(
+                okStore, okSession, okRunKey, ModelRef.mock("m"), assistantWithCalls);
+        List<AgentEvent.ToolExecutionEnd> okEnds = new ArrayList<>();
+        List<Long> okCursors = new ArrayList<>();
+        List<Boolean> okDurableBeforeEmit = new ArrayList<>();
+        AtomicReference<AgentResult<?>> okTerminal = new AtomicReference<>();
+        RunEngine okEngine = newRunEngineWithStore(
+                okStore, okStore, neverCalledProvider());
+        try (CancellationTokenSource cts = new CancellationTokenSource()) {
+            cts.cancel("User aborted at PREPARE_TOOLS");
+            RunEngine.RunHandle handle = toolEndCheckingHandle(
+                    okStore, okRunKey, new ToolCatalog().freeze(), okTerminal, cts,
+                    RunEngine.StopCause.USER_CANCEL, okEnds, okCursors, okDurableBeforeEmit);
+            okEngine.advance(new ExecutionSegment(handle, okFence, null, null, null));
+        }
+        assertEquals(2, okEnds.size());
+        assertEquals(List.of(true, true), okDurableBeforeEmit);
+        List<JournalEvent> okJournalEnds = okStore.readAfter(okRunKey, 0L, 100).stream()
+                .filter(je -> "tool.execution_end".equals(je.eventType()))
+                .toList();
+        assertEquals(2, okJournalEnds.size());
+        assertEquals(okJournalEnds.stream().map(JournalEvent::cursor).toList(), okCursors);
+        assertEquals(RunState.CANCELLED, okTerminal.get().state());
+
+        // 2. Conflict path: CommitToolBatch throws SessionConflictException -> zero live events.
+        InMemoryAgentStore conflictStore = new InMemoryAgentStore(FIXED_CLOCK);
+        SessionKey conflictSession = new SessionKey("t", "u", "s-prep-cancel-conflict");
+        RunKey conflictRunKey = RunKey.of(conflictSession, "r-prep-cancel-conflict");
+        ExecutionFence conflictFence = prepareAtPrepareToolsPhase(
+                conflictStore, conflictSession, conflictRunKey, ModelRef.mock("m"), assistantWithCalls);
+        RunExecutionStore failingRunStore = conflictOnCommitStore(
+                conflictStore, conflictSession.sessionId(), RunCommit.CommitToolBatch.class::isInstance);
+        List<AgentEvent.ToolExecutionEnd> conflictEnds = new ArrayList<>();
+        List<Long> conflictCursors = new ArrayList<>();
+        List<Boolean> conflictDurableBeforeEmit = new ArrayList<>();
+        AtomicReference<AgentResult<?>> conflictTerminal = new AtomicReference<>();
+        RunEngine conflictEngine = newRunEngineWithStore(
+                conflictStore, failingRunStore, neverCalledProvider());
+        try (CancellationTokenSource cts = new CancellationTokenSource()) {
+            cts.cancel("User aborted at PREPARE_TOOLS");
+            RunEngine.RunHandle handle = toolEndCheckingHandle(
+                    conflictStore, conflictRunKey, new ToolCatalog().freeze(), conflictTerminal, cts,
+                    RunEngine.StopCause.USER_CANCEL, conflictEnds, conflictCursors, conflictDurableBeforeEmit);
+            conflictEngine.advance(new ExecutionSegment(handle, conflictFence, null, null, null));
+        }
+        assertTrue(conflictEnds.isEmpty(), "Must not emit ToolExecutionEnd when CommitToolBatch fails");
+        assertTrue(conflictStore.readAfter(conflictRunKey, 0L, 100).stream()
+                .noneMatch(je -> "tool.execution_end".equals(je.eventType())));
+    }
+
+    /**
+     * P1-E: {@code StopReason.LENGTH} with unexecuted tool calls persists {@code tool.execution_end}
+     * inside {@code CommitModelResponse} before emitting live events, and emits none on conflict.
+     */
+    @Test
+    void lengthStopReasonWithToolCallsEmitsUnexecutedToolEndsOnlyAfterCommit() {
+        AssistantMessage truncated = new AssistantMessage(
+                List.of(
+                        ToolCall.of("call-l1", "tool_one", JsonObject.empty()),
+                        ToolCall.of("call-l2", "tool_two", JsonObject.empty())),
+                ModelApi.MOCK,
+                "mock",
+                "m",
+                null,
+                new Usage(4L, 4L, 0L, 0L, 0L, 8L),
+                StopReason.LENGTH,
+                null,
+                BASE_TIME,
+                Duration.ZERO);
+        AtomicInteger okCalls = new AtomicInteger();
+        ModelProvider lengthThenDone = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                AssistantMessage reply = okCalls.getAndIncrement() == 0
+                        ? truncated
+                        : new AssistantMessage(
+                                List.of(TextContent.of("recovered")),
+                                ModelApi.MOCK,
+                                "mock",
+                                "m",
+                                null,
+                                new Usage(2L, 2L, 0L, 0L, 0L, 4L),
+                                StopReason.STOP,
+                                null,
+                                BASE_TIME,
+                                Duration.ZERO);
+                sink.accept(new AssistantMessageEvent.Done(reply.stopReason(), reply));
+                DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream =
+                        new DefaultEventStream<>();
+                stream.complete(reply);
+                return stream;
+            }
+        };
+
+        // 1. Success path: CommitModelResponse carries both tool.execution_end drafts and cursors match.
+        InMemoryAgentStore okStore = new InMemoryAgentStore(FIXED_CLOCK);
+        SessionKey okSession = new SessionKey("t", "u", "s-length-ok");
+        RunKey okRunKey = RunKey.of(okSession, "r-length-ok");
+        ExecutionFence okFence = startAcceptedRun(
+                okStore, okSession, okRunKey, ModelRef.mock("m"), RunBudget.unlimited());
+        List<AgentEvent.ToolExecutionEnd> okEnds = new ArrayList<>();
+        List<Long> okCursors = new ArrayList<>();
+        List<Boolean> okDurableBeforeEmit = new ArrayList<>();
+        AtomicReference<AgentResult<?>> okTerminal = new AtomicReference<>();
+        RunEngine okEngine = newRunEngineWithStore(okStore, okStore, lengthThenDone);
+        RunEngine.RunHandle okHandle = toolEndCheckingHandle(
+                okStore, okRunKey, new ToolCatalog().freeze(), okTerminal, CancellationToken.none(),
+                RunEngine.StopCause.NONE, okEnds, okCursors, okDurableBeforeEmit);
+        okEngine.advance(new ExecutionSegment(okHandle, okFence, null, null, null));
+
+        assertEquals(2, okEnds.size());
+        assertEquals(List.of(true, true), okDurableBeforeEmit);
+        List<JournalEvent> okJournalEnds = okStore.readAfter(okRunKey, 0L, 100).stream()
+                .filter(je -> "tool.execution_end".equals(je.eventType()))
+                .toList();
+        assertEquals(2, okJournalEnds.size());
+        assertEquals(okJournalEnds.stream().map(JournalEvent::cursor).toList(), okCursors);
+        assertEquals(RunState.COMPLETED, okTerminal.get().state());
+
+        // 2. Conflict path: CommitModelResponse throws SessionConflictException -> zero live events.
+        InMemoryAgentStore conflictStore = new InMemoryAgentStore(FIXED_CLOCK);
+        SessionKey conflictSession = new SessionKey("t", "u", "s-length-conflict");
+        RunKey conflictRunKey = RunKey.of(conflictSession, "r-length-conflict");
+        ExecutionFence conflictFence = startAcceptedRun(
+                conflictStore, conflictSession, conflictRunKey, ModelRef.mock("m"), RunBudget.unlimited());
+        RunExecutionStore failingRunStore = conflictOnCommitStore(
+                conflictStore, conflictSession.sessionId(), RunCommit.CommitModelResponse.class::isInstance);
+        List<AgentEvent.ToolExecutionEnd> conflictEnds = new ArrayList<>();
+        List<Long> conflictCursors = new ArrayList<>();
+        List<Boolean> conflictDurableBeforeEmit = new ArrayList<>();
+        AtomicReference<AgentResult<?>> conflictTerminal = new AtomicReference<>();
+        AtomicInteger conflictCalls = new AtomicInteger();
+        ModelProvider singleTruncated = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                conflictCalls.incrementAndGet();
+                sink.accept(new AssistantMessageEvent.Done(truncated.stopReason(), truncated));
+                DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream =
+                        new DefaultEventStream<>();
+                stream.complete(truncated);
+                return stream;
+            }
+        };
+        RunEngine conflictEngine = newRunEngineWithStore(
+                conflictStore, failingRunStore, singleTruncated);
+        RunEngine.RunHandle conflictHandle = toolEndCheckingHandle(
+                conflictStore, conflictRunKey, new ToolCatalog().freeze(), conflictTerminal,
+                CancellationToken.none(), RunEngine.StopCause.NONE, conflictEnds, conflictCursors,
+                conflictDurableBeforeEmit);
+        conflictEngine.advance(new ExecutionSegment(conflictHandle, conflictFence, null, null, null));
+
+        assertEquals(1, conflictCalls.get());
+        assertTrue(conflictEnds.isEmpty(), "Must not emit ToolExecutionEnd when CommitModelResponse fails");
+        assertTrue(conflictStore.readAfter(conflictRunKey, 0L, 100).stream()
+                .noneMatch(je -> "tool.execution_end".equals(je.eventType())));
+    }
+
     private static void verifyProjectorIsolation(
             String sessionId,
             String runId,
@@ -1846,6 +2042,222 @@ class ExecutionGovernanceHardeningTest {
                 fence,
                 List.of()));
         return fence;
+    }
+
+    private static ExecutionFence prepareAtPrepareToolsPhase(
+            InMemoryAgentStore store,
+            SessionKey sessionKey,
+            RunKey runKey,
+            ModelRef model,
+            AssistantMessage assistantMessage) {
+        ExecutionFence fence = startAcceptedRun(
+                store, sessionKey, runKey, model, RunBudget.unlimited());
+        StoredRun currentRun = store.findRun(runKey).orElseThrow();
+        String tip = store.readActive(sessionKey).session().tipEntryId();
+        RunCheckpoint callModelCp = new RunCheckpoint(
+                runKey,
+                currentRun.revision() + 1L,
+                ExecutionPhase.CALL_MODEL,
+                0,
+                tip,
+                null,
+                null,
+                currentRun.profile(),
+                TurnSnapshot.initial(0),
+                RunAccounting.ZERO,
+                OutputProgress.none(),
+                PendingQueues.empty());
+        currentRun = store.commit(new RunCommit.AdvancePhase(
+                runKey,
+                currentRun.revision(),
+                tip,
+                fence,
+                ExecutionPhase.CALL_MODEL,
+                RunState.RUNNING,
+                callModelCp,
+                List.of())).run();
+        SessionEntry assistantEntry = SessionEntry.message(
+                "asst-" + runKey.runId(),
+                sessionKey.sessionId(),
+                tip,
+                2L,
+                assistantMessage,
+                BASE_TIME);
+        RunCheckpoint prepareToolsCp = new RunCheckpoint(
+                runKey,
+                currentRun.revision() + 1L,
+                ExecutionPhase.PREPARE_TOOLS,
+                0,
+                assistantEntry.id(),
+                assistantEntry.id(),
+                null,
+                currentRun.profile(),
+                TurnSnapshot.initial(0),
+                RunAccounting.ZERO,
+                OutputProgress.none(),
+                PendingQueues.empty());
+        store.commit(new RunCommit.CommitModelResponse(
+                runKey,
+                currentRun.revision(),
+                tip,
+                fence,
+                EntryBatch.single(assistantEntry),
+                RunState.RUNNING,
+                ExecutionPhase.PREPARE_TOOLS,
+                prepareToolsCp,
+                RunAccounting.ZERO,
+                List.of()));
+        return fence;
+    }
+
+    private static RunExecutionStore conflictOnCommitStore(
+            InMemoryAgentStore delegate,
+            String sessionId,
+            Predicate<RunCommit> shouldConflict) {
+        return (RunExecutionStore) Proxy.newProxyInstance(
+                RunExecutionStore.class.getClassLoader(),
+                new Class<?>[] {RunExecutionStore.class},
+                (proxy, method, args) -> {
+                    if ("commit".equals(method.getName())
+                            && args != null
+                            && args.length == 1
+                            && args[0] instanceof RunCommit commit
+                            && shouldConflict.test(commit)) {
+                        throw new SessionConflictException(sessionId, "Simulated CAS conflict");
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+    }
+
+    private static RunEngine.RunHandle toolEndCheckingHandle(
+            InMemoryAgentStore store,
+            RunKey runKey,
+            ToolCatalog catalog,
+            AtomicReference<AgentResult<?>> terminal,
+            CancellationToken cancellation,
+            RunEngine.StopCause stopCause,
+            List<AgentEvent.ToolExecutionEnd> liveEnds,
+            List<Long> liveEndCursors,
+            List<Boolean> durableBeforeEmit) {
+        return new RunEngine.RunHandle() {
+            @Override
+            public RunKey runKey() {
+                return runKey;
+            }
+
+            @Override
+            public CancellationToken cancellation() {
+                return cancellation;
+            }
+
+            @Override
+            public RunEngine.StopCause stopCause() {
+                return stopCause;
+            }
+
+            @Override
+            public void transitionState(RunState target) {
+                // Ignored in focused unit test.
+            }
+
+            @Override
+            public void emit(AgentEvent event) {
+                emit(event, null);
+            }
+
+            @Override
+            public void emit(AgentEvent event, Long journalCursor) {
+                if (event instanceof AgentEvent.ToolExecutionEnd end) {
+                    boolean present = journalCursor != null
+                            && store.readAfter(runKey, 0L, 100).stream()
+                                    .anyMatch(je -> "tool.execution_end".equals(je.eventType())
+                                            && je.cursor() == journalCursor
+                                            && end.toolCallId().equals(
+                                                    je.payload().getString("toolCallId")));
+                    durableBeforeEmit.add(present);
+                    liveEnds.add(end);
+                    liveEndCursors.add(journalCursor);
+                }
+            }
+
+            @Override
+            public void complete(AgentResult<?> result) {
+                terminal.set(result);
+            }
+
+            @Override
+            public List<UserMessage> drainSteering(QueueDrainMode mode) {
+                return List.of();
+            }
+
+            @Override
+            public List<UserMessage> drainFollowUp(QueueDrainMode mode) {
+                return List.of();
+            }
+
+            @Override
+            public OutputContract<?> outputContract() {
+                return null;
+            }
+
+            @Override
+            public ToolCatalog currentToolCatalog() {
+                return catalog;
+            }
+        };
+    }
+
+    private static RunEngine newRunEngineWithStore(
+            InMemoryAgentStore store,
+            RunExecutionStore runStore,
+            ModelProvider provider) {
+        DefaultTokenEstimator estimator = new DefaultTokenEstimator();
+        ContextManager contextManager = new ContextManager(estimator);
+        ProviderRegistry registry = new ProviderRegistry(List.of(provider));
+        RequestPlanner planner = new RequestPlanner(
+                registry,
+                AttachmentPolicy.withDefaults(),
+                estimator,
+                contextManager,
+                ContextPolicy.defaults(),
+                null,
+                null,
+                List.of(),
+                List.of(),
+                FallbackModelRouter.defaults(),
+                null,
+                null);
+        return new RunEngine(
+                new RunEngine.Dependencies(
+                        store,
+                        runStore,
+                        store,
+                        registry,
+                        FallbackModelRouter.defaults(),
+                        planner,
+                        contextManager,
+                        noOpCompaction(),
+                        ContextPolicy.defaults(),
+                        new ToolBatchPreflight(new NetworkntJsonSchemaValidator(), List.of(), List.of()),
+                        new ToolBatchExecutor(),
+                        new StructuredOutputCoordinator(),
+                        List.of(),
+                        ApprovalPolicy.defaults(),
+                        CostEstimator.none(),
+                        new ExecutionAdmissionController(
+                                ExecutionAdmissionPolicy.defaults(), OperationalMetrics.noop()),
+                        ExecutionTraceBridge.noop(),
+                        FIXED_CLOCK,
+                        Duration.ofMinutes(5L),
+                        8,
+                        QueueDrainMode.ONE_AT_A_TIME,
+                        QueueDrainMode.ONE_AT_A_TIME),
+                null,
+                OperationalMetrics.noop());
     }
 
     private static RunEngine newSimpleRunEngine(

@@ -2071,6 +2071,193 @@ public abstract class StoreContract {
         Assertions.assertEquals(safeDiagnostic, decoded0.projectedResult().text());
     }
 
+    /**
+     * Verifies entryless runs (empty initial batch and {@code firstEntryId == null}) preserve
+     * accounting across {@code start} and {@code FinishRun} both when finishing without entries and
+     * when committing a single terminal entry (P1-A).
+     */
+    @Test
+    void startAndFinishEntrylessRunPreservesAccountingAndNullFirstEntryId() {
+        io.github.kongweiguang.ja.ai.model.Usage billed =
+                new io.github.kongweiguang.ja.ai.model.Usage(120L, 30L, 0L, 0L, 0L, 150L);
+        RunAccounting settledAccounting = RunAccounting.ZERO.withConsumed(1, 0, billed);
+        RunAccounting initialUnknown = RunAccounting.ZERO.withUnknownUsage();
+
+        // Case (a): entryless start -> entryless finish retains null entry pointers and accounting.
+        SessionKey emptyKey = SessionKey.of("s-entryless-empty");
+        store.create(emptyKey, "Entryless Empty", Map.of());
+        RunKey emptyRunKey = RunKey.of(emptyKey, "r-entryless-empty");
+        ExecutionFence emptyFence = liveFence("owner-1", 1L, 300L);
+        RunProfileSnapshot emptyProfile = RunProfileSnapshot.fromProfile(
+                RunProfile.defaults("contract-profile", TEST_MODEL),
+                "1.0",
+                "contract-profile-fp",
+                emptyKey);
+        StoredRun emptyInitialRun = new StoredRun(
+                emptyRunKey,
+                RunState.RUNNING,
+                ExecutionPhase.FINALIZE_RUN,
+                0L,
+                emptyFence,
+                null,
+                null,
+                emptyProfile,
+                initialUnknown,
+                null,
+                null,
+                null,
+                null,
+                0,
+                JaErrorCode.RUN_ADMISSION_OUTCOME_UNKNOWN.code(),
+                null,
+                null,
+                T0,
+                T0,
+                null);
+        CommitResult emptyStarted = store.start(new StartRunCommand(
+                emptyKey,
+                0L,
+                null,
+                EntryBatch.of(List.of()),
+                emptyInitialRun,
+                checkpoint(emptyRunKey, 0L, ExecutionPhase.FINALIZE_RUN, null, emptyProfile),
+                "op-entryless-empty",
+                "fp-entryless-empty",
+                emptyFence,
+                List.of(draft("context.compaction_started", null))));
+        Assertions.assertNull(emptyStarted.run().firstEntryId());
+        Assertions.assertNull(emptyStarted.run().finalEntryId());
+        Assertions.assertTrue(emptyStarted.run().accounting().unknownUsagePresent());
+
+        StoredRun emptyTerminal = new StoredRun(
+                emptyRunKey,
+                RunState.COMPLETED,
+                ExecutionPhase.FINALIZE_RUN,
+                emptyStarted.run().revision() + 1L,
+                null,
+                null,
+                null,
+                emptyProfile,
+                settledAccounting,
+                null,
+                null,
+                null,
+                null,
+                0,
+                null,
+                null,
+                null,
+                emptyStarted.run().createdAt(),
+                T0.plusSeconds(5L),
+                T0.plusSeconds(5L));
+        CommitResult emptyFinished = store.commit(new RunCommit.FinishRun(
+                emptyRunKey,
+                emptyStarted.run().revision(),
+                null,
+                emptyFence,
+                EntryBatch.of(List.of()),
+                emptyTerminal,
+                null,
+                null,
+                null,
+                List.of(draft("context.compaction_ended", null))));
+        Assertions.assertNull(emptyFinished.run().firstEntryId());
+        Assertions.assertNull(emptyFinished.run().finalEntryId());
+        Assertions.assertEquals(settledAccounting, emptyFinished.run().accounting());
+
+        StoredRun emptyLoaded = store.findRun(emptyRunKey).orElseThrow();
+        Assertions.assertNull(emptyLoaded.firstEntryId());
+        Assertions.assertNull(emptyLoaded.finalEntryId());
+        Assertions.assertEquals(settledAccounting, emptyLoaded.accounting());
+
+        // Case (b): entryless start -> single-entry finish populates both entry pointers and accounting.
+        SessionKey singleKey = SessionKey.of("s-entryless-single");
+        store.create(singleKey, "Entryless Single", Map.of());
+        RunKey singleRunKey = RunKey.of(singleKey, "r-entryless-single");
+        ExecutionFence singleFence = liveFence("owner-1", 1L, 300L);
+        RunProfileSnapshot singleProfile = RunProfileSnapshot.fromProfile(
+                RunProfile.defaults("contract-profile", TEST_MODEL),
+                "1.0",
+                "contract-profile-fp",
+                singleKey);
+        StoredRun singleInitialRun = new StoredRun(
+                singleRunKey,
+                RunState.RUNNING,
+                ExecutionPhase.FINALIZE_RUN,
+                0L,
+                singleFence,
+                null,
+                null,
+                singleProfile,
+                initialUnknown,
+                null,
+                null,
+                null,
+                null,
+                0,
+                JaErrorCode.RUN_ADMISSION_OUTCOME_UNKNOWN.code(),
+                null,
+                null,
+                T0,
+                T0,
+                null);
+        CommitResult singleStarted = store.start(new StartRunCommand(
+                singleKey,
+                0L,
+                null,
+                EntryBatch.of(List.of()),
+                singleInitialRun,
+                checkpoint(singleRunKey, 0L, ExecutionPhase.FINALIZE_RUN, null, singleProfile),
+                "op-entryless-single",
+                "fp-entryless-single",
+                singleFence,
+                List.of(draft("context.compaction_started", null))));
+        Assertions.assertNull(singleStarted.run().firstEntryId());
+
+        SessionEntry committedEntry = userEntry(
+                "e-entryless-1", singleKey, null, singleStarted.session().version() + 1L, "committed");
+        StoredRun singleTerminal = new StoredRun(
+                singleRunKey,
+                RunState.COMPLETED,
+                ExecutionPhase.FINALIZE_RUN,
+                singleStarted.run().revision() + 1L,
+                null,
+                null,
+                null,
+                singleProfile,
+                settledAccounting,
+                null,
+                null,
+                null,
+                null,
+                0,
+                null,
+                null,
+                null,
+                singleStarted.run().createdAt(),
+                T0.plusSeconds(5L),
+                T0.plusSeconds(5L));
+        CommitResult singleFinished = store.commit(new RunCommit.FinishRun(
+                singleRunKey,
+                singleStarted.run().revision(),
+                null,
+                singleFence,
+                EntryBatch.single(committedEntry),
+                singleTerminal,
+                null,
+                null,
+                null,
+                List.of(draft("context.compaction_ended", committedEntry.id()))));
+        Assertions.assertEquals(committedEntry.id(), singleFinished.run().firstEntryId());
+        Assertions.assertEquals(committedEntry.id(), singleFinished.run().finalEntryId());
+        Assertions.assertEquals(settledAccounting, singleFinished.run().accounting());
+
+        StoredRun singleLoaded = store.findRun(singleRunKey).orElseThrow();
+        Assertions.assertEquals(committedEntry.id(), singleLoaded.firstEntryId());
+        Assertions.assertEquals(committedEntry.id(), singleLoaded.finalEntryId());
+        Assertions.assertEquals(settledAccounting, singleLoaded.accounting());
+    }
+
     /** Starts a run using the contract's canonical profile and initial checkpoint fixtures. */
     private CommitResult startRun(
             SessionKey key,
