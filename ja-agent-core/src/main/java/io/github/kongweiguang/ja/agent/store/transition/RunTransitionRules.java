@@ -15,6 +15,7 @@ import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.store.CancelRequest;
 import io.github.kongweiguang.ja.agent.store.CancelResult;
 import io.github.kongweiguang.ja.agent.store.CancellationIntent;
+import io.github.kongweiguang.ja.agent.store.JournalEventDraft;
 import io.github.kongweiguang.ja.agent.store.RenewResult;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.store.command.RunCommit;
@@ -65,6 +66,96 @@ public final class RunTransitionRules {
 
     /** Prevents instantiation of this stateless rule holder. */
     private RunTransitionRules() {
+    }
+
+    /**
+     * Builds the canonical transaction-owned terminal milestone journal draft for a terminal
+     * {@link RunState} so stores and recovery paths never drift on event naming or payload keys.
+     *
+     * @param terminalState terminal target state ({@code COMPLETED}, {@code CANCELLED}, or {@code FAILED})
+     * @param errorCode optional safe error code
+     * @param errorMessage optional safe diagnostic error message
+     * @param reason optional cancellation or termination reason
+     * @param actor optional actor identifier
+     * @param operationKey optional idempotency key
+     * @return canonical milestone draft
+     * @throws IllegalArgumentException when {@code terminalState} is not terminal
+     */
+    public static JournalEventDraft terminalMilestoneDraft(
+            RunState terminalState,
+            String errorCode,
+            String errorMessage,
+            String reason,
+            String actor,
+            String operationKey) {
+        Objects.requireNonNull(terminalState, "terminalState");
+        if (!terminalState.isTerminal()) {
+            throw new IllegalArgumentException(
+                    "terminalMilestoneDraft requires a terminal state: " + terminalState);
+        }
+        String eventType = switch (terminalState) {
+            case COMPLETED -> "run.completed";
+            case CANCELLED -> EVENT_RUN_CANCELLED;
+            case FAILED -> "run.failed";
+            default -> throw new IllegalArgumentException(
+                    "Unsupported terminal state: " + terminalState);
+        };
+        JsonObject.Builder payload = JsonObject.builder()
+                .put("terminalState", terminalState.name());
+        if (errorCode != null) {
+            payload.put("errorCode", errorCode);
+        }
+        if (errorMessage != null) {
+            payload.put("errorMessage", errorMessage);
+        }
+        if (reason != null) {
+            payload.put("reason", reason);
+        }
+        if (actor != null) {
+            payload.put("actor", actor);
+        }
+        if (operationKey != null) {
+            payload.put("operationKey", operationKey);
+        }
+        return new JournalEventDraft(eventType, null, payload.build());
+    }
+
+    /**
+     * Builds the canonical {@code tool.outcome_unknown} journal draft carrying full tool-intent
+     * coordinates for transaction-owned persistence and client reconciliation.
+     */
+    public static JournalEventDraft toolOutcomeUnknownDraft(
+            String batchId,
+            int callIndex,
+            String toolCallId,
+            String toolName,
+            String executionKey,
+            String reason) {
+        if (batchId == null || batchId.isBlank()) {
+            throw new IllegalArgumentException("batchId cannot be blank");
+        }
+        if (callIndex < 0) {
+            throw new IllegalArgumentException("callIndex cannot be negative");
+        }
+        if (toolCallId == null || toolCallId.isBlank()) {
+            throw new IllegalArgumentException("toolCallId cannot be blank");
+        }
+        if (toolName == null || toolName.isBlank()) {
+            throw new IllegalArgumentException("toolName cannot be blank");
+        }
+        if (executionKey == null || executionKey.isBlank()) {
+            throw new IllegalArgumentException("executionKey cannot be blank");
+        }
+        JsonObject.Builder payload = JsonObject.builder()
+                .put("batchId", batchId)
+                .put("callIndex", callIndex)
+                .put("toolCallId", toolCallId)
+                .put("toolName", toolName)
+                .put("executionKey", executionKey);
+        if (reason != null) {
+            payload.put("reason", reason);
+        }
+        return new JournalEventDraft("tool.outcome_unknown", null, payload.build());
     }
 
     /** Verifies the session header matches the caller's expected optimistic-lock version. */
@@ -574,7 +665,8 @@ public final class RunTransitionRules {
                 resolutionActor,
                 resolutionReason,
                 incoming.updatedAt(),
-                origin);
+                origin,
+                incoming.projectedResult());
     }
 
     /**

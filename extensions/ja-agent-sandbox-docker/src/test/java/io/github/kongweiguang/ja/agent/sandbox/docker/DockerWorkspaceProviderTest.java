@@ -19,6 +19,8 @@ import io.github.kongweiguang.ja.agent.workspace.command.CommandRequest;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -440,10 +442,10 @@ class DockerWorkspaceProviderTest {
     }
 
     @Test
-    void capacityLimitEnforcedWhenAllContainersActiveAndReleasedOnFailedCreateOrRemoval() {
+    void capacityLimitEnforcedWhenAllContainersActiveAndRecoversOnceDaemonRecovers() {
         AtomicInteger runCount = new AtomicInteger();
         AtomicBoolean failNextRun = new AtomicBoolean(false);
-        AtomicBoolean failNextRm = new AtomicBoolean(false);
+        AtomicBoolean daemonDown = new AtomicBoolean(false);
         DockerCliRunner fake = (argv, stdin, timeout, maxBytes, cancel) -> {
             if ("run".equals(argv.get(1))) {
                 if (failNextRun.getAndSet(false)) {
@@ -459,7 +461,7 @@ class DockerWorkspaceProviderTest {
                 return new DockerCliRunner.DockerCliResult(
                         0, out.getBytes(StandardCharsets.UTF_8), new byte[0], false, false, Duration.ZERO);
             }
-            if ("rm".equals(argv.get(1)) && failNextRm.getAndSet(false)) {
+            if (("rm".equals(argv.get(1)) || "inspect".equals(argv.get(1))) && daemonDown.get()) {
                 return new DockerCliRunner.DockerCliResult(
                         1,
                         new byte[0],
@@ -498,18 +500,161 @@ class DockerWorkspaceProviderTest {
             assertEquals(2, runCount.get());
             assertEquals(2, provider.activeContainerCount());
 
-            // Closing ws1 makes it idle; unconfirmed removal retains capacity and blocks s3.
+            // Closing ws1 makes it idle; while daemon stays down, unconfirmed removal holds capacity.
             ws1.close();
-            failNextRm.set(true);
+            daemonDown.set(true);
             assertThrows(
                     WorkspaceException.class,
                     () -> provider.acquire(context("t1", "u1", "s3"), CancellationToken.none()));
             assertEquals(2, runCount.get());
             assertEquals(2, provider.activeContainerCount());
 
+            // A subsequent acquire while the daemon is still failing must keep the slot reserved.
+            assertThrows(
+                    WorkspaceException.class,
+                    () -> provider.acquire(context("t1", "u1", "s3"), CancellationToken.none()));
+            assertEquals(2, runCount.get());
+            assertEquals(2, provider.activeContainerCount());
+
+            // Once the daemon recovers, acquire() retries pendingRemovals and reclaims capacity automatically.
+            daemonDown.set(false);
+            Workspace ws3 = provider.acquire(context("t1", "u1", "s3"), CancellationToken.none());
+            assertEquals("cap-cid-3", ((DockerWorkspace) ws3).containerId());
+            assertEquals(3, runCount.get());
+            assertEquals(2, provider.activeContainerCount());
+
             ws2.close();
+            ws3.close();
             provider.close();
+            assertEquals(0, provider.activeContainerCount());
+        }
+    }
+
+    @Test
+    void ambiguousCreateReservesCapacityForDeterministicNameUntilCleanupOrAbsenceConfirmed() {
+        List<List<String>> calls = new CopyOnWriteArrayList<>();
+        AtomicInteger runCount = new AtomicInteger();
+        AtomicBoolean timeoutNextRun = new AtomicBoolean(true);
+        AtomicBoolean daemonDown = new AtomicBoolean(true);
+        AtomicReference<String> ambiguousName = new AtomicReference<>();
+        DockerCliRunner timeoutFake = (argv, stdin, timeout, maxBytes, cancel) -> {
+            calls.add(List.copyOf(argv));
+            if ("run".equals(argv.get(1))) {
+                runCount.incrementAndGet();
+                if (timeoutNextRun.getAndSet(false)) {
+                    ambiguousName.set(valueAfterFlag(argv, "--name"));
+                    return new DockerCliRunner.DockerCliResult(
+                            -1, new byte[0], new byte[0], true, false, Duration.ofSeconds(1L));
+                }
+                return new DockerCliRunner.DockerCliResult(
+                        0, "recovered-cid\n".getBytes(StandardCharsets.UTF_8), new byte[0], false, false, Duration.ZERO);
+            }
+            if (("rm".equals(argv.get(1)) || "inspect".equals(argv.get(1))) && daemonDown.get()) {
+                return new DockerCliRunner.DockerCliResult(
+                        1,
+                        new byte[0],
+                        "cannot connect to the docker daemon".getBytes(StandardCharsets.UTF_8),
+                        false,
+                        false,
+                        Duration.ZERO);
+            }
+            return new DockerCliRunner.DockerCliResult(
+                    0, new byte[0], new byte[0], false, false, Duration.ZERO);
+        };
+
+        DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20")
+                .maxReusableContainers(1)
+                .build();
+        try (DockerWorkspaceProvider provider = new DockerWorkspaceProvider(options, timeoutFake)) {
+            WorkspaceException timeoutErr = assertThrows(
+                    WorkspaceException.class,
+                    () -> provider.acquire(context("t1", "u1", "s1"), CancellationToken.none()));
+            assertEquals(JaErrorCode.TOOL_TIMEOUT, timeoutErr.errorCode());
+            assertTrue(ambiguousName.get().startsWith("ja-sandbox-" + provider.providerInstanceId() + "-"));
             assertEquals(1, provider.activeContainerCount());
+            assertTrue(calls.contains(List.of("docker", "rm", "-f", ambiguousName.get())));
+
+            // While cleanup keeps failing, the ambiguous container name keeps capacity reserved.
+            assertThrows(
+                    WorkspaceException.class,
+                    () -> provider.acquire(context("t1", "u1", "s2"), CancellationToken.none()));
+            assertEquals(1, runCount.get());
+            assertEquals(1, provider.activeContainerCount());
+
+            // Once daemon recovers, acquire() removes the named container and reclaims capacity.
+            daemonDown.set(false);
+            try (Workspace ws = provider.acquire(context("t1", "u1", "s2"), CancellationToken.none())) {
+                assertEquals("recovered-cid", ((DockerWorkspace) ws).containerId());
+            }
+            assertEquals(2, runCount.get());
+            assertEquals(1, provider.activeContainerCount());
+            provider.close();
+            assertEquals(0, provider.activeContainerCount());
+        }
+
+        // Transport exception during docker run recovers when docker inspect confirms "No such object".
+        calls.clear();
+        runCount.set(0);
+        ambiguousName.set(null);
+        AtomicBoolean throwOnRun = new AtomicBoolean(true);
+        AtomicBoolean failRm = new AtomicBoolean(true);
+        AtomicBoolean inspectReportsAbsent = new AtomicBoolean(false);
+        DockerCliRunner inspectFake = (argv, stdin, timeout, maxBytes, cancel) -> {
+            calls.add(List.copyOf(argv));
+            if ("run".equals(argv.get(1))) {
+                runCount.incrementAndGet();
+                if (throwOnRun.getAndSet(false)) {
+                    ambiguousName.set(valueAfterFlag(argv, "--name"));
+                    throw new UncheckedIOException(new IOException("socket reset"));
+                }
+                return new DockerCliRunner.DockerCliResult(
+                        0, "absent-recovered-cid\n".getBytes(StandardCharsets.UTF_8), new byte[0], false, false, Duration.ZERO);
+            }
+            if ("rm".equals(argv.get(1)) && failRm.get()) {
+                return new DockerCliRunner.DockerCliResult(
+                        1,
+                        new byte[0],
+                        "Error response from daemon: conflict".getBytes(StandardCharsets.UTF_8),
+                        false,
+                        false,
+                        Duration.ZERO);
+            }
+            if ("inspect".equals(argv.get(1)) && inspectReportsAbsent.get()) {
+                return new DockerCliRunner.DockerCliResult(
+                        1,
+                        new byte[0],
+                        ("Error: No such object: " + argv.get(2)).getBytes(StandardCharsets.UTF_8),
+                        false,
+                        false,
+                        Duration.ZERO);
+            }
+            return new DockerCliRunner.DockerCliResult(
+                    0, new byte[0], new byte[0], false, false, Duration.ZERO);
+        };
+
+        try (DockerWorkspaceProvider provider = new DockerWorkspaceProvider(options, inspectFake)) {
+            assertThrows(
+                    UncheckedIOException.class,
+                    () -> provider.acquire(context("t1", "u1", "s1"), CancellationToken.none()));
+            assertEquals(1, provider.activeContainerCount());
+
+            // Non-absent inspect exit 0 does NOT release the reserved capacity slot.
+            assertThrows(
+                    WorkspaceException.class,
+                    () -> provider.acquire(context("t1", "u1", "s2"), CancellationToken.none()));
+            assertEquals(1, runCount.get());
+            assertEquals(1, provider.activeContainerCount());
+
+            // Positive absence confirmation from docker inspect releases capacity for s2.
+            inspectReportsAbsent.set(true);
+            try (Workspace ws = provider.acquire(context("t1", "u1", "s2"), CancellationToken.none())) {
+                assertEquals("absent-recovered-cid", ((DockerWorkspace) ws).containerId());
+            }
+            assertTrue(calls.contains(List.of("docker", "inspect", ambiguousName.get())));
+            assertEquals(2, runCount.get());
+            failRm.set(false);
+            provider.close();
+            assertEquals(0, provider.activeContainerCount());
         }
     }
 

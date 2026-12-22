@@ -4,6 +4,7 @@ package io.github.kongweiguang.ja.agent.store.codec;
 import io.github.kongweiguang.ja.agent.session.attachment.AttachmentRef;
 import io.github.kongweiguang.ja.agent.session.attachment.AttachmentResolver;
 import io.github.kongweiguang.ja.agent.session.attachment.AttachmentWriter;
+import io.github.kongweiguang.ja.agent.tool.ToolResult;
 
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.json.JsonArray;
@@ -44,6 +45,51 @@ import java.util.Objects;
 public final class MessageCodec {
     /** Prevents instantiation of this codec holder. */
     private MessageCodec() {
+    }
+
+    /**
+     * Decoded {@code result_json} envelope separating the durable business receipt from an optional
+     * bounded safe projected output without requiring JDBC schema changes.
+     *
+     * @param result durable business tool result stored at the envelope top level
+     * @param projectedResult optional bounded safe projected result, or {@code null} when absent
+     */
+    public record DecodedIntentResult(ToolResult result, ToolResult projectedResult) {
+    }
+
+    /**
+     * Encodes a tool intent's durable business receipt and optional bounded safe projected output
+     * into a backward-compatible JSON envelope reusing {@link StoreRecordCodec#toolResultToJson}.
+     *
+     * <p>The {@code projectedResult} key is written only when non-null so existing {@code result_json}
+     * rows and legacy readers remain 100% compatible with zero JDBC DDL change.
+     */
+    public static JsonObject encodeIntentResultEnvelope(
+            ToolResult result, ToolResult projectedResult) {
+        Objects.requireNonNull(result, "result");
+        JsonObject base = StoreRecordCodec.toolResultToJson(result);
+        if (projectedResult == null) {
+            return base;
+        }
+        JsonObject.Builder builder = JsonObject.builder();
+        base.fields().forEach(builder::put);
+        builder.put("projectedResult", StoreRecordCodec.toolResultToJson(projectedResult));
+        return builder.build();
+    }
+
+    /**
+     * Decodes a backward-compatible {@code result_json} envelope reusing
+     * {@link StoreRecordCodec#toolResultFromJson}, returning {@code null} for
+     * {@link DecodedIntentResult#projectedResult()} when the optional field is absent or null.
+     */
+    public static DecodedIntentResult decodeIntentResultEnvelope(JsonObject json) {
+        Objects.requireNonNull(json, "json");
+        ToolResult result = StoreRecordCodec.toolResultFromJson(json);
+        JsonValue projectedValue = json.get("projectedResult");
+        ToolResult projectedResult = (projectedValue == null || projectedValue instanceof JsonNull)
+                ? null
+                : StoreRecordCodec.toolResultFromJson(projectedValue);
+        return new DecodedIntentResult(result, projectedResult);
     }
 
     /** Encodes every sealed message and content variant inline without vendor-specific types. */

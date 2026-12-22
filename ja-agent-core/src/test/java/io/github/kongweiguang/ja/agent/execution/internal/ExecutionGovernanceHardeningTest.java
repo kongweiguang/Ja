@@ -54,6 +54,7 @@ import io.github.kongweiguang.ja.agent.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.session.SessionReadView;
 import io.github.kongweiguang.ja.agent.store.JournalEvent;
+import io.github.kongweiguang.ja.agent.store.JournalEventDraft;
 import io.github.kongweiguang.ja.agent.store.RecoveryCursor;
 import io.github.kongweiguang.ja.agent.store.RenewResult;
 import io.github.kongweiguang.ja.agent.store.RunExecutionStore;
@@ -508,7 +509,7 @@ class ExecutionGovernanceHardeningTest {
                 ToolExecutionPolicy.defaults(),
                 CancellationToken.none(),
                 true,
-                emitted::add,
+                (AgentEvent event) -> emitted.add(event),
                 recordingOutcomeListener(persistedOutcome));
 
         assertEquals(1, ledger.get());
@@ -920,6 +921,284 @@ class ExecutionGovernanceHardeningTest {
             assertEquals(1, admissionWaits.size());
             assertFalse(admissionWaits.getFirst().isNegative());
         }
+    }
+
+    /** P1-14 P2: admission wait records admitted=true on success and admitted=false on rejection. */
+    @Test
+    void admissionWaitRecordsAdmittedOutcomeTag() {
+        List<Boolean> outcomes = new ArrayList<>();
+        OperationalMetrics metrics = new OperationalMetrics() {
+            @Override
+            public void recordAdmissionWait(Duration waitDuration, boolean admitted) {
+                outcomes.add(admitted);
+            }
+        };
+        ExecutionAdmissionPolicy singleSlot = new ExecutionAdmissionPolicy(
+                1, 1, 1, 1, Duration.ofMillis(40L));
+        ExecutionAdmissionController controller = new ExecutionAdmissionController(singleSlot, metrics);
+        try (ExecutionAdmissionController.AdmissionPermit held =
+                controller.acquireRun("t-admit", CancellationToken.none())) {
+            JaException rejected = assertThrows(
+                    JaException.class,
+                    () -> controller.acquireRun("t-admit", CancellationToken.none()));
+            assertEquals(JaErrorCode.EXECUTION_REJECTED, rejected.errorCode());
+        }
+        assertEquals(List.of(true, false), outcomes);
+    }
+
+    /** P1-R2 + P1-R5: throwing and null-returning projectors isolate raw receipts across journal, live, and recovery. */
+    @Test
+    void projectorFailureAndNullReturnIsolateRawReceiptFromJournalLiveAndRecovery() {
+        String privateSuccessMarker = "PRIVATE_MARKER_SECRET_999";
+        String oversizedReceipt = privateSuccessMarker + "-" + "R".repeat(512);
+        ToolOutputProjector throwingProjector = (ctx, tool, result) -> {
+            throw new IllegalStateException("projector boom");
+        };
+        ToolOutputProjector nullProjector = (ctx, tool, result) -> null;
+
+        verifyProjectorIsolation(
+                "s-iso-throw", "r-iso-throw", "exec-iso-throw", oversizedReceipt, false, throwingProjector);
+        verifyProjectorIsolation(
+                "s-iso-null", "r-iso-null", "exec-iso-null", oversizedReceipt, false, nullProjector);
+        verifyProjectorIsolation(
+                "s-iso-null-err",
+                "r-iso-null-err",
+                "exec-iso-null-err",
+                "PRIVATE_ERROR_MARKER_888-" + "E".repeat(512),
+                true,
+                nullProjector);
+    }
+
+    /** P1-R5: terminal USER_CANCEL commits canonical run.cancelled rather than run.failed. */
+    @Test
+    void terminalMilestoneUsesCanonicalRunCancelledEvent() {
+        InMemoryAgentStore store = new InMemoryAgentStore(FIXED_CLOCK);
+        SessionKey session = new SessionKey("t", "u", "s-rcancel-evt");
+        RunKey runKey = RunKey.of(session, "r-rcancel-evt");
+        ExecutionFence fence = startAcceptedRun(
+                store, session, runKey, ModelRef.mock("m"), RunBudget.unlimited());
+        RunEngine engine = newSimpleRunEngine(
+                store,
+                neverCalledProvider(),
+                ContextPolicy.defaults(),
+                noOpCompaction(),
+                OperationalMetrics.noop());
+        AtomicReference<AgentResult<?>> terminal = new AtomicReference<>();
+        try (CancellationTokenSource cancel = new CancellationTokenSource()) {
+            cancel.cancel("User pressed stop");
+            RunEngine.RunHandle handle = testHandle(
+                    runKey,
+                    new ToolCatalog().freeze(),
+                    terminal,
+                    cancel,
+                    RunEngine.StopCause.USER_CANCEL);
+            engine.advance(new ExecutionSegment(handle, fence, null, null, null));
+        }
+        assertEquals(RunState.CANCELLED, terminal.get().state());
+        List<String> eventTypes = store.readAfter(runKey, 0L, 50).stream()
+                .map(JournalEvent::eventType)
+                .toList();
+        assertTrue(eventTypes.contains("run.cancelled"), "Expected run.cancelled, got " + eventTypes);
+        assertFalse(eventTypes.contains("run.failed"), "CANCELLED must not emit run.failed");
+    }
+
+    private static void verifyProjectorIsolation(
+            String sessionId,
+            String runId,
+            String executionKey,
+            String rawReceiptText,
+            boolean rawIsError,
+            ToolOutputProjector projector) {
+        InMemoryAgentStore store = new InMemoryAgentStore(FIXED_CLOCK);
+        SessionKey sessionKey = new SessionKey("t", "u", sessionId);
+        RunKey runKey = RunKey.of(sessionKey, runId);
+        ExecutionFence fence = startAcceptedRun(
+                store, sessionKey, runKey, ModelRef.mock("m"), RunBudget.unlimited());
+
+        AgentTool tool = new AgentTool() {
+            @Override
+            public ToolDefinition definition() {
+                return new ToolDefinition("ledger_op", "desc", JsonObject.builder().put("type", "object").build());
+            }
+
+            @Override
+            public ToolFlags flags() {
+                return ToolFlags.builder().readOnly(false).replayPolicy(ReplayPolicy.NEVER).build();
+            }
+
+            @Override
+            public CompletionStage<ToolResult> execute(
+                    ToolCallContext context,
+                    JsonObject arguments,
+                    CancellationToken cancellation,
+                    ToolUpdateSink updates) {
+                ToolResult result = rawIsError
+                        ? ToolResult.error(rawReceiptText)
+                        : ToolResult.text(rawReceiptText);
+                return CompletableFuture.completedFuture(result);
+            }
+        };
+        String batchId = "b-" + runId;
+        ToolIntent prepared = preparedIntent(runKey, batchId, tool, executionKey);
+        StoredRun currentRun = store.findRun(runKey).orElseThrow();
+        String tip = store.readActive(sessionKey).session().tipEntryId();
+        // Walk legal phase order PREPARE_TURN -> CALL_MODEL -> PREPARE_TOOLS before PrepareToolBatch.
+        for (ExecutionPhase step : List.of(ExecutionPhase.CALL_MODEL, ExecutionPhase.PREPARE_TOOLS)) {
+            RunCheckpoint stepCheckpoint = new RunCheckpoint(
+                    runKey,
+                    currentRun.revision() + 1L,
+                    step,
+                    0,
+                    tip,
+                    null,
+                    null,
+                    currentRun.profile(),
+                    TurnSnapshot.initial(0),
+                    RunAccounting.ZERO,
+                    OutputProgress.none(),
+                    PendingQueues.empty());
+            currentRun = store.commit(new RunCommit.AdvancePhase(
+                    runKey,
+                    currentRun.revision(),
+                    tip,
+                    fence,
+                    step,
+                    RunState.RUNNING,
+                    stepCheckpoint,
+                    List.of())).run();
+        }
+        RunCheckpoint prepareCheckpoint = new RunCheckpoint(
+                runKey,
+                currentRun.revision() + 1L,
+                ExecutionPhase.EXECUTE_TOOLS,
+                0,
+                tip,
+                tip,
+                batchId,
+                currentRun.profile(),
+                TurnSnapshot.initial(0),
+                RunAccounting.ZERO,
+                OutputProgress.none(),
+                PendingQueues.empty());
+        store.commit(new RunCommit.PrepareToolBatch(
+                runKey,
+                currentRun.revision(),
+                tip,
+                fence,
+                EntryBatch.of(List.of()),
+                List.of(prepared),
+                null,
+                currentRun.state(),
+                ExecutionPhase.EXECUTE_TOOLS,
+                prepareCheckpoint,
+                List.of()));
+
+        AtomicReference<Long> expectedCursor = new AtomicReference<>();
+        AtomicReference<Long> liveCursor = new AtomicReference<>();
+        AtomicReference<AgentEvent.ToolExecutionEnd> liveEnd = new AtomicReference<>();
+        List<String> order = new ArrayList<>();
+
+        ToolBatchExecutor.IntentLifecycleListener listener =
+                new ToolBatchExecutor.IntentLifecycleListener() {
+                    @Override
+                    public void onRunning(ToolIntent runningIntent, int attempt) {
+                        StoredRun run = store.findRun(runKey).orElseThrow();
+                        store.commit(new RunCommit.RecordToolIntentRunning(
+                                runKey,
+                                run.revision(),
+                                tip,
+                                fence,
+                                runningIntent.batchId(),
+                                runningIntent.callIndex(),
+                                attempt,
+                                List.of()));
+                    }
+
+                    @Override
+                    public void onOutcome(ToolIntent updatedIntent) {
+                        onOutcome(updatedIntent, List.of());
+                    }
+
+                    @Override
+                    public CommitResult onOutcome(ToolIntent updatedIntent, List<JournalEventDraft> events) {
+                        StoredRun run = store.findRun(runKey).orElseThrow();
+                        CommitResult committed = store.commit(new RunCommit.CommitToolIntentResult(
+                                runKey,
+                                run.revision(),
+                                tip,
+                                fence,
+                                updatedIntent.batchId(),
+                                updatedIntent.callIndex(),
+                                updatedIntent.state(),
+                                updatedIntent.result(),
+                                events,
+                                updatedIntent.projectedResult()));
+                        order.add("commit");
+                        committed.appendedEvents().stream()
+                                .filter(event -> "tool.execution_end".equals(event.eventType()))
+                                .findFirst()
+                                .ifPresent(event -> expectedCursor.set(event.cursor()));
+                        return committed;
+                    }
+                };
+
+        ToolBatchExecutor executor = new ToolBatchExecutor(
+                projector,
+                ApprovalPolicy.defaults(),
+                List.of(),
+                ExecutionTraceBridge.noop(),
+                null,
+                FIXED_CLOCK);
+        ToolCatalog catalog = new ToolCatalog().register(tool).freeze();
+        ToolBatchExecutor.BatchOutcome outcome = executor.execute(
+                runKey,
+                List.of(prepared),
+                catalog,
+                ToolExecutionPolicy.defaults(),
+                CancellationToken.none(),
+                true,
+                (event, cursor) -> {
+                    if (event instanceof AgentEvent.ToolExecutionEnd end) {
+                        order.add("emit");
+                        liveEnd.set(end);
+                        liveCursor.set(cursor);
+                    }
+                },
+                listener);
+
+        ToolIntent storedIntent = store.findAllIntents(runKey).getFirst();
+        ToolIntentState expectedState = rawIsError ? ToolIntentState.FAILED : ToolIntentState.SUCCEEDED;
+        assertEquals(expectedState, outcome.intents().getFirst().state());
+        assertEquals(expectedState, storedIntent.state());
+        assertEquals(rawReceiptText, storedIntent.result().text());
+        assertEquals(List.of("commit", "emit"), order);
+        assertEquals(expectedCursor.get(), liveCursor.get());
+
+        String privateMarker = rawReceiptText.substring(0, rawReceiptText.indexOf('-'));
+        List<JournalEvent> journalEnds = store.readAfter(runKey, 0L, 50).stream()
+                .filter(event -> "tool.execution_end".equals(event.eventType()))
+                .toList();
+        assertEquals(1, journalEnds.size());
+        assertFalse(journalEnds.getFirst().payload().toString().contains(privateMarker));
+        assertEquals(rawIsError, liveEnd.get().result().isError());
+        assertFalse(liveEnd.get().result().text().contains(privateMarker));
+        assertFalse(((TextContent) outcome.messages().getFirst().content().getFirst())
+                .text()
+                .contains(privateMarker));
+
+        ToolBatchExecutor.BatchOutcome recovered = executor.execute(
+                runKey,
+                List.of(storedIntent),
+                catalog,
+                ToolExecutionPolicy.defaults(),
+                CancellationToken.none(),
+                true,
+                event -> {},
+                ToolBatchExecutor.IntentLifecycleListener.noop());
+        assertEquals(rawIsError, recovered.messages().getFirst().isError());
+        assertFalse(((TextContent) recovered.messages().getFirst().content().getFirst())
+                .text()
+                .contains(privateMarker));
     }
 
     private static AgentTool sideEffectTool(String name, AtomicInteger ledger, String receipt) {

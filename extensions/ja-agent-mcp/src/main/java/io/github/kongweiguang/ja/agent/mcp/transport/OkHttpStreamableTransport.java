@@ -38,6 +38,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.SSLHandshakeException;
 import okhttp3.Call;
 import okhttp3.MediaType;
@@ -46,6 +47,7 @@ import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
+import okio.BufferedSink;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -344,7 +346,13 @@ final class OkHttpStreamableTransport implements HttpTransport, McpTransport, Au
         throw JaException.invalidArgument("MCP request id must be numeric");
     }
 
-    /** Converts the neutral request to OkHttp while preserving the shared transport's media semantics. */
+    /**
+     * Converts the neutral request to OkHttp while preserving the shared transport's media semantics.
+     *
+     * <p>Non-GET/HEAD bodies are wrapped in {@link OneShotJsonRequestBody} so OkHttp 4.12.0's
+     * {@code RetryAndFollowUpInterceptor} cannot transparently replay non-idempotent MCP POSTs on
+     * retryable HTTP responses such as {@code 503} with {@code Retry-After: 0}.
+     */
     private static Request toOkHttpRequest(HttpRequestSpec spec) {
         try {
             Request.Builder builder = new Request.Builder().url(spec.uri().toString());
@@ -353,12 +361,57 @@ final class OkHttpStreamableTransport implements HttpTransport, McpTransport, Au
             if ("GET".equals(method) || "HEAD".equals(method)) {
                 builder.method(method, null);
             } else {
-                builder.method(method, RequestBody.create(spec.body() == null ? "" : spec.body(), JSON));
+                builder.method(method, new OneShotJsonRequestBody(spec.body() == null ? "" : spec.body()));
             }
             return builder.build();
         } catch (IllegalArgumentException error) {
             throw JaException.invalidArgument("Invalid HTTP request: "
                     + SensitiveDataSanitizer.sanitizeDiagnostic(error.getMessage(), MAX_ERROR_BODY_CHARS));
+        }
+    }
+
+    /**
+     * Non-repeatable UTF-8 JSON request body that disables OkHttp's internal HTTP retry/replay path.
+     *
+     * <p>OkHttp 4.12.0's {@code RetryAndFollowUpInterceptor} retries {@code HTTP 503} responses
+     * carrying {@code Retry-After: 0} even when {@code retryOnConnectionFailure(false)} is set,
+     * unless {@link #isOneShot()} returns {@code true}. Pre-encoding UTF-8 bytes preserves the
+     * exact {@code Content-Length} header while guaranteeing at-most-once transmission.
+     */
+    private static final class OneShotJsonRequestBody extends RequestBody {
+        private final byte[] bytes;
+        private final AtomicBoolean written = new AtomicBoolean();
+
+        /** Pre-encodes the JSON payload once so length and wire bytes remain identical. */
+        private OneShotJsonRequestBody(String body) {
+            this.bytes = body.getBytes(StandardCharsets.UTF_8);
+        }
+
+        /** Returns the UTF-8 JSON media type expected by Streamable HTTP MCP endpoints. */
+        @Override
+        public MediaType contentType() {
+            return JSON;
+        }
+
+        /** Returns the exact encoded UTF-8 byte length for {@code Content-Length}. */
+        @Override
+        public long contentLength() {
+            return bytes.length;
+        }
+
+        /** Marks this body one-shot so OkHttp never replays non-idempotent MCP POST requests. */
+        @Override
+        public boolean isOneShot() {
+            return true;
+        }
+
+        /** Writes the encoded payload at most once, failing closed on any unexpected second attempt. */
+        @Override
+        public void writeTo(BufferedSink sink) throws IOException {
+            if (!written.compareAndSet(false, true)) {
+                throw new IOException("MCP JSON request body can only be written once");
+            }
+            sink.write(bytes);
         }
     }
 

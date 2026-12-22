@@ -36,6 +36,8 @@ import io.github.kongweiguang.ja.agent.execution.PendingQueues;
 import io.github.kongweiguang.ja.agent.execution.RecoveryValidationResult;
 import io.github.kongweiguang.ja.agent.execution.RunCheckpoint;
 import io.github.kongweiguang.ja.agent.execution.TurnSnapshot;
+import io.github.kongweiguang.ja.agent.governance.BudgetTracker;
+import io.github.kongweiguang.ja.agent.governance.CostEstimator;
 import io.github.kongweiguang.ja.agent.governance.ExecutionAdmissionController;
 import io.github.kongweiguang.ja.agent.governance.RunAccounting;
 import io.github.kongweiguang.ja.agent.governance.RunBudget;
@@ -189,6 +191,8 @@ public final class AgentSession implements AutoCloseable {
     private final Map<String, DefaultAgentRun<?>> suspendedRunsById = new LinkedHashMap<>();
     /** Non-terminal handles retained for reconciliation (e.g. ambiguous start/dispatch, replay). */
     private final Map<String, DefaultAgentRun<?>> reconcilableRunsById = new LinkedHashMap<>();
+    /** All non-terminal observer handles per runId so every caller converges on one terminal result. */
+    private final Map<String, List<DefaultAgentRun<?>>> observersByRunId = new LinkedHashMap<>();
     /** Deferred wakeup/cancel markers recorded while an exiting segment still holds the session permit. */
     private final Map<String, EnumSet<PendingSignal>> pendingSignals = new LinkedHashMap<>();
     private final Map<String, String> pendingAbortReasons = new LinkedHashMap<>();
@@ -271,7 +275,9 @@ public final class AgentSession implements AutoCloseable {
             PendingChildScheduler pendingChildScheduler,
             PendingResumeScheduler pendingResumeScheduler,
             Runnable beginAdmission,
-            Runnable endAdmission) {
+            Runnable endAdmission,
+            CostEstimator costEstimator,
+            Duration ttftTimeout) {
         /** Validates required collaborators and snapshots the middleware list defensively. */
         SessionDependencies {
             Objects.requireNonNull(sessionStore, "sessionStore");
@@ -325,6 +331,7 @@ public final class AgentSession implements AutoCloseable {
             endAdmission = endAdmission == null ? () -> {
                 // Optional barrier omitted.
             } : endAdmission;
+            costEstimator = costEstimator == null ? CostEstimator.none() : costEstimator;
         }
     }
 
@@ -540,6 +547,7 @@ public final class AgentSession implements AutoCloseable {
                         profileSnapshot.maxTokens(),
                         profileSnapshot.temperature());
                 createdRun.fence(committed.run().fence());
+                createdRun.onCommittedEvents(committed.appendedEvents());
                 createdRun.registerObservers();
                 ExecutionFence effectiveFence = committed.run().fence();
                 ExecutionSegment segment = new ExecutionSegment(
@@ -548,6 +556,7 @@ public final class AgentSession implements AutoCloseable {
                     activeRun = createdRun;
                     activePermit = permit;
                     activeSegment = segment;
+                    registerObserverLocked(createdRun);
                 }
                 transferred = true;
                 dispatchSegment(createdRun, segment);
@@ -606,8 +615,21 @@ public final class AgentSession implements AutoCloseable {
             DefaultAgentRun<?> restored = restoredTerminalRun(stored, contract);
             return Optional.of(restored);
         }
-        return Optional.of(DefaultAgentRun.restoredSnapshot(
-                stored, contract, deps.liveEventChannel(), deps.streamEpoch(), deps.clock(), this::abortHandle));
+        synchronized (stateLock) {
+            DefaultAgentRun<?> existing = liveOrSuspendedLocked(runId);
+            if (existing != null) {
+                return Optional.of(existing);
+            }
+            DefaultAgentRun<?> cached = terminalCache.get(runId);
+            if (cached != null) {
+                return Optional.of(cached);
+            }
+            DefaultAgentRun<?> snapshot = DefaultAgentRun.restoredSnapshot(
+                    stored, contract, deps.liveEventChannel(), deps.streamEpoch(), deps.clock(), this::abortHandle);
+            reconcilableRunsById.put(runId, snapshot);
+            registerObserverLocked(snapshot);
+            return Optional.of(snapshot);
+        }
     }
 
     /** Reconstructs a terminal run handle with restored {@code finalMessage} and decoded DTO. */
@@ -721,7 +743,9 @@ public final class AgentSession implements AutoCloseable {
                 checkpoint.accounting(),
                 checkpoint.output(),
                 checkpoint.queues());
-        List<JournalEventDraft> drafts = List.of(new JournalEventDraft(
+        String sanitizedReason = SensitiveDataSanitizer.sanitizeDiagnostic(
+                request.reason(), MAX_DIAGNOSTIC_CHARS);
+        JournalEventDraft resolutionDraft = new JournalEventDraft(
                 "tool.outcome_resolved",
                 checkpoint.expectedTipEntryId(),
                 JsonObject.builder()
@@ -730,9 +754,25 @@ public final class AgentSession implements AutoCloseable {
                         .put("toolCallId", target.toolCallId())
                         .put("disposition", request.disposition().name())
                         .put("actor", request.actor())
-                        .put("reason", SensitiveDataSanitizer.sanitizeDiagnostic(
-                                request.reason(), MAX_DIAGNOSTIC_CHARS))
-                        .build()));
+                        .put("reason", sanitizedReason)
+                        .build());
+        List<JournalEventDraft> drafts;
+        if (targetState.isTerminal()) {
+            String errorCode = targetState == RunState.CANCELLED
+                    ? JaErrorCode.CANCELLED.code()
+                    : JaErrorCode.RUN_OUTCOME_UNKNOWN.code();
+            drafts = List.of(
+                    resolutionDraft,
+                    RunTransitionRules.terminalMilestoneDraft(
+                            targetState,
+                            errorCode,
+                            sanitizedReason,
+                            sanitizedReason,
+                            request.actor(),
+                            request.operationKey()));
+        } else {
+            drafts = List.of(resolutionDraft);
+        }
         RunCommit.ResolveUnknownOutcome commit = new RunCommit.ResolveUnknownOutcome(
                 runKey,
                 request.expectedRevision(),
@@ -774,7 +814,7 @@ public final class AgentSession implements AutoCloseable {
                     || result.run().state() == RunState.CANCEL_REQUESTED) {
                 dispatchResolvedRun(result.run());
             } else if (result.run().state().isTerminal()) {
-                completeAndEvictParkedRun(result.run(), request.reason());
+                completeAndEvictParkedRun(result.run(), request.reason(), result.appendedEvents());
             }
         }
         return result;
@@ -823,6 +863,18 @@ public final class AgentSession implements AutoCloseable {
                     promptSections,
                     tools,
                     0L);
+            long startNanos = System.nanoTime();
+            Instant startedAt = deps.clock().instant();
+            BudgetTracker budgetTracker = new BudgetTracker(
+                    profile.defaultBudget(),
+                    RunAccounting.ZERO,
+                    deps.costEstimator(),
+                    deps.clock(),
+                    startedAt);
+            Instant deadlineInstant = budgetTracker.remainingBudgetDuration(Duration.ZERO)
+                    .map(remaining -> startedAt.plus(remaining))
+                    .orElse(null);
+            int modelCallsBefore = budgetTracker.snapshot(Duration.ZERO).modelCalls();
             CompactionOutcome outcome = deps.compactionStrategy().compact(
                     tree,
                     deps.contextPolicy(),
@@ -830,12 +882,23 @@ public final class AgentSession implements AutoCloseable {
                     fixedRequestTokens,
                     usage.effectiveInputTokens(),
                     usage.source(),
+                    budgetTracker,
+                    deadlineInstant,
+                    deps.ttftTimeout(),
                     permit.cancellation());
+            Duration elapsed = Duration.ofNanos(Math.max(0L, System.nanoTime() - startNanos));
+            // Only record summary usage when the strategy did not already settle against the tracker.
+            if (budgetTracker.snapshot(elapsed).modelCalls() == modelCallsBefore
+                    && outcome.summaryUsage() != null
+                    && outcome.summaryUsage().totalTokens() > 0) {
+                budgetTracker.recordCompactionUsage(profile.defaultModel(), outcome.summaryUsage());
+            }
+            RunAccounting accounting = budgetTracker.snapshot(elapsed);
             if (!outcome.isApplied()) {
                 return outcome;
             }
             permit.cancellation().throwIfCancelled();
-            commitManualCompactionEntry(expectedSnapshot, outcome.payload(), request);
+            commitManualCompactionEntry(expectedSnapshot, outcome.payload(), request, accounting);
             contextManager.invalidateAnchor();
             return outcome;
         }
@@ -915,12 +978,23 @@ public final class AgentSession implements AutoCloseable {
     public <T> ChildRunHandle<T> spawnChild(String parentRunId, ChildRunRequest<T> request) {
         Objects.requireNonNull(parentRunId, "parentRunId");
         Objects.requireNonNull(request, "request");
-        RunKey parentKey = RunKey.of(key, parentRunId);
-        StoredRun parent = deps.runStore().findRun(parentKey)
-                .orElseThrow(() -> JaException.invalidArgument("Unknown parent run: " + parentRunId));
-        CancellationToken parentCancellation = liveCancellation(parentRunId);
-        return deps.subRunExecutor().spawn(
-                parentKey, parent.profile(), parent.subrunDepth(), request, parentCancellation);
+        // Share the runtime admission barrier with startResolved so drain() rejects spawnChild
+        // before any durable child session or run record is written.
+        deps.beginAdmission().run();
+        try {
+            if (!deps.acceptsNewWork().getAsBoolean()) {
+                throw JaException.executionRejected(
+                        "Agent runtime is not accepting new child runs (draining or closing)");
+            }
+            RunKey parentKey = RunKey.of(key, parentRunId);
+            StoredRun parent = deps.runStore().findRun(parentKey)
+                    .orElseThrow(() -> JaException.invalidArgument("Unknown parent run: " + parentRunId));
+            CancellationToken parentCancellation = liveCancellation(parentRunId);
+            return deps.subRunExecutor().spawn(
+                    parentKey, parent.profile(), parent.subrunDepth(), request, parentCancellation);
+        } finally {
+            deps.endAdmission().run();
+        }
     }
 
     /** Waits up to {@code timeout} for child runs owned by {@code parentRunId}. */
@@ -981,12 +1055,21 @@ public final class AgentSession implements AutoCloseable {
         DefaultAgentRun<?> active;
         List<DefaultAgentRun<?>> suspended;
         List<DefaultAgentRun<?>> reconcilable;
+        List<DefaultAgentRun<?>> observers = new ArrayList<>();
         synchronized (stateLock) {
             active = activeRun;
             suspended = new ArrayList<>(suspendedRunsById.values());
             suspendedRunsById.clear();
             reconcilable = new ArrayList<>(reconcilableRunsById.values());
             reconcilableRunsById.clear();
+            for (List<DefaultAgentRun<?>> list : observersByRunId.values()) {
+                for (DefaultAgentRun<?> observer : list) {
+                    if (!containsIdentity(observers, observer)) {
+                        observers.add(observer);
+                    }
+                }
+            }
+            observersByRunId.clear();
         }
         try {
             // Mark shutdown BEFORE cancelling active permit tokens so RunEngine and post-advance
@@ -1000,6 +1083,9 @@ public final class AgentSession implements AutoCloseable {
             for (DefaultAgentRun<?> run : reconcilable) {
                 run.markShutdownRequested();
             }
+            for (DefaultAgentRun<?> run : observers) {
+                run.markShutdownRequested();
+            }
             lifecycle.cancelActive(abortReason);
             for (DefaultAgentRun<?> run : suspended) {
                 if (run != active) {
@@ -1007,6 +1093,11 @@ public final class AgentSession implements AutoCloseable {
                 }
             }
             for (DefaultAgentRun<?> run : reconcilable) {
+                if (run != active) {
+                    run.detachForShutdown();
+                }
+            }
+            for (DefaultAgentRun<?> run : observers) {
                 if (run != active) {
                     run.detachForShutdown();
                 }
@@ -1025,6 +1116,7 @@ public final class AgentSession implements AutoCloseable {
                 activeSegment = null;
                 suspendedRunsById.clear();
                 reconcilableRunsById.clear();
+                observersByRunId.clear();
                 pendingSignals.clear();
                 pendingAbortReasons.clear();
                 terminalCache.clear();
@@ -1458,6 +1550,7 @@ public final class AgentSession implements AutoCloseable {
                 activeRun = run;
                 activePermit = permit;
                 activeSegment = segment;
+                registerObserverLocked(run);
             }
             transferred = true;
             dispatchSegment(run, segment);
@@ -1536,6 +1629,48 @@ public final class AgentSession implements AutoCloseable {
         }
     }
 
+    /** Returns {@code true} when runtime or session shutdown requested detachment of {@code runId}. */
+    boolean isShutdownRequested(String runId) {
+        if (lifecycle.isClosing() || lifecycle.isClosed()) {
+            return true;
+        }
+        synchronized (stateLock) {
+            DefaultAgentRun<?> live = liveOrSuspendedLocked(runId);
+            return live != null && live.isShutdownRequested();
+        }
+    }
+
+    /**
+     * Marks shutdown intent on all local handles for {@code runId} before cancelling their
+     * cooperative token so rolling shutdown never masquerades as durable user cancellation.
+     */
+    void interruptLocalForShutdown(String runId, String reason) {
+        Objects.requireNonNull(runId, "runId");
+        String safeReason = normalizeAbortReason(reason);
+        List<DefaultAgentRun<?>> targets;
+        synchronized (stateLock) {
+            targets = new ArrayList<>(2);
+            DefaultAgentRun<?> live = liveOrSuspendedLocked(runId);
+            if (live != null) {
+                targets.add(live);
+            }
+            List<DefaultAgentRun<?>> observers = observersByRunId.get(runId);
+            if (observers != null) {
+                for (DefaultAgentRun<?> observer : observers) {
+                    if (!containsIdentity(targets, observer)) {
+                        targets.add(observer);
+                    }
+                }
+            }
+        }
+        for (DefaultAgentRun<?> target : targets) {
+            target.markShutdownRequested();
+            if (!target.state().isTerminal()) {
+                target.cancellationSource().cancel(safeReason);
+            }
+        }
+    }
+
     /**
      * Reconciles locally pinned non-terminal handles against authoritative store state using
      * batched {@code findRunStatuses}; performs zero store IO when no handle is pinned locally.
@@ -1547,26 +1682,26 @@ public final class AgentSession implements AutoCloseable {
         synchronized (stateLock) {
             if (suspendedRunsById.isEmpty()
                     && reconcilableRunsById.isEmpty()
+                    && observersByRunId.isEmpty()
                     && activeRun == null) {
                 return 0;
             }
-            pinnedKeys = new ArrayList<>(
-                    suspendedRunsById.size()
-                            + reconcilableRunsById.size()
-                            + (activeRun == null ? 0 : 1));
+            Map<String, RunKey> uniqueKeys = new LinkedHashMap<>();
             for (DefaultAgentRun<?> run : suspendedRunsById.values()) {
-                pinnedKeys.add(run.runKey());
+                uniqueKeys.putIfAbsent(run.runId(), run.runKey());
             }
             for (DefaultAgentRun<?> run : reconcilableRunsById.values()) {
-                if (!suspendedRunsById.containsKey(run.runId())) {
-                    pinnedKeys.add(run.runKey());
+                uniqueKeys.putIfAbsent(run.runId(), run.runKey());
+            }
+            for (List<DefaultAgentRun<?>> list : observersByRunId.values()) {
+                for (DefaultAgentRun<?> run : list) {
+                    uniqueKeys.putIfAbsent(run.runId(), run.runKey());
                 }
             }
-            if (activeRun != null
-                    && !suspendedRunsById.containsKey(activeRun.runId())
-                    && !reconcilableRunsById.containsKey(activeRun.runId())) {
-                pinnedKeys.add(activeRun.runKey());
+            if (activeRun != null) {
+                uniqueKeys.putIfAbsent(activeRun.runId(), activeRun.runKey());
             }
+            pinnedKeys = new ArrayList<>(uniqueKeys.values());
         }
         return deps.runReconciler().reconcile(
                 pinnedKeys,
@@ -1586,29 +1721,9 @@ public final class AgentSession implements AutoCloseable {
         }
     }
 
-    /** Completes and evicts a locally pinned handle once another node committed termination. */
+    /** Completes and evicts all locally registered observer handles once durable termination is confirmed. */
     private void applyReconciledTerminal(RunReconciler.ReconciledTerminal terminal) {
-        RunKey runKey = terminal.storedRun().key();
-        DefaultAgentRun<?> handle;
-        synchronized (stateLock) {
-            handle = suspendedRunsById.remove(runKey.runId());
-            DefaultAgentRun<?> reconcilable = reconcilableRunsById.remove(runKey.runId());
-            if (handle == null) {
-                handle = reconcilable;
-            }
-            if (handle == null && activeRun != null && activeRun.runId().equals(runKey.runId())) {
-                handle = activeRun;
-            }
-            if (handle != null) {
-                pendingSignals.remove(runKey.runId());
-                pendingAbortReasons.remove(runKey.runId());
-                cacheTerminalLocked(handle);
-            }
-        }
-        if (handle != null) {
-            handle.complete(terminal.result());
-        }
-        deps.admissionController().releaseRun(runKey);
+        completeAllObservers(terminal.storedRun().key(), terminal.result(), null);
     }
 
     /** Propagates an externally persisted {@code CancellationIntent} to a locally held handle. */
@@ -1770,6 +1885,7 @@ public final class AgentSession implements AutoCloseable {
             case RECOVERABLE, OWNERSHIP_LOST, OUTCOME_UNKNOWN -> {
                 synchronized (stateLock) {
                     reconcilableRunsById.put(run.runId(), run);
+                    registerObserverLocked(run);
                 }
                 LOGGER.warn(
                         "Retaining reconcilable non-terminal handle for run {} after dispatch failure (outcome={})",
@@ -1793,6 +1909,7 @@ public final class AgentSession implements AutoCloseable {
                 }
                 synchronized (stateLock) {
                     reconcilableRunsById.put(run.runId(), run);
+                    registerObserverLocked(run);
                 }
                 LOGGER.warn(
                         "Unexpected execution error for non-terminal run {} (durable state={}); retaining reconcilable handle",
@@ -1803,6 +1920,7 @@ public final class AgentSession implements AutoCloseable {
         } catch (RuntimeException readError) {
             synchronized (stateLock) {
                 reconcilableRunsById.put(run.runId(), run);
+                registerObserverLocked(run);
             }
             LOGGER.warn(
                     "Unable to verify durable state after execution error for run {}: {}",
@@ -1811,7 +1929,12 @@ public final class AgentSession implements AutoCloseable {
                             extractMessage(readError), MAX_DIAGNOSTIC_CHARS));
             return;
         }
-        completeFailedUnexpectedly(run, error);
+        // Durable row is absent: never fabricate local FAILED; end observation with C0409.
+        JaException unknown = JaException.runAdmissionOutcomeUnknown(
+                "Durable run record not found after unexpected execution failure for run '"
+                        + run.runId() + "'; reconcile before retrying",
+                error);
+        completeExceptionallyAllObservers(run.runKey(), unknown, run);
     }
 
     /** Completes a run from its actual durable terminal record when already terminal on store. */
@@ -1825,6 +1948,7 @@ public final class AgentSession implements AutoCloseable {
         } catch (RuntimeException readError) {
             synchronized (stateLock) {
                 reconcilableRunsById.put(run.runId(), run);
+                registerObserverLocked(run);
             }
             LOGGER.debug(
                     "Failed loading already-terminal run {} after dispatch failure: {}",
@@ -1835,6 +1959,7 @@ public final class AgentSession implements AutoCloseable {
         }
         synchronized (stateLock) {
             reconcilableRunsById.put(run.runId(), run);
+            registerObserverLocked(run);
         }
     }
 
@@ -1847,7 +1972,12 @@ public final class AgentSession implements AutoCloseable {
         String safeReason = normalizeAbortReason(run.cancellation().reason());
         Optional<StoredRun> storedOpt = deps.runStore().findRun(run.runKey());
         if (storedOpt.isEmpty()) {
-            completeWithCancelledFallback(run, safeReason);
+            // Durable row is absent: never fabricate local CANCELLED; end observation with C0409.
+            JaException unknown = JaException.runAdmissionOutcomeUnknown(
+                    "Durable run record not found while finalizing cancellation for run '"
+                            + run.runId() + "'; reconcile before retrying",
+                    null);
+            completeExceptionallyAllObservers(run.runKey(), unknown, run);
             return;
         }
         StoredRun stored = storedOpt.get();
@@ -1883,7 +2013,9 @@ public final class AgentSession implements AutoCloseable {
     private void commitManualCompactionEntry(
             SessionSnapshot expectedSnapshot,
             CompactionPayload payload,
-            CompactionRequest request) {
+            CompactionRequest request,
+            RunAccounting accounting) {
+        RunAccounting effectiveAccounting = accounting == null ? RunAccounting.ZERO : accounting;
         Instant now = deps.clock().instant();
         String compactionRunId = UUID.randomUUID().toString();
         RunKey compactionRunKey = RunKey.of(key, compactionRunId);
@@ -1913,7 +2045,7 @@ public final class AgentSession implements AutoCloseable {
                 compactionEntryId,
                 compactionEntryId,
                 profileSnapshot,
-                RunAccounting.ZERO,
+                effectiveAccounting,
                 null,
                 null,
                 null,
@@ -1935,7 +2067,7 @@ public final class AgentSession implements AutoCloseable {
                 null,
                 profileSnapshot,
                 TurnSnapshot.initial(0),
-                RunAccounting.ZERO,
+                effectiveAccounting,
                 OutputProgress.none(),
                 PendingQueues.empty());
         String operationKey = request.operationKey() != null
@@ -2041,12 +2173,20 @@ public final class AgentSession implements AutoCloseable {
     /**
      * Reuses a pinned live suspended run handle so callers awaiting the original
      * {@code AgentRun.result()} and live event stream continue receiving resumed updates seamlessly.
+     *
+     * <p>When a fresh execution handle must be created (for example, local recovery while a replay
+     * handle exists, or finalizing an already-cancelled {@code OUTCOME_UNKNOWN} handle), existing
+     * handles stay registered in {@link #observersByRunId} so every caller completes with the exact
+     * same durable terminal {@link AgentResult}.
      */
     private DefaultAgentRun<?> reuseOrCreateLiveRun(
             StoredRun stored, CancellationToken permitCancellation) {
         DefaultAgentRun<?> existing;
         synchronized (stateLock) {
             existing = suspendedRunsById.remove(stored.runId());
+            if (existing != null && !existing.state().isTerminal()) {
+                registerObserverLocked(existing);
+            }
         }
         if (existing != null
                 && !existing.state().isTerminal()
@@ -2063,7 +2203,7 @@ public final class AgentSession implements AutoCloseable {
         Double effectiveTemperature = stored.profile().temperature() != null
                 ? stored.profile().temperature()
                 : deps.temperature();
-        return createWildcardRun(
+        DefaultAgentRun<?> fresh = createWildcardRun(
                 stored.key(),
                 RunState.RUNNING,
                 permitCancellation,
@@ -2071,6 +2211,10 @@ public final class AgentSession implements AutoCloseable {
                 profile,
                 effectiveMaxTokens,
                 effectiveTemperature);
+        synchronized (stateLock) {
+            registerObserverLocked(fresh);
+        }
+        return fresh;
     }
 
     /** Bridges wildcard output contract capture cleanly into {@link #createLiveRun}. */
@@ -2122,6 +2266,8 @@ public final class AgentSession implements AutoCloseable {
     private void onSegmentExited(DefaultAgentRun<?> run, SessionLifecycle.SessionPermit permit) {
         SessionLifecycle.SessionPermit toRelease = null;
         boolean terminal;
+        boolean observationFailed;
+        boolean shuttingDown = lifecycle.isClosing() || lifecycle.isClosed();
         synchronized (stateLock) {
             if (activeRun == run && activePermit != permit) {
                 // A newer execution segment already resumed this handle; leave its state intact.
@@ -2130,18 +2276,34 @@ public final class AgentSession implements AutoCloseable {
             if (activeRun == run && activePermit == permit) {
                 toRelease = detachActivePermitLocked(run);
             }
+            observationFailed = run.isObservationFailed();
             terminal = run.state().isTerminal();
-            if (run.state() == RunState.SUSPENDED || run.state() == RunState.OUTCOME_UNKNOWN) {
-                suspendedRunsById.put(run.runId(), run);
+            if (observationFailed) {
+                suspendedRunsById.remove(run.runId());
                 reconcilableRunsById.remove(run.runId());
+                observersByRunId.remove(run.runId());
+                pendingSignals.remove(run.runId());
+                pendingAbortReasons.remove(run.runId());
             } else if (terminal) {
                 suspendedRunsById.remove(run.runId());
                 reconcilableRunsById.remove(run.runId());
                 pendingSignals.remove(run.runId());
                 pendingAbortReasons.remove(run.runId());
-                cacheTerminalLocked(run);
+                if (run.terminalResult() != null) {
+                    cacheTerminalLocked(run);
+                }
+            } else if (!shuttingDown) {
+                if (run.state() == RunState.SUSPENDED || run.state() == RunState.OUTCOME_UNKNOWN) {
+                    suspendedRunsById.put(run.runId(), run);
+                    reconcilableRunsById.remove(run.runId());
+                } else {
+                    // Retain non-terminal fence-loss / ownership-transfer handles so reconciliation
+                    // converges them once the new owner reaches a durable terminal state.
+                    reconcilableRunsById.put(run.runId(), run);
+                }
+                registerObserverLocked(run);
             }
-            if (!terminal && run.consumePendingCancelWhileParking()) {
+            if (!terminal && !observationFailed && run.consumePendingCancelWhileParking()) {
                 markPendingSignalLocked(run.runId(), PendingSignal.ABORT_AFTER_PARK);
                 pendingAbortReasons.putIfAbsent(
                         run.runId(), normalizeAbortReason(run.cancellation().reason()));
@@ -2150,7 +2312,7 @@ public final class AgentSession implements AutoCloseable {
         if (toRelease != null) {
             toRelease.close();
         }
-        if (terminal) {
+        if (terminal || observationFailed) {
             deps.admissionController().releaseRun(run.runKey());
             return;
         }
@@ -2167,12 +2329,14 @@ public final class AgentSession implements AutoCloseable {
         ExecutionSegment segmentToRelease;
         SessionLifecycle.SessionPermit toRelease;
         boolean suspended;
+        boolean shuttingDown = lifecycle.isClosing() || lifecycle.isClosed();
         synchronized (stateLock) {
             segmentToRelease = activeRun == run ? activeSegment : null;
             toRelease = detachActivePermitLocked(run);
             suspended = run.state() == RunState.SUSPENDED;
-            if (suspended || !run.state().isTerminal()) {
+            if (!shuttingDown && (suspended || !run.state().isTerminal())) {
                 suspendedRunsById.put(run.runId(), run);
+                registerObserverLocked(run);
             }
         }
         if (segmentToRelease != null) {
@@ -2186,19 +2350,31 @@ public final class AgentSession implements AutoCloseable {
         }
     }
 
-    /** Moves terminal runs into the bounded LRU cache and releases the slot before completing the future. */
+    /** Moves terminal runs into the bounded LRU cache and notifies any sibling observer handles. */
     private void onRunTerminal(DefaultAgentRun<?> run) {
         SessionLifecycle.SessionPermit toRelease;
+        List<DefaultAgentRun<?>> remainingObservers;
+        AgentResult<?> terminal = run.terminalResult();
         synchronized (stateLock) {
             toRelease = detachActivePermitLocked(run);
             suspendedRunsById.remove(run.runId());
             reconcilableRunsById.remove(run.runId());
             pendingSignals.remove(run.runId());
             pendingAbortReasons.remove(run.runId());
-            cacheTerminalLocked(run);
+            remainingObservers = observersByRunId.remove(run.runId());
+            if (terminal != null) {
+                cacheTerminalLocked(run);
+            }
         }
         if (toRelease != null) {
             toRelease.close();
+        }
+        if (terminal != null && remainingObservers != null) {
+            for (DefaultAgentRun<?> observer : remainingObservers) {
+                if (observer != run) {
+                    observer.complete(terminal);
+                }
+            }
         }
         deps.admissionController().releaseRun(run.runKey());
     }
@@ -2504,7 +2680,7 @@ public final class AgentSession implements AutoCloseable {
                             now,
                             now,
                             stored.cancellation());
-                    deps.runStore().commit(new RunCommit.FinishRun(
+                    CommitResult finishCommit = deps.runStore().commit(new RunCommit.FinishRun(
                             runKey,
                             stored.revision(),
                             tipEntryId,
@@ -2514,7 +2690,14 @@ public final class AgentSession implements AutoCloseable {
                             terminal.errorCode(),
                             safeReason,
                             null,
-                            List.of()));
+                            List.of(RunTransitionRules.terminalMilestoneDraft(
+                                    RunState.CANCELLED,
+                                    JaErrorCode.CANCELLED.code(),
+                                    safeReason,
+                                    safeReason,
+                                    "user:abort",
+                                    cancelOpKey))));
+                    run.onCommittedEvents(finishCommit.appendedEvents());
                     AgentResult<Object> result = new AgentResult<>(
                             runKey,
                             RunState.CANCELLED,
@@ -2526,8 +2709,7 @@ public final class AgentSession implements AutoCloseable {
                             stored.accounting().activeDuration(),
                             JaException.cancelled(safeReason),
                             safeReason);
-                    run.complete(result);
-                    deps.admissionController().releaseRun(runKey);
+                    completeAllObservers(runKey, result, run, finishCommit.appendedEvents());
                     return;
                 } catch (SessionConflictException conflict) {
                     Optional<StoredRun> latestOpt = deps.runStore().findRun(runKey);
@@ -2750,52 +2932,35 @@ public final class AgentSession implements AutoCloseable {
                 PendingQueues.empty());
     }
 
-    /** Completes a live handle from an already-terminal durable record and releases admission state. */
+    /** Completes all local observer handles from an already-terminal durable record and releases admission state. */
     private void completeFromStoredTerminal(
             DefaultAgentRun<?> run, StoredRun stored, String fallbackReason) {
-        if (run.terminalResult() == null) {
-            if (stored.state() == RunState.COMPLETED) {
-                AgentResult<?> resolved = deps.resultResolver().resolveWithRegisteredContract(stored);
-                run.complete(resolved);
-            } else {
-                String message = stored.errorMessage() == null || stored.errorMessage().isBlank()
-                        ? fallbackReason
-                        : stored.errorMessage();
-                JaException failure = stored.state() == RunState.CANCELLED
-                        ? JaException.cancelled(message)
-                        : JaException.internalError(message, null);
-                AgentResult<Object> result = new AgentResult<>(
-                        stored.key(),
-                        stored.state(),
-                        null,
-                        null,
-                        stored.accounting().consumedUsage(),
-                        stored.accounting(),
-                        stored.accounting().turnCount(),
-                        stored.accounting().activeDuration(),
-                        failure,
-                        message);
-                run.complete(result);
-            }
+        AgentResult<?> existing = run != null ? run.terminalResult() : null;
+        AgentResult<?> resolved;
+        if (existing != null) {
+            resolved = existing;
+        } else if (stored.state() == RunState.COMPLETED) {
+            resolved = deps.resultResolver().resolveWithRegisteredContract(stored);
+        } else {
+            String message = stored.errorMessage() == null || stored.errorMessage().isBlank()
+                    ? fallbackReason
+                    : stored.errorMessage();
+            JaException failure = stored.state() == RunState.CANCELLED
+                    ? JaException.cancelled(message)
+                    : JaException.internalError(message, null);
+            resolved = new AgentResult<>(
+                    stored.key(),
+                    stored.state(),
+                    null,
+                    null,
+                    stored.accounting().consumedUsage(),
+                    stored.accounting(),
+                    stored.accounting().turnCount(),
+                    stored.accounting().activeDuration(),
+                    failure,
+                    message);
         }
-        deps.admissionController().releaseRun(run.runKey());
-    }
-
-    /** Completes a handle as cancelled when its durable row is absent during pre-admission cancel. */
-    private void completeWithCancelledFallback(DefaultAgentRun<?> run, String safeReason) {
-        AgentResult<Object> result = new AgentResult<>(
-                run.runKey(),
-                RunState.CANCELLED,
-                null,
-                null,
-                Usage.ZERO,
-                RunAccounting.ZERO,
-                0,
-                Duration.ZERO,
-                JaException.cancelled(safeReason),
-                safeReason);
-        run.complete(result);
-        deps.admissionController().releaseRun(run.runKey());
+        completeAllObservers(stored.key(), resolved, run);
     }
 
     /** Transitions a local handle safely to {@code OUTCOME_UNKNOWN}, stepping via {@code CANCEL_REQUESTED} when required. */
@@ -2829,7 +2994,7 @@ public final class AgentSession implements AutoCloseable {
                 || currentFence.generation() > attemptedFence.generation();
     }
 
-    /** Completes a run handle as failed when an unexpected exception escapes the engine boundary. */
+    /** Completes all local observers as failed when durable failure is confirmed. */
     private void completeFailedUnexpectedly(DefaultAgentRun<?> run, Throwable error) {
         if (run.state().isTerminal()) {
             return;
@@ -2850,7 +3015,101 @@ public final class AgentSession implements AutoCloseable {
                 Duration.ZERO,
                 failure,
                 safeReason);
-        run.complete(result);
+        completeAllObservers(run.runKey(), result, run);
+    }
+
+    /** Registers a non-terminal handle under {@code stateLock}, deduplicated by object identity. */
+    private void registerObserverLocked(DefaultAgentRun<?> run) {
+        if (run == null || run.state().isTerminal()) {
+            return;
+        }
+        List<DefaultAgentRun<?>> observers =
+                observersByRunId.computeIfAbsent(run.runId(), ignored -> new ArrayList<>(2));
+        if (!containsIdentity(observers, run)) {
+            observers.add(run);
+        }
+    }
+
+    /** Drains all tracked handles for {@code runId} under {@code stateLock} without holding locks during completion. */
+    private List<DefaultAgentRun<?>> drainObserversLocked(
+            String runId, DefaultAgentRun<?> primary, boolean cacheTerminal) {
+        List<DefaultAgentRun<?>> drained = new ArrayList<>(2);
+        DefaultAgentRun<?> suspended = suspendedRunsById.remove(runId);
+        DefaultAgentRun<?> reconcilable = reconcilableRunsById.remove(runId);
+        List<DefaultAgentRun<?>> registered = observersByRunId.remove(runId);
+        pendingSignals.remove(runId);
+        pendingAbortReasons.remove(runId);
+        if (primary != null) {
+            drained.add(primary);
+        }
+        if (activeRun != null && activeRun.runId().equals(runId) && !containsIdentity(drained, activeRun)) {
+            drained.add(activeRun);
+        }
+        if (suspended != null && !containsIdentity(drained, suspended)) {
+            drained.add(suspended);
+        }
+        if (reconcilable != null && !containsIdentity(drained, reconcilable)) {
+            drained.add(reconcilable);
+        }
+        if (registered != null) {
+            for (DefaultAgentRun<?> observer : registered) {
+                if (!containsIdentity(drained, observer)) {
+                    drained.add(observer);
+                }
+            }
+        }
+        if (cacheTerminal && !drained.isEmpty()) {
+            cacheTerminalLocked(drained.getFirst());
+        }
+        return drained;
+    }
+
+    /** Completes all local observers for {@code runKey} with the exact same durable terminal result outside locks. */
+    private void completeAllObservers(
+            RunKey runKey, AgentResult<?> terminalResult, DefaultAgentRun<?> primary) {
+        completeAllObservers(runKey, terminalResult, primary, List.of());
+    }
+
+    /** Completes all local observers after optionally recording committed terminal journal cursors. */
+    private void completeAllObservers(
+            RunKey runKey,
+            AgentResult<?> terminalResult,
+            DefaultAgentRun<?> primary,
+            List<JournalEvent> appendedEvents) {
+        List<DefaultAgentRun<?>> observers;
+        synchronized (stateLock) {
+            observers = drainObserversLocked(runKey.runId(), primary, true);
+        }
+        for (DefaultAgentRun<?> observer : observers) {
+            if (appendedEvents != null && !appendedEvents.isEmpty()) {
+                observer.onCommittedEvents(appendedEvents);
+            }
+            observer.complete(terminalResult);
+        }
+        deps.admissionController().releaseRun(runKey);
+    }
+
+    /** Ends local observation exceptionally on all registered handles without fabricating terminal state. */
+    private void completeExceptionallyAllObservers(
+            RunKey runKey, Throwable error, DefaultAgentRun<?> primary) {
+        List<DefaultAgentRun<?>> observers;
+        synchronized (stateLock) {
+            observers = drainObserversLocked(runKey.runId(), primary, false);
+        }
+        for (DefaultAgentRun<?> observer : observers) {
+            observer.failObservation(error);
+        }
+        deps.admissionController().releaseRun(runKey);
+    }
+
+    /** Checks reference identity equality so distinct observer handles for one runId stay tracked. */
+    private static boolean containsIdentity(List<DefaultAgentRun<?>> list, DefaultAgentRun<?> candidate) {
+        for (DefaultAgentRun<?> item : list) {
+            if (item == candidate) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Resolves an idempotent replay against live handles or durable state with contract checks. */
@@ -2895,6 +3154,7 @@ public final class AgentSession implements AutoCloseable {
                     deps.clock(),
                     this::abortHandle);
             reconcilableRunsById.put(stored.runId(), snapshot);
+            registerObserverLocked(snapshot);
             return snapshot;
         }
     }
@@ -3148,23 +3408,15 @@ public final class AgentSession implements AutoCloseable {
     }
 
     /**
-     * Completes and evicts a parked {@code OUTCOME_UNKNOWN} run handle when an operator resolves
-     * it via {@code TERMINATE_RUN}, freeing the session slot so subsequent runs proceed immediately.
+     * Completes and evicts all observer handles for a parked {@code OUTCOME_UNKNOWN} run once an
+     * operator resolves it to a terminal state, freeing the session slot immediately.
      */
-    private void completeAndEvictParkedRun(StoredRun terminalRun, String reason) {
-        DefaultAgentRun<?> parked;
-        synchronized (stateLock) {
-            parked = suspendedRunsById.remove(terminalRun.runId());
-            if (parked == null && activeRun != null && activeRun.runId().equals(terminalRun.runId())) {
-                parked = activeRun;
-            }
-        }
-        if (parked == null) {
-            deps.admissionController().releaseRun(terminalRun.key());
-            return;
-        }
+    private void completeAndEvictParkedRun(
+            StoredRun terminalRun, String reason, List<JournalEvent> appendedEvents) {
         String safeReason = SensitiveDataSanitizer.sanitizeDiagnostic(reason, MAX_DIAGNOSTIC_CHARS);
-        JaException failure = JaException.runOutcomeUnknown(safeReason);
+        JaException failure = terminalRun.state() == RunState.CANCELLED
+                ? JaException.cancelled(safeReason)
+                : JaException.runOutcomeUnknown(safeReason);
         AgentResult<Object> terminalResult = new AgentResult<>(
                 terminalRun.key(),
                 terminalRun.state(),
@@ -3176,8 +3428,7 @@ public final class AgentSession implements AutoCloseable {
                 terminalRun.accounting().activeDuration(),
                 failure,
                 safeReason);
-        parked.complete(terminalResult);
-        deps.admissionController().releaseRun(terminalRun.key());
+        completeAllObservers(terminalRun.key(), terminalResult, null, appendedEvents);
     }
 
     /**

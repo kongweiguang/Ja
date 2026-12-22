@@ -17,14 +17,22 @@ import io.github.kongweiguang.ja.ai.model.UserMessage;
 import io.github.kongweiguang.ja.ai.spi.ModelProvider;
 import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
+import io.github.kongweiguang.ja.ai.stream.CancellationTokenSource;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
 import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -46,6 +54,10 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
     private static final int PROMPT_OVERHEAD_TOKENS = 600;
     private static final int CHARS_PER_TOKEN_ESTIMATE = 3;
     private static final int MIN_CHUNK_CHARS = 400;
+    /** Single shared daemon scheduler solely for non-blocking per-attempt TTFT watchdogs. */
+    private static final ScheduledExecutorService TTFT_SCHEDULER =
+            Executors.newSingleThreadScheduledExecutor(
+                    Thread.ofPlatform().daemon(true).name("ja-summary-ttft-", 0L).factory());
 
     private static final String INITIAL_SCHEMA_PROMPT = """
             Summarize the conversation transcript into concise continuation Markdown.
@@ -160,8 +172,32 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
     @Override
     public SummaryOutput summarize(
             SummaryInput input, BudgetReserver budgetReserver, CancellationToken cancellation) {
+        return summarize(input, budgetReserver, null, null, cancellation);
+    }
+
+    /**
+     * Generates a structured Markdown summary while enforcing optional run deadline propagation and
+     * per-attempt time-to-first-token (TTFT) watchdogs.
+     *
+     * <p>Stamps {@code deadline} onto every outbound {@link CompletionRequest} so provider retry
+     * loops honor remaining time budget, and fails fast with {@link JaErrorCode#BUDGET_EXCEEDED}
+     * if the deadline has already elapsed before dispatching a chunk. When {@code ttftTimeout}
+     * expires before effective output arrives (keepalive/noop/Start events do not reset the timer),
+     * the attempt is cancelled, its budget reservation is marked unknown, and
+     * {@link JaErrorCode#NETWORK_TIMEOUT} is thrown without falling back to deterministic summary.
+     */
+    @Override
+    public SummaryOutput summarize(
+            SummaryInput input,
+            BudgetReserver budgetReserver,
+            Instant deadline,
+            Duration ttftTimeout,
+            CancellationToken cancellation) {
         Objects.requireNonNull(input, "input");
         Objects.requireNonNull(cancellation, "cancellation");
+        if (ttftTimeout != null && (ttftTimeout.isZero() || ttftTimeout.isNegative())) {
+            throw JaException.invalidArgument("ttftTimeout must be positive");
+        }
         cancellation.throwIfCancelled();
 
         BudgetTracker tracker = budgetReserver instanceof BudgetTracker bt ? bt : null;
@@ -195,6 +231,9 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
 
         for (int index = 0; index < chunks.size(); index++) {
             cancellation.throwIfCancelled();
+            if (deadline != null && !deadline.isAfter(Instant.now())) {
+                throw JaException.budgetExceeded("Run budget deadline exceeded before summary call");
+            }
             boolean isLastChunk = index == chunks.size() - 1;
             boolean includeSplitPrefix = isLastChunk && !turnPrefixText.isEmpty();
             String systemPrompt = buildSystemPrompt(rollingSummary != null, includeSplitPrefix);
@@ -204,14 +243,17 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
                     includeSplitPrefix ? turnPrefixText : null,
                     input.customInstructions());
 
-            CompletionRequest request = CompletionRequest.builder()
+            CompletionRequest.Builder requestBuilder = CompletionRequest.builder()
                     .model(model)
                     .systemPrompt(systemPrompt)
                     .addMessage(UserMessage.text(userPrompt))
                     .thinkingLevel(thinkingLevel)
                     .maxTokens(input.maxOutputTokens())
-                    .metadata("ja.cacheRetention", "none")
-                    .build();
+                    .metadata("ja.cacheRetention", "none");
+            if (deadline != null) {
+                requestBuilder.deadline(deadline);
+            }
+            CompletionRequest request = requestBuilder.build();
 
             // Reserve before dispatch so REQUIRE_PRICING and caps gate every chunk call.
             // Intentionally outside the fallback catch block so BUDGET_EXCEEDED fails fast.
@@ -222,23 +264,42 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
                         model, estimatedInputTokens, input.maxOutputTokens());
             }
 
+            AtomicBoolean ttftTimedOut = new AtomicBoolean(false);
             AssistantMessage response;
             try {
-                response = invokeModel(request, cancellation);
+                response = invokeModel(request, cancellation, ttftTimeout, ttftTimedOut);
             } catch (CompletionException error) {
                 Throwable cause = error.getCause() == null ? error : error.getCause();
+                if (ttftTimedOut.get()) {
+                    markUnknownIfPresent(tracker, reservation);
+                    throw asTtftTimeout(ttftTimeout, cause);
+                }
                 reconcileFailedReservation(tracker, reservation, cause);
+                if (isBudgetExceeded(cause)) {
+                    throw (JaException) cause;
+                }
                 if (isCancellation(cancellation, cause)) {
                     throw asCancellation(cancellation, cause);
                 }
                 return fallbackOutput(input, budgetReserver, cancellation, totalUsage);
             } catch (JaException error) {
+                if (ttftTimedOut.get()) {
+                    markUnknownIfPresent(tracker, reservation);
+                    throw asTtftTimeout(ttftTimeout, error);
+                }
                 reconcileFailedReservation(tracker, reservation, error);
+                if (error.errorCode() == JaErrorCode.BUDGET_EXCEEDED) {
+                    throw error;
+                }
                 if (isCancellation(cancellation, error)) {
                     throw asCancellation(cancellation, error);
                 }
                 return fallbackOutput(input, budgetReserver, cancellation, totalUsage);
             } catch (RuntimeException error) {
+                if (ttftTimedOut.get()) {
+                    markUnknownIfPresent(tracker, reservation);
+                    throw asTtftTimeout(ttftTimeout, error);
+                }
                 reconcileFailedReservation(tracker, reservation, error);
                 if (isCancellation(cancellation, error)) {
                     throw asCancellation(cancellation, error);
@@ -247,9 +308,7 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
             }
 
             if (response == null) {
-                if (tracker != null) {
-                    tracker.markUnknown(reservation);
-                }
+                markUnknownIfPresent(tracker, reservation);
                 return fallbackOutput(input, budgetReserver, cancellation, totalUsage);
             }
             if (response.usage() != null) {
@@ -257,8 +316,8 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
                     tracker.settle(reservation, model, response.usage(), 1, 0);
                 }
                 totalUsage = totalUsage.plus(response.usage());
-            } else if (tracker != null) {
-                tracker.markUnknown(reservation);
+            } else {
+                markUnknownIfPresent(tracker, reservation);
             }
             if (response.stopReason() == StopReason.ABORTED || cancellation.isCancelled()) {
                 throw asCancellation(cancellation, null);
@@ -419,47 +478,134 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
 
     /**
      * Consumes a summary completion via the synchronous {@link ModelEventSink} while racing
-     * completion against cooperative cancellation so deadline expirations abort immediately even
-     * if an upstream provider stalls.
+     * completion against cooperative cancellation and an optional per-attempt TTFT watchdog so
+     * deadline expirations and keepalive-only stalls abort promptly.
      */
-    private AssistantMessage invokeModel(CompletionRequest request, CancellationToken cancellation) {
+    private AssistantMessage invokeModel(
+            CompletionRequest request,
+            CancellationToken callerCancellation,
+            Duration ttftTimeout,
+            AtomicBoolean ttftTimedOut) {
         AtomicReference<AssistantMessage> doneMessage = new AtomicReference<>();
         AtomicReference<Throwable> sinkError = new AtomicReference<>();
-        ModelEventSink sink = event -> {
-            if (event instanceof AssistantMessageEvent.Done done) {
-                doneMessage.set(done.message());
-            } else if (event instanceof AssistantMessageEvent.Error errorEvent) {
-                sinkError.set(errorEvent.cause());
+        AtomicBoolean firstOutputSeen = new AtomicBoolean(false);
+        AtomicReference<ScheduledFuture<?>> ttftFutureRef = new AtomicReference<>();
+        AutoCloseable parentLink = null;
+        try (CancellationTokenSource attemptCancel = new CancellationTokenSource()) {
+            parentLink = callerCancellation.onCancel(
+                    () -> attemptCancel.cancel(callerCancellation.reason()));
+            if (ttftTimeout != null) {
+                long delayNanos = Math.max(1L, ttftTimeout.toNanos());
+                ScheduledFuture<?> future = TTFT_SCHEDULER.schedule(() -> {
+                    if (!callerCancellation.isCancelled()
+                            && !attemptCancel.isCancelled()
+                            && firstOutputSeen.compareAndSet(false, true)) {
+                        ttftTimedOut.set(true);
+                        attemptCancel.cancel(
+                                "Model summary TTFT timeout exceeded after " + ttftTimeout);
+                    }
+                }, delayNanos, TimeUnit.NANOSECONDS);
+                ttftFutureRef.set(future);
             }
-        };
-        EventStream<AssistantMessageEvent, AssistantMessage> stream =
-                provider.stream(request, cancellation, sink);
-        CompletableFuture<AssistantMessage> resultFuture = stream.result().toCompletableFuture();
-        CompletableFuture<AssistantMessage> cancelGate = new CompletableFuture<>();
-        AutoCloseable cancelReg = cancellation.onCancel(
-                () -> cancelGate.completeExceptionally(asCancellation(cancellation, null)));
-        try {
-            AssistantMessage streamResult = CompletableFuture.anyOf(resultFuture, cancelGate)
-                    .thenApply(AssistantMessage.class::cast)
-                    .join();
-            Throwable error = sinkError.get();
-            if (error != null) {
-                if (isCancellation(cancellation, error)) {
-                    throw asCancellation(cancellation, error);
+            ModelEventSink sink = event -> {
+                if (isEffectiveOutput(event) && firstOutputSeen.compareAndSet(false, true)) {
+                    ScheduledFuture<?> future = ttftFutureRef.getAndSet(null);
+                    if (future != null) {
+                        future.cancel(false);
+                    }
                 }
-                if (error instanceof RuntimeException runtime) {
-                    throw runtime;
+                if (event instanceof AssistantMessageEvent.Done done) {
+                    doneMessage.set(done.message());
+                } else if (event instanceof AssistantMessageEvent.Error errorEvent) {
+                    sinkError.set(errorEvent.cause());
                 }
-                throw JaException.internalError("Model summary stream failed", error);
+            };
+            EventStream<AssistantMessageEvent, AssistantMessage> stream =
+                    provider.stream(request, attemptCancel, sink);
+            CompletableFuture<AssistantMessage> resultFuture = stream.result().toCompletableFuture();
+            CompletableFuture<AssistantMessage> cancelGate = new CompletableFuture<>();
+            AutoCloseable cancelReg = attemptCancel.onCancel(() -> {
+                if (ttftTimedOut.get()) {
+                    cancelGate.completeExceptionally(JaException.networkTimeout(
+                            "Model summary TTFT timeout exceeded after " + ttftTimeout, null));
+                } else {
+                    cancelGate.completeExceptionally(asCancellation(callerCancellation, null));
+                }
+            });
+            try {
+                AssistantMessage streamResult = CompletableFuture.anyOf(resultFuture, cancelGate)
+                        .thenApply(AssistantMessage.class::cast)
+                        .join();
+                firstOutputSeen.compareAndSet(false, true);
+                if (ttftTimedOut.get()) {
+                    throw JaException.networkTimeout(
+                            "Model summary TTFT timeout exceeded after " + ttftTimeout, null);
+                }
+                Throwable error = sinkError.get();
+                if (error != null) {
+                    if (isCancellation(callerCancellation, error)) {
+                        throw asCancellation(callerCancellation, error);
+                    }
+                    if (error instanceof RuntimeException runtime) {
+                        throw runtime;
+                    }
+                    throw JaException.internalError("Model summary stream failed", error);
+                }
+                return doneMessage.get() != null ? doneMessage.get() : streamResult;
+            } finally {
+                ScheduledFuture<?> future = ttftFutureRef.getAndSet(null);
+                if (future != null) {
+                    future.cancel(false);
+                }
+                closeQuietly(cancelReg);
+                if (attemptCancel.isCancelled() && !resultFuture.isDone()) {
+                    resultFuture.cancel(true);
+                }
+                closeQuietly(stream);
             }
-            return doneMessage.get() != null ? doneMessage.get() : streamResult;
         } finally {
-            closeQuietly(cancelReg);
-            if (cancellation.isCancelled() && !resultFuture.isDone()) {
-                resultFuture.cancel(true);
+            closeQuietly(parentLink);
+            ScheduledFuture<?> future = ttftFutureRef.getAndSet(null);
+            if (future != null) {
+                future.cancel(false);
             }
-            closeQuietly(stream);
         }
+    }
+
+    /**
+     * Identifies meaningful streamed output events that satisfy the TTFT watchdog.
+     * Keepalive, no-op, and {@code Start} events intentionally return {@code false} so stalled
+     * streams cannot starve the watchdog indefinitely.
+     */
+    private static boolean isEffectiveOutput(AssistantMessageEvent event) {
+        return event instanceof AssistantMessageEvent.TextDelta
+                || event instanceof AssistantMessageEvent.ThinkingDelta
+                || event instanceof AssistantMessageEvent.ToolCallStart
+                || event instanceof AssistantMessageEvent.ToolCallDelta
+                || event instanceof AssistantMessageEvent.ToolCallEnd
+                || event instanceof AssistantMessageEvent.Done
+                || event instanceof AssistantMessageEvent.Error;
+    }
+
+    /** Marks a non-null reservation as unknown usage when the tracker is present. */
+    private static void markUnknownIfPresent(BudgetTracker tracker, BudgetReservation reservation) {
+        if (tracker != null && reservation != null) {
+            tracker.markUnknown(reservation);
+        }
+    }
+
+    /** Returns an existing TTFT timeout exception or creates a canonical {@code NETWORK_TIMEOUT}. */
+    private static JaException asTtftTimeout(Duration ttftTimeout, Throwable cause) {
+        if (cause instanceof JaException ja && ja.errorCode() == JaErrorCode.NETWORK_TIMEOUT) {
+            return ja;
+        }
+        return JaException.networkTimeout(
+                "Model summary TTFT timeout exceeded after " + ttftTimeout, null);
+    }
+
+    /** Checks whether a failure represents a hard {@link JaErrorCode#BUDGET_EXCEEDED} error. */
+    private static boolean isBudgetExceeded(Throwable cause) {
+        return cause instanceof JaException ja && ja.errorCode() == JaErrorCode.BUDGET_EXCEEDED;
     }
 
     /** Closes cancellation registrations and streams without masking the summary outcome. */

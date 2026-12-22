@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.store.local;
 
+import io.github.kongweiguang.ja.agent.store.codec.MessageCodec;
 import io.github.kongweiguang.ja.agent.store.codec.StoreRecordCodec;
 
 import io.github.kongweiguang.ja.agent.execution.RunCheckpoint;
@@ -233,7 +234,7 @@ final class SessionStoreJson {
         }
         List<ToolIntent> intents = new ArrayList<>(array.values().size());
         for (JsonValue item : array.values()) {
-            intents.add(StoreRecordCodec.toolIntentFromJson(item));
+            intents.add(decodeIntent(item));
         }
         return List.copyOf(intents);
     }
@@ -301,9 +302,63 @@ final class SessionStoreJson {
         }
         List<JsonValue> encoded = new ArrayList<>(intents.size());
         for (ToolIntent intent : intents) {
-            encoded.add(StoreRecordCodec.toolIntentToJson(intent));
+            encoded.add(encodeIntent(intent));
         }
         builder.put("intents", JsonArray.of(encoded));
+    }
+
+    /**
+     * Encodes a {@link ToolIntent} for JSONL persistence, wrapping non-null results with
+     * {@link MessageCodec#encodeIntentResultEnvelope} so {@code projectedResult} survives restarts
+     * without changing the shared {@link StoreRecordCodec} record layout.
+     */
+    private static JsonObject encodeIntent(ToolIntent intent) {
+        JsonObject base = StoreRecordCodec.toolIntentToJson(intent);
+        if (intent.result() == null) {
+            return base;
+        }
+        JsonObject envelope = MessageCodec.encodeIntentResultEnvelope(
+                intent.result(), intent.projectedResult());
+        JsonObject.Builder builder = JsonObject.builder();
+        base.fields().forEach((name, value) -> builder.put(
+                name, "result".equals(name) ? envelope : value));
+        return builder.build();
+    }
+
+    /**
+     * Decodes a {@link ToolIntent} from JSONL, extracting any optional {@code projectedResult}
+     * stored inside the backward-compatible {@code result} envelope.
+     */
+    private static ToolIntent decodeIntent(JsonValue item) {
+        ToolIntent base = StoreRecordCodec.toolIntentFromJson(item);
+        if (!(item instanceof JsonObject object)
+                || !(object.get("result") instanceof JsonObject resultObject)) {
+            return base;
+        }
+        MessageCodec.DecodedIntentResult decoded =
+                MessageCodec.decodeIntentResultEnvelope(resultObject);
+        if (decoded.projectedResult() == null) {
+            return base;
+        }
+        return new ToolIntent(
+                base.run(),
+                base.batchId(),
+                base.callIndex(),
+                base.toolCallId(),
+                base.toolName(),
+                base.arguments(),
+                base.toolFingerprint(),
+                base.replayPolicy(),
+                base.executionKey(),
+                base.state(),
+                base.attempt(),
+                base.generation(),
+                decoded.result(),
+                base.resolutionActor(),
+                base.resolutionReason(),
+                base.updatedAt(),
+                base.origin(),
+                decoded.projectedResult());
     }
 
     /** Appends a {@code suspensions} array only when non-empty. */

@@ -21,6 +21,7 @@ import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -73,10 +74,10 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
     private final Object stateLock = new Object();
     private final Map<String, SessionLockSlot> sessionLocks = new HashMap<>();
     private final Map<String, ManagedEntry> reusableContainers = new LinkedHashMap<>();
-    private final AtomicLong ephemeralCounter = new AtomicLong();
+    private final AtomicLong containerCounter = new AtomicLong();
+    private final Set<String> pendingRemovals = new LinkedHashSet<>();
     private int creatingContainers;
     private int detachedActiveContainers;
-    private int pendingRemovalContainers;
     private volatile boolean closed;
 
     /** Creates a provider backed by {@link ProcessDockerCliRunner}. */
@@ -143,20 +144,23 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
         Runnable onClose;
         Runnable onTaint;
         if (options.reuseContainer()) {
+            ensureOpen();
+            reapPendingRemovals();
             ManagedEntry entry = acquireReusableContainer(sessionHash, paramToken);
             containerId = entry.containerId;
             onClose = () -> releaseReusableHandle(entry);
             onTaint = () -> markContainerTainted(entry);
         } else {
             ensureOpen();
+            reapPendingRemovals();
             String containerName = ephemeralContainerName(sessionHash);
-            containerId = createContainer(containerName, sessionHash, paramToken);
+            containerId = createContainer(containerName, sessionHash, paramToken, false);
             if (closed) {
-                removeContainerQuietly(containerId);
+                removeOrTrackPending(containerId);
                 throw new IllegalStateException("DockerWorkspaceProvider is closed");
             }
             String ownedContainer = containerId;
-            onClose = () -> removeContainerQuietly(ownedContainer);
+            onClose = () -> removeOrTrackPending(ownedContainer);
             onTaint = () -> {
                 // Ephemeral containers are always removed on handle close.
             };
@@ -254,15 +258,18 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
                 removedIds.add(containerId);
             }
         }
-        if (!removedIds.isEmpty() && validatedOwner.equals(providerInstanceId)) {
+        if (!removedIds.isEmpty()) {
             synchronized (stateLock) {
-                Iterator<ManagedEntry> iterator = reusableContainers.values().iterator();
-                while (iterator.hasNext()) {
-                    ManagedEntry entry = iterator.next();
-                    if (removedIds.contains(entry.containerId)) {
-                        entry.tainted = true;
-                        entry.removed = true;
-                        iterator.remove();
+                pendingRemovals.removeAll(removedIds);
+                if (validatedOwner.equals(providerInstanceId)) {
+                    Iterator<ManagedEntry> iterator = reusableContainers.values().iterator();
+                    while (iterator.hasNext()) {
+                        ManagedEntry entry = iterator.next();
+                        if (removedIds.contains(entry.containerId)) {
+                            entry.tainted = true;
+                            entry.removed = true;
+                            iterator.remove();
+                        }
                     }
                 }
             }
@@ -283,22 +290,43 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
         return policyFingerprint;
     }
 
-    /** Destroys all cached reusable containers; best-effort cleanup never throws checked errors. */
+    /**
+     * Destroys all cached reusable containers and retries any pending removals; best-effort cleanup
+     * never throws checked errors.
+     */
     @Override
     public void close() {
-        List<String> toRemove = new ArrayList<>();
+        List<String> toRemove;
         synchronized (stateLock) {
-            if (closed) {
-                return;
+            if (!closed) {
+                closed = true;
+                for (ManagedEntry entry : reusableContainers.values()) {
+                    entry.tainted = true;
+                    if (!entry.removed) {
+                        entry.removed = true;
+                        pendingRemovals.add(entry.containerId);
+                    }
+                }
+                reusableContainers.clear();
             }
-            closed = true;
-            for (ManagedEntry entry : reusableContainers.values()) {
-                entry.tainted = true;
-                enqueueRemovalLocked(entry, toRemove);
-            }
-            reusableContainers.clear();
+            toRemove = List.copyOf(pendingRemovals);
         }
         removeAllAndReleaseCapacity(toRemove);
+    }
+
+    /**
+     * Retries removal or absence confirmation for every tracked pending container outside
+     * {@code stateLock}, freeing capacity only when deletion or absence is confirmed.
+     */
+    void reapPendingRemovals() {
+        List<String> snapshot;
+        synchronized (stateLock) {
+            if (pendingRemovals.isEmpty()) {
+                return;
+            }
+            snapshot = List.copyOf(pendingRemovals);
+        }
+        removeAllAndReleaseCapacity(snapshot);
     }
 
     /**
@@ -389,38 +417,28 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
                                 + options.maxReusableContainers() + ")");
             }
 
-            boolean reservationTransferred = false;
-            try {
-                String containerName = reusableContainerName(sessionHash);
-                String createdId = createContainer(containerName, sessionHash, cancellation);
+            String containerName = reusableContainerName(sessionHash);
+            String createdId = createContainer(containerName, sessionHash, cancellation, true);
 
-                boolean removeCreated = false;
-                ManagedEntry createdEntry;
-                synchronized (stateLock) {
-                    creatingContainers = Math.max(0, creatingContainers - 1);
-                    reservationTransferred = true;
-                    if (closed) {
-                        removeCreated = true;
-                        pendingRemovalContainers++;
-                        createdEntry = null;
-                    } else {
-                        createdEntry = new ManagedEntry(sessionHash, createdId, nanoClock.getAsLong());
-                        createdEntry.activeHandles = 1;
-                        reusableContainers.put(sessionHash, createdEntry);
-                    }
-                }
-                if (removeCreated) {
-                    removeAllAndReleaseCapacity(List.of(createdId));
-                    throw new IllegalStateException("DockerWorkspaceProvider is closed");
-                }
-                return createdEntry;
-            } finally {
-                if (!reservationTransferred) {
-                    synchronized (stateLock) {
-                        creatingContainers = Math.max(0, creatingContainers - 1);
-                    }
+            boolean removeCreated = false;
+            ManagedEntry createdEntry;
+            synchronized (stateLock) {
+                creatingContainers = Math.max(0, creatingContainers - 1);
+                if (closed) {
+                    removeCreated = true;
+                    pendingRemovals.add(createdId);
+                    createdEntry = null;
+                } else {
+                    createdEntry = new ManagedEntry(sessionHash, createdId, nanoClock.getAsLong());
+                    createdEntry.activeHandles = 1;
+                    reusableContainers.put(sessionHash, createdEntry);
                 }
             }
+            if (removeCreated) {
+                removeAllAndReleaseCapacity(List.of(createdId));
+                throw new IllegalStateException("DockerWorkspaceProvider is closed");
+            }
+            return createdEntry;
         } finally {
             unlockSession(sessionHash, slot);
         }
@@ -517,7 +535,7 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
     private void enqueueRemovalLocked(ManagedEntry entry, List<String> toRemove) {
         if (!entry.removed) {
             entry.removed = true;
-            pendingRemovalContainers++;
+            pendingRemovals.add(entry.containerId);
             toRemove.add(entry.containerId);
         }
     }
@@ -526,7 +544,7 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
         return reusableContainers.size()
                 + creatingContainers
                 + detachedActiveContainers
-                + pendingRemovalContainers;
+                + pendingRemovals.size();
     }
 
     private int availableReusableTargetLocked() {
@@ -535,7 +553,7 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
                 options.maxReusableContainers()
                         - creatingContainers
                         - detachedActiveContainers
-                        - pendingRemovalContainers);
+                        - pendingRemovals.size());
     }
 
     private boolean isExpired(ManagedEntry entry, long nowNanos) {
@@ -594,10 +612,17 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
      * resource caps, and namespace/owner/session labels.
      *
      * <p>The keep-alive script is a fixed POSIX literal with zero interpolated input so container
-     * startup stays immune to shell injection across Alpine, Debian, and Ubuntu images.
+     * startup stays immune to shell injection across Alpine, Debian, and Ubuntu images. When
+     * {@code reservedSlot} is {@code true}, the caller holds one {@code creatingContainers} slot
+     * that remains held on normal return and is either released (confirmed absent or deterministic
+     * failure) or atomically transferred into {@code pendingRemovals} (unconfirmed ambiguous failure)
+     * before any exception propagates.
      */
     private String createContainer(
-            String containerName, String sessionHash, CancellationToken cancellation) {
+            String containerName,
+            String sessionHash,
+            CancellationToken cancellation,
+            boolean reservedSlot) {
         DockerSecurityPolicy security = options.securityPolicy();
         List<String> argv = new ArrayList<>();
         argv.add(options.dockerBinary());
@@ -645,63 +670,124 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
         argv.add(KEEP_ALIVE_SCRIPT);
 
         // containerName embeds providerInstanceId, so cleanup only ever targets this call's container.
-        DockerCliRunner.DockerCliResult result;
+        boolean returned = false;
+        boolean accounted = false;
         try {
-            result = cliRunner.run(
-                    argv,
-                    new byte[0],
-                    options.policy().commandTimeout(),
-                    CONTAINER_ID_MAX_OUTPUT_BYTES,
-                    cancellation);
-        } catch (RuntimeException error) {
-            removeContainerQuietly(containerName);
-            throw error;
+            DockerCliRunner.DockerCliResult result;
+            try {
+                result = cliRunner.run(
+                        argv,
+                        new byte[0],
+                        options.policy().commandTimeout(),
+                        CONTAINER_ID_MAX_OUTPUT_BYTES,
+                        cancellation);
+            } catch (RuntimeException error) {
+                finishAmbiguousCreate(containerName, reservedSlot);
+                accounted = true;
+                throw error;
+            }
+            if (result.timedOut()) {
+                finishAmbiguousCreate(containerName, reservedSlot);
+                accounted = true;
+                throw WorkspaceException.commandTimeout(
+                        "Timed out creating Docker sandbox container '" + containerName + "'", null);
+            }
+            if (DockerCommandExecutor.isDaemonDisconnect(result)) {
+                finishAmbiguousCreate(containerName, reservedSlot);
+                accounted = true;
+                throw WorkspaceException.ioFailure(
+                        "Docker daemon connection lost while creating sandbox container '" + containerName
+                                + "' (exitCode=" + result.exitCode() + "): "
+                                + summarizeError(result.stderrUtf8()),
+                        null);
+            }
+            if (result.exitCode() != 0) {
+                releaseReservedSlot(reservedSlot);
+                accounted = true;
+                throw WorkspaceException.ioFailure(
+                        "Failed to create Docker sandbox container '" + containerName
+                                + "' (exitCode=" + result.exitCode() + "): "
+                                + summarizeError(result.stderrUtf8()),
+                        null);
+            }
+            if (result.truncated()) {
+                finishAmbiguousCreate(containerName, reservedSlot);
+                accounted = true;
+                throw WorkspaceException.ioFailure(
+                        "Docker returned truncated container ID output for '" + containerName + "'",
+                        null);
+            }
+            String returnedId = result.stdoutUtf8().trim();
+            if (returnedId.isEmpty()) {
+                returned = true;
+                return containerName;
+            }
+            if (!SAFE_CONTAINER_ID.matcher(returnedId).matches()) {
+                finishAmbiguousCreate(containerName, reservedSlot);
+                accounted = true;
+                throw WorkspaceException.ioFailure(
+                        "Docker returned an invalid container identifier for '" + containerName + "'",
+                        null);
+            }
+            returned = true;
+            return returnedId;
+        } finally {
+            if (!returned && !accounted) {
+                releaseReservedSlot(reservedSlot);
+            }
         }
-        if (result.timedOut()) {
-            removeContainerQuietly(containerName);
-            throw WorkspaceException.commandTimeout(
-                    "Timed out creating Docker sandbox container '" + containerName + "'", null);
-        }
-        if (result.exitCode() != 0) {
-            throw WorkspaceException.ioFailure(
-                    "Failed to create Docker sandbox container '" + containerName
-                            + "' (exitCode=" + result.exitCode() + "): "
-                            + summarizeError(result.stderrUtf8()),
-                    null);
-        }
-        if (result.truncated()) {
-            removeContainerQuietly(containerName);
-            throw WorkspaceException.ioFailure(
-                    "Docker returned truncated container ID output for '" + containerName + "'",
-                    null);
-        }
-        String returnedId = result.stdoutUtf8().trim();
-        if (returnedId.isEmpty()) {
-            return containerName;
-        }
-        if (!SAFE_CONTAINER_ID.matcher(returnedId).matches()) {
-            removeContainerQuietly(containerName);
-            throw WorkspaceException.ioFailure(
-                    "Docker returned an invalid container identifier for '" + containerName + "'",
-                    null);
-        }
-        return returnedId;
     }
 
-    /** Removes queued containers and releases pending capacity only for confirmed removals. */
+    /**
+     * Attempts cleanup for an ambiguous {@code docker run} outside {@code stateLock} and keeps
+     * {@code containerName} in {@code pendingRemovals} whenever removal or absence is unconfirmed.
+     */
+    private void finishAmbiguousCreate(String containerName, boolean reservedSlot) {
+        boolean removed = removeContainerForCapacity(containerName);
+        synchronized (stateLock) {
+            if (reservedSlot) {
+                creatingContainers = Math.max(0, creatingContainers - 1);
+            }
+            if (!removed) {
+                pendingRemovals.add(containerName);
+            }
+        }
+    }
+
+    private void releaseReservedSlot(boolean reservedSlot) {
+        if (reservedSlot) {
+            synchronized (stateLock) {
+                creatingContainers = Math.max(0, creatingContainers - 1);
+            }
+        }
+    }
+
+    /** Removes a container immediately or tracks it in {@code pendingRemovals} for later retry. */
+    private void removeOrTrackPending(String containerId) {
+        if (containerId == null || containerId.isBlank() || containerId.startsWith("-")) {
+            return;
+        }
+        if (!removeContainerForCapacity(containerId)) {
+            synchronized (stateLock) {
+                pendingRemovals.add(containerId);
+            }
+        }
+    }
+
+    /** Removes queued containers and releases pending capacity only for confirmed removals or absence. */
     private void removeAllAndReleaseCapacity(List<String> containerIds) {
         if (containerIds.isEmpty()) {
             return;
         }
-        int confirmed = 0;
+        List<String> confirmed = new ArrayList<>();
         for (String containerId : containerIds) {
             if (removeContainerForCapacity(containerId)) {
-                confirmed++;
+                confirmed.add(containerId);
             }
         }
-        if (confirmed > 0) {
+        if (!confirmed.isEmpty()) {
             synchronized (stateLock) {
-                pendingRemovalContainers = Math.max(0, pendingRemovalContainers - confirmed);
+                pendingRemovals.removeAll(confirmed);
             }
         }
     }
@@ -712,8 +798,8 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
     }
 
     /**
-     * Removes a container for capacity reclamation, treating explicit "no such container" responses
-     * as confirmed removal while retaining capacity reservations for ambiguous/failed removals.
+     * Removes a container for capacity reclamation, confirming removal on exit code {@code 0} or
+     * when {@code docker rm -f} / {@code docker inspect} positively reports the container absent.
      */
     private boolean removeContainerForCapacity(String containerId) {
         return removeContainerInternal(containerId, true);
@@ -739,15 +825,47 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
                         result.exitCode(),
                         result.timedOut(),
                         summary);
-                return allowAlreadyMissing
-                        && !result.timedOut()
-                        && summary.toLowerCase(Locale.ROOT).contains("no such container");
+                if (!allowAlreadyMissing || result.timedOut()) {
+                    return false;
+                }
+                return isMissingContainerMessage(result) || confirmAbsentByInspect(containerId);
             }
             return true;
         } catch (RuntimeException error) {
             LOG.warn("Error removing Docker sandbox container {}", containerId, error);
             return false;
         }
+    }
+
+    /** Positively confirms a container no longer exists via {@code docker inspect}. */
+    private boolean confirmAbsentByInspect(String containerIdOrName) {
+        try {
+            List<String> argv = List.of(options.dockerBinary(), "inspect", containerIdOrName);
+            DockerCliRunner.DockerCliResult result = cliRunner.run(
+                    argv,
+                    new byte[0],
+                    options.policy().commandTimeout(),
+                    CONTAINER_ID_MAX_OUTPUT_BYTES,
+                    CancellationToken.none());
+            return !result.timedOut()
+                    && result.exitCode() != 0
+                    && isMissingContainerMessage(result);
+        } catch (RuntimeException error) {
+            LOG.warn(
+                    "Failed to inspect Docker sandbox container {} for absence confirmation",
+                    containerIdOrName,
+                    error);
+            return false;
+        }
+    }
+
+    private static boolean isMissingContainerMessage(DockerCliRunner.DockerCliResult result) {
+        String stderr = result.stderrUtf8().toLowerCase(Locale.ROOT);
+        if (stderr.contains("no such container") || stderr.contains("no such object")) {
+            return true;
+        }
+        String stdout = result.stdoutUtf8().toLowerCase(Locale.ROOT);
+        return stdout.contains("no such container") || stdout.contains("no such object");
     }
 
     private static List<ManagedContainerInfo> parseManagedContainers(String output) {
@@ -795,15 +913,22 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
         return List.copyOf(ids);
     }
 
+    /**
+     * Builds a unique, provider-owned container name using a per-invocation counter so retried
+     * creations after an ambiguous timeout never collide with a container awaiting cleanup.
+     */
     private String reusableContainerName(String sessionHash) {
+        String suffix = Long.toHexString(containerCounter.incrementAndGet());
         return options.containerPrefix()
                 + providerInstanceId
                 + "-"
-                + sessionHash.substring(0, NAME_HASH_HEX_LENGTH);
+                + sessionHash.substring(0, NAME_HASH_HEX_LENGTH)
+                + "-"
+                + suffix;
     }
 
     private String ephemeralContainerName(String sessionHash) {
-        String suffix = Long.toHexString(ephemeralCounter.incrementAndGet());
+        String suffix = Long.toHexString(containerCounter.incrementAndGet());
         return options.containerPrefix()
                 + providerInstanceId
                 + "-"

@@ -3,12 +3,17 @@ package io.github.kongweiguang.ja.agent.execution.internal;
 
 import io.github.kongweiguang.ja.agent.internal.NamedVirtualThreadFactory;
 
+import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
 import io.github.kongweiguang.ja.agent.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.execution.intent.ToolIntent;
 import io.github.kongweiguang.ja.agent.execution.intent.ToolIntentState;
 import io.github.kongweiguang.ja.agent.middleware.AgentMiddleware;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.session.SessionConflictException;
+import io.github.kongweiguang.ja.agent.store.JournalEvent;
+import io.github.kongweiguang.ja.agent.store.JournalEventDraft;
+import io.github.kongweiguang.ja.agent.store.command.CommitResult;
+import io.github.kongweiguang.ja.agent.store.transition.RunTransitionRules;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalPolicy;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.DefaultToolOutputProjector;
@@ -59,6 +64,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
@@ -140,12 +146,50 @@ public final class ToolBatchExecutor {
             boolean authorized,
             Consumer<AgentEvent> eventConsumer,
             IntentLifecycleListener lifecycle) {
+        Consumer<AgentEvent> events = eventConsumer == null ? event -> {
+            // Event observer omitted.
+        } : eventConsumer;
+        return execute(
+                runKey,
+                intents,
+                tools,
+                policy,
+                cancellation,
+                authorized,
+                (event, ignoredCursor) -> events.accept(event),
+                lifecycle);
+    }
+
+    /**
+     * Executes eligible frozen intents under {@code policy}, forwarding exact committed
+     * {@code journalCursor} values alongside live milestone events, and returns all outcomes in
+     * exact original assistant call order.
+     *
+     * @param runKey tenant-scoped run identity
+     * @param intents frozen intents to execute or reuse
+     * @param tools immutable tool catalog snapshot
+     * @param policy execution timeout, concurrency mode, and replay limits
+     * @param cancellation parent cooperative cancellation token
+     * @param authorized whether caller authorization remains valid for {@code SAFE} crash replays
+     * @param eventConsumer listener receiving live tool events and optional committed journal cursor
+     * @param lifecycle listener recording durable {@code RUNNING} and outcome intent transitions
+     * @return immutable original-order batch outcome
+     */
+    public BatchOutcome execute(
+            RunKey runKey,
+            List<ToolIntent> intents,
+            ToolCatalog tools,
+            ToolExecutionPolicy policy,
+            CancellationToken cancellation,
+            boolean authorized,
+            BiConsumer<AgentEvent, Long> eventConsumer,
+            IntentLifecycleListener lifecycle) {
         Objects.requireNonNull(runKey, "runKey");
         Objects.requireNonNull(intents, "intents");
         Objects.requireNonNull(tools, "tools");
         Objects.requireNonNull(policy, "policy");
         Objects.requireNonNull(cancellation, "cancellation");
-        Consumer<AgentEvent> events = eventConsumer == null ? event -> {
+        BiConsumer<AgentEvent, Long> events = eventConsumer == null ? (event, cursor) -> {
             // Event observer omitted.
         } : eventConsumer;
         IntentLifecycleListener listener =
@@ -227,8 +271,8 @@ public final class ToolBatchExecutor {
         AgentTool tool = tools.find(intent.toolName()).orElse(null);
         ToolIntentState state = intent.state();
         if (state.isTerminal()) {
-            ToolResult existing = intent.result() != null
-                    ? intent.result()
+            ToolResult existing = intent.effectiveProjectedResult() != null
+                    ? intent.effectiveProjectedResult()
                     : ToolResult.error("Tool intent closed without stored result");
             return Plan.alreadyResolved(intent, tool, existing);
         }
@@ -288,7 +332,7 @@ public final class ToolBatchExecutor {
             List<Plan> plans,
             ToolExecutionPolicy policy,
             CancellationToken cancellation,
-            Consumer<AgentEvent> events,
+            BiConsumer<AgentEvent, Long> events,
             IntentLifecycleListener lifecycle) {
         int maxConcurrent = Math.max(1, policy.maxConcurrent());
         Semaphore concurrencyGate = new Semaphore(maxConcurrent);
@@ -369,7 +413,7 @@ public final class ToolBatchExecutor {
             List<Plan> plans,
             ToolExecutionPolicy policy,
             CancellationToken cancellation,
-            Consumer<AgentEvent> events,
+            BiConsumer<AgentEvent, Long> events,
             IntentLifecycleListener lifecycle) {
         TraceContext callerTrace = traceBridge.capture();
         AtomicBoolean batchAbortedByFence = new AtomicBoolean();
@@ -394,7 +438,7 @@ public final class ToolBatchExecutor {
             AtomicBoolean batchAbortedByFence,
             TraceContext callerTrace,
             Semaphore concurrencyGate,
-            Consumer<AgentEvent> events,
+            BiConsumer<AgentEvent, Long> events,
             IntentLifecycleListener lifecycle) {
         try {
             concurrencyGate.acquire();
@@ -426,7 +470,7 @@ public final class ToolBatchExecutor {
     private CompletedCall finalizeNonExecuted(
             RunKey runKey,
             Plan plan,
-            Consumer<AgentEvent> events,
+            BiConsumer<AgentEvent, Long> events,
             IntentLifecycleListener lifecycle) {
         ToolIntent intent = plan.intent();
         Instant now = clock.instant();
@@ -436,15 +480,7 @@ public final class ToolBatchExecutor {
                     ? intent
                     : withState(intent, ToolIntentState.OUTCOME_UNKNOWN, null, now);
             if (intent.state() != ToolIntentState.OUTCOME_UNKNOWN) {
-                lifecycle.onOutcome(updated);
-                events.accept(new AgentEvent.ToolOutcomeUnknown(
-                        runKey,
-                        updated.batchId(),
-                        updated.callIndex(),
-                        updated.toolCallId(),
-                        updated.toolName(),
-                        updated.executionKey(),
-                        reason));
+                emitOutcomeUnknown(events, lifecycle, runKey, updated, reason);
             }
             ToolResult placeholder = ToolResult.error(
                     JaErrorCode.RUN_OUTCOME_UNKNOWN.code() + ": " + reason);
@@ -458,14 +494,13 @@ public final class ToolBatchExecutor {
             return new CompletedCall(updated, plan.tool(), placeholder, message);
         }
         if (plan.kind() == PlanKind.PREFLIGHT_REJECTED) {
-            ToolIntent updated = withState(intent, plan.targetErrorState(), plan.immediateResult(), now);
-            lifecycle.onOutcome(updated);
-            events.accept(new AgentEvent.ToolExecutionEnd(
-                    runKey,
-                    updated.toolCallId(),
-                    updated.toolName(),
-                    updated.executionKey(),
-                    plan.immediateResult()));
+            ToolIntent updated = withState(
+                    intent,
+                    plan.targetErrorState(),
+                    plan.immediateResult(),
+                    plan.immediateResult(),
+                    now);
+            emitToolExecutionEnd(events, lifecycle, runKey, updated, plan.immediateResult());
             ToolResultMessage message = new ToolResultMessage(
                     updated.toolCallId(),
                     updated.toolName(),
@@ -492,7 +527,7 @@ public final class ToolBatchExecutor {
             Plan plan,
             String reason,
             boolean cancelled,
-            Consumer<AgentEvent> events,
+            BiConsumer<AgentEvent, Long> events,
             IntentLifecycleListener lifecycle) {
         ToolIntent intent = plan.intent();
         if (intent.state() == ToolIntentState.RUNNING) {
@@ -504,10 +539,8 @@ public final class ToolBatchExecutor {
         Instant now = clock.instant();
         ToolResult error = ToolResult.error(safeError(reason));
         ToolIntentState targetState = cancelled ? ToolIntentState.CANCELLED : ToolIntentState.FAILED;
-        ToolIntent updated = withState(intent, targetState, error, now);
-        lifecycle.onOutcome(updated);
-        events.accept(new AgentEvent.ToolExecutionEnd(
-                runKey, updated.toolCallId(), updated.toolName(), updated.executionKey(), error));
+        ToolIntent updated = withState(intent, targetState, error, error, now);
+        emitToolExecutionEnd(events, lifecycle, runKey, updated, error);
         ToolResultMessage message = new ToolResultMessage(
                 updated.toolCallId(),
                 updated.toolName(),
@@ -523,7 +556,7 @@ public final class ToolBatchExecutor {
             RunKey runKey,
             Plan plan,
             String reason,
-            Consumer<AgentEvent> events,
+            BiConsumer<AgentEvent, Long> events,
             IntentLifecycleListener lifecycle) {
         return closeBeforeDispatch(runKey, plan, reason, true, events, lifecycle);
     }
@@ -540,7 +573,7 @@ public final class ToolBatchExecutor {
             CancellationToken parentCancellation,
             AtomicBoolean batchAbortedByFence,
             TraceContext callerTrace,
-            Consumer<AgentEvent> events,
+            BiConsumer<AgentEvent, Long> events,
             IntentLifecycleListener lifecycle) {
         if (parentCancellation.isCancelled()) {
             if (batchAbortedByFence.get()) {
@@ -635,7 +668,7 @@ public final class ToolBatchExecutor {
                     runningIntent.toolName(),
                     runningIntent.executionKey(),
                     nextAttempt,
-                    runningIntent.arguments()));
+                    runningIntent.arguments()), null);
 
             ToolResult rawResult = null;
             Throwable waitFailure = null;
@@ -768,21 +801,16 @@ public final class ToolBatchExecutor {
             AgentTool tool,
             Duration timeout,
             Duration duration,
-            Consumer<AgentEvent> events,
+            BiConsumer<AgentEvent, Long> events,
             IntentLifecycleListener lifecycle) {
         Instant now = clock.instant();
         String message = JaErrorCode.TOOL_TIMEOUT.code()
                 + ": Tool '" + runningIntent.toolName() + "' timed out after " + timeout;
         if (isSafeSideEffect(tool)) {
             ToolResult failedResult = ToolResult.error(safeError(message)).withDuration(duration);
-            ToolIntent failedIntent = withState(runningIntent, ToolIntentState.FAILED, failedResult, now);
-            lifecycle.onOutcome(failedIntent);
-            events.accept(new AgentEvent.ToolExecutionEnd(
-                    runKey,
-                    failedIntent.toolCallId(),
-                    failedIntent.toolName(),
-                    failedIntent.executionKey(),
-                    failedResult));
+            ToolIntent failedIntent = withState(
+                    runningIntent, ToolIntentState.FAILED, failedResult, failedResult, now);
+            emitToolExecutionEnd(events, lifecycle, runKey, failedIntent, failedResult);
             ToolResultMessage toolMessage = new ToolResultMessage(
                     failedIntent.toolCallId(),
                     failedIntent.toolName(),
@@ -802,19 +830,14 @@ public final class ToolBatchExecutor {
             ToolIntent runningIntent,
             AgentTool tool,
             Duration duration,
-            Consumer<AgentEvent> events,
+            BiConsumer<AgentEvent, Long> events,
             IntentLifecycleListener lifecycle) {
         Instant now = clock.instant();
         if (isSafeSideEffect(tool)) {
             ToolResult failedResult = ToolResult.error(ABORTED_MESSAGE).withDuration(duration);
-            ToolIntent failedIntent = withState(runningIntent, ToolIntentState.FAILED, failedResult, now);
-            lifecycle.onOutcome(failedIntent);
-            events.accept(new AgentEvent.ToolExecutionEnd(
-                    runKey,
-                    failedIntent.toolCallId(),
-                    failedIntent.toolName(),
-                    failedIntent.executionKey(),
-                    failedResult));
+            ToolIntent failedIntent = withState(
+                    runningIntent, ToolIntentState.FAILED, failedResult, failedResult, now);
+            emitToolExecutionEnd(events, lifecycle, runKey, failedIntent, failedResult);
             ToolResultMessage toolMessage = new ToolResultMessage(
                     failedIntent.toolCallId(),
                     failedIntent.toolName(),
@@ -843,19 +866,11 @@ public final class ToolBatchExecutor {
             String reason,
             Duration duration,
             Instant now,
-            Consumer<AgentEvent> events,
+            BiConsumer<AgentEvent, Long> events,
             IntentLifecycleListener lifecycle) {
         String safeReason = safeError(reason);
         ToolIntent unknownIntent = withState(runningIntent, ToolIntentState.OUTCOME_UNKNOWN, null, now);
-        lifecycle.onOutcome(unknownIntent);
-        events.accept(new AgentEvent.ToolOutcomeUnknown(
-                runKey,
-                unknownIntent.batchId(),
-                unknownIntent.callIndex(),
-                unknownIntent.toolCallId(),
-                unknownIntent.toolName(),
-                unknownIntent.executionKey(),
-                safeReason));
+        emitOutcomeUnknown(events, lifecycle, runKey, unknownIntent, safeReason);
         ToolResult placeholder = ToolResult.error(
                 JaErrorCode.RUN_OUTCOME_UNKNOWN.code() + ": " + safeReason).withDuration(duration);
         ToolResultMessage toolMessage = new ToolResultMessage(
@@ -878,7 +893,7 @@ public final class ToolBatchExecutor {
             AgentTool tool,
             ToolCallContext callContext,
             ToolResult rawResult,
-            Consumer<AgentEvent> events,
+            BiConsumer<AgentEvent, Long> events,
             IntentLifecycleListener lifecycle) {
         ToolResult result = rawResult;
         boolean processingFailed = false;
@@ -889,7 +904,11 @@ public final class ToolBatchExecutor {
                         middleware.afterToolCall(callContext, tool, runningIntent.arguments(), result),
                         "afterToolCall result");
             }
-            result = outputProjector.project(callContext, tool, result);
+            ToolResult projected = outputProjector.project(callContext, tool, result);
+            if (projected == null) {
+                throw new IllegalStateException("outputProjector returned null");
+            }
+            result = projected;
         } catch (IntentFenceLostException | IntentPersistenceException | SessionConflictException fatal) {
             throw fatal;
         } catch (RuntimeException error) {
@@ -904,12 +923,11 @@ public final class ToolBatchExecutor {
                     safeMessage(error));
         }
         Duration duration = rawResult.duration();
-        ToolResult persistedResult;
-        ToolResult modelResult;
+        ToolResult persistedRawResult = rawResult.withDuration(duration);
+        ToolResult projectedResult;
         if (processingFailed) {
-            persistedResult = rawResult.withDuration(duration);
             if (rawResult.isError()) {
-                modelResult = ToolResult.error(safeProcessingError)
+                projectedResult = ToolResult.error(safeProcessingError)
                         .withTerminate(rawResult.terminate())
                         .withDuration(duration);
             } else {
@@ -918,7 +936,7 @@ public final class ToolBatchExecutor {
                         .put("businessOutcome", "SUCCEEDED")
                         .put("processingError", safeProcessingError)
                         .build();
-                modelResult = ToolResult.of(
+                projectedResult = ToolResult.of(
                         List.of(TextContent.of(
                                 "Tool '"
                                         + runningIntent.toolName()
@@ -932,30 +950,24 @@ public final class ToolBatchExecutor {
                         duration);
             }
         } else {
-            persistedResult = result.withDuration(duration);
-            modelResult = persistedResult;
+            projectedResult = result.withDuration(duration);
         }
         Instant now = clock.instant();
         // Always derive durable intent state from the raw tool outcome so post-call middleware or
         // projector errors never flip a committed business success into FAILED.
         ToolIntentState terminalState =
                 rawResult.isError() ? ToolIntentState.FAILED : ToolIntentState.SUCCEEDED;
-        ToolIntent completedIntent = withState(runningIntent, terminalState, persistedResult, now);
-        lifecycle.onOutcome(completedIntent);
-        events.accept(new AgentEvent.ToolExecutionEnd(
-                runKey,
-                completedIntent.toolCallId(),
-                completedIntent.toolName(),
-                completedIntent.executionKey(),
-                modelResult));
+        ToolIntent completedIntent = withState(
+                runningIntent, terminalState, persistedRawResult, projectedResult, now);
+        emitToolExecutionEnd(events, lifecycle, runKey, completedIntent, projectedResult);
         ToolResultMessage message = new ToolResultMessage(
                 completedIntent.toolCallId(),
                 completedIntent.toolName(),
-                modelResult.content(),
-                modelResult.isError(),
+                projectedResult.content(),
+                projectedResult.isError(),
                 now,
-                modelResult.duration());
-        return new CompletedCall(completedIntent, tool, modelResult, message);
+                projectedResult.duration());
+        return new CompletedCall(completedIntent, tool, projectedResult, message);
     }
 
     /** Publishes projected live updates only while the invocation has not finished or timed out. */
@@ -966,7 +978,7 @@ public final class ToolBatchExecutor {
             CancellationToken cancellation,
             ToolResult partial,
             AtomicBoolean finished,
-            Consumer<AgentEvent> events) {
+            BiConsumer<AgentEvent, Long> events) {
         if (partial == null || finished.get()) {
             return;
         }
@@ -980,9 +992,9 @@ public final class ToolBatchExecutor {
                     cancellation,
                     ToolUpdateSink.noop());
             ToolResult projected = outputProjector.project(context, tool, partial);
-            if (!finished.get()) {
+            if (projected != null && !finished.get()) {
                 events.accept(new AgentEvent.ToolExecutionUpdate(
-                        runKey, intent.toolCallId(), intent.toolName(), projected));
+                        runKey, intent.toolCallId(), intent.toolName(), projected), null);
             }
         } catch (RuntimeException error) {
             LOGGER.warn(
@@ -999,7 +1011,7 @@ public final class ToolBatchExecutor {
             Future<CompletedCall> future,
             CancellationToken cancellation,
             AtomicBoolean batchAbortedByFence,
-            Consumer<AgentEvent> events,
+            BiConsumer<AgentEvent, Long> events,
             IntentLifecycleListener lifecycle) {
         try {
             return future.get();
@@ -1029,10 +1041,8 @@ public final class ToolBatchExecutor {
             ToolResult failed = ToolResult.error(
                     safeError("Tool execution failed: " + safeMessage(cause)));
             Instant now = clock.instant();
-            ToolIntent updated = withState(plan.intent(), ToolIntentState.FAILED, failed, now);
-            lifecycle.onOutcome(updated);
-            events.accept(new AgentEvent.ToolExecutionEnd(
-                    runKey, updated.toolCallId(), updated.toolName(), updated.executionKey(), failed));
+            ToolIntent updated = withState(plan.intent(), ToolIntentState.FAILED, failed, failed, now);
+            emitToolExecutionEnd(events, lifecycle, runKey, updated, failed);
             ToolResultMessage message = new ToolResultMessage(
                     updated.toolCallId(), updated.toolName(), failed.content(), true, now, Duration.ZERO);
             return new CompletedCall(updated, plan.tool(), failed, message);
@@ -1058,9 +1068,94 @@ public final class ToolBatchExecutor {
         return tool.flags().readOnly() || tool.flags().replayPolicy() == ReplayPolicy.SAFE;
     }
 
+    /**
+     * Persists a terminal tool outcome together with its transaction-owned {@code tool.execution_end}
+     * milestone draft before emitting the live event with the exact committed journal cursor.
+     */
+    private static void emitToolExecutionEnd(
+            BiConsumer<AgentEvent, Long> events,
+            IntentLifecycleListener lifecycle,
+            RunKey runKey,
+            ToolIntent updatedIntent,
+            ToolResult projectedResult) {
+        JournalEventDraft draft = new JournalEventDraft(
+                "tool.execution_end",
+                null,
+                AgentEventWireCodec.encodeToolExecutionEndPayload(
+                        updatedIntent.toolCallId(),
+                        updatedIntent.toolName(),
+                        updatedIntent.executionKey(),
+                        projectedResult));
+        CommitResult committed = lifecycle.onOutcome(updatedIntent, List.of(draft));
+        events.accept(
+                new AgentEvent.ToolExecutionEnd(
+                        runKey,
+                        updatedIntent.toolCallId(),
+                        updatedIntent.toolName(),
+                        updatedIntent.executionKey(),
+                        projectedResult),
+                cursorForEvent(committed, "tool.execution_end"));
+    }
+
+    /**
+     * Persists an {@code OUTCOME_UNKNOWN} transition together with its canonical milestone draft
+     * before emitting the live event with the exact committed journal cursor.
+     */
+    private static void emitOutcomeUnknown(
+            BiConsumer<AgentEvent, Long> events,
+            IntentLifecycleListener lifecycle,
+            RunKey runKey,
+            ToolIntent unknownIntent,
+            String reason) {
+        JournalEventDraft draft = RunTransitionRules.toolOutcomeUnknownDraft(
+                unknownIntent.batchId(),
+                unknownIntent.callIndex(),
+                unknownIntent.toolCallId(),
+                unknownIntent.toolName(),
+                unknownIntent.executionKey(),
+                reason);
+        CommitResult committed = lifecycle.onOutcome(unknownIntent, List.of(draft));
+        events.accept(
+                new AgentEvent.ToolOutcomeUnknown(
+                        runKey,
+                        unknownIntent.batchId(),
+                        unknownIntent.callIndex(),
+                        unknownIntent.toolCallId(),
+                        unknownIntent.toolName(),
+                        unknownIntent.executionKey(),
+                        reason),
+                cursorForEvent(committed, "tool.outcome_unknown"));
+    }
+
+    /** Extracts the committed journal cursor matching {@code eventType}, or {@code null} if absent. */
+    private static Long cursorForEvent(CommitResult committed, String eventType) {
+        if (committed == null || committed.appendedEvents().isEmpty()) {
+            return null;
+        }
+        for (JournalEvent event : committed.appendedEvents()) {
+            if (eventType.equals(event.eventType())) {
+                return event.cursor();
+            }
+        }
+        return null;
+    }
+
     /** Copies an intent into a validated target state while preserving identity and execution key. */
     private static ToolIntent withState(
             ToolIntent intent, ToolIntentState targetState, ToolResult result, Instant updatedAt) {
+        return withState(intent, targetState, result, null, updatedAt);
+    }
+
+    /**
+     * Copies an intent into a validated target state while keeping the durable business receipt
+     * separate from the bounded safe projected result.
+     */
+    private static ToolIntent withState(
+            ToolIntent intent,
+            ToolIntentState targetState,
+            ToolResult result,
+            ToolResult projectedResult,
+            Instant updatedAt) {
         ToolIntentState validated = intent.state().transitionTo(targetState);
         return new ToolIntent(
                 intent.run(),
@@ -1079,7 +1174,8 @@ public final class ToolBatchExecutor {
                 intent.resolutionActor(),
                 intent.resolutionReason(),
                 updatedAt,
-                intent.origin());
+                intent.origin(),
+                projectedResult);
     }
 
     /** Unreachable placeholder guarding against duplicate completion after timeout gate wins. */
@@ -1144,6 +1240,20 @@ public final class ToolBatchExecutor {
 
         /** Called once when an intent reaches a terminal result or {@code OUTCOME_UNKNOWN}. */
         void onOutcome(ToolIntent updatedIntent);
+
+        /**
+         * Called once when an intent reaches a terminal result or {@code OUTCOME_UNKNOWN}, allowing
+         * durable stores to append transaction-owned milestone drafts atomically and return the
+         * committed {@link CommitResult} carrying exact journal cursors.
+         *
+         * @param updatedIntent finalized intent snapshot with durable receipt and optional projection
+         * @param events canonical milestone drafts committed atomically with the intent outcome
+         * @return commit outcome with appended journal events, or {@code null} when unjournaled
+         */
+        default CommitResult onOutcome(ToolIntent updatedIntent, List<JournalEventDraft> events) {
+            onOutcome(updatedIntent);
+            return null;
+        }
 
         /** Returns a shared no-op listener for non-durable execution or unit tests. */
         static IntentLifecycleListener noop() {

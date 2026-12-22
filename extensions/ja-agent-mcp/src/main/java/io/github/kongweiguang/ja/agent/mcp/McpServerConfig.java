@@ -103,11 +103,12 @@ public record McpServerConfig(
                 + "]";
     }
 
-    /** Redacts embedded userinfo and query parameters from an endpoint URI for safe diagnostics. */
+    /** Redacts embedded userinfo, query parameters, and fragments from an endpoint URI for safe diagnostics. */
     private static String redactEndpoint(URI uri) {
         String rawUserInfo = uri.getRawUserInfo();
         String rawQuery = uri.getRawQuery();
-        if (rawUserInfo == null && rawQuery == null) {
+        String rawFragment = uri.getRawFragment();
+        if (rawUserInfo == null && rawQuery == null && rawFragment == null) {
             return uri.toString();
         }
         StringBuilder redacted = new StringBuilder();
@@ -135,8 +136,8 @@ public record McpServerConfig(
                 redacted.append("?[redacted]");
             }
         }
-        if (uri.getRawFragment() != null) {
-            redacted.append('#').append(uri.getRawFragment());
+        if (rawFragment != null) {
+            redacted.append("#[redacted]");
         }
         return redacted.toString();
     }

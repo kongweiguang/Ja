@@ -86,8 +86,8 @@ public final class DefaultCompactionStrategy implements CompactionStrategy {
      * Plans a safe cut, summarizes removed history and any split-turn prefix with optional
      * model-aware budget reservation, verifies strict net token reduction, and emits metadata.
      *
-     * <p>Propagates {@link JaErrorCode#BUDGET_EXCEEDED} directly so strict pricing and budget caps
-     * fail fast instead of degrading silently into a compaction failure outcome.
+     * <p>Propagates {@link JaErrorCode#BUDGET_EXCEEDED} and {@link JaErrorCode#NETWORK_TIMEOUT}
+     * directly so strict pricing, deadline, and TTFT bounds fail fast instead of degrading silently.
      */
     @Override
     public CompactionOutcome compact(
@@ -98,6 +98,39 @@ public final class DefaultCompactionStrategy implements CompactionStrategy {
             long currentEffectiveTokens,
             EstimateSource estimateSource,
             BudgetReserver budgetReserver,
+            CancellationToken cancellation) {
+        return compact(
+                tree,
+                policy,
+                request,
+                fixedRequestTokens,
+                currentEffectiveTokens,
+                estimateSource,
+                budgetReserver,
+                null,
+                null,
+                cancellation);
+    }
+
+    /**
+     * Plans a safe cut, forwards {@code budgetReserver}, {@code deadline}, and {@code ttftTimeout}
+     * into {@link SummaryGenerator}, verifies strict net token reduction, and emits metadata.
+     *
+     * <p>Never swallows {@link JaErrorCode#BUDGET_EXCEEDED}, {@link JaErrorCode#NETWORK_TIMEOUT},
+     * or {@link JaErrorCode#CANCELLED} into skipped/fallback outcomes so deadline expiration,
+     * TTFT watchdogs, and cancellations terminate promptly with their authoritative status.
+     */
+    @Override
+    public CompactionOutcome compact(
+            SessionTree tree,
+            ContextPolicy policy,
+            CompactionRequest request,
+            long fixedRequestTokens,
+            long currentEffectiveTokens,
+            EstimateSource estimateSource,
+            BudgetReserver budgetReserver,
+            Instant deadline,
+            Duration ttftTimeout,
             CancellationToken cancellation) {
         Objects.requireNonNull(tree, "tree");
         Objects.requireNonNull(policy, "policy");
@@ -139,14 +172,16 @@ public final class DefaultCompactionStrategy implements CompactionStrategy {
         SummaryOutput output;
         try {
             output = Objects.requireNonNull(
-                    summaryGenerator.summarize(summaryInput, budgetReserver, cancellation),
+                    summaryGenerator.summarize(
+                            summaryInput, budgetReserver, deadline, ttftTimeout, cancellation),
                     "summaryGenerator output");
         } catch (JaException error) {
             Duration elapsed = elapsedSince(startNanos);
             if (error.errorCode() == JaErrorCode.CANCELLED) {
                 return CompactionOutcome.cancelled(error.getMessage(), Usage.ZERO, elapsed);
             }
-            if (error.errorCode() == JaErrorCode.BUDGET_EXCEEDED) {
+            if (error.errorCode() == JaErrorCode.BUDGET_EXCEEDED
+                    || error.errorCode() == JaErrorCode.NETWORK_TIMEOUT) {
                 throw error;
             }
             return CompactionOutcome.failed(error.getMessage(), Usage.ZERO, elapsed);

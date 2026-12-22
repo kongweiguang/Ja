@@ -91,6 +91,7 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
     private final AtomicReference<ExecutionFence> fence = new AtomicReference<>();
     private final AtomicBoolean shutdownRequested = new AtomicBoolean();
     private final AtomicBoolean pendingCancelWhileParking = new AtomicBoolean();
+    private final AtomicBoolean observationFailed = new AtomicBoolean();
     private final AtomicLong liveSequence = new AtomicLong();
     private final Object publishLock = new Object();
     private final Map<String, Long> pendingCommittedCursors = new HashMap<>();
@@ -508,6 +509,11 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
         return terminalResult.get();
     }
 
+    /** Returns {@code true} when local observation ended exceptionally without a durable terminal state. */
+    boolean isObservationFailed() {
+        return observationFailed.get();
+    }
+
     /** Replaces the active cancellation token source when a suspended run is re-claimed. */
     CancellationTokenSource cancellationSource() {
         return cancellation;
@@ -635,9 +641,11 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
         synchronized (publishLock) {
             for (JournalEvent journalEvent : appendedEvents) {
                 String type = journalEvent.eventType();
-                if ("suspension.opened".equals(type)
+                if ("run.started".equals(type)
+                        || "suspension.opened".equals(type)
                         || "run.suspended".equals(type)
                         || "run.completed".equals(type)
+                        || "run.cancelled".equals(type)
                         || "run.failed".equals(type)
                         || "message.end".equals(type)) {
                     pendingCommittedCursors.put(type, journalEvent.cursor());
@@ -658,6 +666,15 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
     @Override
     public void emit(AgentEvent event) {
         emitWithJournalCursor(event, null);
+    }
+
+    /**
+     * Publishes a non-terminal event attaching an explicit committed {@code journalCursor} so live
+     * listeners can deduplicate against journal replay without mutating cursor tracking maps.
+     */
+    @Override
+    public void emit(AgentEvent event, Long journalCursor) {
+        emitWithJournalCursor(event, journalCursor);
     }
 
     /**
@@ -686,7 +703,7 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
         }
         @SuppressWarnings("unchecked")
         AgentResult<T> typedResult = (AgentResult<T>) result;
-        if (!terminalResult.compareAndSet(null, typedResult)) {
+        if (observationFailed.get() || !terminalResult.compareAndSet(null, typedResult)) {
             return;
         }
         forceTerminalState(typedResult.state());
@@ -701,6 +718,27 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
         synchronized (publishLock) {
             events.complete(terminalEvent, typedResult);
             publishToLiveChannel(terminalEvent, null);
+        }
+    }
+
+    /**
+     * Ends local observation exceptionally when durable state is missing or unresolvable, without
+     * fabricating a terminal {@code FAILED} or {@code CANCELLED} {@link AgentResult}.
+     */
+    void failObservation(Throwable error) {
+        Objects.requireNonNull(error, "error");
+        if (terminalResult.get() != null || !observationFailed.compareAndSet(false, true)) {
+            return;
+        }
+        if (terminalCallback != null) {
+            try {
+                terminalCallback.accept(this);
+            } catch (RuntimeException callbackError) {
+                logFailure("terminal callback", callbackError);
+            }
+        }
+        synchronized (publishLock) {
+            events.fail(error);
         }
     }
 

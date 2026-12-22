@@ -94,10 +94,17 @@ class OperationalMetricsIntegrationTest {
                                 .value());
 
                 // Submit second run while the single global permit is still held.
+                CountDownLatch secondSubmitted = new CountDownLatch(1);
                 CompletableFuture<AgentRun<String>> secondFuture =
-                        CompletableFuture.supplyAsync(() -> secondSession.prompt("run-2"));
-                // Give the second run a brief window to enter admission waiting before releasing.
-                Thread.sleep(60L);
+                        CompletableFuture.supplyAsync(() -> {
+                            secondSubmitted.countDown();
+                            return secondSession.prompt("run-2");
+                        });
+                assertTrue(
+                        secondSubmitted.await(5, TimeUnit.SECONDS),
+                        "second run task should begin submission");
+                // Keep the first run gated long enough that the second run genuinely waits.
+                Thread.sleep(80L);
                 releaseFirst.countDown();
 
                 AgentResult<String> firstResult = firstRun.result()
@@ -121,8 +128,10 @@ class OperationalMetricsIntegrationTest {
                     admissionWait.count() >= 1L,
                     "Expected real admission wait samples, got " + admissionWait.count());
             assertTrue(
-                    admissionWait.totalTime(TimeUnit.MILLISECONDS) >= 0.0,
-                    "Expected non-negative admission wait total duration");
+                    admissionWait.totalTime(TimeUnit.MILLISECONDS) > 0.0,
+                    "Expected positive admission wait total duration, got "
+                            + admissionWait.totalTime(TimeUnit.MILLISECONDS)
+                            + "ms");
         }
     }
 

@@ -5,6 +5,8 @@ import io.github.kongweiguang.ja.agent.profile.BudgetReserver;
 import io.github.kongweiguang.ja.ai.model.Message;
 import io.github.kongweiguang.ja.ai.model.Usage;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -58,6 +60,30 @@ public interface SummaryGenerator {
     default SummaryOutput summarize(
             SummaryInput input, BudgetReserver budgetReserver, CancellationToken cancellation) {
         return summarize(input, cancellation);
+    }
+
+    /**
+     * Summarizes with optional model-aware budget reservation, absolute request deadline, and
+     * per-attempt time-to-first-token (TTFT) watchdog.
+     *
+     * <p>Defaults to {@link #summarize(SummaryInput, BudgetReserver, CancellationToken)} so custom
+     * and offline summarizers stay compatible while model-backed implementations enforce deadline
+     * and TTFT bounds on every outbound chunk call.
+     *
+     * @param input structured rolling or split-turn summary request
+     * @param budgetReserver optional budget reserver guarding outbound summary model calls
+     * @param deadline optional absolute run/request deadline instant
+     * @param ttftTimeout optional positive TTFT ceiling per outbound summary attempt
+     * @param cancellation cooperative cancellation token
+     * @return summary text, strategy metadata, and total reported provider usage
+     */
+    default SummaryOutput summarize(
+            SummaryInput input,
+            BudgetReserver budgetReserver,
+            Instant deadline,
+            Duration ttftTimeout,
+            CancellationToken cancellation) {
+        return summarize(input, budgetReserver, cancellation);
     }
 
     /** Returns the deterministic offline fallback. */

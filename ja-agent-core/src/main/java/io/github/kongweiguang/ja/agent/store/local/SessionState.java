@@ -1523,7 +1523,8 @@ final class SessionState {
                 current.resolutionActor(),
                 current.resolutionReason(),
                 now,
-                current.origin());
+                current.origin(),
+                current.projectedResult());
         List<ToolIntent> updatedList = new ArrayList<>(batchIntents);
         updatedList.set(index, updatedIntent);
         replaceBatchIntents(batchKey, updatedList);
@@ -1592,7 +1593,8 @@ final class SessionState {
                 current.resolutionActor(),
                 current.resolutionReason(),
                 now,
-                current.origin());
+                current.origin(),
+                c.projectedResult());
         List<ToolIntent> updatedList = new ArrayList<>(batchIntents);
         updatedList.set(index, updatedIntent);
         replaceBatchIntents(batchKey, updatedList);

@@ -172,7 +172,11 @@ public sealed interface RunCommit permits
         }
     }
 
-    /** Records one tool intent's execution outcome (with nullable result for {@code OUTCOME_UNKNOWN}). */
+    /**
+     * Records one tool intent's execution outcome (with nullable result for {@code OUTCOME_UNKNOWN})
+     * and optional bounded safe {@code projectedResult} kept separate from the durable business
+     * receipt so replay never loses raw audit fidelity or leaks unbounded payloads.
+     */
     record CommitToolIntentResult(
             RunKey runKey,
             long expectedRevision,
@@ -182,7 +186,32 @@ public sealed interface RunCommit permits
             int callIndex,
             ToolIntentState state,
             ToolResult result,
-            List<JournalEventDraft> events) implements RunCommit {
+            List<JournalEventDraft> events,
+            ToolResult projectedResult) implements RunCommit {
+        /** Backward-compatible constructor omitting a separate projected result. */
+        public CommitToolIntentResult(
+                RunKey runKey,
+                long expectedRevision,
+                String expectedTipEntryId,
+                ExecutionFence fence,
+                String batchId,
+                int callIndex,
+                ToolIntentState state,
+                ToolResult result,
+                List<JournalEventDraft> events) {
+            this(
+                    runKey,
+                    expectedRevision,
+                    expectedTipEntryId,
+                    fence,
+                    batchId,
+                    callIndex,
+                    state,
+                    result,
+                    events,
+                    null);
+        }
+
         /** Validates common commit preconditions and target intent state. */
         public CommitToolIntentResult {
             runKey = requireKey(runKey);

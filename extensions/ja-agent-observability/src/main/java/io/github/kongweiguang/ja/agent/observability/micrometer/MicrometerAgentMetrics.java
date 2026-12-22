@@ -763,9 +763,19 @@ public final class MicrometerAgentMetrics implements OperationalMetrics {
      */
     @Override
     public void recordRecoveryScan(int scanned, int recovered) {
+        recordRecoveryScan(scanned, recovered, Duration.ZERO);
+    }
+
+    /**
+     * Records one recovery-scan pass count and elapsed duration through the framework-neutral
+     * {@link OperationalMetrics} SPI. Updates the backlog gauge only when no live supplier is bound
+     * so pull-based gauges are never overwritten by scan snapshots.
+     */
+    @Override
+    public void recordRecoveryScan(int scanned, int recovered, Duration duration) {
         long pending = Math.max(0L, (long) Math.max(0, scanned) - (long) Math.max(0, recovered));
         recoveryBacklog.setIfUnbound(pending);
-        recordRecoveryScan(Duration.ZERO);
+        recordRecoveryScan(duration);
     }
 
     /** Records the wall-clock duration of one run recovery scan pass. */
@@ -813,17 +823,35 @@ public final class MicrometerAgentMetrics implements OperationalMetrics {
     /** Records a successful admission wait duration using the normalized {@code success} outcome tag. */
     @Override
     public void recordAdmissionWait(Duration duration) {
-        recordAdmissionWait(LowCardinalityTags.SUCCESS, duration);
+        recordAdmissionWait(duration, true);
+    }
+
+    /**
+     * Records run admission wait time tagged by the bounded binary admission outcome
+     * ({@code success} when admitted, {@code rejected} otherwise).
+     *
+     * <p>Bypasses {@link LowCardinalityTags#outcome(String)} intentionally because the general
+     * outcome normalizer maps {@code rejected} to {@code denied}; the boolean overload already
+     * restricts the tag value to a fixed two-element vocabulary.
+     */
+    @Override
+    public void recordAdmissionWait(Duration waitDuration, boolean admitted) {
+        recordAdmissionWaitTag(admitted ? LowCardinalityTags.SUCCESS : "rejected", waitDuration);
     }
 
     /** Records run admission wait time tagged only by the bounded {@code outcome} vocabulary. */
     public void recordAdmissionWait(String outcome, Duration duration) {
+        recordAdmissionWaitTag(tags.outcome(outcome), duration);
+    }
+
+    /** Shared guarded emitter accepting an already-bounded {@code outcome} tag value. */
+    private void recordAdmissionWaitTag(String boundedOutcome, Duration duration) {
         try {
             if (!metricsEnabled) {
                 return;
             }
             timerBuilder(ADMISSION_WAIT)
-                    .tag("outcome", tags.outcome(outcome))
+                    .tag("outcome", boundedOutcome)
                     .description("Time spent waiting for execution admission by outcome")
                     .register(registry)
                     .record(nonNegative(duration));

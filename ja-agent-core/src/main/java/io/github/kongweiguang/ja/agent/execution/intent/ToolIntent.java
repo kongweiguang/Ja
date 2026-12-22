@@ -35,6 +35,8 @@ import java.util.Objects;
  * @param resolutionReason optional rationale recorded during manual resolution
  * @param updatedAt last state update timestamp
  * @param origin authoritative tool origin captured at preflight to detect source drift on resume
+ * @param projectedResult bounded safe projected tool result for model/wire replay, or {@code null}
+ *     when identical to {@code result}
  */
 public record ToolIntent(
         RunKey run,
@@ -53,7 +55,8 @@ public record ToolIntent(
         String resolutionActor,
         String resolutionReason,
         Instant updatedAt,
-        ToolOrigin origin) {
+        ToolOrigin origin,
+        ToolResult projectedResult) {
 
     /** Validates required invariants so corrupted intents cannot enter or leave the ledger. */
     public ToolIntent {
@@ -76,8 +79,52 @@ public record ToolIntent(
     }
 
     /**
-     * Backward-compatible constructor defaulting {@code origin} to {@link ToolOrigin#local()} until
-     * callers pass the concrete tool origin from preflight or storage decoding.
+     * Backward-compatible constructor defaulting {@code projectedResult} to {@code null} so existing
+     * callers treat {@link #result()} as both the durable receipt and projected output.
+     */
+    public ToolIntent(
+            RunKey run,
+            String batchId,
+            int callIndex,
+            String toolCallId,
+            String toolName,
+            JsonObject arguments,
+            String toolFingerprint,
+            ReplayPolicy replayPolicy,
+            String executionKey,
+            ToolIntentState state,
+            int attempt,
+            long generation,
+            ToolResult result,
+            String resolutionActor,
+            String resolutionReason,
+            Instant updatedAt,
+            ToolOrigin origin) {
+        this(
+                run,
+                batchId,
+                callIndex,
+                toolCallId,
+                toolName,
+                arguments,
+                toolFingerprint,
+                replayPolicy,
+                executionKey,
+                state,
+                attempt,
+                generation,
+                result,
+                resolutionActor,
+                resolutionReason,
+                updatedAt,
+                origin,
+                null);
+    }
+
+    /**
+     * Backward-compatible constructor defaulting {@code origin} to {@link ToolOrigin#local()} and
+     * {@code projectedResult} to {@code null} until callers pass explicit preflight or storage
+     * values.
      */
     public ToolIntent(
             RunKey run,
@@ -113,7 +160,16 @@ public record ToolIntent(
                 resolutionActor,
                 resolutionReason,
                 updatedAt,
-                ToolOrigin.local());
+                ToolOrigin.local(),
+                null);
+    }
+
+    /**
+     * Returns the bounded safe projected result for model/wire replay when stored separately from
+     * the durable business receipt, falling back to {@link #result()} for legacy entries.
+     */
+    public ToolResult effectiveProjectedResult() {
+        return projectedResult != null ? projectedResult : result;
     }
 
     /** Returns the stable composite identifier for this intent within its run. */

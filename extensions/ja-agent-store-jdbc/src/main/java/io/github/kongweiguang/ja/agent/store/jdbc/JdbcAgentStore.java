@@ -1354,7 +1354,8 @@ public final class JdbcAgentStore implements AgentStore {
                 current.resolutionActor(),
                 current.resolutionReason(),
                 now,
-                current.origin());
+                current.origin(),
+                current.projectedResult());
         intentDao.upsert(connection, updatedIntent, now);
         StoredRun updatedRun = copyRun(
                 run,
@@ -1409,7 +1410,8 @@ public final class JdbcAgentStore implements AgentStore {
                 current.resolutionActor(),
                 current.resolutionReason(),
                 now,
-                current.origin());
+                current.origin(),
+                c.projectedResult());
         intentDao.upsert(connection, updatedIntent, now);
         StoredRun updatedRun = copyRun(
                 run,
@@ -1528,7 +1530,8 @@ public final class JdbcAgentStore implements AgentStore {
                             preservedAudit.resolutionActor(),
                             preservedAudit.resolutionReason(),
                             preservedAudit.updatedAt(),
-                            authoritativeOrigin);
+                            authoritativeOrigin,
+                            preservedAudit.projectedResult());
                 }
                 preserved.add(preservedAudit);
             }

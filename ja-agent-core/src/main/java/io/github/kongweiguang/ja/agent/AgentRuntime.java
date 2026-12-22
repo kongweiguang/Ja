@@ -1445,6 +1445,11 @@ public final class AgentRuntime implements AutoCloseable {
 
             @Override
             public void abortRun(RunKey runKey, String reason) {
+                RuntimeState state = runtimeState.get();
+                if (state == RuntimeState.CLOSING || state == RuntimeState.CLOSED) {
+                    interruptLocalForShutdown(runKey, reason);
+                    return;
+                }
                 AgentSession cached = sessions.get(runKey.sessionKey());
                 if (cached != null) {
                     cached.abortRun(runKey.runId(), reason);
@@ -1456,6 +1461,24 @@ public final class AgentRuntime implements AutoCloseable {
                 AgentSession cached = sessions.get(runKey.sessionKey());
                 if (cached != null) {
                     cached.cancelLocalHandle(runKey.runId(), reason);
+                }
+            }
+
+            @Override
+            public boolean isShutdownCancellation(RunKey parentRun) {
+                RuntimeState state = runtimeState.get();
+                if (state == RuntimeState.CLOSING || state == RuntimeState.CLOSED) {
+                    return true;
+                }
+                AgentSession cached = sessions.get(parentRun.sessionKey());
+                return cached != null && cached.isShutdownRequested(parentRun.runId());
+            }
+
+            @Override
+            public void interruptLocalForShutdown(RunKey runKey, String reason) {
+                AgentSession cached = sessions.get(runKey.sessionKey());
+                if (cached != null) {
+                    cached.interruptLocalForShutdown(runKey.runId(), reason);
                 }
             }
         };
@@ -2469,7 +2492,9 @@ public final class AgentRuntime implements AutoCloseable {
                 this::enqueuePendingChild,
                 this::enqueuePendingResume,
                 inFlightAdmissions::incrementAndGet,
-                inFlightAdmissions::decrementAndGet);
+                inFlightAdmissions::decrementAndGet,
+                costEstimator,
+                ttftTimeout);
     }
 
     /** Logs pre-claim recovery rejections with sanitized diagnostics. */

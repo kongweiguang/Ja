@@ -153,6 +153,23 @@ class ProductionMetricsTest {
                                 .timer(),
                         9.0));
 
+        // 3-arg recovery scan records real duration; boolean admission overload separates rejected.
+        spi.recordRecoveryScan(3, 1, Duration.ofMillis(42));
+        spi.recordAdmissionWait(Duration.ofMillis(15), false);
+        Timer scanTimer = registry.get(MicrometerAgentMetrics.RECOVERY_SCAN_DURATION).timer();
+        Timer rejectedAdmissionWait = registry.get(MicrometerAgentMetrics.ADMISSION_WAIT)
+                .tag("outcome", "rejected")
+                .timer();
+        assertAll(
+                () -> assertEquals(2L, scanTimer.count()),
+                () -> assertTrue(scanTimer.totalTime(TimeUnit.MILLISECONDS) > 0.0),
+                () -> assertTimerMillis(scanTimer, 42.0),
+                () -> assertEquals(
+                        2.0,
+                        registry.get(MicrometerAgentMetrics.RECOVERY_BACKLOG).gauge().value()),
+                () -> assertEquals(1L, rejectedAdmissionWait.count()),
+                () -> assertTimerMillis(rejectedAdmissionWait, 15.0));
+
         // Bound IntSupplier gauges stay intact even when subsequent scan passes report counts.
         AtomicInteger liveBacklog = new AtomicInteger(12);
         AtomicInteger liveSse = new AtomicInteger(4);

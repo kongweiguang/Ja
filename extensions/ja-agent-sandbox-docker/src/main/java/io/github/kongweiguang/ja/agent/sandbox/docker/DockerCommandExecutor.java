@@ -261,18 +261,18 @@ public final class DockerCommandExecutor implements CommandExecutor {
                     policy.maxCommandOutputBytes(),
                     token);
             if (token.isCancelled()) {
-                if (!killExecutionQuietly(executionKey)) {
-                    markTainted();
-                }
+                // Never trust a best-effort /proc scan as proof that all descendants exited.
+                markTainted();
+                killExecutionQuietly(executionKey);
                 String reason = token.reason();
                 future.completeExceptionally(
                         JaException.cancelled(reason == null ? "Command execution cancelled" : reason));
                 return;
             }
             if (result.timedOut()) {
-                if (!killExecutionQuietly(executionKey)) {
-                    markTainted();
-                }
+                // Never trust a best-effort /proc scan as proof that all descendants exited.
+                markTainted();
+                killExecutionQuietly(executionKey);
                 future.completeExceptionally(new ToolOutcomeUnknownException(
                         "Docker command timed out after " + result.duration().toMillis()
                                 + " ms; container side effects may be incomplete"
@@ -303,8 +303,10 @@ public final class DockerCommandExecutor implements CommandExecutor {
             future.completeExceptionally(error);
         } catch (JaException error) {
             if (error.errorCode() == JaErrorCode.CANCELLED) {
-                if (dispatched && !killExecutionQuietly(executionKey)) {
+                if (dispatched) {
+                    // Post-dispatch cancel cannot prove orphaned descendants exited; quarantine container.
                     markTainted();
+                    killExecutionQuietly(executionKey);
                 }
                 future.completeExceptionally(error);
                 return;
@@ -382,12 +384,13 @@ public final class DockerCommandExecutor implements CommandExecutor {
     /**
      * Best-effort termination for orphaned in-container processes after CLI timeout or cancel.
      *
-     * @return {@code true} only when termination verification ran without timeout or truncation
-     *     and confirmed with exit code {@code 0}
+     * <p>An empty {@code /proc} scan or exit code {@code 0} is never treated as proof that the
+     * container is clean for reuse because descendants can drop/scrub env markers or respawn;
+     * callers always taint the container before invoking this cleanup.
      */
-    private boolean killExecutionQuietly(String executionKey) {
+    private void killExecutionQuietly(String executionKey) {
         if (executionKey == null || executionKey.isBlank()) {
-            return false;
+            return;
         }
         List<String> argv = List.of(
                 options.dockerBinary(),
@@ -417,16 +420,13 @@ public final class DockerCommandExecutor implements CommandExecutor {
                         result.exitCode(),
                         result.timedOut(),
                         result.truncated());
-                return false;
             }
-            return true;
         } catch (RuntimeException error) {
             LOG.warn(
                     "Best-effort termination failed for executionKey={} in container={}",
                     executionKey,
                     containerId,
                     error);
-            return false;
         }
     }
 

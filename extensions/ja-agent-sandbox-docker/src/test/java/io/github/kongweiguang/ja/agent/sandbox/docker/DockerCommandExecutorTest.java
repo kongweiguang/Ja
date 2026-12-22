@@ -392,28 +392,88 @@ class DockerCommandExecutorTest {
     }
 
     @Test
-    void taintsContainerOnlyWhenKillConfirmationFails() {
-        AtomicBoolean taintedOnConfirmedKill = new AtomicBoolean(false);
+    void taintsContainerUnconditionallyOnTimeoutAndPostDispatchCancelEvenWhenKillExitsZero() {
+        AtomicBoolean taintedOnTimeout = new AtomicBoolean(false);
+        AtomicBoolean killAttemptedOnTimeout = new AtomicBoolean(false);
         DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20").build();
-        DockerCommandExecutor confirmed = new DockerCommandExecutor(
+        DockerCommandExecutor timedOut = new DockerCommandExecutor(
                 "cid-1",
                 options,
                 (argv, stdin, timeout, maxBytes, cancel) -> {
                     if (argv.contains(DockerCommandExecutor.KILL_EXECUTION_SCRIPT)) {
+                        killAttemptedOnTimeout.set(true);
+                        // Empty PID scan exiting 0 must NOT prevent tainting/quarantine.
                         return new DockerCliRunner.DockerCliResult(
                                 0, new byte[0], new byte[0], false, false, Duration.ZERO);
                     }
                     return new DockerCliRunner.DockerCliResult(
                             -1, new byte[0], new byte[0], true, false, Duration.ofSeconds(2L));
                 },
-                () -> taintedOnConfirmedKill.set(true));
-        assertThrows(
+                () -> taintedOnTimeout.set(true));
+        CompletionException timeoutErr = assertThrows(
                 CompletionException.class,
-                () -> confirmed.execute(new CommandRequest(List.of("sleep", "60"), "", null, "ek-ok"),
+                () -> timedOut.execute(new CommandRequest(List.of("sleep", "60"), "", null, "ek-ok"),
                                 CancellationToken.none())
                         .toCompletableFuture()
                         .join());
-        assertFalse(taintedOnConfirmedKill.get());
+        assertInstanceOf(ToolOutcomeUnknownException.class, timeoutErr.getCause());
+        assertTrue(killAttemptedOnTimeout.get());
+        assertTrue(taintedOnTimeout.get());
+
+        // Post-dispatch cancel returning a result with cancelled token also taints unconditionally.
+        AtomicBoolean taintedOnCancelReturn = new AtomicBoolean(false);
+        AtomicBoolean killAttemptedOnCancelReturn = new AtomicBoolean(false);
+        TestCancellationToken returnToken = new TestCancellationToken();
+        DockerCommandExecutor cancelReturn = new DockerCommandExecutor(
+                "cid-1",
+                options,
+                (argv, stdin, timeout, maxBytes, cancel) -> {
+                    if (argv.contains(DockerCommandExecutor.KILL_EXECUTION_SCRIPT)) {
+                        killAttemptedOnCancelReturn.set(true);
+                        return new DockerCliRunner.DockerCliResult(
+                                0, new byte[0], new byte[0], false, false, Duration.ZERO);
+                    }
+                    returnToken.cancel("stopped");
+                    return new DockerCliRunner.DockerCliResult(
+                            130, new byte[0], new byte[0], false, false, Duration.ofMillis(10L));
+                },
+                () -> taintedOnCancelReturn.set(true));
+        CompletionException cancelReturnErr = assertThrows(
+                CompletionException.class,
+                () -> cancelReturn.execute(new CommandRequest(List.of("sleep", "60"), "", null, "ek-cret"),
+                                returnToken)
+                        .toCompletableFuture()
+                        .join());
+        assertEquals(JaErrorCode.CANCELLED, assertInstanceOf(JaException.class, cancelReturnErr.getCause()).errorCode());
+        assertTrue(killAttemptedOnCancelReturn.get());
+        assertTrue(taintedOnCancelReturn.get());
+
+        // Post-dispatch cancel throwing CANCELLED also taints even when kill script exits 0.
+        AtomicBoolean taintedOnCancelThrow = new AtomicBoolean(false);
+        AtomicBoolean killAttemptedOnCancelThrow = new AtomicBoolean(false);
+        TestCancellationToken throwToken = new TestCancellationToken();
+        DockerCommandExecutor cancelThrow = new DockerCommandExecutor(
+                "cid-1",
+                options,
+                (argv, stdin, timeout, maxBytes, cancel) -> {
+                    if (argv.contains(DockerCommandExecutor.KILL_EXECUTION_SCRIPT)) {
+                        killAttemptedOnCancelThrow.set(true);
+                        return new DockerCliRunner.DockerCliResult(
+                                0, new byte[0], new byte[0], false, false, Duration.ZERO);
+                    }
+                    throwToken.cancel("aborted");
+                    throw JaException.cancelled("aborted");
+                },
+                () -> taintedOnCancelThrow.set(true));
+        CompletionException cancelThrowErr = assertThrows(
+                CompletionException.class,
+                () -> cancelThrow.execute(new CommandRequest(List.of("sleep", "60"), "", null, "ek-cthrow"),
+                                throwToken)
+                        .toCompletableFuture()
+                        .join());
+        assertEquals(JaErrorCode.CANCELLED, assertInstanceOf(JaException.class, cancelThrowErr.getCause()).errorCode());
+        assertTrue(killAttemptedOnCancelThrow.get());
+        assertTrue(taintedOnCancelThrow.get());
 
         AtomicBoolean taintedOnFailedKill = new AtomicBoolean(false);
         DockerCommandExecutor failed = new DockerCommandExecutor(

@@ -9,6 +9,13 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.kongweiguang.ja.agent.context.CompactionOutcome;
+import io.github.kongweiguang.ja.agent.context.CompactionRequest;
+import io.github.kongweiguang.ja.agent.context.ContextBudget;
+import io.github.kongweiguang.ja.agent.context.ContextPolicy;
+import io.github.kongweiguang.ja.agent.context.DefaultCompactionStrategy;
+import io.github.kongweiguang.ja.agent.context.DefaultTokenEstimator;
+import io.github.kongweiguang.ja.agent.context.ModelSummaryGenerator;
 import io.github.kongweiguang.ja.agent.execution.ExecutionPhase;
 import io.github.kongweiguang.ja.agent.execution.OutputProgress;
 import io.github.kongweiguang.ja.agent.execution.PendingQueues;
@@ -29,12 +36,16 @@ import io.github.kongweiguang.ja.agent.execution.internal.RunReconciler;
 import io.github.kongweiguang.ja.agent.execution.internal.RunRecoveryScanner;
 import io.github.kongweiguang.ja.agent.execution.internal.SegmentLease;
 import io.github.kongweiguang.ja.agent.execution.internal.StoredRunResultResolver;
+import io.github.kongweiguang.ja.agent.governance.CostEstimator;
+import io.github.kongweiguang.ja.agent.governance.CostPolicy;
 import io.github.kongweiguang.ja.agent.governance.ExecutionAdmissionController;
 import io.github.kongweiguang.ja.agent.governance.ExecutionAdmissionPolicy;
+import io.github.kongweiguang.ja.agent.governance.MoneyAmount;
 import io.github.kongweiguang.ja.agent.governance.PendingQueuePolicy;
 import io.github.kongweiguang.ja.agent.governance.RunAccounting;
 import io.github.kongweiguang.ja.agent.internal.PendingMessageQueue;
 import io.github.kongweiguang.ja.agent.internal.SessionLifecycle;
+import io.github.kongweiguang.ja.agent.middleware.AgentMiddleware;
 import io.github.kongweiguang.ja.agent.output.OutputContract;
 import io.github.kongweiguang.ja.agent.output.OutputStrategyMode;
 import io.github.kongweiguang.ja.agent.output.ToolFallbackStrategy;
@@ -48,6 +59,7 @@ import io.github.kongweiguang.ja.agent.run.ExecutionFence;
 import io.github.kongweiguang.ja.agent.run.ProfileRunRequest;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunOptions;
+import io.github.kongweiguang.ja.agent.run.RunRequest;
 import io.github.kongweiguang.ja.agent.run.RunState;
 import io.github.kongweiguang.ja.agent.run.RuntimeState;
 import io.github.kongweiguang.ja.agent.session.EntryBatch;
@@ -55,6 +67,7 @@ import io.github.kongweiguang.ja.agent.session.EntryType;
 import io.github.kongweiguang.ja.agent.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
+import io.github.kongweiguang.ja.agent.store.AgentStore;
 import io.github.kongweiguang.ja.agent.store.JournalEvent;
 import io.github.kongweiguang.ja.agent.store.CancelRequest;
 import io.github.kongweiguang.ja.agent.store.CancelResult;
@@ -74,6 +87,7 @@ import io.github.kongweiguang.ja.agent.subrun.CancelSubtaskTool;
 import io.github.kongweiguang.ja.agent.subrun.ChildRunHandle;
 import io.github.kongweiguang.ja.agent.subrun.ChildRunRequest;
 import io.github.kongweiguang.ja.agent.subrun.ChildRunResult;
+import io.github.kongweiguang.ja.agent.subrun.InitialContextSeed;
 import io.github.kongweiguang.ja.agent.subrun.SubRunExecutor;
 import io.github.kongweiguang.ja.agent.support.ScriptedMockProvider;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalAnswer;
@@ -100,6 +114,7 @@ import io.github.kongweiguang.ja.ai.model.ModelApi;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.model.StopReason;
 import io.github.kongweiguang.ja.ai.model.TextContent;
+import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.model.ToolDefinition;
 import io.github.kongweiguang.ja.ai.model.ToolResultMessage;
 import io.github.kongweiguang.ja.ai.provider.MockModelProvider;
@@ -114,6 +129,9 @@ import io.github.kongweiguang.ja.ai.model.Usage;
 import io.github.kongweiguang.ja.ai.model.UserMessage;
 import io.github.kongweiguang.ja.ai.spi.ProviderRegistry;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -124,7 +142,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.AbstractExecutorService;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -1209,5 +1229,570 @@ class RuntimeLifecycleHardeningTest {
         assertEquals(10L, published.get(1).journalCursor());
         assertEquals(12L, published.get(2).journalCursor());
         assertEquals(7L, published.get(0).streamEpoch());
+    }
+
+    @Test
+    void p1r1DuplicateReplayRecoversAndPublicFindRunConverges() throws Exception {
+        AtomicReference<Instant> nowRef = new AtomicReference<>(T0);
+        Clock mutableClock = mutableClock(nowRef);
+        InMemoryAgentStore sharedStore = new InMemoryAgentStore(mutableClock);
+        ModelRef model = ModelRef.mock("m-p1r1");
+        CountDownLatch runtimeAEntered = new CountDownLatch(1);
+        CountDownLatch releaseRuntimeA = new CountDownLatch(1);
+
+        ModelProvider blockingProvider = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                runtimeAEntered.countDown();
+                try {
+                    releaseRuntimeA.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                return new MockModelProvider().enqueueText("from-a").stream(request, cancellation, sink);
+            }
+        };
+        ModelProvider recoveringProvider = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                return new MockModelProvider().enqueueText("recovered-by-b").stream(request, cancellation, sink);
+            }
+        };
+
+        SessionKey sk = new SessionKey("t1", "u1", "s-p1r1-dup");
+        try (AgentRuntime runtimeA = AgentRuntime.builder()
+                .instanceId("node-a")
+                .model(model)
+                .providerRegistry(new ProviderRegistry().register(blockingProvider))
+                .store(sharedStore)
+                .clock(mutableClock)
+                .executingClaimLease(Duration.ofSeconds(10))
+                .autoRecovery(false)
+                .build();
+                AgentRuntime runtimeB = AgentRuntime.builder()
+                        .instanceId("node-b")
+                        .model(model)
+                        .providerRegistry(new ProviderRegistry().register(recoveringProvider))
+                        .store(sharedStore)
+                        .clock(mutableClock)
+                        .executingClaimLease(Duration.ofSeconds(10))
+                        .autoRecovery(false)
+                        .build()) {
+            AgentSession sessionA = runtimeA.openSession(sk);
+            RunRequest<String> req = RunRequest.<String>builder()
+                    .text("hello")
+                    .operationKey("op-p1r1-dup")
+                    .build();
+            AgentRun<String> handleA = sessionA.start(req);
+            assertTrue(runtimeAEntered.await(5, TimeUnit.SECONDS));
+
+            // Duplicate start on B returns a non-terminal replay handle.
+            AgentSession sessionB = runtimeB.openSession(sk);
+            AgentRun<String> replayHandle = sessionB.start(req);
+            assertEquals(handleA.runKey(), replayHandle.runKey());
+            assertFalse(replayHandle.state().isTerminal());
+
+            // Public findRun() returns a tracked non-terminal handle that must also converge.
+            AgentRun<?> findHandle = sessionB.findRun(handleA.runId()).orElseThrow();
+            assertFalse(findHandle.state().isTerminal());
+
+            // Expire A's lease so B claims, recovers on a fresh handle, and completes.
+            nowRef.set(T0.plusSeconds(30));
+            RunRecoveryScanner.ScanResult scan = runtimeB.recoveryScanner().scanOnce();
+            assertEquals(1, scan.claimedRuns());
+
+            AgentResult<String> replayResult =
+                    replayHandle.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            AgentResult<?> findResult =
+                    findHandle.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertEquals(RunState.COMPLETED, replayResult.state());
+            assertEquals("recovered-by-b", replayResult.finalMessage().text());
+            assertEquals(RunState.COMPLETED, findResult.state());
+            assertEquals("recovered-by-b", findResult.finalMessage().text());
+        } finally {
+            releaseRuntimeA.countDown();
+        }
+    }
+
+    @Test
+    void p1r1CancelledOutcomeUnknownConvergesToCancelled() throws Exception {
+        Clock clock = Clock.fixed(T0, ZoneOffset.UTC);
+        InMemoryAgentStore store = new InMemoryAgentStore(clock);
+        ModelRef model = ModelRef.mock("m-p1r1-cancel");
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .model(model)
+                .providerRegistry(new ProviderRegistry().register(new ScriptedMockProvider()))
+                .store(store)
+                .clock(clock)
+                .autoRecovery(false)
+                .build()) {
+            SessionKey sk = new SessionKey("t1", "u1", "s-p1r1-unk");
+            AgentSession session = runtime.openSession(sk);
+            RunKey rk = RunKey.of(sk, "r-p1r1-unk");
+            String batchId = "batch-unk";
+            RunProfileSnapshot snap = RunProfileSnapshot.fromProfile(
+                    runtime.defaultProfile(), "1.0", RunFingerprints.profile(runtime.defaultProfile()), sk);
+            ExecutionFence fence = new ExecutionFence(runtime.instanceId(), 0L, T0.plusSeconds(60));
+            SessionSnapshot h = store.find(sk).orElseThrow();
+            StoredRun run = new StoredRun(
+                    rk, RunState.RUNNING, ExecutionPhase.EXECUTE_TOOLS, 0L, fence,
+                    null, null, snap, RunAccounting.ZERO, null, null,
+                    null, null, 0, null, null, null, T0, T0, null);
+            RunCheckpoint cp = new RunCheckpoint(
+                    rk, 0L, ExecutionPhase.EXECUTE_TOOLS, 0, h.tipEntryId(), null, batchId, snap,
+                    TurnSnapshot.initial(0), RunAccounting.ZERO, OutputProgress.none(), PendingQueues.empty());
+            store.start(new StartRunCommand(
+                    sk, h.version(), h.tipEntryId(), EntryBatch.of(List.of()),
+                    run, cp, "op-unk", "fp-unk", fence, List.of()));
+            ToolIntent intent = new ToolIntent(
+                    rk, batchId, 0, "tc-u", "pay", JsonObject.builder().build(),
+                    "tfp-u", ReplayPolicy.NEVER, "ek-u", ToolIntentState.PREPARED,
+                    0, 0L, null, null, null, T0, ToolOrigin.local());
+            RunCheckpoint cpB = new RunCheckpoint(
+                    rk, 1L, ExecutionPhase.EXECUTE_TOOLS, 0, h.tipEntryId(), null, batchId, snap,
+                    TurnSnapshot.initial(0), RunAccounting.ZERO, OutputProgress.none(), PendingQueues.empty());
+            StoredRun afterPrep = store.commit(new RunCommit.PrepareToolBatch(
+                    rk, 0L, h.tipEntryId(), fence, EntryBatch.of(List.of()),
+                    List.of(intent), null, RunState.RUNNING, ExecutionPhase.EXECUTE_TOOLS, cpB, List.of())).run();
+            afterPrep = store.commit(new RunCommit.CommitToolIntentResult(
+                    rk, afterPrep.revision(), h.tipEntryId(), fence, batchId, 0,
+                    ToolIntentState.RUNNING, null, List.of())).run();
+            afterPrep = store.commit(new RunCommit.CommitToolIntentResult(
+                    rk, afterPrep.revision(), h.tipEntryId(), fence, batchId, 0,
+                    ToolIntentState.OUTCOME_UNKNOWN, null, List.of())).run();
+            RunCheckpoint cpU = new RunCheckpoint(
+                    rk, afterPrep.revision() + 1L, ExecutionPhase.EXECUTE_TOOLS, 0, h.tipEntryId(),
+                    null, batchId, snap, TurnSnapshot.initial(0), RunAccounting.ZERO,
+                    OutputProgress.none(), PendingQueues.empty());
+            afterPrep = store.commit(new RunCommit.AdvancePhase(
+                    rk, afterPrep.revision(), h.tipEntryId(), fence, ExecutionPhase.EXECUTE_TOOLS,
+                    RunState.OUTCOME_UNKNOWN, cpU, List.of())).run();
+
+            // Obtain a non-terminal handle through public findRun() while OUTCOME_UNKNOWN.
+            AgentRun<?> observed = session.findRun(rk.runId()).orElseThrow();
+            store.requestCancel(new CancelRequest(rk, "op-cancel-unk", "user", "stop unk"));
+            session.reconcileLocalHandles();
+            assertTrue(((DefaultAgentRun<?>) observed).cancellation().isCancelled());
+
+            session.resolveUnknownOutcome(new OutcomeResolutionRequest(
+                    rk, batchId, 0, afterPrep.revision(), OutcomeDisposition.CONFIRM_SUCCEEDED,
+                    "ops", "settled", "res-unk-1", ToolResult.text("ok")));
+            AgentResult<?> finalResult =
+                    observed.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertEquals(RunState.CANCELLED, finalResult.state());
+        }
+    }
+
+    @Test
+    void p1r1MissingRecordOnExecutionFailureFailsWithC0409InsteadOfFabricatingFailed() throws Exception {
+        Clock clock = Clock.fixed(T0, ZoneOffset.UTC);
+        InMemoryAgentStore backing = new InMemoryAgentStore(clock);
+        AtomicBoolean hideRuns = new AtomicBoolean();
+        AgentStore hidingStore = (AgentStore) Proxy.newProxyInstance(
+                AgentStore.class.getClassLoader(),
+                new Class<?>[] {AgentStore.class},
+                (proxy, method, args) -> {
+                    if ("findRun".equals(method.getName()) && hideRuns.get()) {
+                        return Optional.empty();
+                    }
+                    if ("commit".equals(method.getName())
+                            && args != null
+                            && args.length == 1
+                            && args[0] instanceof RunCommit.FinishRun) {
+                        hideRuns.set(true);
+                        throw new IllegalStateException("unexpected escape during finish");
+                    }
+                    try {
+                        return method.invoke(backing, args);
+                    } catch (InvocationTargetException wrapped) {
+                        throw wrapped.getCause();
+                    }
+                });
+        ModelRef model = ModelRef.mock("m-p1r1-miss");
+        ModelProvider failingProvider = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                throw new IllegalStateException("trigger finish commit");
+            }
+        };
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .model(model)
+                .providerRegistry(new ProviderRegistry().register(failingProvider))
+                .store(hidingStore)
+                .clock(clock)
+                .autoRecovery(false)
+                .build()) {
+            AgentSession session = runtime.openSession();
+            AgentRun<String> run = session.prompt("boom");
+            ExecutionException thrown = assertThrows(
+                    ExecutionException.class,
+                    () -> run.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+            JaException ja = assertInstanceOf(JaException.class, thrown.getCause());
+            assertEquals(JaErrorCode.RUN_ADMISSION_OUTCOME_UNKNOWN, ja.errorCode());
+            assertFalse(run.state().isTerminal());
+        }
+    }
+
+    @Test
+    void p1r3QueuedChildOnRuntimeCloseFailsWithC0409AndNoPrematureSubRunEnded() throws Exception {
+        ModelRef model = ModelRef.mock("m-p1r3");
+        CountDownLatch parentEntered = new CountDownLatch(1);
+        CountDownLatch releaseParent = new CountDownLatch(1);
+        List<AgentEvent> observedEvents = new CopyOnWriteArrayList<>();
+
+        AgentTool blockTool = new AgentTool() {
+            @Override
+            public ToolDefinition definition() {
+                return new ToolDefinition(
+                        "block_sole", "Blocks sole permit", JsonObject.builder().put("type", "object").build());
+            }
+
+            @Override
+            public CompletionStage<ToolResult> execute(
+                    ToolCallContext context,
+                    JsonObject arguments,
+                    CancellationToken cancellation,
+                    ToolUpdateSink updates) {
+                parentEntered.countDown();
+                try {
+                    releaseParent.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                return CompletableFuture.completedFuture(ToolResult.text("unblocked"));
+            }
+        };
+        ModelProvider provider = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                boolean hasToolResult = request.messages().stream()
+                        .anyMatch(ToolResultMessage.class::isInstance);
+                MockModelProvider step = new MockModelProvider();
+                if (hasToolResult) {
+                    step.enqueueText("parent-done");
+                } else {
+                    step.enqueueToolCall("call-b", "block_sole", JsonObject.builder().build());
+                }
+                return step.stream(request, cancellation, sink);
+            }
+        };
+        AgentMiddleware observer = new AgentMiddleware() {
+            @Override
+            public Optional<EventSubscriber<AgentEvent>> observeRun(RunKey runKey) {
+                return Optional.of(event -> observedEvents.add(event.event()));
+            }
+        };
+
+        InMemoryAgentStore store = new InMemoryAgentStore();
+        AgentRuntime runtime = AgentRuntime.builder()
+                .model(model)
+                .providerRegistry(new ProviderRegistry().register(provider))
+                .store(store)
+                .tool(blockTool)
+                .middleware(observer)
+                .admissionPolicy(new ExecutionAdmissionPolicy(1, 1, 4, 4, Duration.ofSeconds(5)))
+                .autoRecovery(false)
+                .build();
+        try {
+            AgentSession session = runtime.openSession();
+            AgentRun<String> parent = session.prompt("go");
+            assertTrue(parentEntered.await(5, TimeUnit.SECONDS));
+
+            ChildRunHandle<String> child =
+                    session.spawnChild(parent.runId(), ChildRunRequest.of("queued-child"));
+            runtime.close(Duration.ofMillis(200));
+
+            ExecutionException thrown = assertThrows(
+                    ExecutionException.class,
+                    () -> child.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+            JaException ja = assertInstanceOf(JaException.class, thrown.getCause());
+            assertEquals(JaErrorCode.RUN_ADMISSION_OUTCOME_UNKNOWN, ja.errorCode());
+            assertTrue(
+                    observedEvents.stream().noneMatch(AgentEvent.SubRunEnded.class::isInstance),
+                    "Unresolved queued child must not emit SubRunEnded");
+            StoredRun storedChild = store.findRun(child.childRunKey()).orElseThrow();
+            assertEquals(RunState.ACCEPTED, storedChild.state());
+        } finally {
+            releaseParent.countDown();
+            runtime.close(Duration.ofMillis(200));
+        }
+    }
+
+    @Test
+    void p1r4DrainRejectsSpawnChildAndShutdownPreservesSuspendedChild() throws Exception {
+        // (a) spawnChild after drain() fails immediately with zero child records persisted.
+        InMemoryAgentStore storeA = new InMemoryAgentStore();
+        ModelRef model = ModelRef.mock("m-p1r4");
+        AgentRuntime runtimeA = AgentRuntime.builder()
+                .model(model)
+                .providerRegistry(new ProviderRegistry().register(new ScriptedMockProvider().enqueueText("ok")))
+                .store(storeA)
+                .autoRecovery(false)
+                .build();
+        try {
+            AgentSession session = runtimeA.openSession();
+            AgentRun<String> parent = session.prompt("start");
+            assertEquals(
+                    RunState.COMPLETED,
+                    parent.result().toCompletableFuture().get(5, TimeUnit.SECONDS).state());
+            assertTrue(runtimeA.drain(Duration.ofSeconds(1)).drained());
+            JaException rejected = assertThrows(
+                    JaException.class,
+                    () -> session.spawnChild(parent.runId(), ChildRunRequest.of("after-drain")));
+            assertEquals(JaErrorCode.EXECUTION_REJECTED, rejected.errorCode());
+            assertTrue(storeA.findChildren(parent.runKey()).isEmpty());
+        } finally {
+            runtimeA.close(Duration.ofMillis(200));
+        }
+
+        // (b) shutdown with active parent + SUSPENDED child preserves recoverable durable state.
+        InMemoryAgentStore storeB = new InMemoryAgentStore();
+        CountDownLatch parentBlocked = new CountDownLatch(1);
+        CountDownLatch releaseParent = new CountDownLatch(1);
+        AgentTool approveTool = new AgentTool() {
+            @Override
+            public ToolDefinition definition() {
+                return new ToolDefinition(
+                        "child_approve", "Needs approval", JsonObject.builder().put("type", "object").build());
+            }
+
+            @Override
+            public ToolFlags flags() {
+                return ToolFlags.builder().requiresApproval(true).replayPolicy(ReplayPolicy.SAFE).build();
+            }
+
+            @Override
+            public CompletionStage<ToolResult> execute(
+                    ToolCallContext context,
+                    JsonObject arguments,
+                    CancellationToken cancellation,
+                    ToolUpdateSink updates) {
+                return CompletableFuture.completedFuture(ToolResult.text("approved"));
+            }
+        };
+        AgentTool holdTool = new AgentTool() {
+            @Override
+            public ToolDefinition definition() {
+                return new ToolDefinition(
+                        "hold_parent", "Holds parent", JsonObject.builder().put("type", "object").build());
+            }
+
+            @Override
+            public CompletionStage<ToolResult> execute(
+                    ToolCallContext context,
+                    JsonObject arguments,
+                    CancellationToken cancellation,
+                    ToolUpdateSink updates) {
+                parentBlocked.countDown();
+                try {
+                    releaseParent.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                return CompletableFuture.completedFuture(ToolResult.text("done"));
+            }
+        };
+        ModelProvider provider = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                String joined = request.messages().stream()
+                        .filter(UserMessage.class::isInstance)
+                        .map(Object::toString)
+                        .reduce("", String::concat);
+                MockModelProvider step = new MockModelProvider();
+                if (joined.contains("child-task")) {
+                    step.enqueueToolCall("tc-ch", "child_approve", JsonObject.builder().build());
+                } else {
+                    step.enqueueToolCall("tc-pa", "hold_parent", JsonObject.builder().build());
+                }
+                return step.stream(request, cancellation, sink);
+            }
+        };
+        AgentRuntime runtimeB = AgentRuntime.builder()
+                .model(model)
+                .providerRegistry(new ProviderRegistry().register(provider))
+                .store(storeB)
+                .tool(approveTool)
+                .tool(holdTool)
+                .admissionPolicy(new ExecutionAdmissionPolicy(4, 4, 4, 4, Duration.ofSeconds(5)))
+                .autoRecovery(false)
+                .build();
+        try {
+            AgentSession session = runtimeB.openSession();
+            AgentRun<String> parent = session.prompt("parent-task");
+            assertTrue(parentBlocked.await(5, TimeUnit.SECONDS));
+
+            ChildRunHandle<String> child =
+                    session.spawnChild(parent.runId(), ChildRunRequest.of("child-task"));
+            long deadline = System.currentTimeMillis() + 5_000L;
+            while (System.currentTimeMillis() < deadline) {
+                StoredRun sc = storeB.findRun(child.childRunKey()).orElse(null);
+                if (sc != null && sc.state() == RunState.SUSPENDED) {
+                    break;
+                }
+                Thread.sleep(10);
+            }
+            assertEquals(RunState.SUSPENDED, storeB.findRun(child.childRunKey()).orElseThrow().state());
+
+            runtimeB.close(Duration.ofMillis(300));
+            assertEquals(RunState.SUSPENDED, storeB.findRun(child.childRunKey()).orElseThrow().state());
+            assertFalse(
+                    storeB.findRun(parent.runKey()).orElseThrow().state() == RunState.CANCELLED,
+                    "Shutdown must not durably cancel active parent");
+        } finally {
+            releaseParent.countDown();
+            runtimeB.close(Duration.ofMillis(200));
+        }
+    }
+
+    @Test
+    void p1r7ManualCompactEnforcesRequirePricingAndPersistsActualAccounting() {
+        ModelRef mainModel = ModelRef.mock("m-main");
+        ModelRef summaryModel = ModelRef.mock("m-summary");
+        AtomicInteger providerCalls = new AtomicInteger();
+        ModelProvider summaryProvider = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                providerCalls.incrementAndGet();
+                return new MockModelProvider()
+                        .enqueueText("## Goal\nShort.")
+                        .enqueueUsage(new Usage(120L, 40L, 0L, 0L, 0L, 160L))
+                        .stream(request, cancellation, sink);
+            }
+        };
+        ContextPolicy policy = new ContextPolicy(
+                new ContextBudget(2_000, 200, 0.80, 1),
+                true,
+                100,
+                100,
+                0.55,
+                100,
+                128,
+                4,
+                true,
+                true,
+                1);
+        DefaultCompactionStrategy strategy = new DefaultCompactionStrategy(
+                new DefaultTokenEstimator(),
+                new ModelSummaryGenerator(summaryProvider, summaryModel, ThinkingLevel.OFF));
+
+        // Missing pricing under REQUIRE_PRICING -> BUDGET_EXCEEDED with zero provider calls.
+        InMemoryAgentStore storeNoPrice = new InMemoryAgentStore(Clock.fixed(T0, ZoneOffset.UTC));
+        SessionKey sk1 = new SessionKey("t1", "u1", "s-compact-noprice");
+        seedCompactionHistory(storeNoPrice, sk1);
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .model(mainModel)
+                .providerRegistry(new ProviderRegistry().register(new ScriptedMockProvider()))
+                .store(storeNoPrice)
+                .compaction(policy, strategy)
+                .costPolicy(CostPolicy.REQUIRE_PRICING)
+                .costEstimator(CostEstimator.none())
+                .clock(Clock.fixed(T0, ZoneOffset.UTC))
+                .autoRecovery(false)
+                .build()) {
+            AgentSession session = runtime.getSession(sk1);
+            JaException exceeded = assertThrows(
+                    JaException.class, () -> session.compact(CompactionRequest.manual()));
+            assertEquals(JaErrorCode.BUDGET_EXCEEDED, exceeded.errorCode());
+            assertEquals(0, providerCalls.get());
+        }
+
+        // Valid pricing -> persists actual summary-model tokens, call count, and cost.
+        InMemoryAgentStore storePriced = new InMemoryAgentStore(Clock.fixed(T0, ZoneOffset.UTC));
+        SessionKey sk2 = new SessionKey("t1", "u1", "s-compact-priced");
+        seedCompactionHistory(storePriced, sk2);
+        CostEstimator estimator = (m, u) -> summaryModel.equals(m)
+                ? Optional.of(new MoneyAmount(new BigDecimal("0.0123"), "USD"))
+                : Optional.empty();
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .model(mainModel)
+                .providerRegistry(new ProviderRegistry().register(new ScriptedMockProvider()))
+                .store(storePriced)
+                .compaction(policy, strategy)
+                .costPolicy(CostPolicy.REQUIRE_PRICING)
+                .costEstimator(estimator)
+                .clock(Clock.fixed(T0, ZoneOffset.UTC))
+                .autoRecovery(false)
+                .build()) {
+            AgentSession session = runtime.getSession(sk2);
+            CompactionOutcome outcome = session.compact(CompactionRequest.manual());
+            assertTrue(outcome.isApplied());
+            assertEquals(1, providerCalls.get());
+            List<StoredRun> runs = storePriced.listRuns(sk2);
+            assertEquals(1, runs.size());
+            RunAccounting accounting = runs.getFirst().accounting();
+            assertEquals(1, accounting.modelCalls());
+            assertEquals(120L, accounting.consumedUsage().inputTokens());
+            assertEquals(40L, accounting.consumedUsage().outputTokens());
+            assertNotNull(accounting.estimatedCost());
+            assertEquals(0, new BigDecimal("0.0123").compareTo(accounting.estimatedCost().amount()));
+        }
+    }
+
+    private static void seedCompactionHistory(InMemoryAgentStore store, SessionKey sk) {
+        String longText = "Long conversation message content used to guarantee net token reduction. ".repeat(6);
+        List<io.github.kongweiguang.ja.ai.model.Message> messages = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            messages.add(UserMessage.text(longText + i));
+        }
+        SessionKey sourceKey = new SessionKey(sk.tenantId(), sk.userId(), sk.sessionId() + "-src");
+        InitialContextSeed seed = new InitialContextSeed(
+                sourceKey, "seed-parent", 0L, null, messages, null, 1, T0);
+        store.createSeededSession(sk, "compact", Map.of(), seed, List.of());
+    }
+
+    private static Clock mutableClock(AtomicReference<Instant> nowRef) {
+        return new Clock() {
+            @Override
+            public ZoneOffset getZone() {
+                return ZoneOffset.UTC;
+            }
+
+            @Override
+            public Clock withZone(java.time.ZoneId zone) {
+                return this;
+            }
+
+            @Override
+            public Instant instant() {
+                return nowRef.get();
+            }
+        };
     }
 }

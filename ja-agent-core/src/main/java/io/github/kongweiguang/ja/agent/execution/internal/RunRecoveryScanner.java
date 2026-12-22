@@ -263,6 +263,7 @@ public final class RunRecoveryScanner implements AutoCloseable {
         if (closed.get() || paused.get()) {
             return new ScanResult(0, 0, 0);
         }
+        long startNanos = System.nanoTime();
         Instant scanNow = clock.instant();
         int expired = expireSuspensionsQuietly(scanNow);
         int scanned = 0;
@@ -302,8 +303,9 @@ public final class RunRecoveryScanner implements AutoCloseable {
             cursor = nextCursor;
         }
         lastBacklogCount.set(skipped);
+        Duration elapsed = Duration.ofNanos(Math.max(0L, System.nanoTime() - startNanos));
         try {
-            operationalMetrics.recordRecoveryScan(scanned, claimed);
+            operationalMetrics.recordRecoveryScan(scanned, claimed, elapsed);
         } catch (RuntimeException error) {
             LOGGER.debug("Operational metrics recovery scan hook failed: {}", safeMessage(error));
         }

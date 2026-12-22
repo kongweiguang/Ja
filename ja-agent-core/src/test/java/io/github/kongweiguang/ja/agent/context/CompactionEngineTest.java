@@ -43,6 +43,9 @@ import io.github.kongweiguang.ja.ai.model.ToolResultMessage;
 import io.github.kongweiguang.ja.ai.model.Usage;
 import io.github.kongweiguang.ja.ai.model.UserMessage;
 import io.github.kongweiguang.ja.ai.spi.ModelProvider;
+import io.github.kongweiguang.ja.ai.spi.RetryContext;
+import io.github.kongweiguang.ja.ai.spi.RetryDecision;
+import io.github.kongweiguang.ja.ai.spi.RetryPolicy;
 import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
@@ -57,6 +60,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -714,6 +718,106 @@ class CompactionEngineTest {
         assertEquals("deterministic-fallback", releaseFallback.strategy());
         assertFalse(releaseTracker.snapshot(null).unknownUsagePresent());
         assertEquals(Usage.ZERO, releaseTracker.snapshot(null).reservedUsage());
+    }
+
+    /** Verifies P1-R8: Start-only stalled summary stream terminates promptly at ttftTimeout with NETWORK_TIMEOUT. */
+    @Test
+    void modelSummaryGeneratorTerminatesPromptlyAtTtftTimeoutOnStartOnlyStream() {
+        AtomicBoolean fallbackInvoked = new AtomicBoolean();
+        SummaryGenerator trackingFallback = messages -> {
+            fallbackInvoked.set(true);
+            return "fallback should not run on TTFT timeout";
+        };
+        ModelProvider stalledProvider = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                sink.accept(new AssistantMessageEvent.Start(assistantWithUsage("", StopReason.STOP, Usage.ZERO)));
+                return new DefaultEventStream<>();
+            }
+        };
+        ModelSummaryGenerator generator = new ModelSummaryGenerator(
+                stalledProvider, ModelRef.mock("summary-stalled"), ThinkingLevel.OFF, trackingFallback, 2);
+        DefaultCompactionStrategy strategy = new DefaultCompactionStrategy(estimator, generator);
+        List<SessionEntry> entries = List.of(
+                entry("u1", null, 1, UserMessage.text("old ".repeat(60))),
+                entry("a1", "u1", 2, assistant("ans ".repeat(60))),
+                entry("u2", "a1", 3, UserMessage.text("new")),
+                entry("a2", "u2", 4, assistant("done")));
+        ContextPolicy policy = ContextPolicy.fromBudget(new ContextBudget(2_000, 100, 0.50, 1));
+
+        long startNanos = System.nanoTime();
+        JaException timeout = assertThrows(
+                JaException.class,
+                () -> strategy.compact(
+                        treeOf(entries, 4, "a2"),
+                        policy,
+                        CompactionRequest.manual(),
+                        0L,
+                        1_500L,
+                        EstimateSource.HEURISTIC,
+                        null,
+                        Instant.now().plusSeconds(10L),
+                        Duration.ofMillis(80L),
+                        CancellationToken.none()));
+        long elapsedMillis = Duration.ofNanos(System.nanoTime() - startNanos).toMillis();
+        assertEquals(JaErrorCode.NETWORK_TIMEOUT, timeout.errorCode());
+        assertFalse(fallbackInvoked.get());
+        assertTrue(elapsedMillis < 2_000L, "Expected prompt TTFT abort, took " + elapsedMillis + "ms");
+    }
+
+    /** Verifies P1-R8: summary provider receives request deadline and stops retry when Retry-After exceeds it. */
+    @Test
+    void modelSummaryGeneratorPropagatesDeadlineAndStopsRetryBeyondRemainingDeadline() {
+        Instant deadline = Instant.now().plusSeconds(2L);
+        AtomicReference<Instant> observedDeadline = new AtomicReference<>();
+        AtomicReference<RetryDecision> observedDecision = new AtomicReference<>();
+        AtomicInteger attempts = new AtomicInteger();
+        RetryPolicy retryPolicy = RetryPolicy.exponential(
+                3, Duration.ofMillis(10L), Duration.ofSeconds(5L));
+
+        ModelProvider retryAwareProvider = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                int attempt = attempts.incrementAndGet();
+                observedDeadline.set(request.deadline());
+                JaException rateLimit = JaException.rateLimited(
+                        "rate limited", 429, Duration.ofSeconds(10L));
+                Duration remaining = request.deadline() == null
+                        ? null
+                        : Duration.between(Instant.now(), request.deadline());
+                RetryDecision decision = retryPolicy.evaluate(
+                        new RetryContext(attempt, rateLimit, false, remaining, Instant.now()));
+                observedDecision.set(decision);
+                throw rateLimit;
+            }
+        };
+
+        ModelSummaryGenerator generator = new ModelSummaryGenerator(
+                retryAwareProvider, ModelRef.mock("summary-deadline"), ThinkingLevel.OFF);
+        SummaryOutput output = generator.summarize(
+                new SummaryInput(null, List.of(UserMessage.text("hello")), 200, 2_000),
+                null,
+                deadline,
+                Duration.ofSeconds(5L),
+                CancellationToken.none());
+
+        assertEquals(deadline, observedDeadline.get());
+        assertNotNull(observedDecision.get());
+        assertFalse(observedDecision.get().retry());
+        assertEquals(1, attempts.get());
+        assertEquals("deterministic-fallback", output.strategy());
     }
 
     /** Builds a session tree rooted at session {@code s}. */

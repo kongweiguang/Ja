@@ -5,6 +5,7 @@ import io.github.kongweiguang.ja.agent.execution.RunCheckpoint;
 import io.github.kongweiguang.ja.agent.governance.RunAccounting;
 import io.github.kongweiguang.ja.agent.profile.RunProfileSnapshot;
 import io.github.kongweiguang.ja.agent.store.CancellationIntent;
+import io.github.kongweiguang.ja.agent.store.codec.MessageCodec;
 import io.github.kongweiguang.ja.agent.store.codec.StoreRecordCodec;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionAnswer;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionRequest;
@@ -118,6 +119,24 @@ public final class JdbcCodec {
     /** Decodes a {@link ToolResult} via {@link StoreRecordCodec}. */
     public ToolResult decodeToolResult(String json) {
         return StoreRecordCodec.toolResultFromJson(jsonCodec.parseObject(json));
+    }
+
+    /**
+     * Serializes a tool intent's durable receipt and optional bounded safe projected output into
+     * the backward-compatible {@code result_json} envelope via {@link MessageCodec} with zero DDL
+     * change.
+     */
+    public String encodeIntentResult(ToolResult result, ToolResult projectedResult) {
+        return jsonCodec.toJson(MessageCodec.encodeIntentResultEnvelope(result, projectedResult));
+    }
+
+    /**
+     * Decodes a persisted {@code result_json} envelope via {@link MessageCodec}, leaving
+     * {@link MessageCodec.DecodedIntentResult#projectedResult()} {@code null} for legacy rows.
+     */
+    public MessageCodec.DecodedIntentResult decodeIntentResult(String json) {
+        JsonObject object = jsonCodec.parseObject(Objects.requireNonNull(json, "result json"));
+        return MessageCodec.decodeIntentResultEnvelope(object);
     }
 
     /** Serializes a sealed {@link SuspensionRequest} via {@link StoreRecordCodec}. */

@@ -18,13 +18,18 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.kongweiguang.ja.agent.AgentRuntime;
 import io.github.kongweiguang.ja.agent.AgentSession;
+import io.github.kongweiguang.ja.agent.event.AgentEvent;
+import io.github.kongweiguang.ja.agent.execution.intent.ToolIntent;
+import io.github.kongweiguang.ja.agent.execution.intent.ToolIntentState;
 import io.github.kongweiguang.ja.agent.extension.ResourceOwnership;
 import io.github.kongweiguang.ja.agent.mcp.transport.DispatchState;
 import io.github.kongweiguang.ja.agent.mcp.transport.McpTransportException;
 import io.github.kongweiguang.ja.agent.run.AgentResult;
+import io.github.kongweiguang.ja.agent.run.AgentRun;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
 import io.github.kongweiguang.ja.agent.session.EntryType;
+import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.store.codec.MessageCodec;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
@@ -57,9 +62,11 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import okhttp3.mockwebserver.Dispatcher;
 import okhttp3.mockwebserver.MockResponse;
@@ -622,6 +629,148 @@ class McpToolAdapterTest {
             assertEquals(500, transport.httpStatus());
             assertEquals(List.of("debit-tx-1"), committedLedgerEntries);
         }
+    }
+
+    /**
+     * P0-R1 acceptance gate: verifies OkHttp does not replay a {@code tools/call} POST on HTTP 503
+     * with {@code Retry-After: 0}, keeping remote execution at 1 and propagating
+     * {@link ToolOutcomeUnknownException} from {@link McpToolAdapter}.
+     */
+    @Test
+    void http503WithRetryAfterZeroNeverReplaysAndMapsToOutcomeUnknown() throws Exception {
+        AtomicInteger ledgerCount = new AtomicInteger();
+        AtomicInteger toolsCallRequests = new AtomicInteger();
+        server.setDispatcher(retryAfterZeroDispatcher("debit", ledgerCount, toolsCallRequests));
+
+        McpServerConfig config = config(server, "ledger", Duration.ofSeconds(2L), true);
+        SessionKey sessionKey = new SessionKey("t1", "u1", "sess-503");
+        ToolCallContext context = new ToolCallContext(
+                sessionKey,
+                RunKey.of(sessionKey, "run-503"),
+                "call-debit-503",
+                "exec-debit-503",
+                0,
+                CancellationToken.none(),
+                ToolUpdateSink.noop());
+
+        try (StreamableHttpMcpClient client = new StreamableHttpMcpClient(config)) {
+            McpToolDescriptor descriptor = client.listTools(CancellationToken.none()).getFirst();
+            McpToolAdapter adapter = new McpToolAdapter(config, descriptor, client);
+
+            ExecutionException execution = assertThrows(
+                    ExecutionException.class,
+                    () -> adapter.execute(
+                                    context,
+                                    JsonObject.builder().put("text", "debit-1").build(),
+                                    CancellationToken.none(),
+                                    ToolUpdateSink.noop())
+                            .toCompletableFuture()
+                            .get(5L, TimeUnit.SECONDS));
+            ToolOutcomeUnknownException unknown =
+                    assertInstanceOf(ToolOutcomeUnknownException.class, execution.getCause());
+            McpTransportException transport =
+                    assertInstanceOf(McpTransportException.class, unknown.getCause());
+            assertEquals(DispatchState.RESPONSE_RECEIVED, transport.dispatchState());
+            assertFalse(transport.definitiveRejection());
+            assertEquals(503, transport.httpStatus());
+        }
+
+        assertEquals(1, ledgerCount.get());
+        assertEquals(1, toolsCallRequests.get());
+    }
+
+    /**
+     * P0-R1 acceptance gate: verifies full {@link AgentRuntime} execution persists durable
+     * {@link RunState#OUTCOME_UNKNOWN} and {@link ToolIntentState#OUTCOME_UNKNOWN} without
+     * replaying a {@code tools/call} POST that returned HTTP 503 with {@code Retry-After: 0}.
+     */
+    @Test
+    void realRuntimePersistsOutcomeUnknownOnHttp503RetryAfterZeroWithoutReplay() throws Exception {
+        AtomicInteger ledgerCount = new AtomicInteger();
+        AtomicInteger toolsCallRequests = new AtomicInteger();
+        server.setDispatcher(retryAfterZeroDispatcher("debit", ledgerCount, toolsCallRequests));
+
+        try (McpExtension extension = new McpExtension(config(server, "ledger", Duration.ofSeconds(2L), false))) {
+            String toolName = extension.tools().getFirst().definition().name();
+            MockModelProvider provider = new MockModelProvider()
+                    .enqueueToolCall(
+                            "call-1",
+                            toolName,
+                            JsonObject.builder().put("text", "debit-1").build());
+            try (AgentRuntime runtime = AgentRuntime.builder()
+                    .model(ModelRef.mock("test-model"))
+                    .providerRegistry(new ProviderRegistry(List.of(provider)))
+                    .extension(extension)
+                    .build()) {
+                AgentSession session = runtime.openSession();
+                AgentRun<String> run = session.prompt("start");
+                CountDownLatch unknownEvent = new CountDownLatch(1);
+                try (AutoCloseable ignored = run.events().onEvent(envelope -> {
+                    if (envelope.event() instanceof AgentEvent.ToolOutcomeUnknown) {
+                        unknownEvent.countDown();
+                    }
+                })) {
+                    assertTrue(unknownEvent.await(10L, TimeUnit.SECONDS));
+                    StoredRun storedRun = awaitRunState(runtime, run.runKey(), RunState.OUTCOME_UNKNOWN);
+                    assertEquals(RunState.OUTCOME_UNKNOWN, storedRun.state());
+                    List<ToolIntent> intents = runtime.store().findAllIntents(run.runKey());
+                    assertEquals(1, intents.size());
+                    assertEquals(ToolIntentState.OUTCOME_UNKNOWN, intents.getFirst().state());
+                }
+            }
+        }
+
+        assertEquals(1, ledgerCount.get());
+        assertEquals(1, toolsCallRequests.get());
+    }
+
+    /** Builds a dispatcher whose first {@code tools/call} commits then returns HTTP 503 with {@code Retry-After: 0}. */
+    private static Dispatcher retryAfterZeroDispatcher(
+            String toolName, AtomicInteger ledgerCount, AtomicInteger toolsCallRequests) {
+        return new Dispatcher() {
+            @Override
+            public MockResponse dispatch(RecordedRequest request) {
+                String body = request.getBody().readUtf8();
+                if (body.contains("\"initialize\"")) {
+                    long id = requestJsonId(body);
+                    return json(initializeResult(id), "ledger-503-session-" + id);
+                }
+                if (body.contains("\"notifications/initialized\"")) {
+                    return accepted();
+                }
+                if (body.contains("\"tools/list\"")) {
+                    return json(toolsResult(requestJsonId(body), toolName), null);
+                }
+                if (body.contains("\"tools/call\"")) {
+                    int attempt = toolsCallRequests.incrementAndGet();
+                    ledgerCount.incrementAndGet();
+                    if (attempt == 1) {
+                        return new MockResponse()
+                                .setResponseCode(503)
+                                .setHeader("Retry-After", "0")
+                                .setBody("service unavailable after commit");
+                    }
+                    return json(callResult(requestJsonId(body), "unexpected-replay-ok"), null);
+                }
+                return new MockResponse().setResponseCode(400).setBody("unexpected request");
+            }
+        };
+    }
+
+    /** Waits within a bounded deadline until the durable run record reaches {@code expected}. */
+    private static StoredRun awaitRunState(AgentRuntime runtime, RunKey runKey, RunState expected)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+        StoredRun latest = null;
+        while (System.nanoTime() < deadline) {
+            latest = runtime.store().findRun(runKey).orElse(null);
+            if (latest != null && latest.state() == expected) {
+                return latest;
+            }
+            Thread.sleep(10L);
+        }
+        throw new AssertionError("Timed out waiting for run " + runKey + " to reach "
+                + expected + "; last state=" + (latest == null ? "missing" : latest.state()));
     }
 
     /** Extracts a simple numeric JSON-RPC id from a mock request body. */

@@ -5,6 +5,7 @@ import io.github.kongweiguang.ja.agent.execution.intent.ToolIntent;
 import io.github.kongweiguang.ja.agent.execution.intent.ToolIntentState;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
+import io.github.kongweiguang.ja.agent.store.codec.MessageCodec;
 import io.github.kongweiguang.ja.agent.store.jdbc.JdbcCodec;
 import io.github.kongweiguang.ja.agent.store.jdbc.JdbcValues;
 import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
@@ -130,7 +131,7 @@ public final class JdbcToolIntentDao {
         String argsJson = codec.encodeJsonObject(intent.arguments());
         String resultJson = intent.result() == null
                 ? null
-                : codec.encodeToolResult(intent.result());
+                : codec.encodeIntentResult(intent.result(), intent.projectedResult());
         String originJson = codec.encodeToolOrigin(intent.origin());
         try (PreparedStatement update = connection.prepareStatement(UPDATE_INTENT)) {
             update.setString(1, intent.toolCallId());
@@ -229,7 +230,11 @@ public final class JdbcToolIntentDao {
 
     private ToolIntent mapRow(ResultSet row) throws SQLException {
         String resultJson = JdbcValues.readLargeText(row, "result_json");
-        ToolResult result = resultJson == null ? null : codec.decodeToolResult(resultJson);
+        MessageCodec.DecodedIntentResult decodedResult = resultJson == null
+                ? null
+                : codec.decodeIntentResult(resultJson);
+        ToolResult result = decodedResult == null ? null : decodedResult.result();
+        ToolResult projectedResult = decodedResult == null ? null : decodedResult.projectedResult();
         String originJson = JdbcValues.readLargeText(row, "tool_origin_json");
         ToolOrigin origin = originJson == null
                 ? ToolOrigin.local()
@@ -251,6 +256,7 @@ public final class JdbcToolIntentDao {
                 row.getString("resolution_actor"),
                 JdbcValues.readLargeText(row, "resolution_reason"),
                 JdbcValues.getInstantMs(row, "updated_at_ms"),
-                origin);
+                origin,
+                projectedResult);
     }
 }

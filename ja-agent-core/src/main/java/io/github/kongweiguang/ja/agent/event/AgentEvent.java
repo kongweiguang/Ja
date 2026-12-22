@@ -123,7 +123,9 @@ public sealed interface AgentEvent permits
             case SubRunEnded ignored -> "sub_run.ended";
             case TurnEnd ignored -> "turn.end";
             case RunCompleted ignored -> "run.completed";
-            case RunFailed ignored -> "run.failed";
+            case RunFailed failed -> failed.terminalState() == RunState.CANCELLED
+                    ? "run.cancelled"
+                    : "run.failed";
             default -> throw new IllegalArgumentException(
                     "Unsupported AgentEvent type: " + event.getClass().getName());
         };

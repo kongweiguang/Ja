@@ -35,12 +35,40 @@ public interface OperationalMetrics {
     }
 
     /**
+     * Records the outcome and elapsed duration of one recovery-scan pass.
+     *
+     * <p>Defaults to {@link #recordRecoveryScan(int, int)} so existing metrics implementations
+     * stay source-compatible while newer recorders capture scan latency.
+     *
+     * @param scanned number of candidate runs inspected
+     * @param recovered number of runs reclaimed or reconciled
+     * @param duration non-negative scan elapsed duration
+     */
+    default void recordRecoveryScan(int scanned, int recovered, Duration duration) {
+        recordRecoveryScan(scanned, recovered);
+    }
+
+    /**
      * Records time spent waiting for an execution admission permit.
      *
      * @param waitDuration non-negative admission wait duration
      */
     default void recordAdmissionWait(Duration waitDuration) {
         // Intentional no-op default.
+    }
+
+    /**
+     * Records time spent waiting for an execution admission permit along with whether admission
+     * succeeded.
+     *
+     * <p>Defaults to {@link #recordAdmissionWait(Duration)} so existing metrics implementations
+     * remain compatible while newer recorders separate admitted vs rejected waits.
+     *
+     * @param waitDuration non-negative admission wait duration
+     * @param admitted whether the run was admitted after waiting
+     */
+    default void recordAdmissionWait(Duration waitDuration, boolean admitted) {
+        recordAdmissionWait(waitDuration);
     }
 
     /** Binds a live gauge supplier reporting active SSE stream subscriptions. */

@@ -89,15 +89,18 @@ public final class ExecutionAdmissionController {
         TenantSlot slot = retainTenantSlot(tenantId);
 
         boolean tenantAcquired = false;
+        boolean admitted = false;
         try {
             acquireSemaphore(slot.semaphore, token, deadlineNanos, "tenant run");
             tenantAcquired = true;
             acquireSemaphore(globalRuns, token, deadlineNanos, "global run");
+            admitted = true;
         } catch (RuntimeException failure) {
             releaseTenantSlot(tenantId, slot, tenantAcquired);
             throw failure;
         } finally {
-            recordAdmissionWaitQuietly(Duration.ofNanos(Math.max(0L, System.nanoTime() - startNanos)));
+            recordAdmissionWaitQuietly(
+                    Duration.ofNanos(Math.max(0L, System.nanoTime() - startNanos)), admitted);
         }
         return runPermit(tenantId, slot);
     }
@@ -234,10 +237,10 @@ public final class ExecutionAdmissionController {
         }
     }
 
-    /** Records run admission wait time without letting metrics errors interrupt acquisition. */
-    private void recordAdmissionWaitQuietly(Duration waitDuration) {
+    /** Records run admission wait time and outcome without letting metrics errors interrupt acquisition. */
+    private void recordAdmissionWaitQuietly(Duration waitDuration, boolean admitted) {
         try {
-            operationalMetrics.recordAdmissionWait(waitDuration);
+            operationalMetrics.recordAdmissionWait(waitDuration, admitted);
         } catch (RuntimeException error) {
             LOGGER.warn(
                     "OperationalMetrics.recordAdmissionWait failed: {}",

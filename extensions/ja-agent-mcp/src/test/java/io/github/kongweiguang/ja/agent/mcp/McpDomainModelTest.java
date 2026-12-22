@@ -163,6 +163,31 @@ class McpDomainModelTest {
         assertFalse(rendered.contains("uri-secret-pass"));
         assertFalse(rendered.contains("uri-secret-token"));
         assertFalse(rendered.contains("token="));
+
+        McpServerConfig withFragment = new McpServerConfig(
+                "billing",
+                URI.create("https://user:pass@host/path?token=abc#secret-frag"),
+                Map.of(),
+                Duration.ofSeconds(15),
+                true,
+                "bill");
+        String fragmentRendered = withFragment.toString();
+        assertTrue(fragmentRendered.contains("https://[redacted]@host/path?[redacted]#[redacted]"));
+        assertFalse(fragmentRendered.contains("user"));
+        assertFalse(fragmentRendered.contains("pass"));
+        assertFalse(fragmentRendered.contains("abc"));
+        assertFalse(fragmentRendered.contains("secret-frag"));
+
+        McpServerConfig fragmentOnly = new McpServerConfig(
+                "billing",
+                URI.create("https://host/path#only-frag"),
+                Map.of(),
+                Duration.ofSeconds(15),
+                true,
+                "bill");
+        String fragmentOnlyRendered = fragmentOnly.toString();
+        assertTrue(fragmentOnlyRendered.contains("https://host/path#[redacted]"));
+        assertFalse(fragmentOnlyRendered.contains("only-frag"));
     }
 
     /** Verifies host allowlist and private-address SSRF guards reject disallowed endpoints. */
