@@ -4,14 +4,12 @@ package io.github.kongweiguang.ja.agent;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import io.github.kongweiguang.ja.agent.application.AgentRuntime;
-import io.github.kongweiguang.ja.agent.application.AgentSession;
-import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
-import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
-import io.github.kongweiguang.ja.agent.domain.run.RunState;
+import io.github.kongweiguang.ja.agent.run.AgentResult;
+import io.github.kongweiguang.ja.agent.run.AgentRun;
+import io.github.kongweiguang.ja.agent.run.RunState;
 import io.github.kongweiguang.ja.agent.phase9.Phase9TestFixtures;
-import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
-import io.github.kongweiguang.ja.ai.domain.spi.ProviderRegistry;
+import io.github.kongweiguang.ja.ai.model.ModelRef;
+import io.github.kongweiguang.ja.ai.spi.ProviderRegistry;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 

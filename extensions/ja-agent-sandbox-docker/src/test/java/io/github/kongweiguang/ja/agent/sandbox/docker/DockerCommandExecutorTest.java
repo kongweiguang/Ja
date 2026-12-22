@@ -1,0 +1,273 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+package io.github.kongweiguang.ja.agent.sandbox.docker;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+import io.github.kongweiguang.ja.agent.run.RunKey;
+import io.github.kongweiguang.ja.agent.session.SessionKey;
+import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
+import io.github.kongweiguang.ja.agent.tool.ToolOutcomeUnknownException;
+import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
+import io.github.kongweiguang.ja.agent.workspace.WorkspaceException;
+import io.github.kongweiguang.ja.agent.workspace.WorkspaceProvider;
+import io.github.kongweiguang.ja.agent.workspace.command.CommandRequest;
+import io.github.kongweiguang.ja.agent.workspace.command.CommandResult;
+import io.github.kongweiguang.ja.agent.workspace.tool.ExecuteCommandTool;
+import io.github.kongweiguang.ja.ai.error.JaErrorCode;
+import io.github.kongweiguang.ja.ai.error.JaException;
+import io.github.kongweiguang.ja.ai.json.JsonArray;
+import io.github.kongweiguang.ja.ai.json.JsonObject;
+import io.github.kongweiguang.ja.ai.json.JsonValue;
+import io.github.kongweiguang.ja.ai.stream.CancellationToken;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.Test;
+
+/**
+ * Unit tests for {@link DockerCommandExecutor} direct argv dispatch, cancellation, and
+ * {@link ToolOutcomeUnknownException} propagation.
+ *
+ * @author kongweiguang
+ */
+class DockerCommandExecutorTest {
+    @Test
+    void passesArgvDirectlyWithWorkingDirAndExecutionKey() {
+        AtomicReference<List<String>> captured = new AtomicReference<>();
+        DockerCommandExecutor executor = createExecutor((argv, stdin, timeout, maxBytes, cancel) -> {
+            captured.set(List.copyOf(argv));
+            return new DockerCliRunner.DockerCliResult(
+                    0,
+                    "ok\n".getBytes(StandardCharsets.UTF_8),
+                    new byte[0],
+                    false,
+                    false,
+                    Duration.ofMillis(5L));
+        });
+
+        CommandRequest request = new CommandRequest(
+                List.of("echo", "$(id); rm -rf /"),
+                "sub/dir",
+                Duration.ofSeconds(10L),
+                "exec-key-42");
+        CommandResult result = executor.execute(request, CancellationToken.none())
+                .toCompletableFuture()
+                .join();
+
+        assertEquals(0, result.exitCode());
+        assertEquals("ok\n", result.stdout());
+        assertFalse(result.timedOut());
+        assertEquals(
+                List.of(
+                        "docker",
+                        "exec",
+                        "-w",
+                        "/workspace/sub/dir",
+                        "--env",
+                        "JA_EXECUTION_KEY=exec-key-42",
+                        "cid-1",
+                        "echo",
+                        "$(id); rm -rf /"),
+                captured.get());
+    }
+
+    @Test
+    void rejectsEscapingWorkingDirectoryBeforeInvokingDocker() {
+        AtomicBoolean called = new AtomicBoolean(false);
+        DockerCommandExecutor executor = createExecutor((argv, stdin, timeout, maxBytes, cancel) -> {
+            called.set(true);
+            return new DockerCliRunner.DockerCliResult(
+                    0, new byte[0], new byte[0], false, false, Duration.ZERO);
+        });
+
+        CommandRequest request = new CommandRequest(List.of("ls"), "../outside", null, "exec-1");
+        CompletionException error = assertThrows(
+                CompletionException.class,
+                () -> executor.execute(request, CancellationToken.none()).toCompletableFuture().join());
+        assertInstanceOf(WorkspaceException.class, error.getCause());
+        assertFalse(called.get());
+    }
+
+    @Test
+    void propagatesCancellationWithoutConvertingToErrorResult() {
+        TestCancellationToken token = new TestCancellationToken();
+        token.cancel("user stopped");
+        DockerCommandExecutor executor = createExecutor((argv, stdin, timeout, maxBytes, cancel) -> {
+            throw new AssertionError("Should not dispatch cancelled command");
+        });
+
+        CommandRequest request = new CommandRequest(List.of("sleep", "5"), "", null, "exec-cancel");
+        CompletionException error = assertThrows(
+                CompletionException.class,
+                () -> executor.execute(request, token).toCompletableFuture().join());
+        JaException cause = assertInstanceOf(JaException.class, error.getCause());
+        assertEquals(JaErrorCode.CANCELLED, cause.errorCode());
+    }
+
+    @Test
+    void timeoutAndDaemonDisconnectThrowToolOutcomeUnknownException() {
+        DockerCommandExecutor timedOut = createExecutor((argv, stdin, timeout, maxBytes, cancel) ->
+                new DockerCliRunner.DockerCliResult(
+                        -1, new byte[0], new byte[0], true, false, Duration.ofSeconds(3L)));
+        CompletionException timeoutError = assertThrows(
+                CompletionException.class,
+                () -> timedOut.execute(new CommandRequest(List.of("make"), "", null, "ek-to"), CancellationToken.none())
+                        .toCompletableFuture()
+                        .join());
+        assertInstanceOf(ToolOutcomeUnknownException.class, timeoutError.getCause());
+
+        DockerCommandExecutor disconnected = createExecutor((argv, stdin, timeout, maxBytes, cancel) ->
+                new DockerCliRunner.DockerCliResult(
+                        125,
+                        new byte[0],
+                        "Cannot connect to the Docker daemon at unix:///var/run/docker.sock".getBytes(StandardCharsets.UTF_8),
+                        false,
+                        false,
+                        Duration.ofMillis(20L)));
+        CompletionException disconnectError = assertThrows(
+                CompletionException.class,
+                () -> disconnected.execute(
+                                new CommandRequest(List.of("make"), "", null, "ek-disc"),
+                                CancellationToken.none())
+                        .toCompletableFuture()
+                        .join());
+        assertInstanceOf(ToolOutcomeUnknownException.class, disconnectError.getCause());
+
+        DockerCommandExecutor ioFail = createExecutor((argv, stdin, timeout, maxBytes, cancel) -> {
+            throw WorkspaceException.ioFailure("broken pipe", new IOException("pipe closed"));
+        });
+        CompletionException ioError = assertThrows(
+                CompletionException.class,
+                () -> ioFail.execute(
+                                new CommandRequest(List.of("make"), "", null, "ek-io"),
+                                CancellationToken.none())
+                        .toCompletableFuture()
+                        .join());
+        assertInstanceOf(ToolOutcomeUnknownException.class, ioError.getCause());
+    }
+
+    @Test
+    void daemonDisconnectIsNotSwallowedIntoToolResultErrorByExecuteCommandTool() {
+        DockerCliRunner fake = (argv, stdin, timeout, maxBytes, cancel) -> {
+            if ("run".equals(argv.get(1))) {
+                return new DockerCliRunner.DockerCliResult(
+                        0, "cid-live\n".getBytes(StandardCharsets.UTF_8), new byte[0], false, false, Duration.ZERO);
+            }
+            if ("exec".equals(argv.get(1))) {
+                return new DockerCliRunner.DockerCliResult(
+                        125,
+                        new byte[0],
+                        "error during connect: connection reset by peer".getBytes(StandardCharsets.UTF_8),
+                        false,
+                        false,
+                        Duration.ofMillis(10L));
+            }
+            return new DockerCliRunner.DockerCliResult(
+                    0, new byte[0], new byte[0], false, false, Duration.ZERO);
+        };
+
+        DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20").build();
+        try (WorkspaceProvider provider = new DockerWorkspaceProvider(options, fake)) {
+            ExecuteCommandTool tool = new ExecuteCommandTool(provider);
+            SessionKey sessionKey = new SessionKey("t1", "u1", "s1");
+            ToolCallContext context = new ToolCallContext(
+                    sessionKey,
+                    RunKey.of(sessionKey, "run-1"),
+                    "call-1",
+                    "exec-1",
+                    0,
+                    CancellationToken.none(),
+                    ToolUpdateSink.noop());
+            JsonObject args = JsonObject.builder()
+                    .put("argv", JsonArray.of(JsonValue.of("echo"), JsonValue.of("hi")))
+                    .build();
+
+            CompletionException error = assertThrows(
+                    CompletionException.class,
+                    () -> tool.execute(context, args, CancellationToken.none(), ToolUpdateSink.noop())
+                            .toCompletableFuture()
+                            .join());
+            assertInstanceOf(ToolOutcomeUnknownException.class, error.getCause());
+        }
+    }
+
+    @Test
+    void lookupExecutionReportsRunningOrUnknownUsingPositionalParameter() {
+        AtomicReference<List<String>> captured = new AtomicReference<>();
+        DockerCommandExecutor running = createExecutor((argv, stdin, timeout, maxBytes, cancel) -> {
+            captured.set(List.copyOf(argv));
+            return new DockerCliRunner.DockerCliResult(
+                    0,
+                    "RUNNING\n".getBytes(StandardCharsets.UTF_8),
+                    new byte[0],
+                    false,
+                    false,
+                    Duration.ofMillis(2L));
+        });
+        assertEquals(
+                DockerCommandExecutor.ExecutionStatus.RUNNING,
+                running.lookupExecution("cid-1", "exec-key$(id)"));
+        List<String> argv = captured.get();
+        int scriptIdx = argv.indexOf("-c") + 1;
+        assertEquals(DockerCommandExecutor.LOOKUP_EXECUTION_SCRIPT, argv.get(scriptIdx));
+        assertFalse(argv.get(scriptIdx).contains("$(id)"));
+        assertEquals("--", argv.get(scriptIdx + 1));
+        assertEquals("exec-key$(id)", argv.get(scriptIdx + 2));
+
+        DockerCommandExecutor absent = createExecutor((a, stdin, timeout, maxBytes, cancel) ->
+                new DockerCliRunner.DockerCliResult(
+                        0, "UNKNOWN\n".getBytes(StandardCharsets.UTF_8), new byte[0], false, false, Duration.ZERO));
+        assertEquals(
+                DockerCommandExecutor.ExecutionStatus.UNKNOWN,
+                absent.lookupExecution("cid-1", "exec-missing"));
+
+        DockerCommandExecutor errored = createExecutor((a, stdin, timeout, maxBytes, cancel) ->
+                new DockerCliRunner.DockerCliResult(
+                        125, new byte[0], "daemon down".getBytes(StandardCharsets.UTF_8), false, false, Duration.ZERO));
+        assertEquals(
+                DockerCommandExecutor.ExecutionStatus.UNKNOWN,
+                errored.lookupExecution("cid-1", "exec-err"));
+    }
+
+    private static DockerCommandExecutor createExecutor(DockerCliRunner runner) {
+        DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20").build();
+        return new DockerCommandExecutor("cid-1", options, runner);
+    }
+
+    private static final class TestCancellationToken implements CancellationToken {
+        private volatile boolean cancelled;
+        private volatile String reason;
+
+        private void cancel(String why) {
+            this.reason = why;
+            this.cancelled = true;
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return cancelled;
+        }
+
+        @Override
+        public String reason() {
+            return reason;
+        }
+
+        @Override
+        public AutoCloseable onCancel(Runnable callback) {
+            if (cancelled) {
+                callback.run();
+            }
+            return () -> {
+                // Test stub retains no registrations.
+            };
+        }
+    }
+}

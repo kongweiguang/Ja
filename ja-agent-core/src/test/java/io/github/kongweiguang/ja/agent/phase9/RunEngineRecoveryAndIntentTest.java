@@ -5,60 +5,62 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import io.github.kongweiguang.ja.agent.application.AgentRuntime;
-import io.github.kongweiguang.ja.agent.application.AgentSession;
-import io.github.kongweiguang.ja.agent.application.ToolBatchExecutor;
-import io.github.kongweiguang.ja.agent.application.ToolBatchPreflight;
-import io.github.kongweiguang.ja.agent.application.recovery.RecoveryValidator;
-import io.github.kongweiguang.ja.agent.application.recovery.RunRecoveryScanner;
-import io.github.kongweiguang.ja.agent.application.suspension.SuspensionService;
-import io.github.kongweiguang.ja.agent.domain.execution.ExecutionPhase;
-import io.github.kongweiguang.ja.agent.domain.execution.OutputProgress;
-import io.github.kongweiguang.ja.agent.domain.execution.PendingQueues;
-import io.github.kongweiguang.ja.agent.domain.execution.RecoveryValidationResult;
-import io.github.kongweiguang.ja.agent.domain.execution.RunCheckpoint;
-import io.github.kongweiguang.ja.agent.domain.execution.TurnSnapshot;
-import io.github.kongweiguang.ja.agent.domain.governance.RunAccounting;
-import io.github.kongweiguang.ja.agent.domain.intent.OutcomeDisposition;
-import io.github.kongweiguang.ja.agent.domain.intent.OutcomeResolutionRequest;
-import io.github.kongweiguang.ja.agent.domain.intent.ToolIntent;
-import io.github.kongweiguang.ja.agent.domain.intent.ToolIntentState;
-import io.github.kongweiguang.ja.agent.domain.profile.RunProfile;
-import io.github.kongweiguang.ja.agent.domain.profile.RunProfileSnapshot;
-import io.github.kongweiguang.ja.agent.domain.run.ExecutionFence;
-import io.github.kongweiguang.ja.agent.domain.run.RunKey;
-import io.github.kongweiguang.ja.agent.domain.run.RunState;
-import io.github.kongweiguang.ja.agent.domain.session.CommitResult;
-import io.github.kongweiguang.ja.agent.domain.session.EntryBatch;
-import io.github.kongweiguang.ja.agent.domain.session.RunCommit;
-import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
-import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
-import io.github.kongweiguang.ja.agent.domain.session.StartRunCommand;
-import io.github.kongweiguang.ja.agent.domain.session.StoredRun;
-import io.github.kongweiguang.ja.agent.domain.suspension.ApprovalAnswer;
-import io.github.kongweiguang.ja.agent.domain.suspension.ApprovalPolicy;
-import io.github.kongweiguang.ja.agent.domain.suspension.ApprovalRequest;
-import io.github.kongweiguang.ja.agent.domain.suspension.ItemState;
-import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionBatch;
-import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionItem;
-import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionState;
-import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionSubmission;
-import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
-import io.github.kongweiguang.ja.agent.domain.tool.ReplayPolicy;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolCatalog;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionMode;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionPolicy;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolFlags;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
-import io.github.kongweiguang.ja.agent.infrastructure.schema.NetworkntJsonSchemaValidator;
-import io.github.kongweiguang.ja.agent.infrastructure.store.InMemorySessionStore;
-import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
-import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
-import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
-import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
+import io.github.kongweiguang.ja.agent.AgentRuntime;
+import io.github.kongweiguang.ja.agent.AgentSession;
+import io.github.kongweiguang.ja.agent.execution.internal.ToolBatchExecutor;
+import io.github.kongweiguang.ja.agent.execution.internal.ToolBatchPreflight;
+import io.github.kongweiguang.ja.agent.execution.internal.RecoveryValidator;
+import io.github.kongweiguang.ja.agent.execution.internal.RunRecoveryScanner;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionService;
+import io.github.kongweiguang.ja.agent.execution.ExecutionPhase;
+import io.github.kongweiguang.ja.agent.execution.OutputProgress;
+import io.github.kongweiguang.ja.agent.execution.PendingQueues;
+import io.github.kongweiguang.ja.agent.execution.RecoveryValidationResult;
+import io.github.kongweiguang.ja.agent.execution.RunCheckpoint;
+import io.github.kongweiguang.ja.agent.execution.TurnSnapshot;
+import io.github.kongweiguang.ja.agent.governance.RunAccounting;
+import io.github.kongweiguang.ja.agent.execution.intent.OutcomeDisposition;
+import io.github.kongweiguang.ja.agent.execution.intent.OutcomeResolutionRequest;
+import io.github.kongweiguang.ja.agent.execution.intent.ToolIntent;
+import io.github.kongweiguang.ja.agent.execution.intent.ToolIntentState;
+import io.github.kongweiguang.ja.agent.profile.RunProfile;
+import io.github.kongweiguang.ja.agent.profile.RunProfileSnapshot;
+import io.github.kongweiguang.ja.agent.run.ExecutionFence;
+import io.github.kongweiguang.ja.agent.run.RunKey;
+import io.github.kongweiguang.ja.agent.run.RunState;
+import io.github.kongweiguang.ja.agent.store.command.CommitResult;
+import io.github.kongweiguang.ja.agent.session.EntryBatch;
+import io.github.kongweiguang.ja.agent.store.command.RunCommit;
+import io.github.kongweiguang.ja.agent.session.SessionEntry;
+import io.github.kongweiguang.ja.agent.session.SessionKey;
+import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
+import io.github.kongweiguang.ja.agent.store.command.StartRunCommand;
+import io.github.kongweiguang.ja.agent.store.StoredRun;
+import io.github.kongweiguang.ja.agent.suspension.ApprovalAnswer;
+import io.github.kongweiguang.ja.agent.suspension.ApprovalPolicy;
+import io.github.kongweiguang.ja.agent.suspension.ApprovalRequest;
+import io.github.kongweiguang.ja.agent.suspension.ItemState;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionItem;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionState;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionSubmission;
+import io.github.kongweiguang.ja.agent.tool.AgentTool;
+import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
+import io.github.kongweiguang.ja.agent.tool.ToolCatalog;
+import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
+import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
+import io.github.kongweiguang.ja.agent.tool.ToolFlags;
+import io.github.kongweiguang.ja.agent.tool.ToolOutcomeUnknownException;
+import io.github.kongweiguang.ja.agent.tool.ToolResult;
+import io.github.kongweiguang.ja.agent.tool.internal.NetworkntJsonSchemaValidator;
+import io.github.kongweiguang.ja.agent.store.local.InMemoryAgentStore;
+import io.github.kongweiguang.ja.ai.json.JsonObject;
+import io.github.kongweiguang.ja.ai.model.ModelRef;
+import io.github.kongweiguang.ja.ai.model.UserMessage;
+import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -88,7 +90,7 @@ class RunEngineRecoveryAndIntentTest {
     @EnumSource(ExecutionPhase.class)
     void recoveryValidatorAcceptsAllSixExecutionPhases(ExecutionPhase phase) {
         Phase9TestFixtures.MutableClock clock = new Phase9TestFixtures.MutableClock(BASE_TIME);
-        InMemorySessionStore store = new InMemorySessionStore();
+        InMemoryAgentStore store = new InMemoryAgentStore();
         SessionKey sessionKey = new SessionKey("tenant-a", "user-1", "phase-" + phase.name());
         store.create(sessionKey, "Phase test", Map.of());
         ModelRef model = ModelRef.mock("test-model");
@@ -113,7 +115,7 @@ class RunEngineRecoveryAndIntentTest {
     @Test
     void staleCheckpointIsRejected() {
         Phase9TestFixtures.MutableClock clock = new Phase9TestFixtures.MutableClock(BASE_TIME);
-        InMemorySessionStore store = new InMemorySessionStore();
+        InMemoryAgentStore store = new InMemoryAgentStore();
         SessionKey sessionKey = new SessionKey("tenant-a", "user-1", "stale-check");
         store.create(sessionKey, "Stale", Map.of());
         ModelRef model = ModelRef.mock("test-model");
@@ -236,7 +238,7 @@ class RunEngineRecoveryAndIntentTest {
     @EnumSource(OutcomeDisposition.class)
     void outcomeUnknownBlocksAndResolvesAllFourDispositions(OutcomeDisposition disposition) {
         Phase9TestFixtures.MutableClock clock = new Phase9TestFixtures.MutableClock(BASE_TIME);
-        InMemorySessionStore store = new InMemorySessionStore();
+        InMemoryAgentStore store = new InMemoryAgentStore();
         Phase9TestFixtures.ScriptedProvider provider = new Phase9TestFixtures.ScriptedProvider()
                 .enqueueText("resumed-done");
 
@@ -305,14 +307,14 @@ class RunEngineRecoveryAndIntentTest {
                             null)),
                     clock.instant(),
                     null);
-            store.commit(new RunCommit.OpenSuspension(
+            store.commit(new RunCommit.PrepareToolBatch(
                     runKey,
                     started.run().revision(),
                     started.session().tipEntryId(),
                     oldFence,
                     EntryBatch.of(List.of()),
                     List.of(unknownIntent),
-                    batch,
+                    batch, RunState.SUSPENDED, (checkpoint).phase(),
                     checkpoint,
                     List.of()));
             store.submit(
@@ -493,7 +495,7 @@ class RunEngineRecoveryAndIntentTest {
     @Test
     void recoveryScannerExpiresDueSuspensionsAndClaimsRecoverableRuns() {
         Phase9TestFixtures.MutableClock clock = new Phase9TestFixtures.MutableClock(BASE_TIME);
-        InMemorySessionStore store = new InMemorySessionStore();
+        InMemoryAgentStore store = new InMemoryAgentStore();
         ModelRef model = ModelRef.mock("test-model");
         RunProfile profile = RunProfile.defaults("default", model);
 
@@ -522,14 +524,14 @@ class RunEngineRecoveryAndIntentTest {
                         null)),
                 BASE_TIME,
                 null);
-        store.commit(new RunCommit.OpenSuspension(
+        store.commit(new RunCommit.PrepareToolBatch(
                 suspStart.run().key(),
                 suspStart.run().revision(),
                 suspStart.session().tipEntryId(),
                 suspStart.run().fence(),
                 EntryBatch.of(List.of()),
                 List.of(),
-                overdueBatch,
+                overdueBatch, RunState.SUSPENDED, (suspStart.checkpoint()).phase(),
                 suspStart.checkpoint(),
                 List.of()));
 
@@ -584,7 +586,7 @@ class RunEngineRecoveryAndIntentTest {
 
     /** Seeds a durable session entry, run, and matching checkpoint at the requested phase. */
     private static CommitResult startSeededRun(
-            InMemorySessionStore store,
+            InMemoryAgentStore store,
             SessionKey sessionKey,
             String runId,
             RunProfileSnapshot snapshot,
@@ -665,6 +667,235 @@ class RunEngineRecoveryAndIntentTest {
                 base.accounting(),
                 base.output(),
                 base.queues());
+    }
+
+    /** Verifies non-suspended tool batches persist intents and keep the run fence active. */
+    @Test
+    void ordinaryToolBatchPersistsIntentsAndRetainsFence() {
+        InMemoryAgentStore store = new InMemoryAgentStore();
+        Phase9TestFixtures.MutableClock clock = new Phase9TestFixtures.MutableClock(BASE_TIME);
+        ModelRef model = ModelRef.mock("test-model");
+        RunProfile profile = RunProfile.builder("ordinary-batch", model)
+                .build();
+        SessionKey sessionKey = new SessionKey("t", "u", "ordinary-1");
+        store.create(sessionKey, "Ordinary", Map.of());
+        RunProfileSnapshot snapshot = RunProfileSnapshot.fromProfile(
+                profile, "1.0", AgentRuntime.profileFingerprint(profile), sessionKey);
+        CommitResult started = startSeededRun(
+                store, sessionKey, "run-ord-1", snapshot, ExecutionPhase.PREPARE_TOOLS, clock);
+        ToolIntent intent = new ToolIntent(
+                started.run().key(),
+                "batch-ord",
+                0,
+                "call-ord-1",
+                "read_item",
+                JsonObject.empty(),
+                "fp-1",
+                ReplayPolicy.SAFE,
+                "ek-ord-1",
+                ToolIntentState.PREPARED,
+                0,
+                1L,
+                null,
+                null,
+                null,
+                BASE_TIME);
+        RunCheckpoint cp = withRevisionAndTip(
+                started.checkpoint(), started.run().revision() + 1L, started.session().tipEntryId());
+
+        CommitResult committed = store.commit(new RunCommit.PrepareToolBatch(
+                started.run().key(),
+                started.run().revision(),
+                started.session().tipEntryId(),
+                started.run().fence(),
+                EntryBatch.of(List.of()),
+                List.of(intent),
+                null,
+                RunState.RUNNING,
+                ExecutionPhase.EXECUTE_TOOLS,
+                cp,
+                List.of()));
+
+        assertEquals(RunState.RUNNING, committed.run().state());
+        assertEquals(ExecutionPhase.EXECUTE_TOOLS, committed.run().phase());
+        assertEquals(started.run().fence(), committed.run().fence());
+        assertEquals(1, store.findIntents(started.run().key(), "batch-ord").size());
+    }
+
+    /** Verifies fence loss during {@code onRunning} blocks tool invocation in both modes. */
+    @Test
+    void fenceLossBeforeRunningBlocksSideEffectDispatch() {
+        for (ToolExecutionMode mode : List.of(ToolExecutionMode.SEQUENTIAL, ToolExecutionMode.PARALLEL)) {
+            AtomicInteger executions = new AtomicInteger();
+            AgentTool tool = Phase9TestFixtures.tool(
+                    "write_item",
+                    ToolFlags.builder()
+                            .readOnly(false)
+                            .concurrencySafe(mode == ToolExecutionMode.PARALLEL)
+                            .replayPolicy(ReplayPolicy.NEVER)
+                            .build(),
+                    (ctx, args) -> {
+                        executions.incrementAndGet();
+                        return CompletableFuture.completedFuture(ToolResult.text("mutated"));
+                    });
+            ToolCatalog catalog = new ToolCatalog().register(tool).freeze();
+            RunKey runKey = RunKey.of(new SessionKey("t", "u", "fence-" + mode.name()), "run-f1");
+            ToolIntent intent = new ToolIntent(
+                    runKey,
+                    "batch-f",
+                    0,
+                    "call-f",
+                    "write_item",
+                    JsonObject.empty(),
+                    ToolBatchPreflight.computeToolFingerprint(tool, ApprovalPolicy.defaults()),
+                    ReplayPolicy.NEVER,
+                    "ek-fence-" + mode.name(),
+                    ToolIntentState.PREPARED,
+                    0,
+                    1L,
+                    null,
+                    null,
+                    null,
+                    BASE_TIME);
+            ToolBatchExecutor executor = new ToolBatchExecutor();
+            ToolExecutionPolicy policy =
+                    new ToolExecutionPolicy(Duration.ofSeconds(5L), mode, 4, 1);
+            ToolBatchExecutor.IntentLifecycleListener lostFenceListener =
+                    new ToolBatchExecutor.IntentLifecycleListener() {
+                        @Override
+                        public void onRunning(ToolIntent runningIntent, int attempt) {
+                            throw new ToolBatchExecutor.IntentFenceLostException("fence lost");
+                        }
+
+                        @Override
+                        public void onOutcome(ToolIntent updatedIntent) {
+                            // Never reached when fence is lost before dispatch.
+                        }
+                    };
+
+            assertThrows(
+                    ToolBatchExecutor.IntentFenceLostException.class,
+                    () -> executor.execute(
+                            runKey,
+                            List.of(intent),
+                            catalog,
+                            policy,
+                            CancellationToken.none(),
+                            true,
+                            event -> {
+                            },
+                            lostFenceListener));
+            assertEquals(0, executions.get());
+        }
+    }
+
+    /** Verifies {@link ToolOutcomeUnknownException} moves the intent to {@code OUTCOME_UNKNOWN}. */
+    @Test
+    void toolOutcomeUnknownExceptionMarksIntentUnknown() {
+        AgentTool remoteTool = Phase9TestFixtures.tool(
+                "remote_exec",
+                ToolFlags.builder()
+                        .readOnly(false)
+                        .concurrencySafe(false)
+                        .replayPolicy(ReplayPolicy.NEVER)
+                        .build(),
+                (ctx, args) -> CompletableFuture.failedFuture(
+                        new ToolOutcomeUnknownException("container disconnected after exec")));
+        ToolCatalog catalog = new ToolCatalog().register(remoteTool).freeze();
+        RunKey runKey = RunKey.of(new SessionKey("t", "u", "unk-exc"), "run-u1");
+        ToolIntent intent = new ToolIntent(
+                runKey,
+                "batch-u",
+                0,
+                "call-u",
+                "remote_exec",
+                JsonObject.empty(),
+                ToolBatchPreflight.computeToolFingerprint(remoteTool, ApprovalPolicy.defaults()),
+                ReplayPolicy.NEVER,
+                "ek-unk-exc",
+                ToolIntentState.PREPARED,
+                0,
+                1L,
+                null,
+                null,
+                null,
+                BASE_TIME);
+        List<ToolIntent> recordedOutcomes = new CopyOnWriteArrayList<>();
+        ToolBatchExecutor executor = new ToolBatchExecutor();
+
+        ToolBatchExecutor.BatchOutcome outcome = executor.execute(
+                runKey,
+                List.of(intent),
+                catalog,
+                ToolExecutionPolicy.defaults(),
+                CancellationToken.none(),
+                true,
+                event -> {
+                },
+                new ToolBatchExecutor.IntentLifecycleListener() {
+                    @Override
+                    public void onRunning(ToolIntent runningIntent, int attempt) {
+                        // Recorded.
+                    }
+
+                    @Override
+                    public void onOutcome(ToolIntent updatedIntent) {
+                        recordedOutcomes.add(updatedIntent);
+                    }
+                });
+
+        assertTrue(outcome.hasOutcomeUnknown());
+        assertEquals(ToolIntentState.OUTCOME_UNKNOWN, outcome.intents().getFirst().state());
+        assertEquals(1, recordedOutcomes.size());
+        assertEquals(ToolIntentState.OUTCOME_UNKNOWN, recordedOutcomes.getFirst().state());
+    }
+
+    /** Verifies environment fingerprint drift invalidates approval-frozen tool fingerprints. */
+    @Test
+    void environmentFingerprintChangeChangesToolFingerprint() {
+        AgentTool envV1 = envScopedTool("workspace-a:net=none");
+        AgentTool envV2 = envScopedTool("workspace-b:net=bridge");
+        AgentTool plainTool = envScopedTool("");
+
+        String fp1 = ToolBatchPreflight.computeToolFingerprint(envV1, ApprovalPolicy.defaults());
+        String fp2 = ToolBatchPreflight.computeToolFingerprint(envV2, ApprovalPolicy.defaults());
+        String fpPlain = ToolBatchPreflight.computeToolFingerprint(plainTool, ApprovalPolicy.defaults());
+
+        assertNotEquals(fp1, fp2);
+        assertNotEquals(fp1, fpPlain);
+    }
+
+    /** Creates a minimal tool advertising an explicit execution environment fingerprint. */
+    private static AgentTool envScopedTool(String envFingerprint) {
+        AgentTool base = Phase9TestFixtures.tool(
+                "env_write",
+                ToolFlags.builder().readOnly(false).replayPolicy(ReplayPolicy.NEVER).build(),
+                (ctx, args) -> CompletableFuture.completedFuture(ToolResult.text("ok")));
+        return new AgentTool() {
+            @Override
+            public io.github.kongweiguang.ja.ai.model.ToolDefinition definition() {
+                return base.definition();
+            }
+
+            @Override
+            public ToolFlags flags() {
+                return base.flags();
+            }
+
+            @Override
+            public String environmentFingerprint() {
+                return envFingerprint;
+            }
+
+            @Override
+            public java.util.concurrent.CompletionStage<ToolResult> execute(
+                    io.github.kongweiguang.ja.agent.tool.ToolCallContext context,
+                    JsonObject arguments,
+                    CancellationToken cancellation,
+                    io.github.kongweiguang.ja.agent.tool.ToolUpdateSink updates) {
+                return base.execute(context, arguments, cancellation, updates);
+            }
+        };
     }
 
     /** Sleeps briefly without leaking interrupted status across tests. */

@@ -165,6 +165,21 @@
             </dependency>
             <dependency>
                 <groupId>io.github.kongweiguang</groupId>
+                <artifactId>ja-agent-skills-jdbc</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.github.kongweiguang</groupId>
+                <artifactId>ja-agent-workspace</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.github.kongweiguang</groupId>
+                <artifactId>ja-agent-sandbox-docker</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.github.kongweiguang</groupId>
                 <artifactId>ja-agent-observability</artifactId>
                 <version>${project.version}</version>
             </dependency>
@@ -392,12 +407,15 @@
         <module>ja-bom</module>
         <module>ja-ai</module>
         <module>ja-agent-core</module>
-        <module>ja-agent-mcp</module>
-        <module>ja-agent-store-jdbc</module>
-        <module>ja-agent-skills</module>
-        <module>ja-agent-observability</module>
-        <module>ja-agent-spring-boot-starter</module>
-        <module>ja-agent-solon-starter</module>
+        <module>extensions/ja-agent-mcp</module>
+        <module>extensions/ja-agent-store-jdbc</module>
+        <module>extensions/ja-agent-skills</module>
+        <module>extensions/ja-agent-skills-jdbc</module>
+        <module>extensions/ja-agent-observability</module>
+        <module>extensions/ja-agent-workspace</module>
+        <module>extensions/ja-agent-sandbox-docker</module>
+        <module>starters/ja-agent-spring-boot-starter</module>
+        <module>starters/ja-agent-solon-starter</module>
         <module>ja-agent-testkit</module>
     </modules>
 

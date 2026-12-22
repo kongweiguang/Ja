@@ -9,563 +9,570 @@
 
     <!-- JsonObject documents nullable boxed access; callers compare Boolean objects, not unboxing. -->
     <Match>
-        <Class name="io.github.kongweiguang.ja.ai.domain.json.JsonObject"/>
+        <Class name="io.github.kongweiguang.ja.ai.json.JsonObject"/>
         <Method name="getBoolean"/>
         <Bug pattern="NP_BOOLEAN_RETURN_NULL"/>
     </Match>
     <!-- EMPTY is a shared immutable optimization, not a singleton restricting other instances. -->
     <Match>
-        <Class name="io.github.kongweiguang.ja.ai.domain.json.JsonObject"/>
+        <Class name="io.github.kongweiguang.ja.ai.json.JsonObject"/>
         <Method name="&lt;init&gt;"/>
         <Bug pattern="SING_SINGLETON_HAS_NONPRIVATE_CONSTRUCTOR"/>
     </Match>
 
     <!-- Terminal events intentionally preserve the original Throwable type, stack, and cause chain. -->
     <Match>
-        <Class name="io.github.kongweiguang.ja.ai.domain.stream.AssistantMessageEvent$Error"/>
+        <Class name="io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent$Error"/>
         <Field name="cause"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.ai.domain.stream.AssistantMessageEvent$Error"/>
+        <Class name="io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent$Error"/>
         <Field name="cause"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.ai.domain.stream.DefaultEventStream"/>
+        <Class name="io.github.kongweiguang.ja.ai.stream.DefaultEventStream"/>
         <Field name="terminalError"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.event.AgentEvent$RunFailed"/>
+        <Class name="io.github.kongweiguang.ja.agent.event.AgentEvent$RunFailed"/>
         <Field name="error"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.event.AgentEvent$RunFailed"/>
+        <Class name="io.github.kongweiguang.ja.agent.event.AgentEvent$RunFailed"/>
         <Field name="error"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
 
     <!-- AgentRuntime freezes every collection while building; only the storage port is intentional. -->
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.application.AgentRuntime"/>
+        <Class name="io.github.kongweiguang.ja.agent.AgentRuntime"/>
         <Field name="extensions"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.application.AgentRuntime"/>
+        <Class name="io.github.kongweiguang.ja.agent.AgentRuntime"/>
         <Field name="guardrails"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.application.AgentRuntime"/>
+        <Class name="io.github.kongweiguang.ja.agent.AgentRuntime"/>
         <Field name="middlewares"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.application.AgentRuntime"/>
+        <Class name="io.github.kongweiguang.ja.agent.AgentRuntime"/>
         <Field name="outputContracts"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.application.AgentRuntime"/>
+        <Class name="io.github.kongweiguang.ja.agent.AgentRuntime"/>
         <Field name="promptSections"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <!-- A SessionStore is a shared service port, not mutable data requiring a defensive copy. -->
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.application.AgentRuntime"/>
+        <Class name="io.github.kongweiguang.ja.agent.AgentRuntime"/>
         <Field name="sessionStore"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
 
     <!-- Validated exception constructors never publish this; every concrete subclass is final. -->
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.error.AgentException"/>
+        <Class name="io.github.kongweiguang.ja.agent.error.AgentException"/>
         <Method name="&lt;init&gt;"/>
         <Bug pattern="CT_CONSTRUCTOR_THROW"/>
     </Match>
     <!-- The record canonical constructor takes a defensive, null-checked attribute snapshot. -->
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext"/>
+        <Class name="io.github.kongweiguang.ja.agent.tool.ToolCallContext"/>
         <Field name="attributes"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <!-- The record canonical constructor copies and null-checks every header name and value. -->
     <Match>
-        <Class name="io.github.kongweiguang.ja.mcp.domain.McpServerConfig"/>
+        <Class name="io.github.kongweiguang.ja.agent.mcp.McpServerConfig"/>
         <Field name="headers"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
 
     <!-- Options and tag normalizers receive only normalized immutable sets. -->
     <Match>
-        <Class name="io.github.kongweiguang.ja.observability.JaObservabilityOptions"/>
+        <Class name="io.github.kongweiguang.ja.agent.observability.JaObservabilityOptions"/>
         <Field name="allowedModels"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.observability.JaObservabilityOptions"/>
+        <Class name="io.github.kongweiguang.ja.agent.observability.JaObservabilityOptions"/>
         <Field name="allowedProviders"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.observability.JaObservabilityOptions"/>
+        <Class name="io.github.kongweiguang.ja.agent.observability.JaObservabilityOptions"/>
         <Field name="allowedToolNames"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.observability.infrastructure.LowCardinalityTags"/>
+        <Class name="io.github.kongweiguang.ja.agent.observability.micrometer.LowCardinalityTags"/>
         <Field name="allowedModels"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.observability.infrastructure.LowCardinalityTags"/>
+        <Class name="io.github.kongweiguang.ja.agent.observability.micrometer.LowCardinalityTags"/>
         <Field name="allowedProviders"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.observability.infrastructure.LowCardinalityTags"/>
+        <Class name="io.github.kongweiguang.ja.agent.observability.micrometer.LowCardinalityTags"/>
         <Field name="allowedToolNames"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
 
     <!-- Micrometer registries are thread-safe shared services and must retain their identity. -->
     <Match>
-        <Class name="io.github.kongweiguang.ja.observability.infrastructure.MicrometerAgentMetrics"/>
+        <Class name="io.github.kongweiguang.ja.agent.observability.micrometer.MicrometerAgentMetrics"/>
         <Field name="registry"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.observability.infrastructure.MicrometerAgentObservation"/>
+        <Class name="io.github.kongweiguang.ja.agent.observability.micrometer.MicrometerAgentObservation"/>
         <Field name="registry"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
 
     <!-- Spring's trusted JavaBean binder requires live nested objects; copying breaks binding. -->
     <Match>
-        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties"/>
         <Field name="approval"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties"/>
         <Field name="attachments"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties"/>
         <Field name="compaction"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties"/>
         <Field name="model"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties"/>
         <Field name="observability"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties"/>
         <Field name="retry"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties"/>
         <Field name="store"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties"/>
         <Field name="subrun"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties$CompactionProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties$CompactionProperties"/>
         <Field name="pruning"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties$CompactionProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties$CompactionProperties"/>
         <Field name="summary"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties$CompactionProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties$CompactionProperties"/>
         <Field name="overflowRecovery"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <!-- These property setters enforce Set.copyOf, so the exposed sets are immutable snapshots. -->
     <Match>
-        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties$ObservabilityProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties$ObservabilityProperties"/>
         <Field name="allowedModels"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties$ObservabilityProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties$ObservabilityProperties"/>
         <Field name="allowedProviders"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties$ObservabilityProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties$ObservabilityProperties"/>
         <Field name="allowedToolNames"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties$SubrunProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties$SubrunProperties"/>
         <Field name="allowedTools"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
 
     <!-- Constructors only reject invalid arguments before publication; no this-reference escapes. -->
     <Match>
-        <Class name="io.github.kongweiguang.ja.spring.web.AgentSseBridge"/>
+        <Class name="io.github.kongweiguang.ja.agent.spring.web.AgentSseBridge"/>
         <Method name="&lt;init&gt;"/>
         <Bug pattern="CT_CONSTRUCTOR_THROW"/>
     </Match>
 
     <!-- Solon properties expose live nested objects for binding parity with Spring properties. -->
     <Match>
-        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties"/>
         <Field name="approval"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties"/>
         <Field name="attachments"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties"/>
         <Field name="compaction"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties"/>
         <Field name="model"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties"/>
         <Field name="observability"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties"/>
         <Field name="retry"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties"/>
         <Field name="store"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties"/>
         <Field name="subrun"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties$CompactionProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties$CompactionProperties"/>
         <Field name="pruning"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties$CompactionProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties$CompactionProperties"/>
         <Field name="summary"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties$CompactionProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties$CompactionProperties"/>
         <Field name="overflowRecovery"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <!-- These property setters enforce Set.copyOf, so the exposed sets are immutable snapshots. -->
     <Match>
-        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties$ObservabilityProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties$ObservabilityProperties"/>
         <Field name="allowedModels"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties$ObservabilityProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties$ObservabilityProperties"/>
         <Field name="allowedProviders"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties$ObservabilityProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties$ObservabilityProperties"/>
         <Field name="allowedToolNames"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties$SubrunProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties$SubrunProperties"/>
         <Field name="allowedTools"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
 
     <!-- Constructors only reject invalid arguments before publication; no this-reference escapes. -->
     <Match>
-        <Class name="io.github.kongweiguang.ja.solon.web.AgentSseBridge"/>
+        <Class name="io.github.kongweiguang.ja.agent.solon.web.AgentSseBridge"/>
         <Method name="&lt;init&gt;"/>
         <Bug pattern="CT_CONSTRUCTOR_THROW"/>
     </Match>
 
     <!-- Ja 1.0 reviewed immutable-record, defensive-copy, shared-port, and static-default findings. -->
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.application.AgentRuntime"/>
+        <Class name="io.github.kongweiguang.ja.agent.AgentRuntime"/>
         <Field name="basePromptSections"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.application.AgentRuntime"/>
+        <Class name="io.github.kongweiguang.ja.agent.AgentRuntime"/>
         <Field name="contextContributors"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.application.AgentRuntime"/>
+        <Class name="io.github.kongweiguang.ja.agent.AgentRuntime"/>
         <Field name="profiles"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.application.ContextManager$PruneStep"/>
+        <Class name="io.github.kongweiguang.ja.agent.context.ContextManager$PruneStep"/>
         <Field name="messages"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.application.ContextManager$PruneStep"/>
+        <Class name="io.github.kongweiguang.ja.agent.context.ContextManager$PruneStep"/>
         <Field name="messages"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.application.DefaultAgentRun"/>
+        <Class name="io.github.kongweiguang.ja.agent.DefaultAgentRun"/>
         <Field name="events"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.application.ExtensionRegistry$CatalogView"/>
+        <Class name="io.github.kongweiguang.ja.agent.extension.ExtensionRegistry$CatalogView"/>
         <Method name="&lt;init&gt;"/>
         <Bug pattern="SING_SINGLETON_HAS_NONPRIVATE_CONSTRUCTOR"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.application.RunEngine$Dependencies"/>
+        <Class name="io.github.kongweiguang.ja.agent.execution.internal.RunEngine$Dependencies"/>
         <Field name="sessionStore"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.application.RunEngine$Dependencies"/>
+        <Class name="io.github.kongweiguang.ja.agent.execution.internal.RunEngine$Dependencies"/>
         <Field name="sessionStore"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.application.suspension.AskUserTool"/>
+        <Class name="io.github.kongweiguang.ja.agent.suspension.AskUserTool"/>
         <Method name="&lt;init&gt;"/>
         <Bug pattern="SING_SINGLETON_HAS_NONPRIVATE_CONSTRUCTOR"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.event.AgentEvent$ModelCallEnded"/>
+        <Class name="io.github.kongweiguang.ja.agent.event.AgentEvent$ModelCallEnded"/>
         <Field name="error"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.event.AgentEvent$ModelCallEnded"/>
+        <Class name="io.github.kongweiguang.ja.agent.event.AgentEvent$ModelCallEnded"/>
         <Field name="error"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.governance.ExecutionAdmissionPolicy"/>
+        <Class name="io.github.kongweiguang.ja.agent.governance.ExecutionAdmissionPolicy"/>
         <Method name="&lt;init&gt;"/>
         <Bug pattern="SING_SINGLETON_HAS_NONPRIVATE_CONSTRUCTOR"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.governance.LoopGuardPolicy"/>
+        <Class name="io.github.kongweiguang.ja.agent.governance.LoopGuardPolicy"/>
         <Method name="&lt;init&gt;"/>
         <Bug pattern="SING_SINGLETON_HAS_NONPRIVATE_CONSTRUCTOR"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.governance.RunBudget"/>
+        <Class name="io.github.kongweiguang.ja.agent.governance.RunBudget"/>
         <Method name="&lt;init&gt;"/>
         <Bug pattern="SING_SINGLETON_HAS_NONPRIVATE_CONSTRUCTOR"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.profile.PlannedRequest"/>
+        <Class name="io.github.kongweiguang.ja.agent.profile.PlannedRequest"/>
         <Field name="executableTools"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.profile.RunProfile"/>
+        <Class name="io.github.kongweiguang.ja.agent.profile.RunProfile"/>
         <Field name="allowedTools"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.profile.RunProfile"/>
+        <Class name="io.github.kongweiguang.ja.agent.profile.RunProfile"/>
         <Field name="candidateModels"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.profile.RunProfile"/>
+        <Class name="io.github.kongweiguang.ja.agent.profile.RunProfile"/>
         <Field name="mcpServerIds"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.profile.RunProfile"/>
+        <Class name="io.github.kongweiguang.ja.agent.profile.RunProfile"/>
         <Field name="promptSections"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.profile.RunProfileSnapshot"/>
+        <Class name="io.github.kongweiguang.ja.agent.profile.RunProfileSnapshot"/>
         <Field name="allowedTools"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.profile.RunProfileSnapshot"/>
+        <Class name="io.github.kongweiguang.ja.agent.profile.RunProfileSnapshot"/>
         <Field name="candidateModels"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.profile.RunProfileSnapshot"/>
+        <Class name="io.github.kongweiguang.ja.agent.profile.RunProfileSnapshot"/>
         <Field name="mcpServerIds"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.profile.RuntimeDescription"/>
+        <Class name="io.github.kongweiguang.ja.agent.profile.RuntimeDescription"/>
         <Field name="storeCapabilities"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.profile.RuntimeDescription$ProfileSummary"/>
+        <Class name="io.github.kongweiguang.ja.agent.profile.RuntimeDescription$ProfileSummary"/>
         <Field name="allowedTools"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.profile.RuntimeDescription$ProfileSummary"/>
+        <Class name="io.github.kongweiguang.ja.agent.profile.RuntimeDescription$ProfileSummary"/>
         <Field name="mcpServerIds"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.profile.TurnPlan"/>
+        <Class name="io.github.kongweiguang.ja.agent.profile.TurnPlan"/>
         <Field name="visibleTools"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.profile.ValidationReport"/>
+        <Class name="io.github.kongweiguang.ja.agent.profile.ValidationReport"/>
         <Method name="&lt;init&gt;"/>
         <Bug pattern="SING_SINGLETON_HAS_NONPRIVATE_CONSTRUCTOR"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.run.AgentResult"/>
+        <Class name="io.github.kongweiguang.ja.agent.run.AgentResult"/>
         <Field name="failure"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.run.AgentResult"/>
+        <Class name="io.github.kongweiguang.ja.agent.run.AgentResult"/>
         <Field name="failure"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.run.RunOptions"/>
+        <Class name="io.github.kongweiguang.ja.agent.run.RunOptions"/>
         <Method name="&lt;init&gt;"/>
         <Bug pattern="SING_SINGLETON_HAS_NONPRIVATE_CONSTRUCTOR"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.subrun.ChildRunResult"/>
+        <Class name="io.github.kongweiguang.ja.agent.subrun.ChildRunResult"/>
         <Field name="failure"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.subrun.ChildRunResult"/>
+        <Class name="io.github.kongweiguang.ja.agent.subrun.ChildRunResult"/>
         <Field name="failure"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.agent.domain.trace.TraceContext"/>
+        <Class name="io.github.kongweiguang.ja.agent.trace.TraceContext"/>
         <Method name="&lt;init&gt;"/>
         <Bug pattern="SING_SINGLETON_HAS_NONPRIVATE_CONSTRUCTOR"/>
     </Match>
 
     <!-- Spring Boot @ConfigurationProperties nested beans and immutable Set.copyOf getters. -->
     <Match>
-        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties"/>
         <Field name="admission"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties"/>
         <Field name="budget"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties"/>
         <Field name="loopGuard"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties"/>
         <Field name="promptCache"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties"/>
         <Field name="sse"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties"/>
         <Field name="toolExecution"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties$ApprovalProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties$ApprovalProperties"/>
         <Field name="requiredTools"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties$LoopGuardProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties$LoopGuardProperties"/>
         <Field name="exemptTools"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
 
     <!-- Solon @Props nested beans and immutable Set.copyOf getters. -->
     <Match>
-        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties"/>
         <Field name="admission"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties"/>
         <Field name="budget"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties"/>
         <Field name="loopGuard"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties"/>
         <Field name="promptCache"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties"/>
         <Field name="sse"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties"/>
         <Field name="toolExecution"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties$LoopGuardProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties$LoopGuardProperties"/>
         <Field name="exemptTools"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties$ApprovalProperties"/>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties$ApprovalProperties"/>
         <Field name="requiredTools"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+
+    <!-- DockerWorkspace exposes its immutable service port, matching AgentRuntime.sessionStore. -->
+    <Match>
+        <Class name="io.github.kongweiguang.ja.agent.sandbox.docker.DockerWorkspace"/>
+        <Field name="files"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
 </FindBugsFilter>

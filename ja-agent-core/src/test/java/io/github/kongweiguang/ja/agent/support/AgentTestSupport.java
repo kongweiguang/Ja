@@ -1,21 +1,21 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.support;
 
-import io.github.kongweiguang.ja.ai.domain.model.Message;
-import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
-import io.github.kongweiguang.ja.ai.domain.model.TextContent;
-import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
-import io.github.kongweiguang.ja.ai.domain.spi.ModelProvider;
-import io.github.kongweiguang.ja.ai.domain.spi.ProviderRegistry;
+import io.github.kongweiguang.ja.ai.model.Message;
+import io.github.kongweiguang.ja.ai.model.ModelRef;
+import io.github.kongweiguang.ja.ai.model.TextContent;
+import io.github.kongweiguang.ja.ai.model.ToolResultMessage;
+import io.github.kongweiguang.ja.ai.spi.ModelProvider;
+import io.github.kongweiguang.ja.ai.spi.ProviderRegistry;
 import io.github.kongweiguang.ja.agent.Ja;
-import io.github.kongweiguang.ja.agent.application.AgentRuntime;
-import io.github.kongweiguang.ja.agent.application.AgentSession;
-import io.github.kongweiguang.ja.agent.domain.context.ContextProjection;
-import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
-import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
-import io.github.kongweiguang.ja.agent.domain.session.EntryType;
-import io.github.kongweiguang.ja.agent.domain.session.MessageCodec;
-import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
+import io.github.kongweiguang.ja.agent.AgentRuntime;
+import io.github.kongweiguang.ja.agent.AgentSession;
+import io.github.kongweiguang.ja.agent.context.ContextProjection;
+import io.github.kongweiguang.ja.agent.run.AgentResult;
+import io.github.kongweiguang.ja.agent.run.AgentRun;
+import io.github.kongweiguang.ja.agent.session.EntryType;
+import io.github.kongweiguang.ja.agent.store.codec.MessageCodec;
+import io.github.kongweiguang.ja.agent.session.SessionEntry;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;

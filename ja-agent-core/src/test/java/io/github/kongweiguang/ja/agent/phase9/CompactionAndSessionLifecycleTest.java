@@ -7,44 +7,44 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import io.github.kongweiguang.ja.agent.application.AgentRuntime;
-import io.github.kongweiguang.ja.agent.application.AgentSession;
-import io.github.kongweiguang.ja.agent.domain.context.CompactionOutcome;
-import io.github.kongweiguang.ja.agent.domain.context.CompactionRequest;
-import io.github.kongweiguang.ja.agent.domain.context.CompactionStatus;
-import io.github.kongweiguang.ja.agent.domain.context.CompactionStrategy;
-import io.github.kongweiguang.ja.agent.domain.context.ContextBudget;
-import io.github.kongweiguang.ja.agent.domain.context.ContextPolicy;
-import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
-import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
-import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
-import io.github.kongweiguang.ja.agent.domain.run.RunKey;
-import io.github.kongweiguang.ja.agent.domain.run.RunState;
-import io.github.kongweiguang.ja.agent.domain.session.AgentStore;
-import io.github.kongweiguang.ja.agent.domain.session.ChildRunAdmission;
-import io.github.kongweiguang.ja.agent.domain.session.CommitResult;
-import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
-import io.github.kongweiguang.ja.agent.domain.session.JournalEvent;
-import io.github.kongweiguang.ja.agent.domain.session.RunCommit;
-import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
-import io.github.kongweiguang.ja.agent.domain.session.SessionReadView;
-import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
-import io.github.kongweiguang.ja.agent.domain.session.SessionTree;
-import io.github.kongweiguang.ja.agent.domain.session.StartRunCommand;
-import io.github.kongweiguang.ja.agent.domain.session.StoredAttachment;
-import io.github.kongweiguang.ja.agent.domain.session.StoredRun;
-import io.github.kongweiguang.ja.agent.domain.session.SuspensionSubmitResult;
-import io.github.kongweiguang.ja.agent.domain.subrun.InitialContextSeed;
-import io.github.kongweiguang.ja.agent.domain.suspension.DueSuspension;
-import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionBatch;
-import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionSubmission;
-import io.github.kongweiguang.ja.agent.domain.execution.RunCheckpoint;
-import io.github.kongweiguang.ja.agent.domain.intent.ToolIntent;
-import io.github.kongweiguang.ja.agent.domain.run.ExecutionFence;
-import io.github.kongweiguang.ja.agent.infrastructure.store.InMemorySessionStore;
-import io.github.kongweiguang.ja.ai.domain.error.JaException;
-import io.github.kongweiguang.ja.ai.domain.model.Usage;
+import io.github.kongweiguang.ja.agent.AgentRuntime;
+import io.github.kongweiguang.ja.agent.AgentSession;
+import io.github.kongweiguang.ja.agent.context.CompactionOutcome;
+import io.github.kongweiguang.ja.agent.context.CompactionRequest;
+import io.github.kongweiguang.ja.agent.context.CompactionStatus;
+import io.github.kongweiguang.ja.agent.context.CompactionStrategy;
+import io.github.kongweiguang.ja.agent.context.ContextBudget;
+import io.github.kongweiguang.ja.agent.context.ContextPolicy;
+import io.github.kongweiguang.ja.agent.event.AgentEvent;
+import io.github.kongweiguang.ja.agent.run.AgentResult;
+import io.github.kongweiguang.ja.agent.run.AgentRun;
+import io.github.kongweiguang.ja.agent.run.RunKey;
+import io.github.kongweiguang.ja.agent.run.RunState;
+import io.github.kongweiguang.ja.agent.store.AgentStore;
+import io.github.kongweiguang.ja.agent.store.command.ChildRunAdmission;
+import io.github.kongweiguang.ja.agent.store.command.CommitResult;
+import io.github.kongweiguang.ja.agent.context.CompactionPayload;
+import io.github.kongweiguang.ja.agent.store.JournalEvent;
+import io.github.kongweiguang.ja.agent.store.command.RunCommit;
+import io.github.kongweiguang.ja.agent.session.SessionEntry;
+import io.github.kongweiguang.ja.agent.session.SessionKey;
+import io.github.kongweiguang.ja.agent.session.SessionReadView;
+import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
+import io.github.kongweiguang.ja.agent.session.SessionTree;
+import io.github.kongweiguang.ja.agent.store.command.StartRunCommand;
+import io.github.kongweiguang.ja.agent.session.attachment.StoredAttachment;
+import io.github.kongweiguang.ja.agent.store.StoredRun;
+import io.github.kongweiguang.ja.agent.store.command.SuspensionSubmitResult;
+import io.github.kongweiguang.ja.agent.subrun.InitialContextSeed;
+import io.github.kongweiguang.ja.agent.suspension.DueSuspension;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionSubmission;
+import io.github.kongweiguang.ja.agent.execution.RunCheckpoint;
+import io.github.kongweiguang.ja.agent.execution.intent.ToolIntent;
+import io.github.kongweiguang.ja.agent.run.ExecutionFence;
+import io.github.kongweiguang.ja.agent.store.local.InMemoryAgentStore;
+import io.github.kongweiguang.ja.ai.error.JaException;
+import io.github.kongweiguang.ja.ai.model.Usage;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -69,7 +69,7 @@ class CompactionAndSessionLifecycleTest {
     @Test
     void manualCompactionReadActiveFailureReleasesPermitImmediately() throws Exception {
         AtomicBoolean failNextReadActive = new AtomicBoolean(true);
-        InMemorySessionStore delegate = new InMemorySessionStore();
+        InMemoryAgentStore delegate = new InMemoryAgentStore();
         AgentStore flakyStore = new FaultingReadActiveStore(delegate, failNextReadActive);
         Phase9TestFixtures.ScriptedProvider provider = new Phase9TestFixtures.ScriptedProvider()
                 .enqueueText("recovered-run");
@@ -154,8 +154,8 @@ class CompactionAndSessionLifecycleTest {
                         CompactionRequest.manual(),
                         10L,
                         150L,
-                        io.github.kongweiguang.ja.agent.domain.context.EstimateSource.HEURISTIC,
-                        io.github.kongweiguang.ja.ai.domain.stream.CancellationToken.none());
+                        io.github.kongweiguang.ja.agent.context.EstimateSource.HEURISTIC,
+                        io.github.kongweiguang.ja.ai.stream.CancellationToken.none());
                 assertEquals(targetStatus, outcome.status());
                 assertEquals(summaryUsage, outcome.summaryUsage());
             }
@@ -205,10 +205,10 @@ class CompactionAndSessionLifecycleTest {
 
     /** Minimal delegating store failing {@code readActive()} once to exercise permit release. */
     private static final class FaultingReadActiveStore implements AgentStore {
-        private final InMemorySessionStore delegate;
+        private final InMemoryAgentStore delegate;
         private final AtomicBoolean failReadActive;
 
-        private FaultingReadActiveStore(InMemorySessionStore delegate, AtomicBoolean failReadActive) {
+        private FaultingReadActiveStore(InMemoryAgentStore delegate, AtomicBoolean failReadActive) {
             this.delegate = delegate;
             this.failReadActive = failReadActive;
         }

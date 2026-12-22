@@ -1,15 +1,15 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.support;
 
-import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
-import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
-import io.github.kongweiguang.ja.ai.domain.model.StopReason;
-import io.github.kongweiguang.ja.ai.domain.spi.ModelProvider;
-import io.github.kongweiguang.ja.ai.domain.stream.AssistantMessageEvent;
-import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
-import io.github.kongweiguang.ja.ai.domain.stream.DefaultEventStream;
-import io.github.kongweiguang.ja.ai.domain.stream.EventStream;
-import io.github.kongweiguang.ja.ai.domain.stream.SequencedEvent;
+import io.github.kongweiguang.ja.ai.model.AssistantMessage;
+import io.github.kongweiguang.ja.ai.model.CompletionRequest;
+import io.github.kongweiguang.ja.ai.model.StopReason;
+import io.github.kongweiguang.ja.ai.spi.ModelProvider;
+import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
+import io.github.kongweiguang.ja.ai.stream.CancellationToken;
+import io.github.kongweiguang.ja.ai.stream.DefaultEventStream;
+import io.github.kongweiguang.ja.ai.stream.EventStream;
+import io.github.kongweiguang.ja.ai.stream.SequencedEvent;
 import java.util.Objects;
 import java.util.concurrent.CompletionException;
 

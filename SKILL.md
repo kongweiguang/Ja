@@ -1,16 +1,16 @@
 ---
 name: ja-agent
-description: Expert Java 21 developer skill for the Ja backend AI Agent runtime framework (`io.github.kongweiguang:ja-*`, v0.3.2). Use when building, reviewing, or debugging Java 21 agents with `Ja`, `AgentRuntime`, `AgentSession`, `AgentRun`, `@JaTool`, `ToolGuardrail`, `AgentMiddleware`, HITL approval suspend/resume, `OutputContract` structured output, multimodal attachments, sub-runs, JDBC/JSONL Tree Sessions, MCP, `SKILL.md`, Micrometer observability, `ja-agent-spring-boot-starter`, or `ja-agent-solon-starter`.
+description: Expert Java 21 developer skill for the Ja backend AI Agent runtime framework (`io.github.kongweiguang:ja-*`, v1.0.0). Use when building, reviewing, or debugging Java 21 agents with `Ja`, `AgentRuntime`, `AgentSession`, `AgentRun`, `@JaTool`, `ToolGuardrail`, `AgentMiddleware`, HITL approval suspend/resume, `OutputContract` structured output, multimodal attachments, sub-runs, JDBC/JSONL Tree Sessions, MCP, `SKILL.md`, Micrometer observability, `ja-agent-spring-boot-starter`, or `ja-agent-solon-starter`.
 license: Apache-2.0
 metadata:
   framework: Ja
   language: Java 21+
-  version: "0.3.2"
+  version: "1.0.0"
 ---
 
 <!-- @author kongweiguang -->
 
-# Ja Agent Framework Skill (v0.3.2)
+# Ja Agent Framework Skill (v1.0.0)
 
 Use this skill whenever writing, refactoring, or reviewing code built on **Ja** (`io.github.kongweiguang:ja-*`), a minimal, pure Java 21 backend AI Agent runtime inspired by Pi's dual-loop architecture.
 
@@ -40,7 +40,7 @@ Use this skill whenever writing, refactoring, or reviewing code built on **Ja** 
 
 ### API Pitfall Anti-Hallucination Checklist
 
-| Wrong / Hallucinated | Correct Ja 0.3.2 API |
+| Wrong / Hallucinated | Correct Ja 1.0.0 API |
 | --- | --- |
 | `batch.requests()` | **`batch.approvals()`** — returns `List<ApprovalView>`; call `view.request().approvalId()` |
 | `@JaParam(name = "city", description = "...")` | **`@JaParam(description = "...")`** — no `name` attribute; uses `-parameters` |
@@ -56,7 +56,7 @@ Use this skill whenever writing, refactoring, or reviewing code built on **Ja** 
 
 ---
 
-## Maven Coordinates (v0.3.2)
+## Maven Coordinates (v1.0.0)
 
 Group ID for all modules: `io.github.kongweiguang`.
 
@@ -64,12 +64,16 @@ Group ID for all modules: `io.github.kongweiguang`.
 | --- | --- | --- |
 | Model & streaming | `ja-ai` | `ModelRef`, `Message`, `AttachmentLimits`, `JsonObject`, `EventStream`, OpenAI Completions / Responses / Anthropic / Mock adapters |
 | Core runtime | `ja-agent-core` | `Ja`, `AgentRuntime`, `AgentSession`, `AgentRun`, `@JaTool`, `ToolGuardrail`, `AgentMiddleware`, Tree Session, HITL, `OutputContracts`, Sub-runs, Memory & JSONL stores |
-| JDBC persistence | `ja-agent-store-jdbc` | Multi-tenant PostgreSQL 16 / MySQL 8.4 / H2 `JdbcSessionStore` & `ApprovalStore` (7 `ja_*` tables) |
-| MCP client | `ja-agent-mcp` | Streamable HTTP `McpExtension` with lazy discovery and per-server fault isolation |
-| Skills catalog | `ja-agent-skills` | `SkillsExtension` loading `SKILL.md` lazily via `read_skill` |
-| Observability | `ja-agent-observability` | `JaObservability.middleware(...)` for Micrometer metrics & `Observation` |
+| JDBC persistence | `ja-agent-store-jdbc` | Multi-tenant PostgreSQL 16 / MySQL 8.4 / H2 `JdbcAgentStore` & `JdbcAgentSchema` (10 `ja_*` tables) |
+| MCP client | `ja-agent-mcp` | Streamable HTTP / stdio `McpExtension` with lazy discovery and per-server fault isolation |
+| Skills catalog | `ja-agent-skills` | `SkillsExtension` (single-tenant and `scoped(SkillCatalogResolver)`) loading `SKILL.md` lazily via `read_skill` |
+| JDBC Skills | `ja-agent-skills-jdbc` | Single-table `ja_skill` `JdbcSkillSource`, `JdbcSkillSchema`, and optional `JdbcSkillWriter` over JDK `DataSource` |
+| Workspace | `ja-agent-workspace` | Pure-JDK `Workspace` SPI, `LocalWorkspaceProvider` (`SANDBOXED`/`ROOTED`, commands off by default), and `WorkspaceExtension` |
+| Docker Sandbox | `ja-agent-sandbox-docker` | Zero-heavy-dependency Docker CLI sandbox (`DockerWorkspaceProvider`, `network=none` default, `OUTCOME_UNKNOWN` mapping) |
+| Observability | `ja-agent-observability` | `JaObservability.middleware(...)` for Micrometer metrics, `Observation`, and optional OTel bridge |
 | Spring Boot Starter | `ja-agent-spring-boot-starter` | Spring Boot `3.5.14` auto-config, `@JaTool` scan, optional observability, `AgentSseBridge` |
 | Solon Starter | `ja-agent-solon-starter` | Solon `4.1.1` SPI plugin auto-config, explicit `Props` binding, `@JaTool` scan, optional observability & `solon-web-sse` `AgentSseBridge` |
+| Testkit | `ja-agent-testkit` | `test`-scope `ScriptedModelScenario`, `RecordingTool`, `ApprovalScenario`, `ManualClock`, `FaultInjectingStore`, `StoreContract` |
 
 Core libraries (`ja-ai`, `ja-agent-core`) have **zero Spring, Solon, or Micrometer dependencies**.
 
@@ -106,12 +110,12 @@ AgentRuntime  (1 per app, thread-safe, holds frozen config & shared executors)
 
 ```java
 import io.github.kongweiguang.ja.agent.Ja;
-import io.github.kongweiguang.ja.agent.application.AgentRuntime;
-import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
-import io.github.kongweiguang.ja.agent.infrastructure.store.JsonlSessionStore;
-import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
-import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
+import io.github.kongweiguang.ja.agent.AgentRuntime;
+import io.github.kongweiguang.ja.agent.run.AgentResult;
+import io.github.kongweiguang.ja.agent.session.SessionKey;
+import io.github.kongweiguang.ja.agent.store.local.JsonlAgentStore;
+import io.github.kongweiguang.ja.ai.model.ModelRef;
+import io.github.kongweiguang.ja.ai.model.UserMessage;
 import java.nio.file.Path;
 
 // Choose one route:
@@ -125,7 +129,7 @@ ModelRef model = ModelRef.openAiCompatible(
 try (AgentRuntime runtime = Ja.agent()
         .model(model)
         .systemPrompt("你是一个严谨的后端助手。")
-        .sessionStore(new JsonlSessionStore(Path.of(".ja-sessions")))
+        .sessionStore(new JsonlAgentStore(Path.of(".ja-sessions")))
         .build()) {
     SessionKey key = new SessionKey("tenant-acme", "user-42", "session-001");
     var session = runtime.openSession(key);
@@ -140,9 +144,9 @@ try (AgentRuntime runtime = Ja.agent()
 ### 2. Streaming Events (Java 21 Pattern Matching)
 
 ```java
-import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
-import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
-import io.github.kongweiguang.ja.ai.domain.stream.AssistantMessageEvent;
+import io.github.kongweiguang.ja.agent.event.AgentEvent;
+import io.github.kongweiguang.ja.agent.run.AgentRun;
+import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
 
 AgentRun run = session.prompt("查一下上海的天气并整理成三条建议。");
 try (AutoCloseable sub = run.events().onEvent(sequenced -> {
@@ -171,16 +175,16 @@ try (AutoCloseable sub = run.events().onEvent(sequenced -> {
 ### 3. Tools (`@JaTool` & `Tools.define`), Guardrail & Middleware
 
 ```java
-import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
-import io.github.kongweiguang.ja.agent.domain.middleware.GuardrailDecision;
-import io.github.kongweiguang.ja.agent.domain.middleware.ToolGuardrail;
-import io.github.kongweiguang.ja.agent.domain.tool.JaParam;
-import io.github.kongweiguang.ja.agent.domain.tool.JaTool;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolFlags;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
-import io.github.kongweiguang.ja.agent.domain.tool.Tools;
-import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
+import io.github.kongweiguang.ja.agent.middleware.AgentMiddleware;
+import io.github.kongweiguang.ja.agent.middleware.GuardrailDecision;
+import io.github.kongweiguang.ja.agent.middleware.ToolGuardrail;
+import io.github.kongweiguang.ja.agent.tool.JaParam;
+import io.github.kongweiguang.ja.agent.tool.JaTool;
+import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
+import io.github.kongweiguang.ja.agent.tool.ToolFlags;
+import io.github.kongweiguang.ja.agent.tool.ToolResult;
+import io.github.kongweiguang.ja.agent.tool.Tools;
+import io.github.kongweiguang.ja.ai.json.JsonObject;
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -222,12 +226,12 @@ ToolGuardrail guardrail = (ctx, tool, args) -> {
 ### 4. HITL Approval Suspend & Resume
 
 ```java
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchView;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalDecision;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalPolicy;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalSubmission;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalView;
-import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
+import io.github.kongweiguang.ja.agent.approval.ApprovalBatchView;
+import io.github.kongweiguang.ja.agent.approval.ApprovalDecision;
+import io.github.kongweiguang.ja.agent.approval.ApprovalPolicy;
+import io.github.kongweiguang.ja.agent.approval.ApprovalSubmission;
+import io.github.kongweiguang.ja.agent.approval.ApprovalView;
+import io.github.kongweiguang.ja.agent.run.AgentRun;
 
 AgentRun run = session.prompt("给订单 ORD-1024 退款 128 元");
 run.result().toCompletableFuture().join();
@@ -249,10 +253,10 @@ session.pendingApprovals().ifPresent((ApprovalBatchView batch) -> {
 ### 5. Typed Structured Output (`OutputContracts.forRecord`)
 
 ```java
-import io.github.kongweiguang.ja.agent.application.OutputContracts;
-import io.github.kongweiguang.ja.agent.domain.output.OutputContract;
-import io.github.kongweiguang.ja.agent.domain.output.StructuredAgentRun;
-import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
+import io.github.kongweiguang.ja.agent.output.OutputContracts;
+import io.github.kongweiguang.ja.agent.output.OutputContract;
+import io.github.kongweiguang.ja.agent.output.StructuredAgentRun;
+import io.github.kongweiguang.ja.ai.model.UserMessage;
 
 public record IncidentReport(String severity, String summary) {}
 
@@ -267,12 +271,12 @@ IncidentReport report = run.structuredResult().toCompletableFuture().join().valu
 ### 6. Multimodal Attachments & Sub-Runs
 
 ```java
-import io.github.kongweiguang.ja.agent.domain.subrun.ChildRunHandle;
-import io.github.kongweiguang.ja.agent.domain.subrun.ChildRunRequest;
-import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
-import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
-import io.github.kongweiguang.ja.ai.domain.model.TextContent;
-import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
+import io.github.kongweiguang.ja.agent.subrun.ChildRunHandle;
+import io.github.kongweiguang.ja.agent.subrun.ChildRunRequest;
+import io.github.kongweiguang.ja.ai.model.DocumentContent;
+import io.github.kongweiguang.ja.ai.model.ImageContent;
+import io.github.kongweiguang.ja.ai.model.TextContent;
+import io.github.kongweiguang.ja.ai.model.UserMessage;
 import java.util.List;
 
 UserMessage multimodal = new UserMessage(List.of(
@@ -288,7 +292,7 @@ String childSummary = child.result().toCompletableFuture().join().summary();
 
 ### 7. Spring Boot 3.5 Starter
 
-Dependency: `io.github.kongweiguang:ja-agent-spring-boot-starter:0.3.2` (+ `spring-boot-starter-web` for SSE).
+Dependency: `io.github.kongweiguang:ja-agent-spring-boot-starter:1.0.0` (+ `spring-boot-starter-web` for SSE).
 
 ```yaml
 ja:
@@ -325,7 +329,7 @@ public class ChatController {
 
 ### 8. Solon 4.1 Starter
 
-Dependency: `io.github.kongweiguang:ja-agent-solon-starter:0.3.2` (+ optional `org.noear:solon-web-sse:4.1.1` for SSE).
+Dependency: `io.github.kongweiguang:ja-agent-solon-starter:1.0.0` (+ optional `org.noear:solon-web-sse:4.1.1` for SSE).
 
 ```java
 @Controller
@@ -352,8 +356,8 @@ public class ChatController {
 
 ```java
 // JDBC (PostgreSQL 16 / MySQL 8.4 / H2)
-JdbcSessionSchema.install(dataSource);
-JdbcSessionStore store = new JdbcSessionStore(dataSource);
+JdbcAgentSchema.install(dataSource);
+JdbcAgentStore store = new JdbcAgentStore(dataSource);
 
 // MCP (Streamable HTTP)
 McpExtension mcp = new McpExtension(new McpServerConfig("docs", URI.create("https://mcp.example.com/mcp")));

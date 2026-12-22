@@ -63,7 +63,7 @@ jobs:
       - name: Run PostgreSQL integration tests
         run: >-
           ./mvnw --batch-mode --no-transfer-progress
-          -pl ja-agent-store-jdbc -am verify
+          -pl extensions/ja-agent-store-jdbc -am verify
           -DskipUTs=true -Dcheckstyle.skip=true -Dspotbugs.skip=true -Dmaven.javadoc.skip=true
           -Dja.jdbc.it.allowReset=true
           -Dja.jdbc.it.url=jdbc:postgresql://127.0.0.1:5432/ja_test
@@ -76,10 +76,10 @@ jobs:
           from pathlib import Path
           import xml.etree.ElementTree as ET
 
-          report = Path("ja-agent-store-jdbc/target/failsafe-reports/TEST-io.github.kongweiguang.ja.store.jdbc.ExternalJdbcDatabaseIT.xml")
+          report = Path("extensions/ja-agent-store-jdbc/target/failsafe-reports/TEST-io.github.kongweiguang.ja.agent.store.jdbc.ExternalJdbcDatabaseIT.xml")
           assert report.is_file(), f"Failsafe report not found: {report}"
           root = ET.parse(report).getroot()
-          expected_name = "io.github.kongweiguang.ja.store.jdbc.ExternalJdbcDatabaseIT"
+          expected_name = "io.github.kongweiguang.ja.agent.store.jdbc.ExternalJdbcDatabaseIT"
           assert root.attrib.get("name") == expected_name, root.attrib
           actual = {
               key: int(root.attrib.get(key, "0"))
@@ -124,7 +124,7 @@ jobs:
       - name: Run MySQL integration tests
         run: >-
           ./mvnw --batch-mode --no-transfer-progress
-          -pl ja-agent-store-jdbc -am verify
+          -pl extensions/ja-agent-store-jdbc -am verify
           -DskipUTs=true -Dcheckstyle.skip=true -Dspotbugs.skip=true -Dmaven.javadoc.skip=true
           -Dja.jdbc.it.allowReset=true
           '-Dja.jdbc.it.url=jdbc:mysql://127.0.0.1:3306/ja_test?useSSL=false&allowPublicKeyRetrieval=true'
@@ -137,10 +137,10 @@ jobs:
           from pathlib import Path
           import xml.etree.ElementTree as ET
 
-          report = Path("ja-agent-store-jdbc/target/failsafe-reports/TEST-io.github.kongweiguang.ja.store.jdbc.ExternalJdbcDatabaseIT.xml")
+          report = Path("extensions/ja-agent-store-jdbc/target/failsafe-reports/TEST-io.github.kongweiguang.ja.agent.store.jdbc.ExternalJdbcDatabaseIT.xml")
           assert report.is_file(), f"Failsafe report not found: {report}"
           root = ET.parse(report).getroot()
-          expected_name = "io.github.kongweiguang.ja.store.jdbc.ExternalJdbcDatabaseIT"
+          expected_name = "io.github.kongweiguang.ja.agent.store.jdbc.ExternalJdbcDatabaseIT"
           assert root.attrib.get("name") == expected_name, root.attrib
           actual = {
               key: int(root.attrib.get(key, "0"))

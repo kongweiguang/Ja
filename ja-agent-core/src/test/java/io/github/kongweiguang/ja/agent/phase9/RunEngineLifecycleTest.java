@@ -6,32 +6,32 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import io.github.kongweiguang.ja.agent.application.AgentRuntime;
-import io.github.kongweiguang.ja.agent.application.AgentSession;
-import io.github.kongweiguang.ja.agent.application.OutputContracts;
-import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
-import io.github.kongweiguang.ja.agent.domain.middleware.GuardrailDecision;
-import io.github.kongweiguang.ja.agent.domain.middleware.TurnDecision;
-import io.github.kongweiguang.ja.agent.domain.output.OutputContract;
-import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
-import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
-import io.github.kongweiguang.ja.agent.domain.run.RunRequest;
-import io.github.kongweiguang.ja.agent.domain.run.RunState;
-import io.github.kongweiguang.ja.agent.domain.run.TurnContext;
-import io.github.kongweiguang.ja.agent.domain.session.SessionBusyException;
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
-import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
-import io.github.kongweiguang.ja.agent.domain.tool.ReplayPolicy;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolFlags;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
-import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
-import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
-import io.github.kongweiguang.ja.ai.domain.model.Message;
-import io.github.kongweiguang.ja.ai.domain.model.StopReason;
-import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
-import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
-import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
+import io.github.kongweiguang.ja.agent.AgentRuntime;
+import io.github.kongweiguang.ja.agent.AgentSession;
+import io.github.kongweiguang.ja.agent.output.OutputContracts;
+import io.github.kongweiguang.ja.agent.middleware.AgentMiddleware;
+import io.github.kongweiguang.ja.agent.middleware.GuardrailDecision;
+import io.github.kongweiguang.ja.agent.middleware.TurnDecision;
+import io.github.kongweiguang.ja.agent.output.OutputContract;
+import io.github.kongweiguang.ja.agent.run.AgentResult;
+import io.github.kongweiguang.ja.agent.run.AgentRun;
+import io.github.kongweiguang.ja.agent.run.RunRequest;
+import io.github.kongweiguang.ja.agent.run.RunState;
+import io.github.kongweiguang.ja.agent.run.TurnContext;
+import io.github.kongweiguang.ja.agent.session.SessionBusyException;
+import io.github.kongweiguang.ja.agent.session.SessionKey;
+import io.github.kongweiguang.ja.agent.tool.AgentTool;
+import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
+import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
+import io.github.kongweiguang.ja.agent.tool.ToolFlags;
+import io.github.kongweiguang.ja.agent.tool.ToolResult;
+import io.github.kongweiguang.ja.ai.json.JsonObject;
+import io.github.kongweiguang.ja.ai.model.CompletionRequest;
+import io.github.kongweiguang.ja.ai.model.Message;
+import io.github.kongweiguang.ja.ai.model.StopReason;
+import io.github.kongweiguang.ja.ai.model.ToolCall;
+import io.github.kongweiguang.ja.ai.model.ToolResultMessage;
+import io.github.kongweiguang.ja.ai.model.UserMessage;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -65,7 +65,7 @@ class RunEngineLifecycleTest {
             awaitLatch(releaseBoth);
             return Phase9TestFixtures.ScriptedProvider.emitAssistant(
                     Phase9TestFixtures.assistantMessage(
-                            List.of(io.github.kongweiguang.ja.ai.domain.model.TextContent.of("one")),
+                            List.of(io.github.kongweiguang.ja.ai.model.TextContent.of("one")),
                             StopReason.STOP,
                             null,
                             req.model()),
@@ -77,7 +77,7 @@ class RunEngineLifecycleTest {
             awaitLatch(releaseBoth);
             return Phase9TestFixtures.ScriptedProvider.emitAssistant(
                     Phase9TestFixtures.assistantMessage(
-                            List.of(io.github.kongweiguang.ja.ai.domain.model.TextContent.of("two")),
+                            List.of(io.github.kongweiguang.ja.ai.model.TextContent.of("two")),
                             StopReason.STOP,
                             null,
                             req.model()),
@@ -315,8 +315,8 @@ class RunEngineLifecycleTest {
     private static boolean containsUserText(CompletionRequest request, String needle) {
         for (Message message : request.messages()) {
             if (message instanceof UserMessage user) {
-                for (io.github.kongweiguang.ja.ai.domain.model.ContentBlock block : user.content()) {
-                    if (block instanceof io.github.kongweiguang.ja.ai.domain.model.TextContent text
+                for (io.github.kongweiguang.ja.ai.model.ContentBlock block : user.content()) {
+                    if (block instanceof io.github.kongweiguang.ja.ai.model.TextContent text
                             && text.text().contains(needle)) {
                         return true;
                     }

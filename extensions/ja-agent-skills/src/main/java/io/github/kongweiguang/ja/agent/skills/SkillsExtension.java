@@ -1,0 +1,241 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+package io.github.kongweiguang.ja.agent.skills;
+
+import io.github.kongweiguang.ja.agent.context.PromptSection;
+import io.github.kongweiguang.ja.agent.extension.AgentExtension;
+import io.github.kongweiguang.ja.agent.extension.ExtensionSnapshot;
+import io.github.kongweiguang.ja.agent.extension.ResourceOwnership;
+import io.github.kongweiguang.ja.agent.middleware.ContextContribution;
+import io.github.kongweiguang.ja.agent.middleware.ContextContributor;
+import io.github.kongweiguang.ja.agent.session.SessionKey;
+import io.github.kongweiguang.ja.agent.tool.AgentTool;
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * Bridges the skill catalog into Ja 1.0 as an atomic, versioned {@link ExtensionSnapshot} pairing
+ * the deterministic directory prompt with one on-demand {@code read_skill} tool.
+ *
+ * <p>Each {@link #reload()} reloads the underlying {@link SkillCatalog}, captures a fresh
+ * point-in-time binding snapshot, increments the snapshot version monotonically, and swaps the
+ * {@link AtomicReference}. In-flight turns continue observing the immutable snapshot they captured
+ * until {@code ExtensionRegistry.refresh(...)} publishes the newer version.
+ *
+ * @author kongweiguang
+ */
+public final class SkillsExtension implements AgentExtension {
+    public static final String SECTION_NAME = "ja.skills";
+    public static final String READ_SKILL_TOOL_NAME = "read_skill";
+    public static final int PROMPT_ORDER = 100;
+
+    private final SkillCatalog catalog;
+    private final SkillCatalogResolver resolver;
+    private final ResourceOwnership ownership;
+    private final Object reloadLock = new Object();
+    private final AtomicReference<ExtensionSnapshot> snapshotRef;
+
+    /**
+     * Creates a {@link ResourceOwnership#BORROWED} extension over an externally managed catalog.
+     */
+    public SkillsExtension(SkillCatalog catalog) {
+        this(catalog, ResourceOwnership.BORROWED);
+    }
+
+    /**
+     * Creates an extension over an existing reloadable catalog with explicit resource ownership.
+     *
+     * <p>The initial immutable snapshot starts at version {@code 0} and binds both the directory
+     * prompt section and the {@code read_skill} tool to the same catalog view.
+     */
+    public SkillsExtension(SkillCatalog catalog, ResourceOwnership ownership) {
+        this.catalog = Objects.requireNonNull(catalog, "catalog");
+        this.resolver = null;
+        this.ownership = Objects.requireNonNull(ownership, "ownership");
+        this.snapshotRef = new AtomicReference<>(buildSnapshot(0L, catalog.currentSnapshot()));
+    }
+
+    /**
+     * Creates a {@link ResourceOwnership#OWNED} extension and catalog directly from source
+     * strategies.
+     */
+    public SkillsExtension(SkillSource... sources) {
+        this(new SkillCatalog(sources), ResourceOwnership.OWNED);
+    }
+
+    /**
+     * Creates an extension and catalog from source strategies with explicit resource ownership.
+     */
+    public SkillsExtension(ResourceOwnership ownership, SkillSource... sources) {
+        this(new SkillCatalog(sources), ownership);
+    }
+
+    /** Internal constructor for multi-tenant extensions driven by a {@link SkillCatalogResolver}. */
+    private SkillsExtension(SkillCatalogResolver resolver, ResourceOwnership ownership) {
+        this.catalog = null;
+        this.resolver = Objects.requireNonNull(resolver, "resolver");
+        this.ownership = Objects.requireNonNull(ownership, "ownership");
+        this.snapshotRef = new AtomicReference<>(buildScopedSnapshot(0L));
+    }
+
+    /**
+     * Creates a tenant-scoped extension with {@link ResourceOwnership#BORROWED} ownership.
+     *
+     * <p>No skills are placed in the global stable system prompt. Instead, a dynamic
+     * {@link ContextContributor} injects each session's visible directory per turn and
+     * {@code read_skill} resolves the same tenant catalog on every invocation.
+     */
+    public static SkillsExtension scoped(SkillCatalogResolver resolver) {
+        return scoped(resolver, ResourceOwnership.BORROWED);
+    }
+
+    /**
+     * Creates a tenant-scoped extension with explicit resource ownership semantics.
+     *
+     * @param resolver non-null resolver returning a non-null catalog per session
+     * @param ownership lifecycle ownership for runtime shutdown
+     */
+    public static SkillsExtension scoped(
+            SkillCatalogResolver resolver, ResourceOwnership ownership) {
+        return new SkillsExtension(resolver, ownership);
+    }
+
+    /** Returns the stable extension name. */
+    @Override
+    public String name() {
+        return SECTION_NAME;
+    }
+
+    /** Returns the configured lifecycle ownership semantics for runtime shutdown. */
+    @Override
+    public ResourceOwnership ownership() {
+        return ownership;
+    }
+
+    /** Returns the current immutable versioned snapshot lock-free. */
+    @Override
+    public ExtensionSnapshot snapshot() {
+        return snapshotRef.get();
+    }
+
+    /**
+     * Reloads the underlying catalog in single-tenant mode or monotonically advances the snapshot
+     * version in scoped mode while retaining the resolver (each tenant catalog refreshes on its
+     * own schedule).
+     *
+     * <p>Serialization via {@code reloadLock} guarantees monotonic version bumps and prevents an
+     * older concurrent reload from overwriting a newer catalog view.
+     *
+     * @return the newly published immutable snapshot
+     */
+    public ExtensionSnapshot reload() {
+        synchronized (reloadLock) {
+            long nextVersion = snapshotRef.get().version() + 1L;
+            ExtensionSnapshot next = resolver != null
+                    ? buildScopedSnapshot(nextVersion)
+                    : buildSnapshot(nextVersion, catalog.reloadAndSnapshot());
+            snapshotRef.set(next);
+            return next;
+        }
+    }
+
+    /** Resolves a tenant catalog and fails closed if the resolver returns {@code null}. */
+    static SkillCatalog requireCatalog(SkillCatalogResolver resolver, SessionKey sessionKey) {
+        Objects.requireNonNull(sessionKey, "sessionKey");
+        SkillCatalog resolved = resolver.resolve(sessionKey);
+        if (resolved == null) {
+            throw new SkillSourceException(
+                    "SkillCatalogResolver returned null for tenant '" + sessionKey.tenantId() + "'");
+        }
+        return resolved;
+    }
+
+    /** Builds one self-consistent snapshot pairing the directory prompt and {@code read_skill}. */
+    private ExtensionSnapshot buildSnapshot(long version, SkillCatalog.Snapshot catalogSnapshot) {
+        AgentTool readSkillTool = new ReadSkillTool(catalog, catalogSnapshot);
+        List<PromptSection> promptSections = buildPromptSections(catalogSnapshot);
+        return new ExtensionSnapshot(SECTION_NAME, version, List.of(readSkillTool), promptSections);
+    }
+
+    /**
+     * Builds a scoped snapshot keeping global prompt sections empty so no tenant's skills can ever
+     * leak into another tenant's cached system prompt prefix.
+     */
+    private ExtensionSnapshot buildScopedSnapshot(long version) {
+        AgentTool readSkillTool = new ReadSkillTool(resolver);
+        ContextContributor contributor = (turnContext, cancellation) -> {
+            try {
+                Objects.requireNonNull(turnContext, "turnContext");
+                if (cancellation != null) {
+                    cancellation.throwIfCancelled();
+                }
+                SkillCatalog tenantCatalog = requireCatalog(resolver, turnContext.sessionKey());
+                SkillCatalog.Snapshot tenantSnapshot = tenantCatalog.currentSnapshot();
+                List<SkillDescriptor> visible = tenantCatalog.visibleForModel(tenantSnapshot);
+                if (visible.isEmpty()) {
+                    return CompletableFuture.completedFuture(List.of());
+                }
+                String content = renderDirectoryPrompt(visible);
+                // Length provides a safe upper bound for typical char/token estimators without
+                // truncating closing XML tags mid-directory.
+                int maxTokens = Math.max(1, content.length());
+                return CompletableFuture.completedFuture(List.of(new ContextContribution(
+                        SECTION_NAME,
+                        content,
+                        PROMPT_ORDER,
+                        maxTokens,
+                        turnContext.sessionKey().tenantId())));
+            } catch (RuntimeException error) {
+                return CompletableFuture.failedFuture(error);
+            }
+        };
+        return new ExtensionSnapshot(
+                SECTION_NAME,
+                version,
+                List.of(readSkillTool),
+                List.of(),
+                List.of(contributor));
+    }
+
+    /** Renders the static directory prompt section for single-tenant mode. */
+    private List<PromptSection> buildPromptSections(SkillCatalog.Snapshot catalogSnapshot) {
+        List<SkillDescriptor> visible = catalog.visibleForModel(catalogSnapshot);
+        if (visible.isEmpty()) {
+            return List.of();
+        }
+        return List.of(new PromptSection(SECTION_NAME, PROMPT_ORDER, renderDirectoryPrompt(visible)));
+    }
+
+    /**
+     * Renders only visible names and descriptions in deterministic name order; complete Markdown
+     * bodies stay behind {@code read_skill}.
+     *
+     * <p>XML escaping prevents description text from forging additional prompt elements, and
+     * deterministic ordering preserves prompt-cache prefix stability.
+     */
+    static String renderDirectoryPrompt(List<SkillDescriptor> visible) {
+        StringBuilder content = new StringBuilder()
+                .append("The following skills provide specialized instructions for specific tasks.\n")
+                .append("Use read_skill with a skill name to load its complete guide only when the task matches.\n\n")
+                .append("<available_skills>\n");
+        for (SkillDescriptor descriptor : visible) {
+            content.append("  <skill>\n")
+                    .append("    <name>").append(escapeXml(descriptor.name())).append("</name>\n")
+                    .append("    <description>").append(escapeXml(descriptor.description()))
+                    .append("</description>\n")
+                    .append("  </skill>\n");
+        }
+        content.append("</available_skills>");
+        return content.toString();
+    }
+
+    /** Escapes untrusted directory metadata before placing it in the XML-shaped prompt directory. */
+    private static String escapeXml(String value) {
+        return value.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+                .replace("\"", "&quot;")
+                .replace("'", "&apos;");
+    }
+}

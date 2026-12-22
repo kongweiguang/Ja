@@ -1,0 +1,141 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+package io.github.kongweiguang.ja.agent.mcp;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import io.github.kongweiguang.ja.agent.session.SessionKey;
+import io.github.kongweiguang.ja.agent.trace.TraceContext;
+import io.github.kongweiguang.ja.ai.error.JaException;
+import io.github.kongweiguang.ja.ai.json.JsonObject;
+import io.github.kongweiguang.ja.ai.model.ContentBlock;
+import io.github.kongweiguang.ja.ai.model.TextContent;
+import java.net.URI;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import org.junit.jupiter.api.Test;
+
+/**
+ * Boundary tests for immutable domain values and deterministic adapter naming.
+ *
+ * @author kongweiguang
+ */
+class McpDomainModelTest {
+    /** Verifies secure defaults, header snapshots, and timeout validation. */
+    @Test
+    void configurationIsSecureAndImmutable() {
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Authorization", "Bearer test");
+        McpServerConfig config = new McpServerConfig(
+                "server",
+                URI.create("http://localhost/mcp"),
+                headers,
+                Duration.ofSeconds(30),
+                true,
+                " ");
+        headers.put("Authorization", "changed");
+
+        McpServerConfig defaults = new McpServerConfig("defaults", URI.create("http://localhost/mcp"));
+        assertTrue(defaults.requiresApproval());
+        assertEquals(McpServerConfig.DEFAULT_TIMEOUT, defaults.timeout());
+        assertTrue(config.requiresApproval());
+        assertEquals(Duration.ofSeconds(30), config.timeout());
+        assertEquals("Bearer test", config.headers().get("Authorization"));
+        assertNull(config.toolPrefix());
+        assertThrows(
+                JaException.class,
+                () -> new McpServerConfig(
+                        "server",
+                        URI.create("http://localhost/mcp"),
+                        Map.of(),
+                        Duration.ZERO,
+                        true,
+                        null));
+    }
+
+    /** Verifies default/custom prefixes and bounded deterministic names for long remote names. */
+    @Test
+    void toolNamesAreNamespacedAndBounded() {
+        McpServerConfig defaultConfig = new McpServerConfig(
+                "my-server", URI.create("http://localhost/mcp"), Map.of(), Duration.ofSeconds(1), false, null);
+        McpServerConfig customConfig = new McpServerConfig(
+                "my-server", URI.create("http://localhost/mcp"), Map.of(), Duration.ofSeconds(1), false, "custom_");
+
+        assertEquals("mcp_my_server_echo", McpToolAdapter.adaptedToolName(defaultConfig, "echo"));
+        assertEquals("custom_echo", McpToolAdapter.adaptedToolName(customConfig, "echo"));
+        String longName = McpToolAdapter.adaptedToolName(defaultConfig, "x".repeat(100));
+        assertEquals(64, longName.length());
+        assertEquals(longName, McpToolAdapter.adaptedToolName(defaultConfig, "x".repeat(100)));
+    }
+
+    /** Verifies call results cannot be changed through a caller-owned content list. */
+    @Test
+    void callResultTakesDefensiveContentSnapshot() {
+        List<ContentBlock> content = new ArrayList<>();
+        content.add(TextContent.of("before"));
+        McpCallResult result = new McpCallResult(content, false, JsonObject.empty());
+        content.clear();
+
+        assertEquals(1, result.content().size());
+        assertEquals("before", ((TextContent) result.content().getFirst()).text());
+        assertThrows(UnsupportedOperationException.class, () -> result.content().add(TextContent.of("after")));
+    }
+
+    /** Verifies 1.0 request context, credential resolver, catalog snapshot, resource, and prompt contracts. */
+    @Test
+    void v1DomainContractsValidateAndSnapshotDefensively() {
+        McpRequestContext systemCtx = McpRequestContext.of("srv");
+        assertEquals("srv", systemCtx.serverId());
+        assertNull(systemCtx.sessionKey());
+        assertTrue(systemCtx.effectiveTraceContext().isEmpty());
+        assertThrows(JaException.class, () -> McpRequestContext.of(" "));
+
+        SessionKey key = new SessionKey("t1", "u1", "s1");
+        TraceContext trace = new TraceContext(
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", null, Map.of());
+        McpRequestContext fullCtx = new McpRequestContext("srv", key, trace);
+        assertEquals(key, fullCtx.sessionKey());
+        assertEquals(trace, fullCtx.effectiveTraceContext());
+
+        assertTrue(McpCredentialResolver.empty().resolveHeaders(fullCtx).isEmpty());
+        Map<String, String> mutableHeaders = new LinkedHashMap<>();
+        mutableHeaders.put("Authorization", "Bearer a");
+        McpCredentialResolver resolver = McpCredentialResolver.staticHeaders(mutableHeaders);
+        mutableHeaders.put("Authorization", "Bearer mutated");
+        assertEquals("Bearer a", resolver.resolveHeaders(fullCtx).get("Authorization"));
+
+        List<McpToolDescriptor> mutableTools = new ArrayList<>();
+        mutableTools.add(new McpToolDescriptor("echo", null, JsonObject.empty()));
+        McpCatalogSnapshot snapshot = new McpCatalogSnapshot("srv", 1L, mutableTools, Instant.now());
+        mutableTools.clear();
+        assertEquals(1, snapshot.tools().size());
+        assertThrows(
+                JaException.class,
+                () -> new McpCatalogSnapshot("srv", -1L, List.of(), Instant.now()));
+
+        McpResourceDescriptor resource = new McpResourceDescriptor("file:///a.txt", null, null, "text/plain");
+        assertEquals("file:///a.txt", resource.name());
+        assertEquals("", resource.description());
+        McpResourceContent textResource = new McpResourceContent("file:///a.txt", "text/plain", "hi", null);
+        assertTrue(textResource.isText());
+        assertFalse(textResource.isBinary());
+        assertThrows(
+                JaException.class,
+                () -> new McpResourceContent("file:///a.txt", "text/plain", null, null));
+
+        McpPromptDescriptor prompt = new McpPromptDescriptor(
+                "sum", null, List.of(new McpPromptDescriptor.Argument("topic", null, true)));
+        assertEquals(1, prompt.arguments().size());
+        McpPromptResult promptResult = new McpPromptResult(
+                null, List.of(new McpPromptResult.PromptMessage("user", List.of(TextContent.of("hi")))));
+        assertEquals("", promptResult.description());
+        assertEquals(1, promptResult.messages().size());
+    }
+}

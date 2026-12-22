@@ -7,65 +7,65 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import io.github.kongweiguang.ja.agent.application.AgentRuntime;
-import io.github.kongweiguang.ja.agent.application.AgentSession;
-import io.github.kongweiguang.ja.agent.application.OutputContracts;
-import io.github.kongweiguang.ja.agent.domain.execution.ExecutionPhase;
-import io.github.kongweiguang.ja.agent.domain.execution.OutputProgress;
-import io.github.kongweiguang.ja.agent.domain.execution.PendingQueues;
-import io.github.kongweiguang.ja.agent.domain.execution.RunCheckpoint;
-import io.github.kongweiguang.ja.agent.domain.execution.TurnSnapshot;
-import io.github.kongweiguang.ja.agent.domain.governance.MoneyAmount;
-import io.github.kongweiguang.ja.agent.domain.governance.RunAccounting;
-import io.github.kongweiguang.ja.agent.domain.governance.RunBudget;
-import io.github.kongweiguang.ja.agent.domain.intent.OutcomeDisposition;
-import io.github.kongweiguang.ja.agent.domain.intent.OutcomeResolutionRequest;
-import io.github.kongweiguang.ja.agent.domain.intent.ToolIntent;
-import io.github.kongweiguang.ja.agent.domain.intent.ToolIntentState;
-import io.github.kongweiguang.ja.agent.domain.output.OutputContract;
-import io.github.kongweiguang.ja.agent.domain.profile.RunProfile;
-import io.github.kongweiguang.ja.agent.domain.profile.RunProfileSnapshot;
-import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
-import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
-import io.github.kongweiguang.ja.agent.domain.run.ExecutionFence;
-import io.github.kongweiguang.ja.agent.domain.run.RunKey;
-import io.github.kongweiguang.ja.agent.domain.run.RunOptions;
-import io.github.kongweiguang.ja.agent.domain.run.RunRequest;
-import io.github.kongweiguang.ja.agent.domain.run.RunState;
-import io.github.kongweiguang.ja.agent.domain.session.CommitResult;
-import io.github.kongweiguang.ja.agent.domain.session.EntryBatch;
-import io.github.kongweiguang.ja.agent.domain.session.RunCommit;
-import io.github.kongweiguang.ja.agent.domain.session.SessionConflictException;
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
-import io.github.kongweiguang.ja.agent.domain.session.StartRunCommand;
-import io.github.kongweiguang.ja.agent.domain.session.StoredRun;
-import io.github.kongweiguang.ja.agent.domain.session.SuspensionSubmitResult;
-import io.github.kongweiguang.ja.agent.domain.suspension.ApprovalAnswer;
-import io.github.kongweiguang.ja.agent.domain.suspension.ApprovalRequest;
-import io.github.kongweiguang.ja.agent.domain.suspension.InputSubmission;
-import io.github.kongweiguang.ja.agent.domain.suspension.ItemState;
-import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionBatch;
-import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionItem;
-import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionState;
-import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionSubmission;
-import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
-import io.github.kongweiguang.ja.agent.domain.tool.ReplayPolicy;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolFlags;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolUpdateSink;
-import io.github.kongweiguang.ja.agent.infrastructure.store.InMemorySessionStore;
-import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
-import io.github.kongweiguang.ja.ai.domain.error.JaException;
-import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
-import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
-import io.github.kongweiguang.ja.ai.domain.json.JsonString;
-import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
-import io.github.kongweiguang.ja.ai.domain.model.TextContent;
-import io.github.kongweiguang.ja.ai.domain.model.ToolDefinition;
-import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
-import io.github.kongweiguang.ja.ai.domain.spi.ProviderRegistry;
-import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
+import io.github.kongweiguang.ja.agent.AgentRuntime;
+import io.github.kongweiguang.ja.agent.AgentSession;
+import io.github.kongweiguang.ja.agent.output.OutputContracts;
+import io.github.kongweiguang.ja.agent.execution.ExecutionPhase;
+import io.github.kongweiguang.ja.agent.execution.OutputProgress;
+import io.github.kongweiguang.ja.agent.execution.PendingQueues;
+import io.github.kongweiguang.ja.agent.execution.RunCheckpoint;
+import io.github.kongweiguang.ja.agent.execution.TurnSnapshot;
+import io.github.kongweiguang.ja.agent.governance.MoneyAmount;
+import io.github.kongweiguang.ja.agent.governance.RunAccounting;
+import io.github.kongweiguang.ja.agent.governance.RunBudget;
+import io.github.kongweiguang.ja.agent.execution.intent.OutcomeDisposition;
+import io.github.kongweiguang.ja.agent.execution.intent.OutcomeResolutionRequest;
+import io.github.kongweiguang.ja.agent.execution.intent.ToolIntent;
+import io.github.kongweiguang.ja.agent.execution.intent.ToolIntentState;
+import io.github.kongweiguang.ja.agent.output.OutputContract;
+import io.github.kongweiguang.ja.agent.profile.RunProfile;
+import io.github.kongweiguang.ja.agent.profile.RunProfileSnapshot;
+import io.github.kongweiguang.ja.agent.run.AgentResult;
+import io.github.kongweiguang.ja.agent.run.AgentRun;
+import io.github.kongweiguang.ja.agent.run.ExecutionFence;
+import io.github.kongweiguang.ja.agent.run.RunKey;
+import io.github.kongweiguang.ja.agent.run.RunOptions;
+import io.github.kongweiguang.ja.agent.run.RunRequest;
+import io.github.kongweiguang.ja.agent.run.RunState;
+import io.github.kongweiguang.ja.agent.store.command.CommitResult;
+import io.github.kongweiguang.ja.agent.session.EntryBatch;
+import io.github.kongweiguang.ja.agent.store.command.RunCommit;
+import io.github.kongweiguang.ja.agent.session.SessionConflictException;
+import io.github.kongweiguang.ja.agent.session.SessionKey;
+import io.github.kongweiguang.ja.agent.store.command.StartRunCommand;
+import io.github.kongweiguang.ja.agent.store.StoredRun;
+import io.github.kongweiguang.ja.agent.store.command.SuspensionSubmitResult;
+import io.github.kongweiguang.ja.agent.suspension.ApprovalAnswer;
+import io.github.kongweiguang.ja.agent.suspension.ApprovalRequest;
+import io.github.kongweiguang.ja.agent.suspension.InputSubmission;
+import io.github.kongweiguang.ja.agent.suspension.ItemState;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionItem;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionState;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionSubmission;
+import io.github.kongweiguang.ja.agent.tool.AgentTool;
+import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
+import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
+import io.github.kongweiguang.ja.agent.tool.ToolFlags;
+import io.github.kongweiguang.ja.agent.tool.ToolResult;
+import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
+import io.github.kongweiguang.ja.agent.store.local.InMemoryAgentStore;
+import io.github.kongweiguang.ja.ai.error.JaErrorCode;
+import io.github.kongweiguang.ja.ai.error.JaException;
+import io.github.kongweiguang.ja.ai.json.JsonArray;
+import io.github.kongweiguang.ja.ai.json.JsonObject;
+import io.github.kongweiguang.ja.ai.json.JsonString;
+import io.github.kongweiguang.ja.ai.model.ModelRef;
+import io.github.kongweiguang.ja.ai.model.TextContent;
+import io.github.kongweiguang.ja.ai.model.ToolDefinition;
+import io.github.kongweiguang.ja.ai.model.UserMessage;
+import io.github.kongweiguang.ja.ai.spi.ProviderRegistry;
+import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
@@ -100,7 +100,7 @@ class Phase9DemoRegressionTest {
                         "refund_order",
                         JsonObject.builder().put("orderId", "O-1").build())
                 .enqueueText("refund done");
-        InMemorySessionStore store = new InMemorySessionStore();
+        InMemoryAgentStore store = new InMemoryAgentStore();
         ModelRef model = ModelRef.mock("resume-optional-tool");
         RunProfile profile = RunProfile.builder("assistant", model)
                 .allowedTools(Set.of("refund_order", "optional_unregistered_skill_tool"))
@@ -139,7 +139,7 @@ class Phase9DemoRegressionTest {
     /** Persists validated JSON object onto {@link StoredRun#terminalResultJson()} for record contracts. */
     @Test
     void typedRecordOutputContractPersistsTerminalResultJson() throws Exception {
-        InMemorySessionStore store = new InMemorySessionStore();
+        InMemoryAgentStore store = new InMemoryAgentStore();
         ModelRef model = ModelRef.mock("record-output");
         Phase9TestFixtures.ScriptedProvider provider = new Phase9TestFixtures.ScriptedProvider()
                 .enqueueText("{\"title\":\"Outage\",\"severity\":\"high\"}");
@@ -217,7 +217,7 @@ class Phase9DemoRegressionTest {
                         "refund_order",
                         JsonObject.builder().put("orderId", "O-42").build())
                 .enqueueText("multi-suspension done");
-        InMemorySessionStore store = new InMemorySessionStore();
+        InMemoryAgentStore store = new InMemoryAgentStore();
         ModelRef model = ModelRef.mock("multi-suspend");
 
         try (AgentRuntime runtime = AgentRuntime.builder()
@@ -278,7 +278,7 @@ class Phase9DemoRegressionTest {
     void resolveUnknownOutcomeTerminatePopulatesErrorAndReplaysIdempotently() {
         Phase9TestFixtures.MutableClock clock =
                 new Phase9TestFixtures.MutableClock(Instant.parse("2026-01-01T00:00:00Z"));
-        InMemorySessionStore store = new InMemorySessionStore();
+        InMemoryAgentStore store = new InMemoryAgentStore();
         Phase9TestFixtures.ScriptedProvider provider = new Phase9TestFixtures.ScriptedProvider();
 
         try (AgentRuntime runtime = Phase9TestFixtures.runtime(provider)
@@ -337,7 +337,7 @@ class Phase9DemoRegressionTest {
     void resolveUnknownOutcomeReplaysIdempotentlyAfterCompletion() throws Exception {
         Phase9TestFixtures.MutableClock clock =
                 new Phase9TestFixtures.MutableClock(Instant.parse("2026-01-01T00:00:00Z"));
-        InMemorySessionStore store = new InMemorySessionStore();
+        InMemoryAgentStore store = new InMemoryAgentStore();
         Phase9TestFixtures.ScriptedProvider provider = new Phase9TestFixtures.ScriptedProvider()
                 .enqueueText("completed after confirm");
 
@@ -428,7 +428,7 @@ class Phase9DemoRegressionTest {
             RunRequest<String> conflicting = new RunRequest<>(
                     UserMessage.text("different prompt"), "op-inflight-1", null, RunOptions.empty(), null);
             assertThrows(
-                    io.github.kongweiguang.ja.agent.domain.session.SessionConflictException.class,
+                    io.github.kongweiguang.ja.agent.session.SessionConflictException.class,
                     () -> session.start(conflicting));
 
             assertEquals(RunState.COMPLETED, Phase9TestFixtures.await(first).state());
@@ -436,7 +436,7 @@ class Phase9DemoRegressionTest {
     }
 
     private static RunKey seedOutcomeUnknownRun(
-            InMemorySessionStore store,
+            InMemoryAgentStore store,
             AgentRuntime runtime,
             SessionKey sessionKey,
             String runId,
@@ -540,14 +540,14 @@ class Phase9DemoRegressionTest {
                         null)),
                 clock.instant(),
                 null);
-        store.commit(new RunCommit.OpenSuspension(
+        store.commit(new RunCommit.PrepareToolBatch(
                 runKey,
                 started.run().revision(),
                 started.session().tipEntryId(),
                 initialFence,
                 EntryBatch.of(List.of()),
                 List.of(unknownIntent),
-                batch,
+                batch, RunState.SUSPENDED, (suspendedCheckpoint).phase(),
                 suspendedCheckpoint,
                 List.of()));
         store.submit(

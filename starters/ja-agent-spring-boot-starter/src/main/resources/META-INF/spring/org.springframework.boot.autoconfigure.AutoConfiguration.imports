@@ -1,0 +1,3 @@
+io.github.kongweiguang.ja.agent.spring.autoconfigure.JaAgentObservabilityAutoConfiguration
+io.github.kongweiguang.ja.agent.spring.autoconfigure.JaAgentAutoConfiguration
+io.github.kongweiguang.ja.agent.spring.web.JaAgentWebAutoConfiguration

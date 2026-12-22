@@ -5,32 +5,32 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import io.github.kongweiguang.ja.agent.application.AgentRuntime;
-import io.github.kongweiguang.ja.agent.application.AgentSession;
-import io.github.kongweiguang.ja.agent.application.ExtensionRegistry;
-import io.github.kongweiguang.ja.agent.application.delivery.EventDelivery;
-import io.github.kongweiguang.ja.agent.application.delivery.InMemoryLiveEventChannel;
-import io.github.kongweiguang.ja.agent.domain.delivery.DeliveryCursor;
-import io.github.kongweiguang.ja.agent.domain.delivery.DeliverySubscription;
-import io.github.kongweiguang.ja.agent.domain.delivery.EventSink;
-import io.github.kongweiguang.ja.agent.domain.delivery.WireFrame;
-import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
-import io.github.kongweiguang.ja.agent.domain.extension.AgentExtension;
-import io.github.kongweiguang.ja.agent.domain.extension.ExtensionSnapshot;
-import io.github.kongweiguang.ja.agent.domain.extension.ResourceOwnership;
-import io.github.kongweiguang.ja.agent.domain.profile.RunProfile;
-import io.github.kongweiguang.ja.agent.domain.profile.RuntimeDescription;
-import io.github.kongweiguang.ja.agent.domain.profile.ValidationReport;
-import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
-import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
-import io.github.kongweiguang.ja.agent.domain.run.RunKey;
-import io.github.kongweiguang.ja.agent.domain.run.RunState;
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolCatalog;
-import io.github.kongweiguang.ja.agent.infrastructure.store.InMemorySessionStore;
-import io.github.kongweiguang.ja.agent.infrastructure.wire.AgentEventWireCodec;
-import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
-import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
+import io.github.kongweiguang.ja.agent.AgentRuntime;
+import io.github.kongweiguang.ja.agent.AgentSession;
+import io.github.kongweiguang.ja.agent.extension.ExtensionRegistry;
+import io.github.kongweiguang.ja.agent.delivery.EventDelivery;
+import io.github.kongweiguang.ja.agent.delivery.InMemoryLiveEventChannel;
+import io.github.kongweiguang.ja.agent.delivery.DeliveryCursor;
+import io.github.kongweiguang.ja.agent.delivery.DeliverySubscription;
+import io.github.kongweiguang.ja.agent.delivery.EventSink;
+import io.github.kongweiguang.ja.agent.delivery.WireFrame;
+import io.github.kongweiguang.ja.agent.event.AgentEvent;
+import io.github.kongweiguang.ja.agent.extension.AgentExtension;
+import io.github.kongweiguang.ja.agent.extension.ExtensionSnapshot;
+import io.github.kongweiguang.ja.agent.extension.ResourceOwnership;
+import io.github.kongweiguang.ja.agent.profile.RunProfile;
+import io.github.kongweiguang.ja.agent.profile.RuntimeDescription;
+import io.github.kongweiguang.ja.agent.profile.ValidationReport;
+import io.github.kongweiguang.ja.agent.run.AgentResult;
+import io.github.kongweiguang.ja.agent.run.AgentRun;
+import io.github.kongweiguang.ja.agent.run.RunKey;
+import io.github.kongweiguang.ja.agent.run.RunState;
+import io.github.kongweiguang.ja.agent.session.SessionKey;
+import io.github.kongweiguang.ja.agent.tool.ToolCatalog;
+import io.github.kongweiguang.ja.agent.store.local.InMemoryAgentStore;
+import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
+import io.github.kongweiguang.ja.ai.json.JsonObject;
+import io.github.kongweiguang.ja.ai.model.ModelRef;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.List;
@@ -56,7 +56,7 @@ class DeliveryAndDiagnosticsTest {
     /** RT16: dual-cursor reconnect detects epoch changes with {@code stream.gap} and never cancels the run. */
     @Test
     void eventDeliveryDualCursorStreamGapAndDisconnectSafety() throws Exception {
-        InMemorySessionStore store = new InMemorySessionStore();
+        InMemoryAgentStore store = new InMemoryAgentStore();
         InMemoryLiveEventChannel channel = new InMemoryLiveEventChannel();
         AgentEventWireCodec codec = new AgentEventWireCodec(Phase9TestFixtures.jsonCodec());
         EventDelivery delivery = new EventDelivery(store, channel, codec, 2, 42L);
@@ -107,8 +107,8 @@ class DeliveryAndDiagnosticsTest {
                     }
                     return Phase9TestFixtures.ScriptedProvider.emitAssistant(
                             Phase9TestFixtures.assistantMessage(
-                                    List.of(io.github.kongweiguang.ja.ai.domain.model.TextContent.of("still-done")),
-                                    io.github.kongweiguang.ja.ai.domain.model.StopReason.STOP,
+                                    List.of(io.github.kongweiguang.ja.ai.model.TextContent.of("still-done")),
+                                    io.github.kongweiguang.ja.ai.model.StopReason.STOP,
                                     null,
                                     req.model()),
                             List.of("still-done"),
