@@ -1420,8 +1420,6 @@ public final class RunEngine {
         List<UserMessage> mergedFollowUp = new ArrayList<>(currentQueues.followUp());
         mergedFollowUp.addAll(segment.handle.drainFollowUp(deps.followUpMode()));
         if (!mergedFollowUp.isEmpty()) {
-            segment.validatedStructuredValue = null;
-            segment.validatedStructuredJson = null;
             PendingQueues nextQueues = new PendingQueues(List.of(), mergedFollowUp);
             advanceToNextTurn(segment, turnIndex + 1, nextOutputProgress, nextQueues, accounting);
             return;
@@ -2681,7 +2679,11 @@ public final class RunEngine {
                 "Structured output validation failed after " + used + " correction attempt(s)");
     }
 
-    /** Advances checkpoint state to a fresh turn at {@link ExecutionPhase#PREPARE_TURN}. */
+    /**
+     * Advances checkpoint state to a fresh turn at {@link ExecutionPhase#PREPARE_TURN} and resets
+     * all turn-scoped artifacts (including validated structured output) so stale values can never
+     * survive middleware continuation, steering, or follow-up turns.
+     */
     private void advanceToNextTurn(
             SegmentState segment,
             int nextTurnIndex,
@@ -2717,6 +2719,8 @@ public final class RunEngine {
         segment.turnStartedEmitted = false;
         segment.lastToolResults = List.of();
         segment.returnDirectRequested = false;
+        segment.validatedStructuredValue = null;
+        segment.validatedStructuredJson = null;
     }
 
     /** Advances checkpoint phase without modifying conversation entries. */

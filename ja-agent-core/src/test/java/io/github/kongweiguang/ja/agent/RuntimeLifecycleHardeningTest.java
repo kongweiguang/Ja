@@ -5410,6 +5410,218 @@ class RuntimeLifecycleHardeningTest {
         }
     }
 
+    @Test
+    void wave13P1W1201StaleStructuredOutputDoesNotSurviveContinuationOrSteering()
+            throws Exception {
+        ModelRef model = ModelRef.mock("m-w13-p1w1201");
+        RunProfile profile = RunProfile.builder("p-w13-p1w1201", model)
+                .subRunPolicy(new SubRunPolicy(2, 4, false, java.util.Set.of()))
+                .build();
+        InMemoryAgentStore store = new InMemoryAgentStore(Clock.fixed(T0, ZoneOffset.UTC));
+        SessionKey parentSk = new SessionKey("t1", "u1", "parent-w13-p1w1201");
+        SessionSnapshot parentHeader = store.create(parentSk, "parent", Map.of());
+        RunKey parentRunKey = RunKey.of(parentSk, "r-parent-w13-p1w1201");
+        RunProfileSnapshot parentSnap = RunProfileSnapshot.fromProfile(
+                profile, "1.0", RunFingerprints.profile(profile), parentSk);
+        ExecutionFence parentFence = new ExecutionFence("rt-1", 0L, T0.plus(Duration.ofMinutes(5)));
+        store.start(new StartRunCommand(
+                parentSk, parentHeader.version(), parentHeader.tipEntryId(),
+                EntryBatch.of(List.of()),
+                new StoredRun(
+                        parentRunKey, RunState.RUNNING, ExecutionPhase.PREPARE_TURN, 0L,
+                        parentFence, null, null, parentSnap, RunAccounting.ZERO,
+                        null, null, null, null, 0, null, null, null, T0, T0, null),
+                new RunCheckpoint(
+                        parentRunKey, 0L, ExecutionPhase.PREPARE_TURN, 0,
+                        parentHeader.tipEntryId(), null, null, parentSnap,
+                        TurnSnapshot.initial(0), RunAccounting.ZERO,
+                        OutputProgress.none(), PendingQueues.empty()),
+                "op-parent-w13-p1w1201", "fp-parent-w13-p1w1201", parentFence, List.of()));
+
+        OutputContract<OrderSummary> orderContract = new OutputContract<>(
+                "order-w13-p1w1201",
+                OrderSummary.class,
+                JsonObject.builder()
+                        .put("type", "object")
+                        .put("properties", JsonObject.builder()
+                                .put("orderId", JsonObject.builder().put("type", "string").build())
+                                .put("totalCents", JsonObject.builder().put("type", "integer").build())
+                                .build())
+                        .put("required", io.github.kongweiguang.ja.ai.json.JsonArray.of(
+                                new io.github.kongweiguang.ja.ai.json.JsonString("orderId"),
+                                new io.github.kongweiguang.ja.ai.json.JsonString("totalCents")))
+                        .put("additionalProperties", false)
+                        .build(),
+                OutputStrategyMode.TOOL_FALLBACK,
+                1);
+
+        AgentTool plainDirectTool = new AgentTool() {
+            @Override
+            public ToolDefinition definition() {
+                return new ToolDefinition(
+                        "plain_direct_w13",
+                        "Unstructured direct return",
+                        JsonObject.builder().put("type", "object").build());
+            }
+
+            @Override
+            public CompletionStage<ToolResult> execute(
+                    ToolCallContext context,
+                    JsonObject args,
+                    CancellationToken cancellation,
+                    ToolUpdateSink updates) {
+                return CompletableFuture.completedFuture(ToolResult.text("direct-ok"));
+            }
+
+            @Override
+            public ToolFlags flags() {
+                return ToolFlags.builder()
+                        .readOnly(true)
+                        .concurrencySafe(true)
+                        .returnDirect(true)
+                        .replayPolicy(ReplayPolicy.SAFE)
+                        .build();
+            }
+        };
+        AgentTool terminateTool = new AgentTool() {
+            @Override
+            public ToolDefinition definition() {
+                return new ToolDefinition(
+                        "terminate_result_w13",
+                        "Terminate result",
+                        JsonObject.builder().put("type", "object").build());
+            }
+
+            @Override
+            public CompletionStage<ToolResult> execute(
+                    ToolCallContext context,
+                    JsonObject args,
+                    CancellationToken cancellation,
+                    ToolUpdateSink updates) {
+                return CompletableFuture.completedFuture(
+                        ToolResult.text("terminated").withTerminate(true));
+            }
+
+            @Override
+            public ToolFlags flags() {
+                return ToolFlags.builder()
+                        .readOnly(true)
+                        .concurrencySafe(true)
+                        .replayPolicy(ReplayPolicy.SAFE)
+                        .build();
+            }
+        };
+
+        // Case 1: valid ORD-A -> TurnDecision.Continue -> returnDirect => FAILED / OUTPUT_VALIDATION_FAILED.
+        // Case 2: valid ORD-STEER-A -> steering -> withTerminate(true) => FAILED / OUTPUT_VALIDATION_FAILED.
+        // Case 3: valid ORD-A -> TurnDecision.Continue -> valid ORD-B => COMPLETED with ORD-B.
+        ScriptedMockProvider provider = new ScriptedMockProvider()
+                .enqueueToolCall(
+                        "w13-c1-t0",
+                        ToolFallbackStrategy.STRUCTURED_OUTPUT_TOOL,
+                        JsonObject.builder().put("orderId", "ORD-A").put("totalCents", 1000L).build())
+                .enqueueToolCall("w13-c1-t1", "plain_direct_w13", JsonObject.empty())
+                .enqueueToolCall(
+                        "w13-c2-t0",
+                        ToolFallbackStrategy.STRUCTURED_OUTPUT_TOOL,
+                        JsonObject.builder().put("orderId", "ORD-STEER-A").put("totalCents", 2000L).build())
+                .enqueueToolCall("w13-c2-t1", "terminate_result_w13", JsonObject.empty())
+                .enqueueToolCall(
+                        "w13-c3-t0",
+                        ToolFallbackStrategy.STRUCTURED_OUTPUT_TOOL,
+                        JsonObject.builder().put("orderId", "ORD-A").put("totalCents", 1000L).build())
+                .enqueueToolCall(
+                        "w13-c3-t1",
+                        ToolFallbackStrategy.STRUCTURED_OUTPUT_TOOL,
+                        JsonObject.builder().put("orderId", "ORD-B").put("totalCents", 2500L).build());
+
+        AtomicReference<AgentRuntime> runtimeRef = new AtomicReference<>();
+        AtomicInteger scenarioMode = new AtomicInteger(0);
+        AgentMiddleware middleware = new AgentMiddleware() {
+            @Override
+            public Optional<io.github.kongweiguang.ja.agent.middleware.TurnDecision> afterTurn(
+                    io.github.kongweiguang.ja.agent.run.TurnContext context) {
+                if (context.turnIndex() != 0) {
+                    return Optional.empty();
+                }
+                int mode = scenarioMode.get();
+                if (mode == 0 || mode == 2) {
+                    return Optional.of(new io.github.kongweiguang.ja.agent.middleware.TurnDecision.Continue());
+                }
+                if (mode == 1) {
+                    runtimeRef.get().getSession(context.sessionKey())
+                            .steer(UserMessage.text("switch order"));
+                }
+                return Optional.empty();
+            }
+        };
+
+        try (AgentRuntime rt = AgentRuntime.builder()
+                .model(model)
+                .profile(profile)
+                .defaultProfile(profile.id())
+                .outputContract(orderContract)
+                .providerRegistry(new ProviderRegistry().register(provider))
+                .store(store)
+                .tool(plainDirectTool)
+                .tool(terminateTool)
+                .middleware(middleware)
+                .clock(Clock.fixed(T0, ZoneOffset.UTC))
+                .autoRecovery(false)
+                .build()) {
+            runtimeRef.set(rt);
+            ChildRunRequest<OrderSummary> req = new ChildRunRequest<>(
+                    null, UserMessage.text("summarize order"), null, false, orderContract);
+
+            // 1. Middleware continuation followed by returnDirect must fail without stale ORD-A.
+            scenarioMode.set(0);
+            ChildRunHandle<OrderSummary> c1 = rt.subRunExecutor().spawn(
+                    parentRunKey, parentSnap, 0, req, CancellationToken.none());
+            ChildRunResult<OrderSummary> r1 =
+                    c1.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertEquals(RunState.FAILED, r1.terminalState());
+            assertNull(r1.value());
+            assertNotNull(r1.failure());
+            assertEquals(JaErrorCode.OUTPUT_VALIDATION_FAILED, r1.failure().errorCode());
+            StoredRun s1 = store.findRun(c1.childRunKey()).orElseThrow();
+            assertEquals(RunState.FAILED, s1.state());
+            assertEquals(JaErrorCode.OUTPUT_VALIDATION_FAILED.code(), s1.errorCode());
+            assertNull(s1.terminalResultJson());
+
+            // 2. Steering message followed by ToolResult.withTerminate(true) must fail without stale payload.
+            scenarioMode.set(1);
+            ChildRunHandle<OrderSummary> c2 = rt.subRunExecutor().spawn(
+                    parentRunKey, parentSnap, 0, req, CancellationToken.none());
+            ChildRunResult<OrderSummary> r2 =
+                    c2.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertEquals(RunState.FAILED, r2.terminalState());
+            assertNull(r2.value());
+            assertNotNull(r2.failure());
+            assertEquals(JaErrorCode.OUTPUT_VALIDATION_FAILED, r2.failure().errorCode());
+            StoredRun s2 = store.findRun(c2.childRunKey()).orElseThrow();
+            assertEquals(RunState.FAILED, s2.state());
+            assertEquals(JaErrorCode.OUTPUT_VALIDATION_FAILED.code(), s2.errorCode());
+            assertNull(s2.terminalResultJson());
+
+            // 3. Middleware continuation followed by fresh valid ORD-B must return and persist ORD-B.
+            scenarioMode.set(2);
+            ChildRunHandle<OrderSummary> c3 = rt.subRunExecutor().spawn(
+                    parentRunKey, parentSnap, 0, req, CancellationToken.none());
+            ChildRunResult<OrderSummary> r3 =
+                    c3.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertEquals(RunState.COMPLETED, r3.terminalState());
+            assertNull(r3.failure());
+            OrderSummary summary = assertInstanceOf(OrderSummary.class, r3.value());
+            assertEquals("ORD-B", summary.orderId());
+            assertEquals(2500, summary.totalCents());
+            StoredRun s3 = store.findRun(c3.childRunKey()).orElseThrow();
+            assertEquals(RunState.COMPLETED, s3.state());
+            assertNotNull(s3.terminalResultJson());
+            assertEquals("ORD-B", s3.terminalResultJson().getString("orderId"));
+            assertEquals(2500, s3.terminalResultJson().getInt("totalCents"));
+        }
+    }
+
     private static Clock mutableClock(AtomicReference<Instant> nowRef) {
         return new Clock() {
             @Override
