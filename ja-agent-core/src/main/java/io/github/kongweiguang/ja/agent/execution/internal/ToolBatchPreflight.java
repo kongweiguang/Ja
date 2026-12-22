@@ -44,6 +44,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
 
@@ -145,6 +146,30 @@ public final class ToolBatchPreflight {
             AssistantMessage assistant,
             String batchId,
             CancellationToken cancellation) {
+        return prepare(runKey, profile, tools, assistant, batchId, null, cancellation);
+    }
+
+    /**
+     * Freezes one assistant tool batch under the supplied {@code batchId} and optional frozen
+     * per-turn tool allowlist without executing any tool code.
+     *
+     * @param runKey tenant-scoped run identity
+     * @param profile frozen run profile snapshot enforcing the top-level tool access ceiling
+     * @param tools immutable tool catalog snapshot visible to this run
+     * @param assistant assistant message whose tool calls will be frozen
+     * @param batchId stable batch identity shared by generated intents and suspensions
+     * @param allowedTurnTools frozen turn-plan tool allowlist, or {@code null} when unrestricted
+     * @param cancellation cooperative cancellation token
+     * @return immutable preflight plan containing intents and optional suspension batch
+     */
+    public PreparedToolBatch prepare(
+            RunKey runKey,
+            RunProfileSnapshot profile,
+            ToolCatalog tools,
+            AssistantMessage assistant,
+            String batchId,
+            Set<String> allowedTurnTools,
+            CancellationToken cancellation) {
         Objects.requireNonNull(runKey, "runKey");
         Objects.requireNonNull(profile, "profile");
         Objects.requireNonNull(tools, "tools");
@@ -164,6 +189,7 @@ public final class ToolBatchPreflight {
                     runKey,
                     profile,
                     tools,
+                    allowedTurnTools,
                     batchId,
                     callIndex,
                     call,
@@ -215,27 +241,29 @@ public final class ToolBatchPreflight {
 
     /**
      * Computes the deterministic SHA-256 fingerprint over tool name, canonical parameter schema,
-     * replay policy, read-only flag, and effective approval requirement.
+     * replay policy, read-only flag, effective approval requirement, and approval policy revision.
      */
     public static String computeToolFingerprint(AgentTool tool, ApprovalPolicy policy) {
         Objects.requireNonNull(tool, "tool");
         Objects.requireNonNull(policy, "policy");
-        return computeToolFingerprint(tool, policy.requiresApproval(tool));
+        return computeToolFingerprint(tool, policy.requiresApproval(tool), policy.policyRevision());
     }
 
     /** Computes the deterministic tool fingerprint using the tool's own approval flag. */
     public static String computeToolFingerprint(AgentTool tool) {
         Objects.requireNonNull(tool, "tool");
-        return computeToolFingerprint(tool, tool.flags().requiresApproval());
+        return computeToolFingerprint(tool, tool.flags().requiresApproval(), null);
     }
 
     /** Shared canonical fingerprint calculation used by both preflight and execution checks. */
-    private static String computeToolFingerprint(AgentTool tool, boolean requiresApproval) {
+    private static String computeToolFingerprint(
+            AgentTool tool, boolean requiresApproval, String policyRevision) {
         ToolDefinition definition = Objects.requireNonNull(tool.definition(), "tool.definition");
         ToolFlags flags = Objects.requireNonNull(tool.flags(), "tool.flags");
         String schemaJson = StructuredOutputJson.canonical(definition.parameters());
         String envFingerprint = tool.environmentFingerprint();
         String normalizedEnv = envFingerprint == null ? "" : envFingerprint;
+        String normalizedPolicy = policyRevision == null ? "" : policyRevision;
         String material = definition.name()
                 + "|"
                 + schemaJson
@@ -245,6 +273,7 @@ public final class ToolBatchPreflight {
                 + flags.readOnly()
                 + "|"
                 + requiresApproval
+                + (normalizedPolicy.isEmpty() ? "" : "|policy:" + normalizedPolicy)
                 + (normalizedEnv.isEmpty() ? "" : "|env:" + normalizedEnv);
         return sha256Hex(material);
     }
@@ -254,6 +283,7 @@ public final class ToolBatchPreflight {
             RunKey runKey,
             RunProfileSnapshot profile,
             ToolCatalog tools,
+            Set<String> allowedTurnTools,
             String batchId,
             int callIndex,
             ToolCall call,
@@ -279,6 +309,22 @@ public final class ToolBatchPreflight {
             String message = safeError(
                     "Tool '" + call.name() + "' is not allowed by profile '"
                             + profile.profileId() + "'");
+            return resolved(
+                    runKey,
+                    batchId,
+                    callIndex,
+                    call,
+                    call.arguments(),
+                    fallbackFingerprint(call.name()),
+                    ReplayPolicy.NEVER,
+                    executionKey,
+                    ToolIntentState.REJECTED,
+                    message,
+                    now);
+        }
+        if (allowedTurnTools != null && !allowedTurnTools.contains(call.name())) {
+            String message = safeError(
+                    "Tool '" + call.name() + "' is not allowed by the current turn plan");
             return resolved(
                     runKey,
                     batchId,
@@ -524,6 +570,22 @@ public final class ToolBatchPreflight {
                 return new PreparedCall(intent, item);
             }
         }
+        boolean policyApproval = approvalPolicy.requiresApproval(tool);
+        if (state.askInput != null && (policyApproval || state.askApproval != null)) {
+            return resolved(
+                    runKey,
+                    batchId,
+                    callIndex,
+                    call,
+                    state.arguments,
+                    fingerprint,
+                    replayPolicy,
+                    executionKey,
+                    ToolIntentState.REJECTED,
+                    safeError("Tool '" + call.name()
+                            + "' requires explicit approval and cannot be bypassed by AskInput"),
+                    now);
+        }
         if (state.askInput != null) {
             InputRequest inputRequest = new InputRequest(
                     state.askInput.title(), state.askInput.description(), state.askInput.schema());
@@ -545,7 +607,6 @@ public final class ToolBatchPreflight {
                     now.plus(approvalPolicy.timeout()));
             return new PreparedCall(intent, item);
         }
-        boolean policyApproval = approvalPolicy.requiresApproval(tool);
         if (state.askApproval != null || policyApproval) {
             String reason = state.askApproval != null
                     ? state.askApproval.reason()

@@ -49,6 +49,7 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -93,6 +94,7 @@ public final class JsonlAgentStore implements AgentStore {
 
     private final Path directory;
     private final DirectorySyncer directorySyncer;
+    private final Clock clock;
 
     /** Creates a store rooted at the supplied path string, creating the directory if absent. */
     public JsonlAgentStore(String directory) {
@@ -101,13 +103,27 @@ public final class JsonlAgentStore implements AgentStore {
 
     /** Creates a store rooted at the supplied directory, creating it if absent. */
     public JsonlAgentStore(Path directory) {
-        this(directory, JsonlAgentStore::forceDirectory);
+        this(directory, JsonlAgentStore::forceDirectory, Clock.systemUTC());
+    }
+
+    /**
+     * Creates a store rooted at {@code directory} using {@code clock} for timestamps and lease
+     * expiry checks so it stays aligned with the owning {@code AgentRuntime} clock.
+     */
+    public JsonlAgentStore(Path directory, Clock clock) {
+        this(directory, JsonlAgentStore::forceDirectory, clock);
     }
 
     /** Creates a store with an injectable directory syncer for durability fault testing. */
     JsonlAgentStore(Path directory, DirectorySyncer directorySyncer) {
+        this(directory, directorySyncer, Clock.systemUTC());
+    }
+
+    /** Creates a store with injectable directory syncer and clock for deterministic testing. */
+    JsonlAgentStore(Path directory, DirectorySyncer directorySyncer, Clock clock) {
         Path normalized = Objects.requireNonNull(directory, "directory").toAbsolutePath().normalize();
         this.directorySyncer = Objects.requireNonNull(directorySyncer, "directorySyncer");
+        this.clock = Objects.requireNonNull(clock, "clock");
         try {
             Files.createDirectories(normalized);
             this.directory = normalized.toRealPath();
@@ -146,7 +162,7 @@ public final class JsonlAgentStore implements AgentStore {
                 long actualVersion = existing == null ? 0L : existing.snapshot().version();
                 throw new SessionConflictException(key.sessionId(), 0L, actualVersion);
             }
-            SessionState state = SessionState.create(key, title, metadata);
+            SessionState state = SessionState.create(key, title, metadata, clock);
             writeLog(path, List.of(SessionStoreJson.sessionLine(state.snapshot())));
             return state.snapshot();
         });
@@ -297,7 +313,7 @@ public final class JsonlAgentStore implements AgentStore {
                 throw new SessionConflictException(childKey.sessionId(), 0L, version);
             }
             SessionState.SeededBuildResult seeded = SessionState.seeded(
-                    childKey, title, metadata, seed, attachments);
+                    childKey, title, metadata, seed, attachments, clock);
             SessionSnapshot finalSnapshot = seeded.state().snapshot();
             SessionSnapshot header = new SessionSnapshot(
                     childKey,
@@ -617,7 +633,7 @@ public final class JsonlAgentStore implements AgentStore {
             if (active >= admission.maxConcurrentChildren()) {
                 return Optional.empty();
             }
-            SessionState.ChildBuildResult built = SessionState.fromChildAdmission(admission);
+            SessionState.ChildBuildResult built = SessionState.fromChildAdmission(admission, clock);
             SessionSnapshot finalSnapshot = built.state().snapshot();
             SessionSnapshot header = new SessionSnapshot(
                     childKey,
@@ -703,6 +719,27 @@ public final class JsonlAgentStore implements AgentStore {
                 writeLog(path, append(log.lines(), SessionStoreJson.suspensionSubmitLine(result.batch())));
             }
             return result;
+        });
+    }
+
+    /** Atomically cancels an open ({@code OPEN} or {@code READY}) suspension batch and appends a durable record. */
+    @Override
+    public Optional<SuspensionBatch> cancelOpen(
+            RunKey runKey, String actor, String reason, Instant now) {
+        Objects.requireNonNull(runKey, "runKey");
+        Objects.requireNonNull(now, "now");
+        Path path = fileFor(runKey.sessionKey());
+        return withLock(path, () -> {
+            Log log = readLog(path);
+            if (log.state() == null) {
+                return Optional.empty();
+            }
+            verifyHeaderKey(log.state(), runKey.sessionKey(), path);
+            Optional<SuspensionBatch> cancelled = log.state().cancelOpen(runKey, actor, reason, now);
+            if (cancelled.isPresent()) {
+                writeLog(path, append(log.lines(), SessionStoreJson.suspensionCancelLine(cancelled.get())));
+            }
+            return cancelled;
         });
     }
 
@@ -889,7 +926,7 @@ public final class JsonlAgentStore implements AgentStore {
                     }
                     throw parseError;
                 }
-                state = replayLine(state, object, path);
+                state = replayLine(state, object, path, clock);
                 validLines.add(line);
             }
             return new Log(state, List.copyOf(validLines));
@@ -903,14 +940,16 @@ public final class JsonlAgentStore implements AgentStore {
         }
     }
 
-    private static SessionState replayLine(SessionState state, JsonObject object, Path path) {
+    private static SessionState replayLine(
+            SessionState state, JsonObject object, Path path, Clock clock) {
         String kind = SessionStoreJson.requiredString(object, "kind");
         return switch (kind) {
             case "session" -> {
                 if (state != null) {
                     throw JaException.protocolError("Duplicate session header in " + path);
                 }
-                yield new SessionState(StoreRecordCodec.sessionSnapshotFromJson(object.get("snapshot")));
+                yield new SessionState(
+                        StoreRecordCodec.sessionSnapshotFromJson(object.get("snapshot")), clock);
             }
             case "snapshot" -> {
                 SessionState current = requireReplayState(state, path);
@@ -963,7 +1002,7 @@ public final class JsonlAgentStore implements AgentStore {
                         SessionStoreJson.optionalString(object, "resolutionFingerprint"));
                 yield current;
             }
-            case "suspension-submit" -> {
+            case "suspension-submit", "suspension-cancel" -> {
                 SessionState current = requireReplayState(state, path);
                 current.replaySuspensionSubmit(
                         StoreRecordCodec.suspensionBatchFromJson(object.get("suspension")));

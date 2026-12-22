@@ -5,8 +5,13 @@ import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.workspace.Workspace;
 import io.github.kongweiguang.ja.agent.workspace.WorkspaceException;
+import io.github.kongweiguang.ja.agent.workspace.WorkspacePolicy;
 import io.github.kongweiguang.ja.agent.workspace.WorkspaceProvider;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -15,6 +20,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
@@ -39,10 +45,13 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
     private static final Logger LOG = LoggerFactory.getLogger(DockerWorkspaceProvider.class);
     private static final String KEEP_ALIVE_SCRIPT = "trap 'exit 0' TERM INT; while :; do sleep 3600; done";
     private static final int NAME_HASH_HEX_LENGTH = 32;
+    private static final int INSTANCE_ID_LENGTH = 8;
+    private static final int CONTAINER_ID_MAX_OUTPUT_BYTES = 4096;
     private static final Pattern SAFE_CONTAINER_ID = Pattern.compile("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$");
 
     private final DockerSandboxOptions options;
     private final DockerCliRunner cliRunner;
+    private final String providerInstanceId;
     private final String policyFingerprint;
     private final Object lifecycleLock = new Object();
     private final Map<String, String> reusableContainers = new ConcurrentHashMap<>();
@@ -58,12 +67,24 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
     public DockerWorkspaceProvider(DockerSandboxOptions options, DockerCliRunner cliRunner) {
         this.options = Objects.requireNonNull(options, "options");
         this.cliRunner = Objects.requireNonNull(cliRunner, "cliRunner");
+        this.providerInstanceId = newInstanceId();
         this.policyFingerprint = sha256Hex("v1|" + options.digest() + "|" + options.policy().fingerprint());
     }
 
     /** Returns the immutable sandbox options governing this provider. */
     public DockerSandboxOptions options() {
         return options;
+    }
+
+    /** Returns the {@link WorkspacePolicy} enforced by this provider. */
+    @Override
+    public WorkspacePolicy policy() {
+        return options.policy();
+    }
+
+    /** Returns the unique instance identifier embedded in owned container names and labels. */
+    String providerInstanceId() {
+        return providerInstanceId;
     }
 
     /** Acquires a session-isolated {@link DockerWorkspace}, creating a container if needed. */
@@ -137,12 +158,37 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
             ensureOpen();
             String existing = reusableContainers.get(sessionHash);
             if (existing != null) {
-                return existing;
+                if (isContainerRunning(existing)) {
+                    return existing;
+                }
+                reusableContainers.remove(sessionHash, existing);
+                removeContainerQuietly(existing);
             }
             String containerName = reusableContainerName(sessionHash);
             String createdId = createContainer(containerName, sessionHash, cancellation);
             reusableContainers.put(sessionHash, createdId);
             return createdId;
+        }
+    }
+
+    /** Checks live container state before reusing a cached ID so stopped containers are replaced. */
+    private boolean isContainerRunning(String containerId) {
+        try {
+            List<String> argv = List.of(
+                    options.dockerBinary(), "inspect", "-f", "{{.State.Running}}", containerId);
+            DockerCliRunner.DockerCliResult result = cliRunner.run(
+                    argv,
+                    new byte[0],
+                    options.policy().commandTimeout(),
+                    CONTAINER_ID_MAX_OUTPUT_BYTES,
+                    CancellationToken.none());
+            return !result.timedOut()
+                    && !result.truncated()
+                    && result.exitCode() == 0
+                    && "true".equals(result.stdoutUtf8().trim());
+        } catch (RuntimeException error) {
+            LOG.warn("Failed to inspect Docker sandbox container {} liveness", containerId, error);
+            return false;
         }
     }
 
@@ -176,6 +222,8 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
         argv.add(options.workspaceDir());
         if (options.readOnlyRootfs()) {
             argv.add("--read-only");
+            argv.add("--tmpfs");
+            argv.add(options.workspaceDir() + ":rw,nosuid,nodev");
         }
         if (options.containerUser() != null) {
             argv.add("--user");
@@ -188,18 +236,27 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
         argv.add("--label");
         argv.add("ja.managed=true");
         argv.add("--label");
+        argv.add("ja.owner=" + providerInstanceId);
+        argv.add("--label");
         argv.add("ja.session.hash=" + sessionHash);
         argv.add(options.image());
         argv.add("sh");
         argv.add("-c");
         argv.add(KEEP_ALIVE_SCRIPT);
 
-        DockerCliRunner.DockerCliResult result = cliRunner.run(
-                argv,
-                new byte[0],
-                options.policy().commandTimeout(),
-                options.policy().maxCommandOutputBytes(),
-                cancellation);
+        // containerName embeds providerInstanceId, so cleanup only ever targets this call's container.
+        DockerCliRunner.DockerCliResult result;
+        try {
+            result = cliRunner.run(
+                    argv,
+                    new byte[0],
+                    options.policy().commandTimeout(),
+                    CONTAINER_ID_MAX_OUTPUT_BYTES,
+                    cancellation);
+        } catch (RuntimeException error) {
+            removeContainerQuietly(containerName);
+            throw error;
+        }
         if (result.timedOut()) {
             removeContainerQuietly(containerName);
             throw WorkspaceException.commandTimeout(
@@ -212,11 +269,18 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
                             + summarizeError(result.stderrUtf8()),
                     null);
         }
+        if (result.truncated()) {
+            removeContainerQuietly(containerName);
+            throw WorkspaceException.ioFailure(
+                    "Docker returned truncated container ID output for '" + containerName + "'",
+                    null);
+        }
         String returnedId = result.stdoutUtf8().trim();
         if (returnedId.isEmpty()) {
             return containerName;
         }
         if (!SAFE_CONTAINER_ID.matcher(returnedId).matches()) {
+            removeContainerQuietly(containerName);
             throw WorkspaceException.ioFailure(
                     "Docker returned an invalid container identifier for '" + containerName + "'",
                     null);
@@ -251,12 +315,24 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
     }
 
     private String reusableContainerName(String sessionHash) {
-        return options.containerPrefix() + sessionHash.substring(0, NAME_HASH_HEX_LENGTH);
+        return options.containerPrefix()
+                + providerInstanceId
+                + "-"
+                + sessionHash.substring(0, NAME_HASH_HEX_LENGTH);
     }
 
     private String ephemeralContainerName(String sessionHash) {
         String suffix = Long.toHexString(ephemeralCounter.incrementAndGet());
-        return options.containerPrefix() + sessionHash.substring(0, 24) + "-" + suffix;
+        return options.containerPrefix()
+                + providerInstanceId
+                + "-"
+                + sessionHash.substring(0, 24)
+                + "-"
+                + suffix;
+    }
+
+    private static String newInstanceId() {
+        return UUID.randomUUID().toString().replace("-", "").substring(0, INSTANCE_ID_LENGTH);
     }
 
     /**
@@ -271,10 +347,19 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
         return sha256Hex(canonical);
     }
 
+    /** Encodes with strict UTF-8 reporting so malformed surrogates cannot collapse distinct keys. */
     private static String sha256Hex(String value) {
         try {
+            ByteBuffer encoded = StandardCharsets.UTF_8.newEncoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .encode(CharBuffer.wrap(value));
+            byte[] bytes = new byte[encoded.remaining()];
+            encoded.get(bytes);
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            return HexFormat.of().formatHex(digest.digest(value.getBytes(StandardCharsets.UTF_8)));
+            return HexFormat.of().formatHex(digest.digest(bytes));
+        } catch (CharacterCodingException error) {
+            throw new IllegalArgumentException("Identifier contains invalid UTF-16 sequence", error);
         } catch (NoSuchAlgorithmException error) {
             throw new IllegalStateException("SHA-256 algorithm is unavailable", error);
         }

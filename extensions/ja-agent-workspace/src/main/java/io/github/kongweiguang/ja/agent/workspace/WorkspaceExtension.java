@@ -32,17 +32,19 @@ public final class WorkspaceExtension implements AgentExtension {
     private final ExtensionSnapshot snapshot;
 
     /** Creates a {@link ResourceOwnership#BORROWED} extension for an externally managed provider. */
-    public WorkspaceExtension(WorkspaceProvider provider, WorkspacePolicy policy) {
-        this(provider, policy, ResourceOwnership.BORROWED);
+    public WorkspaceExtension(WorkspaceProvider provider) {
+        this(provider, ResourceOwnership.BORROWED);
     }
 
-    /** Creates a workspace extension with explicit provider lifecycle ownership. */
-    public WorkspaceExtension(
-            WorkspaceProvider provider,
-            WorkspacePolicy policy,
-            ResourceOwnership ownership) {
+    /**
+     * Creates a workspace extension with explicit provider lifecycle ownership.
+     *
+     * <p>Policy is always read from {@link WorkspaceProvider#policy()} so tool exposure and
+     * runtime enforcement share a single source of truth.
+     */
+    public WorkspaceExtension(WorkspaceProvider provider, ResourceOwnership ownership) {
         this.provider = Objects.requireNonNull(provider, "provider");
-        this.policy = Objects.requireNonNull(policy, "policy");
+        this.policy = Objects.requireNonNull(provider.policy(), "provider.policy");
         this.ownership = Objects.requireNonNull(ownership, "ownership");
         List<AgentTool> tools = new ArrayList<>(5);
         tools.add(new ListFilesTool(provider));

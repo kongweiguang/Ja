@@ -145,12 +145,13 @@ public class JaAgentAutoConfiguration {
     /** Creates the configured default {@link AgentStore}; any host store bean takes precedence. */
     @Bean
     @ConditionalOnMissingBean(AgentStore.class)
-    public AgentStore agentStore(JaAgentProperties properties) {
+    public AgentStore agentStore(JaAgentProperties properties, ObjectProvider<Clock> clock) {
+        Clock effectiveClock = clock.getIfAvailable(Clock::systemUTC);
         JaAgentProperties.StoreProperties store = properties.getStore();
         if (store.getType() == JaAgentProperties.StoreType.JSONL) {
-            return new JsonlAgentStore(jsonlDirectory(store.getDirectory()));
+            return new JsonlAgentStore(jsonlDirectory(store.getDirectory()), effectiveClock);
         }
-        return new InMemoryAgentStore();
+        return new InMemoryAgentStore(effectiveClock);
     }
 
     /**
@@ -199,12 +200,13 @@ public class JaAgentAutoConfiguration {
             return new DefaultCompactionStrategy(estimator, generator);
         });
         JaAgentProperties.AttachmentProperties attachments = properties.getAttachments();
+        Clock effectiveClock = clock.getIfAvailable(Clock::systemUTC);
         AgentRuntime.Builder builder = AgentRuntime.builder()
                 .settings(settings)
                 .model(primaryModel)
                 .credentialResolver(credentialResolver)
                 .providerRegistry(providerRegistry)
-                .store(agentStore.getIfAvailable(InMemoryAgentStore::new))
+                .store(agentStore.getIfAvailable(() -> new InMemoryAgentStore(effectiveClock)))
                 .steeringMode(properties.getSteeringMode())
                 .followUpMode(properties.getFollowUpMode())
                 .tokenEstimator(estimator)

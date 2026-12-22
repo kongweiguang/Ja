@@ -581,6 +581,10 @@ public final class StoreRecordCodec {
                 .put("requestFingerprint", nullable(turn.requestFingerprint()))
                 .put("visibleOutputEmitted", turn.visibleOutputEmitted())
                 .put("overflowRecoveryAttempts", turn.overflowRecoveryAttempts())
+                .put("executableTools", turn.executableTools() == null
+                        ? JsonNull.INSTANCE
+                        : stringArray(turn.executableTools()))
+                .put("returnDirectRequested", turn.returnDirectRequested())
                 .build();
     }
 
@@ -589,13 +593,19 @@ public final class StoreRecordCodec {
         JsonObject object = requireObject(value, "turnSnapshot");
         try {
             JsonValue model = object.get("model");
+            JsonValue executableTools = object.get("executableTools");
+            JsonValue returnDirect = object.get("returnDirectRequested");
             return new TurnSnapshot(
                     requiredInt(object, "turnIndex"),
                     nullableString(object, "attemptId"),
                     isAbsent(model) ? null : modelRefFromJson(model),
                     nullableString(object, "requestFingerprint"),
                     requiredBoolean(object, "visibleOutputEmitted"),
-                    requiredInt(object, "overflowRecoveryAttempts"));
+                    requiredInt(object, "overflowRecoveryAttempts"),
+                    isAbsent(executableTools)
+                            ? null
+                            : stringSetFromJson(requireArray(executableTools, "executableTools")),
+                    !isAbsent(returnDirect) && requiredBoolean(object, "returnDirectRequested"));
         } catch (JaException error) {
             throw error;
         } catch (RuntimeException error) {

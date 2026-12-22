@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.workspace.local;
 
+import io.github.kongweiguang.ja.agent.tool.ToolOutcomeUnknownException;
 import io.github.kongweiguang.ja.agent.workspace.WorkspaceException;
 import io.github.kongweiguang.ja.agent.workspace.WorkspaceFiles;
 import io.github.kongweiguang.ja.agent.workspace.WorkspacePolicy;
@@ -10,42 +11,74 @@ import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.PriorityQueue;
+import java.util.UUID;
 import java.util.stream.Stream;
 
 /**
  * Pure JDK NIO implementation of {@link WorkspaceFiles} confined by {@link LocalPathPolicy}.
  *
- * <p>Reads stream into a bounded buffer to prevent TOCTOU growth from causing OOM, and writes use
- * a sibling temporary file plus atomic replace (falling back to standard replace when the host
- * filesystem lacks atomic move).
+ * <p>Directory listings retain only a bounded top-K heap to avoid buffering massive directories in
+ * heap memory, reads verify regular-file attributes before opening streams so FIFOs or device nodes
+ * cannot block indefinitely, and writes stream through an exclusive {@code CREATE_NEW} channel
+ * before re-validating confinement and atomically replacing the target.
  *
  * @author kongweiguang
  */
 final class LocalWorkspaceFiles implements WorkspaceFiles {
     private static final int READ_BUFFER_BYTES = 8192;
 
-    private final LocalPathPolicy pathPolicy;
-    private final WorkspacePolicy policy;
-
-    LocalWorkspaceFiles(LocalPathPolicy pathPolicy, WorkspacePolicy policy) {
-        this.pathPolicy = Objects.requireNonNull(pathPolicy, "pathPolicy");
-        this.policy = Objects.requireNonNull(policy, "policy");
+    @FunctionalInterface
+    interface PostMoveStat {
+        FileInfo read(Path target) throws IOException;
     }
 
-    /** Lists direct entries sorted deterministically by logical path up to {@code maxListEntries}. */
+    private record ListCandidate(String name, Path path) {
+    }
+
+    private record WriteTarget(Path target, Path parent) {
+    }
+
+    private final LocalPathPolicy pathPolicy;
+    private final WorkspacePolicy policy;
+    private final PostMoveStat postMoveStat;
+
+    LocalWorkspaceFiles(LocalPathPolicy pathPolicy, WorkspacePolicy policy) {
+        this(pathPolicy, policy, null);
+    }
+
+    LocalWorkspaceFiles(LocalPathPolicy pathPolicy, WorkspacePolicy policy, PostMoveStat postMoveStat) {
+        this.pathPolicy = Objects.requireNonNull(pathPolicy, "pathPolicy");
+        this.policy = Objects.requireNonNull(policy, "policy");
+        this.postMoveStat = postMoveStat != null ? postMoveStat : this::toFileInfo;
+    }
+
+    /**
+     * Lists direct entries sorted deterministically by name up to {@code maxListEntries}.
+     *
+     * <p>Uses a bounded max-heap of size {@code maxListEntries} so large directories never buffer
+     * unbounded entries in memory and skipped entries do not displace valid top-K results.
+     */
     @Override
     public List<FileInfo> list(String path, CancellationToken cancellation) {
         CancellationToken token = safeToken(cancellation);
@@ -57,28 +90,47 @@ final class LocalWorkspaceFiles implements WorkspaceFiles {
         if (!Files.isDirectory(directory)) {
             throw WorkspaceException.invalidPath("Path is not a directory: " + displayPath(path));
         }
-        List<FileInfo> entries = new ArrayList<>();
+        int maxEntries = policy.maxListEntries();
+        PriorityQueue<ListCandidate> topEntries = new PriorityQueue<>(
+                Comparator.comparing(ListCandidate::name).reversed());
         try (Stream<Path> children = Files.list(directory)) {
-            List<Path> sorted = children
-                    .sorted(Comparator.comparing(child -> Objects.toString(child.getFileName(), "")))
-                    .toList();
-            for (Path child : sorted) {
+            Iterator<Path> iterator = children.iterator();
+            while (iterator.hasNext()) {
                 token.throwIfCancelled();
-                if (entries.size() >= policy.maxListEntries()) {
-                    break;
+                Path child = iterator.next();
+                String name = Objects.toString(child.getFileName(), "");
+                if (topEntries.size() == maxEntries && name.compareTo(topEntries.peek().name()) >= 0) {
+                    continue;
                 }
                 if (isConfinedEntry(child)) {
-                    entries.add(toFileInfo(child));
+                    topEntries.add(new ListCandidate(name, child));
+                    if (topEntries.size() > maxEntries) {
+                        topEntries.poll();
+                    }
                 }
             }
+            List<ListCandidate> sorted = new ArrayList<>(topEntries);
+            sorted.sort(Comparator.comparing(ListCandidate::name));
+            List<FileInfo> entries = new ArrayList<>(sorted.size());
+            for (ListCandidate candidate : sorted) {
+                token.throwIfCancelled();
+                entries.add(toFileInfo(candidate.path()));
+            }
             return List.copyOf(entries);
+        } catch (DirectoryIteratorException error) {
+            throw WorkspaceException.ioFailure(
+                    "Failed to list directory: " + displayPath(path), error.getCause());
         } catch (IOException error) {
             throw WorkspaceException.ioFailure(
                     "Failed to list directory: " + displayPath(path), error);
         }
     }
 
-    /** Reads a regular file with both pre-check and streaming byte-budget enforcement. */
+    /**
+     * Reads a regular file after resolving symlinks and checking {@link BasicFileAttributes} with
+     * {@link LinkOption#NOFOLLOW_LINKS} so FIFOs, named pipes, and device nodes are rejected before
+     * opening an input stream.
+     */
     @Override
     public FileContent read(String path, CancellationToken cancellation) {
         CancellationToken token = safeToken(cancellation);
@@ -87,25 +139,41 @@ final class LocalWorkspaceFiles implements WorkspaceFiles {
         if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS)) {
             throw WorkspaceException.notFound("File does not exist: " + displayPath(path));
         }
-        if (Files.isDirectory(file)) {
-            throw WorkspaceException.invalidPath("Cannot read directory as file: " + displayPath(path));
-        }
         long maxReadBytes = policy.maxReadBytes();
         try {
-            long reportedSize = Files.size(file);
+            Path realFile = file.toRealPath();
+            // Re-check containment in case the path changed between resolve and toRealPath.
+            pathPolicy.toLogicalPath(realFile);
+            BasicFileAttributes attrs = Files.readAttributes(
+                    realFile, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (attrs.isDirectory()) {
+                throw WorkspaceException.invalidPath("Cannot read directory as file: " + displayPath(path));
+            }
+            if (!attrs.isRegularFile()) {
+                throw WorkspaceException.invalidPath("Cannot read non-regular file: " + displayPath(path));
+            }
+            long reportedSize = attrs.size();
             if (reportedSize > maxReadBytes) {
                 throw WorkspaceException.limitExceeded(
                         "File '" + displayPath(path) + "' size (" + reportedSize
                                 + " bytes) exceeds maxReadBytes (" + maxReadBytes + ")");
             }
-            byte[] data = readBounded(file, path, maxReadBytes, token);
+            byte[] data = readBounded(realFile, path, maxReadBytes, token);
             return FileContent.ofBytes(data, detectMimeType(file));
+        } catch (NoSuchFileException error) {
+            throw WorkspaceException.notFound("File does not exist: " + displayPath(path));
         } catch (IOException error) {
             throw WorkspaceException.ioFailure("Failed to read file: " + displayPath(path), error);
         }
     }
 
-    /** Writes atomically via a temporary sibling file after verifying parent containment. */
+    /**
+     * Writes atomically through an exclusive sibling temp channel and replaces the target only
+     * after re-verifying parent and target confinement.
+     *
+     * <p>If metadata retrieval fails after the move has already committed, returns deterministic
+     * fallback metadata derived from the written payload rather than falsely reporting failure.
+     */
     @Override
     public FileInfo write(String path, FileContent content, CancellationToken cancellation) {
         CancellationToken token = safeToken(cancellation);
@@ -116,37 +184,32 @@ final class LocalWorkspaceFiles implements WorkspaceFiles {
                     "Payload size (" + content.sizeBytes()
                             + " bytes) exceeds maxWriteBytes (" + policy.maxWriteBytes() + ")");
         }
-        Path target = pathPolicy.resolve(path);
-        if (pathPolicy.isAllowedRoot(target)) {
-            throw WorkspaceException.invalidPath("Cannot write directly to workspace root");
-        }
-        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS) && Files.isDirectory(target)) {
-            throw WorkspaceException.invalidPath("Cannot overwrite directory with file: " + displayPath(path));
-        }
-        Path parent = target.getParent();
-        if (parent == null) {
-            throw WorkspaceException.invalidPath("Target path has no parent directory: " + displayPath(path));
-        }
+        WriteTarget initial = revalidateTargetForWrite(path, null);
         Path tempFile = null;
+        boolean moved = false;
         try {
-            Files.createDirectories(parent);
+            Files.createDirectories(initial.parent());
             // Re-validate after creating directories to guard against concurrent symlink substitution.
-            target = pathPolicy.resolve(path);
-            parent = target.getParent();
-            if (parent == null) {
-                throw WorkspaceException.invalidPath("Target path has no parent directory: " + displayPath(path));
-            }
-            tempFile = Files.createTempFile(parent, ".ja-tmp-", ".part");
+            WriteTarget prepared = revalidateTargetForWrite(path, null);
+            tempFile = prepared.parent().resolve(".ja-tmp-" + UUID.randomUUID() + ".part");
+            writeExclusive(tempFile, content, token);
             token.throwIfCancelled();
-            Files.write(tempFile, content.content());
-            token.throwIfCancelled();
-            moveReplacing(tempFile, target);
+
+            WriteTarget finalTarget = revalidateTargetForWrite(path, prepared.parent());
+            moveReplacing(tempFile, finalTarget.target(), prepared.parent(), path);
+            moved = true;
             tempFile = null;
-            return toFileInfo(target);
+            try {
+                return postMoveStat.read(finalTarget.target());
+            } catch (IOException statError) {
+                String logical = pathPolicy.toLogicalPath(finalTarget.target());
+                String display = logical.isEmpty() ? displayPath(path) : logical;
+                return new FileInfo(display, false, content.sizeBytes(), Instant.now());
+            }
         } catch (IOException error) {
             throw WorkspaceException.ioFailure("Failed to write file: " + displayPath(path), error);
         } finally {
-            if (tempFile != null) {
+            if (!moved && tempFile != null) {
                 try {
                     Files.deleteIfExists(tempFile);
                 } catch (IOException ignored) {
@@ -216,8 +279,69 @@ final class LocalWorkspaceFiles implements WorkspaceFiles {
         }
     }
 
-    /** Prefers atomic replace and falls back cleanly on filesystems lacking atomic move. */
-    private static void moveReplacing(Path tempFile, Path target) throws IOException {
+    /**
+     * Streams payload bytes directly through an exclusive {@code CREATE_NEW} channel so the temp
+     * file is never re-opened by path after creation.
+     */
+    private static void writeExclusive(Path tempFile, FileContent content, CancellationToken token)
+            throws IOException {
+        ByteBuffer buffer = ByteBuffer.wrap(content.content());
+        try (SeekableByteChannel channel = Files.newByteChannel(
+                tempFile,
+                StandardOpenOption.CREATE_NEW,
+                StandardOpenOption.WRITE)) {
+            token.throwIfCancelled();
+            while (buffer.hasRemaining()) {
+                token.throwIfCancelled();
+                channel.write(buffer);
+            }
+        }
+    }
+
+    /**
+     * Re-validates write target confinement, rejecting workspace roots, directories, symlinks, and
+     * concurrent parent directory swaps.
+     */
+    private WriteTarget revalidateTargetForWrite(String logicalPath, Path expectedParent) {
+        Path target = pathPolicy.resolve(logicalPath);
+        if (pathPolicy.isAllowedRoot(target)) {
+            throw WorkspaceException.invalidPath("Cannot write directly to workspace root");
+        }
+        Path parent = target.getParent();
+        if (parent == null) {
+            throw WorkspaceException.invalidPath(
+                    "Target path has no parent directory: " + displayPath(logicalPath));
+        }
+        if (expectedParent != null) {
+            try {
+                if (!parent.toRealPath().equals(expectedParent.toRealPath())) {
+                    throw WorkspaceException.accessDenied(
+                            "Target parent directory changed concurrently: " + displayPath(logicalPath));
+                }
+            } catch (IOException error) {
+                throw WorkspaceException.accessDenied(
+                        "Failed to verify target parent directory: " + displayPath(logicalPath));
+            }
+        }
+        if (Files.isSymbolicLink(target)) {
+            throw WorkspaceException.accessDenied(
+                    "Cannot overwrite symbolic link directly: " + displayPath(logicalPath));
+        }
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)
+                && Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) {
+            throw WorkspaceException.invalidPath(
+                    "Cannot overwrite directory with file: " + displayPath(logicalPath));
+        }
+        return new WriteTarget(target, parent);
+    }
+
+    /**
+     * Prefers atomic replace; on {@link AtomicMoveNotSupportedException}, re-verifies confinement
+     * before non-atomic replacement and surfaces ambiguous fallback failures as
+     * {@link ToolOutcomeUnknownException}.
+     */
+    private void moveReplacing(Path tempFile, Path target, Path expectedParent, String logicalPath)
+            throws IOException {
         try {
             Files.move(
                     tempFile,
@@ -225,7 +349,15 @@ final class LocalWorkspaceFiles implements WorkspaceFiles {
                     StandardCopyOption.REPLACE_EXISTING,
                     StandardCopyOption.ATOMIC_MOVE);
         } catch (AtomicMoveNotSupportedException unsupported) {
-            Files.move(tempFile, target, StandardCopyOption.REPLACE_EXISTING);
+            WriteTarget revalidated = revalidateTargetForWrite(logicalPath, expectedParent);
+            try {
+                Files.move(tempFile, revalidated.target(), StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException fallbackError) {
+                throw new ToolOutcomeUnknownException(
+                        "Non-atomic file replace failed for '" + displayPath(logicalPath)
+                                + "'; target state may be incomplete",
+                        fallbackError);
+            }
         }
     }
 

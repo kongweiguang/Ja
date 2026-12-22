@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.agent;
 
 import io.github.kongweiguang.ja.agent.execution.internal.RunEngine;
 
+import io.github.kongweiguang.ja.agent.context.ContextManager;
 import io.github.kongweiguang.ja.agent.context.PromptSection;
 import io.github.kongweiguang.ja.agent.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.middleware.AgentMiddleware;
@@ -52,7 +53,7 @@ import org.slf4j.LoggerFactory;
  * @author kongweiguang
  * @param <T> decoded terminal output type
  */
-public final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
+final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
     private static final Logger LOGGER = LoggerFactory.getLogger(DefaultAgentRun.class);
     private static final int MAX_DIAGNOSTIC_CHARS = 256;
 
@@ -65,6 +66,8 @@ public final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandl
     private final Supplier<ToolCatalog> toolCatalogSupplier;
     private final String systemPrompt;
     private final Supplier<List<PromptSection>> promptSectionsSupplier;
+    private final Supplier<RunEngine.TurnCatalogSnapshot> turnCatalogSnapshotSupplier;
+    private final ContextManager contextManager;
     private final Integer maxTokens;
     private final Double temperature;
     private final Function<QueueDrainMode, List<UserMessage>> steeringDrainer;
@@ -115,6 +118,8 @@ public final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandl
             Supplier<ToolCatalog> toolCatalogSupplier,
             String systemPrompt,
             Supplier<List<PromptSection>> promptSectionsSupplier,
+            Supplier<RunEngine.TurnCatalogSnapshot> turnCatalogSnapshotSupplier,
+            ContextManager contextManager,
             Integer maxTokens,
             Double temperature,
             Function<QueueDrainMode, List<UserMessage>> steeringDrainer,
@@ -132,6 +137,8 @@ public final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandl
         this.toolCatalogSupplier = Objects.requireNonNull(toolCatalogSupplier, "toolCatalogSupplier");
         this.systemPrompt = systemPrompt == null ? "" : systemPrompt;
         this.promptSectionsSupplier = Objects.requireNonNull(promptSectionsSupplier, "promptSectionsSupplier");
+        this.turnCatalogSnapshotSupplier = turnCatalogSnapshotSupplier;
+        this.contextManager = contextManager;
         this.maxTokens = maxTokens;
         this.temperature = temperature;
         this.steeringDrainer = Objects.requireNonNull(steeringDrainer, "steeringDrainer");
@@ -179,6 +186,8 @@ public final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandl
                 ToolCatalog::new,
                 "",
                 List::of,
+                null,
+                null,
                 null,
                 null,
                 ignored -> List.of(),
@@ -235,6 +244,8 @@ public final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandl
                 ToolCatalog::new,
                 "",
                 List::of,
+                null,
+                null,
                 null,
                 null,
                 ignored -> List.of(),
@@ -516,6 +527,21 @@ public final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandl
     @Override
     public List<PromptSection> promptSections() {
         return promptSectionsSupplier.get();
+    }
+
+    /** Captures one atomic extension view yielding matching tools, sections, and contributors. */
+    @Override
+    public RunEngine.TurnCatalogSnapshot captureTurnCatalog() {
+        if (turnCatalogSnapshotSupplier != null) {
+            return turnCatalogSnapshotSupplier.get();
+        }
+        return new RunEngine.TurnCatalogSnapshot(currentToolCatalog(), promptSections(), null);
+    }
+
+    /** Returns the per-session context manager isolating anchor and calibration state. */
+    @Override
+    public ContextManager contextManager() {
+        return contextManager;
     }
 
     /** Returns the optional explicit model output token cap for this run. */

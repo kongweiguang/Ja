@@ -26,6 +26,7 @@ import io.github.kongweiguang.ja.agent.suspension.DueSuspension;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionSubmission;
 import io.github.kongweiguang.ja.ai.error.JaException;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -56,11 +57,24 @@ public final class InMemoryAgentStore implements AgentStore {
             .thenComparing(snapshot -> snapshot.key().userId())
             .thenComparing(SessionSnapshot::sessionId);
 
+    private final Clock clock;
     private final ConcurrentHashMap<SessionKey, SessionState> sessions = new ConcurrentHashMap<>();
     private final Object[] admissionLocks = createLocks();
 
-    /** Creates an empty in-memory agent store. */
+    /** Creates an empty in-memory agent store using the UTC system clock. */
     public InMemoryAgentStore() {
+        this(Clock.systemUTC());
+    }
+
+    /**
+     * Creates an empty in-memory agent store using {@code clock} for timestamps and lease expiry.
+     *
+     * <p>Passing the same clock configured on {@code AgentRuntime} keeps fence/lease checks
+     * consistent under deterministic test clocks (for example {@code ManualClock} or
+     * {@code Clock.fixed(...)}).
+     */
+    public InMemoryAgentStore(Clock clock) {
+        this.clock = Objects.requireNonNull(clock, "clock");
     }
 
     /** Creates an empty session tree or rejects a duplicate identity. */
@@ -68,7 +82,7 @@ public final class InMemoryAgentStore implements AgentStore {
     public SessionSnapshot create(SessionKey key, String title, Map<String, String> metadata) {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(metadata, "metadata");
-        SessionState created = SessionState.create(key, title, metadata);
+        SessionState created = SessionState.create(key, title, metadata, clock);
         sessions.compute(key, (ignored, existing) -> {
             if (existing != null) {
                 throw new SessionConflictException(key.sessionId(), 0L, existing.snapshot().version());
@@ -151,7 +165,7 @@ public final class InMemoryAgentStore implements AgentStore {
                     childKey.sessionId(), 0L, existingBefore.snapshot().version());
         }
         SessionState.SeededBuildResult seeded = SessionState.seeded(
-                childKey, title, metadata, seed, attachments);
+                childKey, title, metadata, seed, attachments, clock);
         sessions.compute(childKey, (ignored, existing) -> {
             if (existing != null) {
                 throw new SessionConflictException(
@@ -318,7 +332,7 @@ public final class InMemoryAgentStore implements AgentStore {
             if (active >= admission.maxConcurrentChildren()) {
                 return Optional.empty();
             }
-            SessionState.ChildBuildResult built = SessionState.fromChildAdmission(admission);
+            SessionState.ChildBuildResult built = SessionState.fromChildAdmission(admission, clock);
             SessionState prior = sessions.putIfAbsent(childKey, built.state());
             if (prior != null) {
                 throw new SessionConflictException(
@@ -358,6 +372,16 @@ public final class InMemoryAgentStore implements AgentStore {
         return mutate(
                 runKey.sessionKey(),
                 state -> state.submit(runKey, batchId, submission, now));
+    }
+
+    /** Atomically cancels an open ({@code OPEN} or {@code READY}) suspension batch for {@code runKey}. */
+    @Override
+    public Optional<SuspensionBatch> cancelOpen(
+            RunKey runKey, String actor, String reason, Instant now) {
+        Objects.requireNonNull(runKey, "runKey");
+        Objects.requireNonNull(now, "now");
+        SessionState state = sessions.get(runKey.sessionKey());
+        return state == null ? Optional.empty() : state.cancelOpen(runKey, actor, reason, now);
     }
 
     /** Scans expired pending suspension items ordered deterministically by {@code itemId}. */

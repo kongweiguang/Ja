@@ -256,7 +256,8 @@ public final class AgentRuntime implements AutoCloseable {
         traceBridge = builder.traceBridge == null
                 ? ExecutionTraceBridge.noop()
                 : builder.traceBridge;
-        store = builder.store;
+        // Resolve clock before store fallback so default InMemoryAgentStore stays lease-aligned.
+        store = builder.store != null ? builder.store : new InMemoryAgentStore(builder.clock);
         liveEventChannel = builder.liveEventChannel == null
                 ? new InMemoryLiveEventChannel()
                 : builder.liveEventChannel;
@@ -345,7 +346,7 @@ public final class AgentRuntime implements AutoCloseable {
                 approvalPolicy,
                 middlewares,
                 traceBridge,
-                null,
+                admissionController::acquireTool,
                 clock);
         recoveryValidator = new RecoveryValidator(
                 this::findProfile,
@@ -1251,9 +1252,30 @@ public final class AgentRuntime implements AutoCloseable {
         }
     }
 
+    /** Captures one atomic extension view yielding aligned tools, sections, and contributors. */
+    private RunEngine.TurnCatalogSnapshot captureTurnCatalog(RunProfile profile) {
+        ExtensionRegistry.CatalogView view = extensionRegistry.currentView();
+        ToolCatalog toolCatalog = extensionRegistry.mergeToolCatalog(baseTools, view);
+        Map<String, PromptSection> merged = new LinkedHashMap<>();
+        for (PromptSection section : basePromptSections) {
+            merged.put(section.name(), section);
+        }
+        if (profile != null) {
+            for (PromptSection section : profile.promptSections()) {
+                merged.put(section.name(), section);
+            }
+        }
+        List<PromptSection> sections =
+                extensionRegistry.mergePromptSections(List.copyOf(merged.values()), view);
+        List<ContextContributor> contributors =
+                extensionRegistry.mergeContextContributors(contextContributors, view);
+        return new RunEngine.TurnCatalogSnapshot(toolCatalog, sections, contributors);
+    }
+
     /** Builds the decoupled collaborator bundle passed into each {@link AgentSession}. */
     private AgentSession.SessionDependencies sessionDependencies() {
         return new AgentSession.SessionDependencies(
+                store,
                 store,
                 store,
                 store,
@@ -1274,6 +1296,7 @@ public final class AgentRuntime implements AutoCloseable {
                 systemPrompt,
                 basePromptSections,
                 extensionRegistry::currentPromptSections,
+                this::captureTurnCatalog,
                 maxTokens,
                 middlewares,
                 executor,
@@ -1578,7 +1601,7 @@ public final class AgentRuntime implements AutoCloseable {
         private ExecutionTraceBridge traceBridge;
         private final List<AgentExtension> extensions = new ArrayList<>();
         private final Set<String> extensionIds = new HashSet<>();
-        private AgentStore store = new InMemoryAgentStore();
+        private AgentStore store;
         private LiveEventChannel liveEventChannel;
         private ContextBudget contextBudget = ContextBudget.defaults();
         private ContextPolicy contextPolicy;

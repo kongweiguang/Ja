@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
@@ -25,6 +26,7 @@ import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -40,9 +42,13 @@ import org.junit.jupiter.api.Test;
 class DockerCommandExecutorTest {
     @Test
     void passesArgvDirectlyWithWorkingDirAndExecutionKey() {
-        AtomicReference<List<String>> captured = new AtomicReference<>();
+        List<List<String>> calls = new ArrayList<>();
         DockerCommandExecutor executor = createExecutor((argv, stdin, timeout, maxBytes, cancel) -> {
-            captured.set(List.copyOf(argv));
+            calls.add(List.copyOf(argv));
+            if (argv.contains(DockerCommandExecutor.VERIFY_WORKDIR_SCRIPT)) {
+                return new DockerCliRunner.DockerCliResult(
+                        0, new byte[0], new byte[0], false, false, Duration.ofMillis(1L));
+            }
             return new DockerCliRunner.DockerCliResult(
                     0,
                     "ok\n".getBytes(StandardCharsets.UTF_8),
@@ -64,6 +70,19 @@ class DockerCommandExecutorTest {
         assertEquals(0, result.exitCode());
         assertEquals("ok\n", result.stdout());
         assertFalse(result.timedOut());
+        assertEquals(2, calls.size());
+        assertEquals(
+                List.of(
+                        "docker",
+                        "exec",
+                        "cid-1",
+                        "sh",
+                        "-c",
+                        DockerCommandExecutor.VERIFY_WORKDIR_SCRIPT,
+                        "--",
+                        "/workspace/sub/dir",
+                        "/workspace"),
+                calls.get(0));
         assertEquals(
                 List.of(
                         "docker",
@@ -75,7 +94,41 @@ class DockerCommandExecutorTest {
                         "cid-1",
                         "echo",
                         "$(id); rm -rf /"),
-                captured.get());
+                calls.get(1));
+    }
+
+    @Test
+    void rejectsSymlinkEscapingWorkingDirectoryBeforeDispatchingCommand() {
+        List<List<String>> calls = new ArrayList<>();
+        DockerCommandExecutor executor = createExecutor((argv, stdin, timeout, maxBytes, cancel) -> {
+            calls.add(List.copyOf(argv));
+            return new DockerCliRunner.DockerCliResult(
+                    45, new byte[0], new byte[0], false, false, Duration.ofMillis(1L));
+        });
+
+        CommandRequest request = new CommandRequest(List.of("ls"), "escape-link", null, "exec-link");
+        CompletionException error = assertThrows(
+                CompletionException.class,
+                () -> executor.execute(request, CancellationToken.none()).toCompletableFuture().join());
+        WorkspaceException cause = assertInstanceOf(WorkspaceException.class, error.getCause());
+        assertEquals(JaErrorCode.EXECUTION_REJECTED, cause.errorCode());
+        assertEquals(1, calls.size());
+        assertTrue(calls.getFirst().contains(DockerCommandExecutor.VERIFY_WORKDIR_SCRIPT));
+    }
+
+    @Test
+    void blankWorkingDirectorySkipsSubdirConfinementCheck() {
+        List<List<String>> calls = new ArrayList<>();
+        DockerCommandExecutor executor = createExecutor((argv, stdin, timeout, maxBytes, cancel) -> {
+            calls.add(List.copyOf(argv));
+            return new DockerCliRunner.DockerCliResult(
+                    0, "ok".getBytes(StandardCharsets.UTF_8), new byte[0], false, false, Duration.ZERO);
+        });
+
+        executor.execute(new CommandRequest(List.of("pwd"), "", null, "exec-root"), CancellationToken.none())
+                .toCompletableFuture()
+                .join();
+        assertEquals(1, calls.size());
     }
 
     @Test
@@ -213,8 +266,9 @@ class DockerCommandExecutorTest {
         });
         assertEquals(
                 DockerCommandExecutor.ExecutionStatus.RUNNING,
-                running.lookupExecution("cid-1", "exec-key$(id)"));
+                running.lookupExecution("exec-key$(id)"));
         List<String> argv = captured.get();
+        assertEquals("cid-1", argv.get(2));
         int scriptIdx = argv.indexOf("-c") + 1;
         assertEquals(DockerCommandExecutor.LOOKUP_EXECUTION_SCRIPT, argv.get(scriptIdx));
         assertFalse(argv.get(scriptIdx).contains("$(id)"));
@@ -226,14 +280,83 @@ class DockerCommandExecutorTest {
                         0, "UNKNOWN\n".getBytes(StandardCharsets.UTF_8), new byte[0], false, false, Duration.ZERO));
         assertEquals(
                 DockerCommandExecutor.ExecutionStatus.UNKNOWN,
-                absent.lookupExecution("cid-1", "exec-missing"));
+                absent.lookupExecution("exec-missing"));
 
         DockerCommandExecutor errored = createExecutor((a, stdin, timeout, maxBytes, cancel) ->
                 new DockerCliRunner.DockerCliResult(
                         125, new byte[0], "daemon down".getBytes(StandardCharsets.UTF_8), false, false, Duration.ZERO));
         assertEquals(
                 DockerCommandExecutor.ExecutionStatus.UNKNOWN,
-                errored.lookupExecution("cid-1", "exec-err"));
+                errored.lookupExecution("exec-err"));
+    }
+
+    @Test
+    void timeoutAndPostDispatchCancelTriggerBestEffortKillWithoutMaskingPrimaryError() {
+        List<List<String>> calls = new ArrayList<>();
+        DockerCommandExecutor timedOut = createExecutor((argv, stdin, timeout, maxBytes, cancel) -> {
+            calls.add(List.copyOf(argv));
+            if (argv.contains(DockerCommandExecutor.KILL_EXECUTION_SCRIPT)) {
+                throw new RuntimeException("kill failed");
+            }
+            return new DockerCliRunner.DockerCliResult(
+                    -1, new byte[0], new byte[0], true, false, Duration.ofSeconds(2L));
+        });
+        CompletionException timeoutErr = assertThrows(
+                CompletionException.class,
+                () -> timedOut.execute(new CommandRequest(List.of("sleep", "60"), "", null, "ek-kill-to"),
+                                CancellationToken.none())
+                        .toCompletableFuture()
+                        .join());
+        assertInstanceOf(ToolOutcomeUnknownException.class, timeoutErr.getCause());
+        assertEquals(2, calls.size());
+        List<String> killArgv = calls.get(1);
+        assertEquals("cid-1", killArgv.get(2));
+        assertEquals(DockerCommandExecutor.KILL_EXECUTION_SCRIPT, killArgv.get(5));
+        assertEquals("--", killArgv.get(6));
+        assertEquals("ek-kill-to", killArgv.get(7));
+
+        calls.clear();
+        TestCancellationToken token = new TestCancellationToken();
+        DockerCommandExecutor cancelled = createExecutor((argv, stdin, timeout, maxBytes, cancel) -> {
+            calls.add(List.copyOf(argv));
+            if (argv.contains(DockerCommandExecutor.KILL_EXECUTION_SCRIPT)) {
+                return new DockerCliRunner.DockerCliResult(
+                        0, new byte[0], new byte[0], false, false, Duration.ZERO);
+            }
+            token.cancel("cancelled mid-run");
+            throw JaException.cancelled("cancelled mid-run");
+        });
+        CompletionException cancelErr = assertThrows(
+                CompletionException.class,
+                () -> cancelled.execute(new CommandRequest(List.of("sleep", "60"), "", null, "ek-kill-c"), token)
+                        .toCompletableFuture()
+                        .join());
+        JaException cancelCause = assertInstanceOf(JaException.class, cancelErr.getCause());
+        assertEquals(JaErrorCode.CANCELLED, cancelCause.errorCode());
+        assertEquals(2, calls.size());
+        assertTrue(calls.get(1).contains(DockerCommandExecutor.KILL_EXECUTION_SCRIPT));
+    }
+
+    @Test
+    void isDaemonDisconnectTightensExit125Matching() {
+        assertTrue(DockerCommandExecutor.isDaemonDisconnect(
+                new DockerCliRunner.DockerCliResult(-1, new byte[0], new byte[0], false, false, Duration.ZERO)));
+        assertTrue(DockerCommandExecutor.isDaemonDisconnect(
+                new DockerCliRunner.DockerCliResult(
+                        125,
+                        new byte[0],
+                        "permission denied while trying to connect to socket".getBytes(StandardCharsets.UTF_8),
+                        false,
+                        false,
+                        Duration.ZERO)));
+        assertFalse(DockerCommandExecutor.isDaemonDisconnect(
+                new DockerCliRunner.DockerCliResult(
+                        125,
+                        new byte[0],
+                        "unknown flag: --bad docker.sock".getBytes(StandardCharsets.UTF_8),
+                        false,
+                        false,
+                        Duration.ZERO)));
     }
 
     private static DockerCommandExecutor createExecutor(DockerCliRunner runner) {

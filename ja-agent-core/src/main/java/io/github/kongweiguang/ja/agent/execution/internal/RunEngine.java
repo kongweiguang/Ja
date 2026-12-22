@@ -2,6 +2,7 @@
 package io.github.kongweiguang.ja.agent.execution.internal;
 
 import io.github.kongweiguang.ja.agent.context.ContextManager;
+import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
 import io.github.kongweiguang.ja.agent.governance.BudgetTracker;
 import io.github.kongweiguang.ja.agent.governance.ExecutionAdmissionController;
 import io.github.kongweiguang.ja.agent.governance.LoopGuardEngine;
@@ -34,6 +35,7 @@ import io.github.kongweiguang.ja.agent.execution.intent.ToolIntent;
 import io.github.kongweiguang.ja.agent.execution.intent.ToolIntentState;
 import io.github.kongweiguang.ja.agent.middleware.AgentMiddleware;
 import io.github.kongweiguang.ja.agent.middleware.ContextContribution;
+import io.github.kongweiguang.ja.agent.middleware.ContextContributor;
 import io.github.kongweiguang.ja.agent.middleware.TurnDecision;
 import io.github.kongweiguang.ja.agent.output.OutputAttempt;
 import io.github.kongweiguang.ja.agent.output.OutputCandidate;
@@ -73,6 +75,8 @@ import io.github.kongweiguang.ja.agent.suspension.ItemState;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionItem;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionState;
+import io.github.kongweiguang.ja.agent.tool.AgentTool;
+import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolCatalog;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.trace.ExecutionTraceBridge;
@@ -116,6 +120,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionException;
@@ -230,6 +235,27 @@ public final class RunEngine {
     }
 
     /**
+     * Atomic per-turn extension view so tools, prompt sections, and context contributors all
+     * observe the exact same snapshot even if an extension refreshes mid-turn.
+     *
+     * @author kongweiguang
+     * @param toolCatalog merged tool catalog snapshot for this turn
+     * @param promptSections merged prompt sections derived from the same extension view
+     * @param contextContributors optional merged context contributors; null uses planner default
+     */
+    public record TurnCatalogSnapshot(
+            ToolCatalog toolCatalog,
+            List<PromptSection> promptSections,
+            List<ContextContributor> contextContributors) {
+        /** Validates required catalog and freezes section and contributor collections. */
+        public TurnCatalogSnapshot {
+            Objects.requireNonNull(toolCatalog, "toolCatalog");
+            promptSections = promptSections == null ? List.of() : List.copyOf(promptSections);
+            contextContributors = contextContributors == null ? null : List.copyOf(contextContributors);
+        }
+    }
+
+    /**
      * Minimal handle contract bridging {@link RunEngine} to a live run facade without exposing
      * {@code AgentSession} or {@code DefaultAgentRun} internals.
      *
@@ -280,6 +306,16 @@ public final class RunEngine {
 
         /** Returns an optional sampling temperature for model requests. */
         default Double temperature() {
+            return null;
+        }
+
+        /** Captures one atomic extension view for the current turn. */
+        default TurnCatalogSnapshot captureTurnCatalog() {
+            return new TurnCatalogSnapshot(currentToolCatalog(), promptSections(), null);
+        }
+
+        /** Returns the per-session context manager isolating anchor and calibration state. */
+        default ContextManager contextManager() {
             return null;
         }
     }
@@ -367,8 +403,16 @@ public final class RunEngine {
             return null;
         }
         if (storedRun.state() == RunState.SUSPENDED) {
-            handle.transitionState(RunState.SUSPENDED);
-            return null;
+            RunCheckpoint suspendedCheckpoint = deps.runExecutionStore().findCheckpoint(runKey).orElse(null);
+            boolean cancelledBatch = suspendedCheckpoint != null
+                    && suspendedCheckpoint.batchId() != null
+                    && deps.suspensionStore().findBatch(runKey, suspendedCheckpoint.batchId())
+                            .map(batch -> batch.state() == SuspensionState.CANCELLED)
+                            .orElse(false);
+            if (!cancelledBatch) {
+                handle.transitionState(RunState.SUSPENDED);
+                return null;
+            }
         }
         RunCheckpoint checkpoint = deps.runExecutionStore().findCheckpoint(runKey)
                 .orElseThrow(() -> JaException.internalError(
@@ -504,12 +548,13 @@ public final class RunEngine {
                 null,
                 List.of());
 
+        TurnCatalogSnapshot turnCatalog = ensureTurnCatalog(segment);
         if (segment.cachedContributions == null) {
             segment.cachedContributions = deps.requestPlanner()
-                    .collectContributions(turnContext, segment.cancelToken);
+                    .collectContributions(turnContext, segment.cancelToken, turnCatalog.contextContributors());
         }
 
-        PlannedRequest planned = planTurnRequest(segment, turnContext, planningView);
+        PlannedRequest planned = planTurnRequest(segment, turnContext, planningView, turnCatalog);
         if (deps.contextPolicy().autoEnabled()
                 && !segment.thresholdCompactionAttempted
                 && planned.estimatedUsage().exceedsTrigger()) {
@@ -525,12 +570,12 @@ public final class RunEngine {
             }
             if (outcome.isApplied()) {
                 commitCompaction(segment, outcome, CompactionTrigger.THRESHOLD, false);
-                deps.contextManager().invalidateAnchor();
+                contextManager(segment).invalidateAnchor();
                 SessionReadView refreshed = deps.sessionStore().readActive(segment.runKey.sessionKey());
                 segment.session = refreshed.session();
                 SessionReadView refreshedPlanning =
                         augmentWithPendingMessages(refreshed, segment.pendingTurnMessages);
-                planned = planTurnRequest(segment, turnContext, refreshedPlanning);
+                planned = planTurnRequest(segment, turnContext, refreshedPlanning, turnCatalog);
             }
         }
 
@@ -545,7 +590,9 @@ public final class RunEngine {
                 planned.request().model(),
                 planned.requestFingerprint(),
                 false,
-                segment.checkpoint.turn().overflowRecoveryAttempts());
+                segment.checkpoint.turn().overflowRecoveryAttempts(),
+                planned.executableTools(),
+                false);
         RunCheckpoint nextCheckpoint = new RunCheckpoint(
                 segment.runKey,
                 segment.run.revision() + 1L,
@@ -722,11 +769,15 @@ public final class RunEngine {
             closeUnexecutedBatchAndFinalize(segment, assistant, "Operation aborted", true);
             return;
         }
+        TurnCatalogSnapshot turnCatalog = ensureTurnCatalog(segment);
+        String batchId = "batch-" + UUID.randomUUID();
         PreparedToolBatch prepared = deps.toolBatchPreflight().prepare(
                 segment.runKey,
                 segment.checkpoint.profile(),
-                segment.handle.currentToolCatalog(),
+                turnCatalog.toolCatalog(),
                 assistant,
+                batchId,
+                segment.checkpoint.turn().executableTools(),
                 segment.cancelToken);
         if (segment.lease.isFenceLost()) {
             return;
@@ -800,13 +851,24 @@ public final class RunEngine {
     private void handleExecuteTools(SegmentState segment) {
         String batchId = segment.checkpoint.batchId();
         if (batchId == null) {
-            advancePhaseOnly(segment, ExecutionPhase.FINALIZE_TURN, segment.run.state(), null);
-            return;
+            if (segment.isCancelled()) {
+                transitionToFinalizeCancelled(segment);
+                return;
+            }
+            throw JaException.internalError(
+                    "EXECUTE_TOOLS checkpoint is missing batchId for run " + segment.runKey.runId(),
+                    null);
         }
         List<ToolIntent> batchIntents = deps.runExecutionStore().findIntents(segment.runKey, batchId);
         if (batchIntents.isEmpty()) {
-            advancePhaseOnly(segment, ExecutionPhase.FINALIZE_TURN, segment.run.state(), null);
-            return;
+            if (segment.isCancelled()) {
+                transitionToFinalizeCancelled(segment);
+                return;
+            }
+            throw JaException.internalError(
+                    "EXECUTE_TOOLS batch '" + batchId + "' has no persisted intents for run "
+                            + segment.runKey.runId(),
+                    null);
         }
 
         String consumedSuspensionBatchId = null;
@@ -847,6 +909,10 @@ public final class RunEngine {
             return;
         }
 
+        ToolCatalog toolCatalog = ensureTurnCatalog(segment).toolCatalog();
+        batchIntents = enforceApprovalDefenseInDepth(
+                segment, batchIntents, toolCatalog, suspensionOpt.orElse(null));
+
         ToolBatchExecutor.IntentLifecycleListener lifecycle = durableIntentListener(segment);
         boolean authorized = !segment.isCancelled() && !segment.lease.isFenceLost();
         ToolBatchExecutor.BatchOutcome outcome;
@@ -854,7 +920,7 @@ public final class RunEngine {
             outcome = deps.toolBatchExecutor().execute(
                     segment.runKey,
                     batchIntents,
-                    segment.handle.currentToolCatalog(),
+                    toolCatalog,
                     segment.checkpoint.profile().toolExecutionPolicy(),
                     segment.cancelToken,
                     authorized,
@@ -862,6 +928,8 @@ public final class RunEngine {
                     lifecycle);
         } catch (ToolBatchExecutor.IntentFenceLostException fenceLost) {
             LOGGER.info("Aborting tool batch execution after losing fence for run {}", segment.runKey);
+            segment.finished = true;
+            segment.cancelToken.cancel("Execution fence lost during tool batch");
             return;
         }
         if (segment.lease.isFenceLost()) {
@@ -894,6 +962,16 @@ public final class RunEngine {
                 ? segment.budgetTracker.settle(null, null, Usage.ZERO, 0, executedCount)
                 : segment.budgetTracker.snapshot(segment.currentActiveDuration());
         List<SessionEntry> resultEntries = buildMessageEntries(segment, outcome.messages());
+        TurnSnapshot currentTurn = segment.checkpoint.turn();
+        TurnSnapshot committedTurn = new TurnSnapshot(
+                currentTurn.turnIndex(),
+                currentTurn.attemptId(),
+                currentTurn.model(),
+                currentTurn.requestFingerprint(),
+                currentTurn.visibleOutputEmitted(),
+                currentTurn.overflowRecoveryAttempts(),
+                currentTurn.executableTools(),
+                outcome.terminate());
         RunCheckpoint nextCheckpoint = new RunCheckpoint(
                 segment.runKey,
                 segment.run.revision() + 1L,
@@ -903,10 +981,12 @@ public final class RunEngine {
                 segment.checkpoint.assistantEntryId(),
                 null,
                 segment.checkpoint.profile(),
-                segment.checkpoint.turn(),
+                committedTurn,
                 accounting,
                 segment.checkpoint.output(),
                 segment.checkpoint.queues());
+        List<JournalEventDraft> commitEvents = buildToolBatchMilestones(
+                segment, batchId, outcome.intents(), resultEntries);
         segment.commit(new RunCommit.CommitToolBatch(
                 segment.runKey,
                 segment.run.revision(),
@@ -918,13 +998,7 @@ public final class RunEngine {
                 ExecutionPhase.FINALIZE_TURN,
                 nextCheckpoint,
                 accounting,
-                List.of(milestoneDraft(
-                        "tool.batch_committed",
-                        segment.checkpoint.assistantEntryId(),
-                        JsonObject.builder()
-                                .put("batchId", batchId)
-                                .put("count", resultEntries.size())
-                                .build()))));
+                commitEvents));
         segment.lastToolResults = outcome.messages();
         segment.returnDirectRequested = outcome.terminate();
     }
@@ -946,16 +1020,20 @@ public final class RunEngine {
                 : segment.lastToolResults;
         int turnIndex = segment.checkpoint.turnIndex();
 
-        boolean syntheticOutputTurn = assistant != null && allSyntheticStructuredOutputCalls(assistant);
+        ModelRef turnModel = segment.checkpoint.turn().model() != null
+                ? segment.checkpoint.turn().model()
+                : segment.checkpoint.profile().defaultModel();
+        OutputContract<?> contract = segment.handle.outputContract();
+        boolean syntheticOutputTurn = contract != null
+                && assistant != null
+                && allSyntheticStructuredOutputCalls(assistant)
+                && isToolFallbackStrategyActive(segment, turnModel, contract);
         RunAccounting accounting = segment.budgetTracker.recordTurnCompleted();
         List<UserMessage> steeringAdditions = new ArrayList<>();
         if (!syntheticOutputTurn) {
             evaluateLoopGuard(segment, assistant, toolResults, turnIndex, steeringAdditions);
         }
 
-        ModelRef turnModel = segment.checkpoint.turn().model() != null
-                ? segment.checkpoint.turn().model()
-                : segment.checkpoint.profile().defaultModel();
         TurnContext turnContext = new TurnContext(
                 segment.runKey.sessionKey(),
                 segment.runKey,
@@ -984,7 +1062,6 @@ public final class RunEngine {
         }
 
         OutputProgress nextOutputProgress = segment.checkpoint.output();
-        OutputContract<?> contract = segment.handle.outputContract();
         boolean awaitingCorrection = false;
         if (contract != null && assistant != null && !segment.returnDirectRequested) {
             OutputCheckOutcome check = evaluateStructuredOutput(segment, assistant, contract);
@@ -1027,6 +1104,13 @@ public final class RunEngine {
             PendingQueues nextQueues = new PendingQueues(List.of(), mergedFollowUp);
             advanceToNextTurn(segment, turnIndex + 1, nextOutputProgress, nextQueues, accounting);
             return;
+        }
+
+        if (contract != null && !segment.returnDirectRequested && segment.validatedStructuredValue == null) {
+            throw JaException.outputValidationFailed(
+                    "Structured output contract '"
+                            + contract.id()
+                            + "' was not satisfied before run completion");
         }
 
         RunCheckpoint finalCheckpoint = new RunCheckpoint(
@@ -1191,16 +1275,19 @@ public final class RunEngine {
 
     /** Invokes {@link RequestPlanner} reusing cached contributions so replans never double-fetch. */
     private PlannedRequest planTurnRequest(
-            SegmentState segment, TurnContext turnContext, SessionReadView planningView) {
+            SegmentState segment,
+            TurnContext turnContext,
+            SessionReadView planningView,
+            TurnCatalogSnapshot turnCatalog) {
         OutputContract<?> contract = segment.handle.outputContract();
         long schemaTokens = contract == null ? 0L : Math.max(1L, contract.schema().toString().length() / 4L);
         TurnPlanningInput input = new TurnPlanningInput(
                 turnContext,
                 segment.checkpoint.profile(),
                 planningView,
-                segment.handle.currentToolCatalog(),
+                turnCatalog.toolCatalog(),
                 segment.handle.systemPrompt(),
-                segment.handle.promptSections(),
+                turnCatalog.promptSections(),
                 segment.cachedContributions,
                 null,
                 null,
@@ -1208,7 +1295,8 @@ public final class RunEngine {
                 segment.handle.maxTokens(),
                 schemaTokens,
                 segment.cancelToken);
-        return deps.requestPlanner().prepare(input);
+        return deps.requestPlanner().prepare(
+                input, contextManager(segment), turnCatalog.contextContributors());
     }
 
     /** Rebuilds the {@link PlannedRequest} when a segment recovers directly into {@code CALL_MODEL}. */
@@ -1235,13 +1323,28 @@ public final class RunEngine {
                 profile.profileId(),
                 null,
                 List.of());
+        TurnCatalogSnapshot turnCatalog = ensureTurnCatalog(segment);
         if (segment.cachedContributions == null) {
             segment.cachedContributions = deps.requestPlanner()
-                    .collectContributions(turnContext, segment.cancelToken);
+                    .collectContributions(turnContext, segment.cancelToken, turnCatalog.contextContributors());
         }
-        PlannedRequest planned = planTurnRequest(segment, turnContext, planningView);
+        PlannedRequest planned = planTurnRequest(segment, turnContext, planningView, turnCatalog);
         segment.currentPlannedRequest = planned;
         return planned;
+    }
+
+    /** Captures one atomic extension view per turn so tools, sections, and contributors stay aligned. */
+    private TurnCatalogSnapshot ensureTurnCatalog(SegmentState segment) {
+        if (segment.turnCatalogSnapshot == null) {
+            segment.turnCatalogSnapshot = segment.handle.captureTurnCatalog();
+        }
+        return segment.turnCatalogSnapshot;
+    }
+
+    /** Returns the per-session {@link ContextManager} when provided, falling back to engine default. */
+    private ContextManager contextManager(SegmentState segment) {
+        ContextManager sessionManager = segment.handle.contextManager();
+        return sessionManager != null ? sessionManager : deps.contextManager();
     }
 
     /** Executes compaction, always settles summary usage, and always emits both lifecycle events. */
@@ -1291,7 +1394,9 @@ public final class RunEngine {
                         currentTurn.model(),
                         currentTurn.requestFingerprint(),
                         false,
-                        currentTurn.overflowRecoveryAttempts() + 1)
+                        currentTurn.overflowRecoveryAttempts() + 1,
+                        currentTurn.executableTools(),
+                        false)
                 : currentTurn;
         RunAccounting accounting = segment.budgetTracker.snapshot(segment.currentActiveDuration());
         RunCheckpoint nextCheckpoint = new RunCheckpoint(
@@ -1350,7 +1455,7 @@ public final class RunEngine {
             return false;
         }
         commitCompaction(segment, outcome, CompactionTrigger.OVERFLOW, true);
-        deps.contextManager().invalidateAnchor();
+        contextManager(segment).invalidateAnchor();
         RunCheckpoint backToPrepare = new RunCheckpoint(
                 segment.runKey,
                 segment.run.revision() + 1L,
@@ -1524,7 +1629,7 @@ public final class RunEngine {
         if (assistant.usage() == null || Usage.ZERO.equals(assistant.usage())) {
             return;
         }
-        deps.contextManager().recordProviderUsage(
+        contextManager(segment).recordProviderUsage(
                 model,
                 model.api(),
                 planned.requestFingerprint(),
@@ -1549,9 +1654,11 @@ public final class RunEngine {
         int assistantOffset = toAppend.size();
         toAppend.add(assistant);
 
-        boolean syntheticOutputOnly = segment.handle.outputContract() != null
+        OutputContract<?> contract = segment.handle.outputContract();
+        boolean syntheticOutputOnly = contract != null
                 && assistant.hasToolCalls()
-                && allSyntheticStructuredOutputCalls(assistant);
+                && allSyntheticStructuredOutputCalls(assistant)
+                && isToolFallbackStrategyActive(segment, candidate, contract);
         boolean unexecutedToolCalls = !syntheticOutputOnly
                 && assistant.hasToolCalls()
                 && (assistant.stopReason() == StopReason.LENGTH
@@ -1601,13 +1708,18 @@ public final class RunEngine {
         PendingQueues remainingQueues = segment.consumingFollowUp
                 ? new PendingQueues(segment.checkpoint.queues().steering(), List.of())
                 : new PendingQueues(List.of(), segment.checkpoint.queues().followUp());
+        Set<String> executableTools = segment.currentPlannedRequest != null
+                ? segment.currentPlannedRequest.executableTools()
+                : segment.checkpoint.turn().executableTools();
         TurnSnapshot updatedTurn = new TurnSnapshot(
                 segment.checkpoint.turnIndex(),
                 attemptId,
                 candidate,
                 segment.checkpoint.turn().requestFingerprint(),
                 true,
-                segment.checkpoint.turn().overflowRecoveryAttempts());
+                segment.checkpoint.turn().overflowRecoveryAttempts(),
+                executableTools,
+                false);
         RunCheckpoint nextCheckpoint = new RunCheckpoint(
                 segment.runKey,
                 segment.run.revision() + 1L,
@@ -1643,6 +1755,71 @@ public final class RunEngine {
         segment.lastAssistantMessage = assistant;
         segment.lastToolResults = closedResults;
         segment.lastTurnUsage = assistant.usage();
+    }
+
+    /**
+     * Defense-in-depth gate ensuring no non-terminal intent for an approval-required tool can
+     * enter {@link ToolBatchExecutor} without an explicitly approved {@link ApprovalAnswer}.
+     */
+    private List<ToolIntent> enforceApprovalDefenseInDepth(
+            SegmentState segment,
+            List<ToolIntent> intents,
+            ToolCatalog toolCatalog,
+            SuspensionBatch suspension) {
+        Map<String, SuspensionItem> itemsByIntentId = new LinkedHashMap<>();
+        if (suspension != null) {
+            for (SuspensionItem item : suspension.items()) {
+                if (item.intentId() != null) {
+                    itemsByIntentId.put(item.intentId(), item);
+                }
+            }
+        }
+        Instant now = deps.clock().instant();
+        List<ToolIntent> checked = new ArrayList<>(intents.size());
+        for (ToolIntent intent : intents) {
+            if (intent.state().isTerminal() || intent.state() == ToolIntentState.OUTCOME_UNKNOWN) {
+                checked.add(intent);
+                continue;
+            }
+            AgentTool tool = toolCatalog.find(intent.toolName()).orElse(null);
+            if (tool == null || !deps.approvalPolicy().requiresApproval(tool)) {
+                checked.add(intent);
+                continue;
+            }
+            SuspensionItem item = itemsByIntentId.get(intent.intentId());
+            boolean explicitlyApproved = item != null
+                    && item.state() == ItemState.ANSWERED
+                    && item.answer() instanceof ApprovalAnswer approval
+                    && approval.approved();
+            if (explicitlyApproved) {
+                checked.add(intent);
+                continue;
+            }
+            if (intent.state() == ToolIntentState.RUNNING) {
+                String reason = "In-flight tool '" + intent.toolName()
+                        + "' requires explicit approval that is missing";
+                ToolIntent unknown = persistAndReturnIntentState(
+                        segment, intent, ToolIntentState.OUTCOME_UNKNOWN, null, now);
+                segment.handle.emit(new AgentEvent.ToolOutcomeUnknown(
+                        segment.runKey,
+                        unknown.batchId(),
+                        unknown.callIndex(),
+                        unknown.toolCallId(),
+                        unknown.toolName(),
+                        unknown.executionKey(),
+                        safeError(reason)));
+                checked.add(unknown);
+            } else {
+                String reason = safeError(
+                        "Tool '" + intent.toolName() + "' requires explicit approval before execution");
+                ToolResult rejectedResult = ToolResult.error(reason);
+                ToolIntent rejected = persistAndReturnIntentState(
+                        segment, intent, ToolIntentState.REJECTED, rejectedResult, now);
+                emitToolClosed(segment, rejected, rejectedResult);
+                checked.add(rejected);
+            }
+        }
+        return checked;
     }
 
     /** Translates resolved {@link SuspensionItem} payloads onto their linked {@link ToolIntent}s. */
@@ -1866,7 +2043,7 @@ public final class RunEngine {
                 : segment.checkpoint.profile().defaultModel();
         ModelProvider provider = deps.providerRegistry().resolve(model);
         ModelCapabilities caps = provider.capabilities(model).intersect(model.capabilities());
-        boolean hasBusinessTools = !segment.handle.currentToolCatalog().isEmpty();
+        boolean hasBusinessTools = !ensureTurnCatalog(segment).toolCatalog().isEmpty();
         StructuredOutputStrategy strategy = deps.structuredOutputCoordinator()
                 .selectStrategy(effectiveContract, caps, hasBusinessTools);
         OutputCandidate candidate = strategy.extract(assistant, effectiveContract);
@@ -1932,6 +2109,7 @@ public final class RunEngine {
                 List.of()));
         segment.cachedContributions = null;
         segment.currentPlannedRequest = null;
+        segment.turnCatalogSnapshot = null;
         segment.thresholdCompactionAttempted = false;
         segment.turnStartedEmitted = false;
         segment.lastToolResults = List.of();
@@ -2015,12 +2193,19 @@ public final class RunEngine {
         segment.lastToolResults = closed.messages();
     }
 
-    /** Closes any non-terminal intents in an active batch as cancelled before finalizing. */
+    /**
+     * Closes non-terminal intents during cancellation; in-flight {@code RUNNING} intents whose tool
+     * is missing or not read-only/{@code SAFE} transition to {@code OUTCOME_UNKNOWN} and park the
+     * run instead of falsely reporting a clean cancellation or failure.
+     */
     private void cancelUnresolvedBatchAndFinalize(
             SegmentState segment, List<ToolIntent> intents) {
         Instant now = deps.clock().instant();
+        ToolCatalog toolCatalog = ensureTurnCatalog(segment).toolCatalog();
         List<ToolIntent> closedIntents = new ArrayList<>(intents.size());
+        List<ToolIntent> newlyClosed = new ArrayList<>();
         List<Message> closedMessages = new ArrayList<>(intents.size());
+        boolean hasOutcomeUnknown = false;
         for (ToolIntent intent : intents) {
             if (intent.state().isTerminal()) {
                 ToolResult existing = intent.result() != null
@@ -2036,6 +2221,33 @@ public final class RunEngine {
                         existing.duration()));
                 continue;
             }
+            if (intent.state() == ToolIntentState.OUTCOME_UNKNOWN) {
+                hasOutcomeUnknown = true;
+                closedIntents.add(intent);
+                continue;
+            }
+            if (intent.state() == ToolIntentState.RUNNING) {
+                AgentTool tool = toolCatalog.find(intent.toolName()).orElse(null);
+                boolean safe = tool != null
+                        && (tool.flags().readOnly() || tool.flags().replayPolicy() == ReplayPolicy.SAFE);
+                if (!safe) {
+                    hasOutcomeUnknown = true;
+                    String reason = "Operation aborted while unsafe in-flight tool '"
+                            + intent.toolName() + "' was running; outcome may be unknown";
+                    ToolIntent unknown = persistAndReturnIntentState(
+                            segment, intent, ToolIntentState.OUTCOME_UNKNOWN, null, now);
+                    segment.handle.emit(new AgentEvent.ToolOutcomeUnknown(
+                            segment.runKey,
+                            unknown.batchId(),
+                            unknown.callIndex(),
+                            unknown.toolCallId(),
+                            unknown.toolName(),
+                            unknown.executionKey(),
+                            safeError(reason)));
+                    closedIntents.add(unknown);
+                    continue;
+                }
+            }
             ToolResult error = ToolResult.error("Operation aborted");
             ToolIntentState targetState = intent.state() == ToolIntentState.RUNNING
                     ? ToolIntentState.FAILED
@@ -2043,6 +2255,7 @@ public final class RunEngine {
             ToolIntent updated = copyIntent(intent, targetState, intent.attempt(), error, now);
             emitToolClosed(segment, updated, error);
             closedIntents.add(updated);
+            newlyClosed.add(updated);
             closedMessages.add(new ToolResultMessage(
                     updated.toolCallId(),
                     updated.toolName(),
@@ -2050,6 +2263,34 @@ public final class RunEngine {
                     true,
                     now,
                     Duration.ZERO));
+        }
+        if (hasOutcomeUnknown) {
+            for (ToolIntent closed : newlyClosed) {
+                persistAndReturnIntentState(
+                        segment, closed, closed.state(), closed.result(), now);
+            }
+            RunAccounting accounting = segment.budgetTracker.snapshot(segment.currentActiveDuration());
+            RunCheckpoint blockedCheckpoint =
+                    withAccounting(segment.checkpoint, accounting, segment.run.revision() + 1L);
+            segment.commit(new RunCommit.AdvancePhase(
+                    segment.runKey,
+                    segment.run.revision(),
+                    segment.session.tipEntryId(),
+                    segment.lease.currentFence(),
+                    ExecutionPhase.EXECUTE_TOOLS,
+                    RunState.OUTCOME_UNKNOWN,
+                    blockedCheckpoint,
+                    List.of(milestoneDraft(
+                            "tool.outcome_unknown",
+                            segment.checkpoint.assistantEntryId(),
+                            JsonObject.builder()
+                                    .put("batchId", segment.checkpoint.batchId() == null
+                                            ? ""
+                                            : segment.checkpoint.batchId())
+                                    .build()))));
+            segment.handle.transitionState(RunState.OUTCOME_UNKNOWN);
+            segment.finished = true;
+            return;
         }
         List<SessionEntry> entries = buildMessageEntries(segment, closedMessages);
         RunAccounting accounting = segment.budgetTracker.snapshot(segment.currentActiveDuration());
@@ -2124,8 +2365,11 @@ public final class RunEngine {
         return null;
     }
 
-    /** Rebuilds last assistant message and tool results when recovering straight into {@code FINALIZE_TURN}. */
+    /** Rebuilds last assistant message, tool results, and {@code returnDirect} flag on recovery. */
     private void rehydrateTurnArtifactsIfMissing(SegmentState segment) {
+        if (!segment.returnDirectRequested && segment.checkpoint.turn().returnDirectRequested()) {
+            segment.returnDirectRequested = true;
+        }
         if (segment.lastAssistantMessage != null) {
             return;
         }
@@ -2194,6 +2438,62 @@ public final class RunEngine {
             }
         }
         return true;
+    }
+
+    /**
+     * Checks whether synthetic structured-output tool handling is actually enabled for this model
+     * route, preventing a {@code NATIVE_JSON_SCHEMA} run from bypassing validation on stray tool
+     * calls named {@code ja_structured_output}.
+     */
+    private boolean isToolFallbackStrategyActive(
+            SegmentState segment, ModelRef model, OutputContract<?> contract) {
+        OutputContract<?> effectiveContract = segment.nativeFallbackUsed
+                ? contract.withStrategy(OutputStrategyMode.TOOL_FALLBACK)
+                : contract;
+        ModelProvider provider = deps.providerRegistry().resolve(model);
+        ModelCapabilities caps = provider.capabilities(model).intersect(model.capabilities());
+        boolean hasBusinessTools = !ensureTurnCatalog(segment).toolCatalog().isEmpty();
+        return deps.structuredOutputCoordinator()
+                .selectStrategy(effectiveContract, caps, hasBusinessTools)
+                .mode() == OutputStrategyMode.TOOL_FALLBACK;
+    }
+
+    /**
+     * Builds durable milestone drafts for one committed tool batch, recording per-intent
+     * {@code tool.execution_end} events before {@code tool.batch_committed} so late SSE replay
+     * consumers observe every completed tool without relying on ephemeral live delivery.
+     */
+    private static List<JournalEventDraft> buildToolBatchMilestones(
+            SegmentState segment,
+            String batchId,
+            List<ToolIntent> intents,
+            List<SessionEntry> resultEntries) {
+        List<JournalEventDraft> events = new ArrayList<>(intents.size() + 1);
+        for (int index = 0; index < intents.size(); index++) {
+            ToolIntent intent = intents.get(index);
+            if (intent.result() == null) {
+                continue;
+            }
+            String entryId = index < resultEntries.size()
+                    ? resultEntries.get(index).id()
+                    : segment.checkpoint.assistantEntryId();
+            events.add(milestoneDraft(
+                    "tool.execution_end",
+                    entryId,
+                    AgentEventWireCodec.encodeToolExecutionEndPayload(
+                            intent.toolCallId(),
+                            intent.toolName(),
+                            intent.executionKey(),
+                            intent.result())));
+        }
+        events.add(milestoneDraft(
+                "tool.batch_committed",
+                segment.checkpoint.assistantEntryId(),
+                JsonObject.builder()
+                        .put("batchId", batchId)
+                        .put("count", resultEntries.size())
+                        .build()));
+        return List.copyOf(events);
     }
 
     /** Formats a {@link ChildWaitResult} into compact redacted JSON for the model. */
@@ -2409,6 +2709,7 @@ public final class RunEngine {
 
         private List<ContextContribution> cachedContributions;
         private PlannedRequest currentPlannedRequest;
+        private TurnCatalogSnapshot turnCatalogSnapshot;
         private List<UserMessage> pendingTurnMessages = List.of();
         private boolean consumingFollowUp;
         private boolean thresholdCompactionAttempted;

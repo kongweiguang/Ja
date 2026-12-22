@@ -256,6 +256,35 @@ public final class AgentEventWireCodec {
      * @return immutable redacted copy (empty when {@code raw} is {@code null})
      */
     public JsonObject sanitizeObject(JsonObject raw) {
+        return sanitizeJsonObject(raw);
+    }
+
+    /**
+     * Encodes a durable {@code tool.execution_end} milestone payload with redacted content and
+     * details so journal commits and live SSE frames share the exact same schema.
+     *
+     * @param toolCallId provider-assigned tool call identifier
+     * @param toolName resolved tool name
+     * @param executionKey stable idempotency key for deduplication
+     * @param result settled tool result
+     * @return immutable redacted milestone payload JSON
+     */
+    public static JsonObject encodeToolExecutionEndPayload(
+            String toolCallId, String toolName, String executionKey, ToolResult result) {
+        Objects.requireNonNull(toolCallId, "toolCallId");
+        Objects.requireNonNull(toolName, "toolName");
+        Objects.requireNonNull(executionKey, "executionKey");
+        Objects.requireNonNull(result, "result");
+        return JsonObject.builder()
+                .put("toolCallId", toolCallId)
+                .put("toolName", toolName)
+                .put("executionKey", executionKey)
+                .put("result", toolResultToJson(result))
+                .build();
+    }
+
+    /** Recursively redacts credential-bearing keys and secret-like strings in any JSON object. */
+    private static JsonObject sanitizeJsonObject(JsonObject raw) {
         if (raw == null) {
             return JsonObject.empty();
         }
@@ -371,12 +400,8 @@ public final class AgentEventWireCodec {
                     .put("toolName", e.toolName())
                     .put("partial", toolResultToJson(e.partial()))
                     .build();
-            case AgentEvent.ToolExecutionEnd e -> JsonObject.builder()
-                    .put("toolCallId", e.toolCallId())
-                    .put("toolName", e.toolName())
-                    .put("executionKey", e.executionKey())
-                    .put("result", toolResultToJson(e.result()))
-                    .build();
+            case AgentEvent.ToolExecutionEnd e -> encodeToolExecutionEndPayload(
+                    e.toolCallId(), e.toolName(), e.executionKey(), e.result());
             case AgentEvent.ToolOutcomeUnknown e -> JsonObject.builder()
                     .put("batchId", e.batchId())
                     .put("callIndex", e.callIndex())
@@ -584,7 +609,7 @@ public final class AgentEventWireCodec {
     }
 
     /** Encodes ordered content blocks while redacting binary attachment bodies and tool secrets. */
-    private JsonArray contentBlocksToJson(List<ContentBlock> blocks) {
+    private static JsonArray contentBlocksToJson(List<ContentBlock> blocks) {
         List<JsonValue> values = new ArrayList<>(blocks.size());
         for (ContentBlock block : blocks) {
             values.add(contentBlockToJson(block));
@@ -593,7 +618,7 @@ public final class AgentEventWireCodec {
     }
 
     /** Encodes one {@link ContentBlock} safely for wire delivery. */
-    private JsonObject contentBlockToJson(ContentBlock block) {
+    private static JsonObject contentBlockToJson(ContentBlock block) {
         return switch (block) {
             case TextContent t -> {
                 JsonObject.Builder b = JsonObject.builder()
@@ -615,7 +640,7 @@ public final class AgentEventWireCodec {
                         .put("type", "tool_call")
                         .put("id", tc.id())
                         .put("name", tc.name())
-                        .put("arguments", sanitizeObject(tc.arguments()));
+                        .put("arguments", sanitizeJsonObject(tc.arguments()));
                 putOptionalSanitizedString(b, "argumentsError", tc.argumentsError());
                 yield b.build();
             }
@@ -638,7 +663,7 @@ public final class AgentEventWireCodec {
     }
 
     /** Encodes a {@link ToolResult} with recursively redacted details and content. */
-    private JsonObject toolResultToJson(ToolResult result) {
+    private static JsonObject toolResultToJson(ToolResult result) {
         return JsonObject.builder()
                 .put("content", contentBlocksToJson(result.content()))
                 .put("details", result.details() == null ? JsonNull.INSTANCE : sanitizeValue(result.details()))
@@ -959,12 +984,12 @@ public final class AgentEventWireCodec {
     }
 
     /** Recursively sanitizes any {@link JsonValue} subtype. */
-    private JsonValue sanitizeValue(JsonValue value) {
+    private static JsonValue sanitizeValue(JsonValue value) {
         if (value == null || value instanceof JsonNull) {
             return JsonNull.INSTANCE;
         }
         return switch (value) {
-            case JsonObject obj -> sanitizeObject(obj);
+            case JsonObject obj -> sanitizeJsonObject(obj);
             case JsonArray arr -> {
                 List<JsonValue> copy = new ArrayList<>(arr.size());
                 for (JsonValue element : arr.values()) {

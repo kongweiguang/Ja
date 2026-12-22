@@ -4,7 +4,6 @@ package io.github.kongweiguang.ja.agent.store.jdbc;
 import io.github.kongweiguang.ja.agent.execution.ExecutionPhase;
 import io.github.kongweiguang.ja.agent.execution.RunCheckpoint;
 import io.github.kongweiguang.ja.agent.governance.RunAccounting;
-import io.github.kongweiguang.ja.agent.execution.intent.OutcomeDisposition;
 import io.github.kongweiguang.ja.agent.execution.intent.OutcomeResolutionRequest;
 import io.github.kongweiguang.ja.agent.execution.intent.ToolIntent;
 import io.github.kongweiguang.ja.agent.execution.intent.ToolIntentState;
@@ -72,6 +71,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -95,8 +95,6 @@ import javax.sql.DataSource;
 public final class JdbcAgentStore implements AgentStore {
     /** Reserved actor identity accepted for trusted clock-driven suspension expirations. */
     private static final String SYSTEM_EXPIRY_ACTOR = "system:expiry";
-    /** Reserved prefix isolating outcome-resolution idempotency keys from run-start keys. */
-    private static final String RESOLUTION_KEY_PREFIX = "__ja_res__:";
 
     private static final Comparator<SessionKey> SESSION_KEY_ORDER = Comparator
             .comparing(SessionKey::tenantId)
@@ -485,12 +483,8 @@ public final class JdbcAgentStore implements AgentStore {
             boolean allowRestartDisposition = commit instanceof RunCommit.ResolveUnknownOutcome
                     && run.state() == RunState.OUTCOME_UNKNOWN
                     && (run.fence() == null || run.fence().isExpiredAt(now));
-            if (!allowRestartDisposition
-                    && (run.fence() == null
-                            || !run.fence().matches(commit.fence().ownerId(), commit.fence().generation()))) {
-                throw new SessionConflictException(
-                        session.sessionId(),
-                        "Execution fence mismatch for run '" + runKey.runId() + "'");
+            if (!allowRestartDisposition) {
+                RunTransitionRules.verifyActiveFence(session, run, commit.fence(), now);
             }
             if (commit.expectedRevision() != run.revision()) {
                 throw new SessionConflictException(
@@ -514,7 +508,7 @@ public final class JdbcAgentStore implements AgentStore {
                 case RunCommit.CommitToolBatch c -> applyCommitToolBatch(
                         connection, session, run, generation, c, nextRevision, now, forUpdate);
                 case RunCommit.ResolveUnknownOutcome c -> applyResolveUnknownOutcome(
-                        connection, session, run, generation, c, nextRevision, now);
+                        connection, session, run, generation, c, nextRevision, now, forUpdate);
                 case RunCommit.CommitCompaction c -> applyCommitCompaction(
                         connection, session, run, generation, c, nextRevision, now);
                 case RunCommit.FinishRun c -> applyFinishRun(
@@ -533,15 +527,19 @@ public final class JdbcAgentStore implements AgentStore {
                 dataSource, "find run", connection -> runDao.findRun(connection, runKey));
     }
 
-    /** Looks up a persisted start-operation binding scoped to {@code sessionKey}. */
+    /** Looks up a persisted start- or resolution-operation binding scoped to {@code sessionKey}. */
     @Override
     public Optional<StoredOperation> findOperation(SessionKey sessionKey, String operationKey) {
         Objects.requireNonNull(sessionKey, "sessionKey");
         Objects.requireNonNull(operationKey, "operationKey");
+        String lookupKey = operationKey.startsWith(RunTransitionRules.RESOLUTION_OPERATION_PREFIX)
+                ? hashedResolutionOperationKey(
+                        operationKey.substring(RunTransitionRules.RESOLUTION_OPERATION_PREFIX.length()))
+                : operationKey;
         return JdbcTransactions.read(
                 dataSource,
                 "find operation",
-                connection -> runDao.findOperation(connection, sessionKey, operationKey)
+                connection -> runDao.findOperation(connection, sessionKey, lookupKey)
                         .map(op -> new StoredOperation(
                                 operationKey, op.requestFingerprint(), op.runId())));
     }
@@ -839,6 +837,29 @@ public final class JdbcAgentStore implements AgentStore {
         });
     }
 
+    /** Atomically cancels an open ({@code OPEN} or {@code READY}) suspension batch for {@code runKey}. */
+    @Override
+    public Optional<SuspensionBatch> cancelOpen(
+            RunKey runKey, String actor, String reason, Instant now) {
+        Objects.requireNonNull(runKey, "runKey");
+        Objects.requireNonNull(now, "now");
+        Instant timestamp = now.truncatedTo(ChronoUnit.MILLIS);
+        return JdbcTransactions.execute(dataSource, "cancel open suspension", connection -> {
+            boolean forUpdate = JdbcTransactions.supportsForUpdate(connection);
+            if (sessionDao.lock(connection, runKey.sessionKey(), forUpdate).isEmpty()) {
+                return Optional.empty();
+            }
+            if (runDao.lockRun(connection, runKey, forUpdate).isEmpty()) {
+                return Optional.empty();
+            }
+            Optional<SuspensionBatch> open = suspensionDao.findOpen(connection, runKey, forUpdate);
+            if (open.isEmpty()) {
+                return Optional.empty();
+            }
+            return Optional.of(cancelSuspensionBatch(connection, open.get(), actor, timestamp));
+        });
+    }
+
     /** Scans expired pending suspension items ordered deterministically by {@code item_id}. */
     @Override
     public List<DueSuspension> findDue(Instant now, int limit, String afterItemId) {
@@ -1029,6 +1050,15 @@ public final class JdbcAgentStore implements AgentStore {
         List<SessionEntry> entries = validateEntries(
                 connection, session, session.version(), session.tipEntryId(), c.entries().entries());
         List<ToolIntent> sortedIntents = validateIntentsForRun(run.key(), c.intents());
+        RunTransitionRules.verifyPrepareToolBatch(run, c, sortedIntents);
+        if (!sortedIntents.isEmpty()) {
+            String batchId = sortedIntents.getFirst().batchId();
+            if (!intentDao.findBatch(connection, run.key(), batchId).isEmpty()) {
+                throw JaException.invalidArgument(
+                        "ToolIntent batch '" + batchId + "' is already prepared for run '"
+                                + run.runId() + "'");
+            }
+        }
         for (ToolIntent intent : sortedIntents) {
             if (intentDao.isExecutionKeyOwnedByOther(connection, intent)) {
                 throw JaException.invalidArgument(
@@ -1189,12 +1219,6 @@ public final class JdbcAgentStore implements AgentStore {
         run.phase().transitionTo(c.nextPhase());
         verifyCheckpointRun(c.checkpoint(), run.key());
         List<ToolIntent> sortedIntents = validateIntentsForRun(run.key(), c.intents());
-        for (ToolIntent intent : sortedIntents) {
-            if (intentDao.isExecutionKeyOwnedByOther(connection, intent)) {
-                throw JaException.invalidArgument(
-                        "Duplicate tool intent executionKey: " + intent.executionKey());
-            }
-        }
         String batchId = sortedIntents.isEmpty()
                 ? (c.consumedSuspensionBatchId() != null
                         ? c.consumedSuspensionBatchId()
@@ -1238,6 +1262,21 @@ public final class JdbcAgentStore implements AgentStore {
                     suspension.readyAt());
         }
 
+        List<ToolIntent> mergedIntents = sortedIntents;
+        if (!sortedIntents.isEmpty()) {
+            List<ToolIntent> existingBatch = intentDao.findBatch(connection, run.key(), batchId);
+            Map<Integer, ToolIntent> existingByIndex = new HashMap<>(existingBatch.size());
+            for (ToolIntent existing : existingBatch) {
+                existingByIndex.put(existing.callIndex(), existing);
+            }
+            List<ToolIntent> preserved = new ArrayList<>(sortedIntents.size());
+            for (ToolIntent incoming : sortedIntents) {
+                preserved.add(RunTransitionRules.preserveAuthoritativeAudit(
+                        existingByIndex.get(incoming.callIndex()), incoming));
+            }
+            mergedIntents = List.copyOf(preserved);
+        }
+
         entryDao.insertEntries(connection, session.key(), entries);
         attachmentDao.validateAndInsert(
                 connection, session.key(), entries, c.toolResultsBatch().attachments(), now);
@@ -1246,7 +1285,7 @@ public final class JdbcAgentStore implements AgentStore {
         if (!updatedSession.equals(session)) {
             sessionDao.updateHeader(connection, updatedSession);
         }
-        for (ToolIntent intent : sortedIntents) {
+        for (ToolIntent intent : mergedIntents) {
             intentDao.upsert(connection, intent, now);
         }
         if (consumedBatch != null) {
@@ -1279,7 +1318,8 @@ public final class JdbcAgentStore implements AgentStore {
             long generation,
             RunCommit.ResolveUnknownOutcome c,
             long nextRevision,
-            Instant now) throws SQLException {
+            Instant now,
+            boolean forUpdate) throws SQLException {
         OutcomeResolutionRequest resolution = c.resolution();
         if (!resolution.run().equals(run.key())) {
             throw JaException.invalidArgument(
@@ -1300,6 +1340,7 @@ public final class JdbcAgentStore implements AgentStore {
                 .orElseThrow(() -> JaException.invalidArgument(
                         "Unknown tool intent callIndex " + resolution.callIndex()
                                 + " in batch " + resolution.batchId()));
+        RunTransitionRules.verifyResolveUnknownOutcome(run, current, c);
         current.state().transitionTo(c.updatedIntent().state());
         if (intentDao.isExecutionKeyOwnedByOther(connection, c.updatedIntent())) {
             throw JaException.invalidArgument(
@@ -1311,17 +1352,17 @@ public final class JdbcAgentStore implements AgentStore {
                 connection, session.key(), namespacedKey, fingerprint, run.runId(), now);
 
         boolean terminal = c.targetState().isTerminal();
+        if (terminal) {
+            for (SuspensionBatch batch : suspensionDao.findOpenOrReadyForRun(
+                    connection, run.key(), forUpdate)) {
+                cancelSuspensionBatch(connection, batch, resolution.actor(), now);
+            }
+        }
         // Always release the fence on manual resolution so the next worker must claim a fresh
         // monotonically fenced lease instead of inheriting an operator placeholder or stale lease.
         ExecutionFence nextFence = null;
-        boolean terminateFailed = resolution.disposition() == OutcomeDisposition.TERMINATE_RUN
-                || c.targetState() == RunState.FAILED;
-        String errorCode = terminateFailed
-                ? JaErrorCode.RUN_OUTCOME_UNKNOWN.code()
-                : run.errorCode();
-        String errorMessage = terminateFailed
-                ? resolution.reason()
-                : run.errorMessage();
+        String errorCode = terminal ? JaErrorCode.RUN_OUTCOME_UNKNOWN.code() : run.errorCode();
+        String errorMessage = terminal ? resolution.reason() : run.errorMessage();
         Instant completedAt = terminal ? now : run.completedAt();
         StoredRun updatedRun = copyRun(
                 run,
@@ -1433,31 +1474,7 @@ public final class JdbcAgentStore implements AgentStore {
 
         for (SuspensionBatch batch : suspensionDao.findOpenOrReadyForRun(
                 connection, run.key(), forUpdate)) {
-            for (SuspensionItem item : batch.items()) {
-                if (item.state() == ItemState.PENDING) {
-                    SuspensionItem cancelled = new SuspensionItem(
-                            item.itemId(),
-                            item.ordinal(),
-                            item.intentId(),
-                            item.request(),
-                            item.expiresAt(),
-                            ItemState.CANCELLED,
-                            item.answer(),
-                            item.actor(),
-                            item.operationKey(),
-                            now);
-                    suspensionDao.updateItem(connection, run.key(), batch.batchId(), cancelled, now);
-                }
-            }
-            SuspensionBatch cancelledBatch = new SuspensionBatch(
-                    batch.batchId(),
-                    batch.run(),
-                    Math.addExact(batch.revision(), 1L),
-                    SuspensionState.CANCELLED,
-                    batch.items(),
-                    batch.createdAt(),
-                    batch.readyAt());
-            suspensionDao.updateBatch(connection, cancelledBatch, now);
+            cancelSuspensionBatch(connection, batch, null, now);
         }
 
         String nextActiveRunId = run.runId().equals(session.activeRunId())
@@ -1583,13 +1600,52 @@ public final class JdbcAgentStore implements AgentStore {
     }
 
     private static String resolutionOperationKey(OutcomeResolutionRequest resolution) {
-        return RESOLUTION_KEY_PREFIX + JdbcValues.sha256Hex(resolution.operationKey());
+        return hashedResolutionOperationKey(resolution.operationKey());
+    }
+
+    private static String hashedResolutionOperationKey(String rawOperationKey) {
+        return RunTransitionRules.RESOLUTION_OPERATION_PREFIX
+                + JdbcValues.sha256Hex(rawOperationKey);
     }
 
     private static String resolutionFingerprint(OutcomeResolutionRequest resolution) {
-        return JdbcValues.sha256Hex(
-                resolution.batchId() + ":" + resolution.callIndex()
-                        + ":" + resolution.disposition() + ":" + resolution.actor());
+        return RunTransitionRules.resolutionFingerprint(resolution);
+    }
+
+    /** Cancels one non-terminal suspension batch and all of its {@code PENDING} items in place. */
+    private SuspensionBatch cancelSuspensionBatch(
+            Connection connection, SuspensionBatch batch, String actor, Instant now)
+            throws SQLException {
+        List<SuspensionItem> cancelledItems = new ArrayList<>(batch.items().size());
+        for (SuspensionItem item : batch.items()) {
+            if (item.state() == ItemState.PENDING) {
+                SuspensionItem cancelled = new SuspensionItem(
+                        item.itemId(),
+                        item.ordinal(),
+                        item.intentId(),
+                        item.request(),
+                        item.expiresAt(),
+                        ItemState.CANCELLED,
+                        item.answer(),
+                        actor != null && !actor.isBlank() ? actor : item.actor(),
+                        item.operationKey(),
+                        now);
+                suspensionDao.updateItem(connection, batch.run(), batch.batchId(), cancelled, now);
+                cancelledItems.add(cancelled);
+            } else {
+                cancelledItems.add(item);
+            }
+        }
+        SuspensionBatch cancelledBatch = new SuspensionBatch(
+                batch.batchId(),
+                batch.run(),
+                Math.addExact(batch.revision(), 1L),
+                SuspensionState.CANCELLED,
+                cancelledItems,
+                batch.createdAt(),
+                batch.readyAt());
+        suspensionDao.updateBatch(connection, cancelledBatch, now);
+        return cancelledBatch;
     }
 
     private CommitResult replayOperation(
@@ -1663,7 +1719,7 @@ public final class JdbcAgentStore implements AgentStore {
             return false;
         }
         if (run.state() == RunState.SUSPENDED) {
-            return suspensionDao.hasReadySuspension(connection, run.key());
+            return suspensionDao.hasClaimableSuspension(connection, run.key());
         }
         return run.state() == RunState.ACCEPTED
                 || run.state() == RunState.RUNNING

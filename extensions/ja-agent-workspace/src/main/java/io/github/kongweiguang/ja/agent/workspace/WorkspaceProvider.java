@@ -17,6 +17,17 @@ public interface WorkspaceProvider extends AutoCloseable {
     Workspace acquire(ToolCallContext context, CancellationToken cancellation);
 
     /**
+     * Returns the effective {@link WorkspacePolicy} enforced by this provider.
+     *
+     * <p>Exposing policy on the provider makes it the single source of truth for both tool
+     * registration (such as {@code execute_command} visibility) and runtime enforcement, avoiding
+     * mismatched policies between extensions and providers.
+     */
+    default WorkspacePolicy policy() {
+        return WorkspacePolicy.defaults();
+    }
+
+    /**
      * Returns an optional per-context digest representing the resolved execution environment.
      *
      * <p>Providers whose environment varies by tenant or session override this method for auditing

@@ -58,7 +58,7 @@ class JsonlAttachmentRecoveryTest {
                 "large-attachment-1", MediaModality.PDF, "application/pdf", "report.pdf", payload);
         SessionEntry entry = StoreContractTests.userEntry("e1", key, null, 1L, "with attachment", T0);
         RunKey runKey = RunKey.of(key, "run-att");
-        ExecutionFence fence = StoreContractTests.fence("owner-1", 1L, T0.plusSeconds(60));
+        ExecutionFence fence = StoreContractTests.fence("owner-1", 1L, Instant.now().plusSeconds(300));
         StoredRun run = new StoredRun(
                 runKey, RunState.RUNNING, ExecutionPhase.PREPARE_TURN, 0L, fence, "e1", null,
                 StoreContractTests.profileSnapshot(key), RunAccounting.ZERO, null, null, null, null, 0,

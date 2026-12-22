@@ -61,7 +61,7 @@ class JsonlConcurrentDecisionTest {
         RunKey runKey = RunKey.of(key, "run-concurrent");
         store.create(key, "concurrent", Map.of());
 
-        ExecutionFence initialFence = StoreContractTests.fence("owner-0", 1L, T0.plusSeconds(60));
+        ExecutionFence initialFence = StoreContractTests.fence("owner-0", 1L, Instant.now().plusSeconds(300));
         SessionEntry u1 = StoreContractTests.userEntry("u1", key, null, 1L, "hello", T0);
         StoredRun initialRun = new StoredRun(
                 runKey, RunState.RUNNING, ExecutionPhase.PREPARE_TURN, 0L, initialFence, "u1", null,
@@ -91,10 +91,20 @@ class JsonlConcurrentDecisionTest {
                                 T0.plusSeconds(3600), ItemState.PENDING, null, null, null, null)),
                 T0.plusSeconds(1),
                 null);
+        CommitResult callModel = store.commit(new RunCommit.AdvancePhase(
+                runKey, started.run().revision(), "u1", initialFence,
+                ExecutionPhase.CALL_MODEL, RunState.RUNNING,
+                StoreContractTests.checkpoint(runKey, 1L, ExecutionPhase.CALL_MODEL, "u1", null),
+                List.of()));
+        CommitResult prepTools = store.commit(new RunCommit.AdvancePhase(
+                runKey, callModel.run().revision(), "u1", initialFence,
+                ExecutionPhase.PREPARE_TOOLS, RunState.RUNNING,
+                StoreContractTests.checkpoint(runKey, 2L, ExecutionPhase.PREPARE_TOOLS, "u1", null),
+                List.of()));
         store.commit(new RunCommit.PrepareToolBatch(
-                runKey, started.run().revision(), "u1", initialFence, EntryBatch.of(List.of()),
-                List.of(i0, i1), batch, RunState.SUSPENDED, (StoreContractTests.checkpoint(runKey, 1L, ExecutionPhase.PREPARE_TOOLS, "u1", batchId)).phase(),
-                StoreContractTests.checkpoint(runKey, 1L, ExecutionPhase.PREPARE_TOOLS, "u1", batchId),
+                runKey, prepTools.run().revision(), "u1", initialFence, EntryBatch.of(List.of()),
+                List.of(i0, i1), batch, RunState.SUSPENDED, ExecutionPhase.PREPARE_TOOLS,
+                StoreContractTests.checkpoint(runKey, 3L, ExecutionPhase.PREPARE_TOOLS, "u1", batchId),
                 List.of(StoreContractTests.milestone("suspension_opened", null))));
 
         int decisionThreads = 16;

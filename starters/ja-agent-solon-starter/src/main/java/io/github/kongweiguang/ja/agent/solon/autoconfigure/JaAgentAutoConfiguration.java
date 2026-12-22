@@ -131,7 +131,9 @@ public final class JaAgentAutoConfiguration {
 
         AgentStore agentStore = context.getBean(AgentStore.class);
         if (agentStore == null) {
-            agentStore = createAgentStore(properties);
+            Clock storeClock = context.getBean(Clock.class);
+            agentStore = createAgentStore(
+                    properties, storeClock != null ? storeClock : Clock.systemUTC());
             context.wrapAndPut(AgentStore.class, agentStore);
         }
 
@@ -206,12 +208,12 @@ public final class JaAgentAutoConfiguration {
     }
 
     /** Creates the configured default store; any host {@link AgentStore} bean takes precedence. */
-    private static AgentStore createAgentStore(JaAgentProperties properties) {
+    private static AgentStore createAgentStore(JaAgentProperties properties, Clock clock) {
         JaAgentProperties.StoreProperties store = properties.getStore();
         if (store.getType() == JaAgentProperties.StoreType.JSONL) {
-            return new JsonlAgentStore(jsonlDirectory(store.getDirectory()));
+            return new JsonlAgentStore(jsonlDirectory(store.getDirectory()), clock);
         }
-        return new InMemoryAgentStore();
+        return new InMemoryAgentStore(clock);
     }
 
     /** Delegates to observability auto-configuration only when both optional classes are loadable. */

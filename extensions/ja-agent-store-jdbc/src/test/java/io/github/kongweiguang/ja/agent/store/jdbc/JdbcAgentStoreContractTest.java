@@ -36,8 +36,10 @@ import io.github.kongweiguang.ja.agent.session.SessionReadView;
 import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.store.command.StartRunCommand;
 import io.github.kongweiguang.ja.agent.session.attachment.StoredAttachment;
+import io.github.kongweiguang.ja.agent.store.StoredOperation;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.store.command.SuspensionSubmitResult;
+import io.github.kongweiguang.ja.agent.store.transition.RunTransitionRules;
 import io.github.kongweiguang.ja.agent.subrun.InitialContextSeed;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalAnswer;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalRequest;
@@ -48,6 +50,7 @@ import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionItem;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionState;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionSubmission;
+import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
@@ -412,7 +415,7 @@ class JdbcAgentStoreContractTest {
         JdbcAgentStore store = JdbcTestSupport.store(ds);
         SessionKey key = SessionKey.of("s-claim-race");
         store.create(key, "race", Map.of());
-        Instant t0 = Instant.parse("2026-12-01T00:00:00Z");
+        Instant t0 = Instant.now();
         ExecutionFence initial = new ExecutionFence("owner-0", 1L, t0.plusSeconds(10));
         CommitResult started = store.start(JdbcV1TestFixtures.startCommand(
                 key, 0L, null, "r-race", "op-race", "fp-race", initial, t0));
@@ -821,8 +824,9 @@ class JdbcAgentStoreContractTest {
     void findRecoverableAndFindDueSupportKeysetPagination() {
         JdbcDataSource ds = JdbcTestSupport.dataSource("");
         JdbcAgentStore store = JdbcTestSupport.store(ds);
-        Instant t0 = Instant.parse("2026-12-01T00:00:00Z");
+        Instant t0 = Instant.now();
         ExecutionFence expired = new ExecutionFence("old", 1L, t0.minusSeconds(10));
+        ExecutionFence live = new ExecutionFence("live", 1L, t0.plusSeconds(300));
 
         for (String id : List.of("r-a", "r-b", "r-c")) {
             SessionKey s = SessionKey.of("s-" + id);
@@ -836,9 +840,9 @@ class JdbcAgentStoreContractTest {
         assertEquals(List.of("r-c"), page2.stream().map(StoredRun::runId).toList());
 
         // Add overdue suspension items across two runs and paginate via afterItemId.
-        suspendWithDueItem(store, "s-due-1", "r-due-1", "item-a", t0.minusSeconds(5), expired, t0);
-        suspendWithDueItem(store, "s-due-2", "r-due-2", "item-b", t0.minusSeconds(1), expired, t0);
-        suspendWithDueItem(store, "s-due-3", "r-due-3", "item-c", t0.plusSeconds(60), expired, t0);
+        suspendWithDueItem(store, "s-due-1", "r-due-1", "item-a", t0.minusSeconds(5), live, t0);
+        suspendWithDueItem(store, "s-due-2", "r-due-2", "item-b", t0.minusSeconds(1), live, t0);
+        suspendWithDueItem(store, "s-due-3", "r-due-3", "item-c", t0.plusSeconds(60), live, t0);
         List<DueSuspension> due1 = store.findDue(t0, 1, null);
         assertEquals(List.of("item-a"), due1.stream().map(DueSuspension::itemId).toList());
         List<DueSuspension> due2 = store.findDue(t0, 5, "item-a");
@@ -890,6 +894,163 @@ class JdbcAgentStoreContractTest {
         assertNotNull(archived.archivedAt());
         store.purge(s1);
         assertTrue(store.find(s1).isEmpty());
+    }
+
+    /** Verifies P1-01/P1-04/P1-05/P1-06/P1-07 invariants across H2 default and PostgreSQL modes. */
+    @ParameterizedTest
+    @ValueSource(strings = {"", ";MODE=PostgreSQL"})
+    void phase10RemediationInvariants(String mode) {
+        JdbcDataSource ds = JdbcTestSupport.dataSource(mode);
+        JdbcAgentStore store = JdbcTestSupport.store(ds);
+        Instant now = Instant.now();
+
+        // P1-01: Expired fence rejected on both renew and commit.
+        SessionKey expSession = SessionKey.of("s-jdbc-exp");
+        store.create(expSession, "exp", Map.of());
+        RunKey expRun = new RunKey(expSession, "r-exp");
+        ExecutionFence expired = new ExecutionFence("owner-1", 1L, now.minusSeconds(10));
+        CommitResult expStarted = store.start(JdbcV1TestFixtures.startCommand(
+                expSession, 0L, null, expRun.runId(), "op-exp", "fp-exp", expired, BASE));
+        assertFalse(store.renew(expRun, expired, now.plusSeconds(60)));
+        assertThrows(
+                SessionConflictException.class,
+                () -> store.commit(new RunCommit.AdvancePhase(
+                        expRun, expStarted.run().revision(), expStarted.session().tipEntryId(), expired,
+                        ExecutionPhase.CALL_MODEL, RunState.RUNNING,
+                        JdbcV1TestFixtures.checkpoint(
+                                expRun, 1L, ExecutionPhase.CALL_MODEL, 0, expStarted.session().tipEntryId(), null, null),
+                        List.of())));
+
+        // P1-06: cancelOpen cancels pending items/batch and makes SUSPENDED run claimable & recoverable.
+        SessionKey cancelSession = SessionKey.of("s-jdbc-cancel");
+        store.create(cancelSession, "cancel", Map.of());
+        ExecutionFence live = new ExecutionFence("owner-1", 1L, now.plusSeconds(300));
+        CommitResult cStarted = store.start(JdbcV1TestFixtures.startCommand(
+                cancelSession, 0L, null, "r-cancel", "op-cancel", "fp-cancel", live, BASE));
+        RunKey cancelRun = cStarted.run().key();
+        openSuspensionWithIntent(store, cStarted, live, "b-cancel", 0, "tc-c", "ek-c-0");
+        assertTrue(store.findRecoverable(now, 10, null).stream().noneMatch(r -> r.runId().equals("r-cancel")));
+
+        SuspensionBatch cancelled = store.cancelOpen(cancelRun, "ops", "user cancelled", now).orElseThrow();
+        assertEquals(SuspensionState.CANCELLED, cancelled.state());
+        assertEquals(ItemState.CANCELLED, cancelled.items().getFirst().state());
+        assertTrue(store.findOpen(cancelRun).isEmpty());
+        assertTrue(store.findRecoverable(now, 10, null).stream().anyMatch(r -> r.runId().equals("r-cancel")));
+
+        ExecutionFence gen2 = store.claim(cancelRun, "owner-2", now.plusSeconds(1), now.plusSeconds(300))
+                .orElseThrow();
+        assertEquals(2L, gen2.generation());
+
+        // P1-04: Non-OUTCOME_UNKNOWN resolution rejected without mutation; prefix lookup works after resolution.
+        ToolResult confirmed = JdbcV1TestFixtures.toolResult("ok", false);
+        OutcomeResolutionRequest earlyReq = new OutcomeResolutionRequest(
+                cancelRun, "b-cancel", 0, store.findRun(cancelRun).orElseThrow().revision(),
+                OutcomeDisposition.CONFIRM_SUCCEEDED, "auditor", "checked", "op-res-jdbc", confirmed);
+        ToolIntent resolvedIntent = new ToolIntent(
+                cancelRun, "b-cancel", 0, "tc-c", "refund_order",
+                JsonObject.builder().put("orderId", "ord-0").build(), "fp-refund_order",
+                store.findIntents(cancelRun, "b-cancel").getFirst().replayPolicy(), "ek-c-0",
+                ToolIntentState.SUCCEEDED, 1, gen2.generation(), confirmed, "auditor", "checked", now);
+        RunCheckpoint cpExec = JdbcV1TestFixtures.checkpoint(
+                cancelRun, 4L, ExecutionPhase.EXECUTE_TOOLS, 0, cStarted.session().tipEntryId(), null, "b-cancel");
+        assertThrows(
+                JaException.class,
+                () -> store.commit(new RunCommit.ResolveUnknownOutcome(
+                        cancelRun, store.findRun(cancelRun).orElseThrow().revision(),
+                        cStarted.session().tipEntryId(), gen2, earlyReq, resolvedIntent,
+                        RunState.RUNNING, ExecutionPhase.EXECUTE_TOOLS, cpExec, List.of())));
+        assertTrue(store.findOperation(
+                cancelSession, RunTransitionRules.RESOLUTION_OPERATION_PREFIX + "op-res-jdbc").isEmpty());
+        assertEquals(ToolIntentState.PREPARED, store.findIntents(cancelRun, "b-cancel").getFirst().state());
+
+        StoredRun rNow = store.findRun(cancelRun).orElseThrow();
+        CommitResult runIntent = store.commit(new RunCommit.RecordToolIntentRunning(
+                cancelRun, rNow.revision(), cStarted.session().tipEntryId(), gen2, "b-cancel", 0, 1, List.of()));
+        CommitResult unkIntent = store.commit(new RunCommit.CommitToolIntentResult(
+                cancelRun, runIntent.run().revision(), cStarted.session().tipEntryId(), gen2,
+                "b-cancel", 0, ToolIntentState.OUTCOME_UNKNOWN, null, List.of()));
+        CommitResult unkRun = store.commit(new RunCommit.AdvancePhase(
+                cancelRun, unkIntent.run().revision(), cStarted.session().tipEntryId(), gen2,
+                ExecutionPhase.EXECUTE_TOOLS, RunState.OUTCOME_UNKNOWN, cpExec, List.of()));
+
+        OutcomeResolutionRequest okReq = new OutcomeResolutionRequest(
+                cancelRun, "b-cancel", 0, unkRun.run().revision(),
+                OutcomeDisposition.CONFIRM_SUCCEEDED, "auditor", "checked", "op-res-jdbc", confirmed);
+        CommitResult afterResolve = store.commit(new RunCommit.ResolveUnknownOutcome(
+                cancelRun, unkRun.run().revision(), cStarted.session().tipEntryId(), gen2,
+                okReq, resolvedIntent, RunState.RUNNING, ExecutionPhase.EXECUTE_TOOLS, cpExec, List.of()));
+        Optional<StoredOperation> foundOp = store.findOperation(
+                cancelSession, RunTransitionRules.RESOLUTION_OPERATION_PREFIX + "op-res-jdbc");
+        assertTrue(foundOp.isPresent());
+        assertEquals(RunTransitionRules.resolutionFingerprint(okReq), foundOp.get().requestFingerprint());
+
+        // P1-07: CommitToolBatch preserves store-authoritative generation, resolutionActor, resolutionReason.
+        ExecutionFence gen3 = store.claim(cancelRun, "owner-3", now.plusSeconds(2), now.plusSeconds(300))
+                .orElseThrow();
+        ToolIntent staleExecutorCopy = new ToolIntent(
+                cancelRun, "b-cancel", 0, "tc-c", "refund_order",
+                JsonObject.builder().put("orderId", "ord-0").build(), "fp-refund_order",
+                resolvedIntent.replayPolicy(), "ek-c-0",
+                ToolIntentState.SUCCEEDED, 1, 0L, confirmed, null, null, now);
+        SessionEntry tr = JdbcV1TestFixtures.toolResultEntry(
+                cancelSession.sessionId(), "e-tr-c", cStarted.session().tipEntryId(), 2L,
+                "tc-c", "refund_order", "ok", false, BASE);
+        store.commit(new RunCommit.CommitToolBatch(
+                cancelRun, afterResolve.run().revision(), cStarted.session().tipEntryId(), gen3,
+                EntryBatch.single(tr), List.of(staleExecutorCopy), null,
+                ExecutionPhase.FINALIZE_TURN,
+                JdbcV1TestFixtures.checkpoint(
+                        cancelRun, afterResolve.run().revision() + 1L, ExecutionPhase.FINALIZE_TURN, 0, "e-tr-c", null, null),
+                RunAccounting.ZERO, List.of()));
+        ToolIntent persisted = store.findIntents(cancelRun, "b-cancel").getFirst();
+        assertEquals(gen2.generation(), persisted.generation());
+        assertEquals("auditor", persisted.resolutionActor());
+        assertEquals("checked", persisted.resolutionReason());
+
+        // P1-05: TERMINATE_RUN cancels an open/ready suspension and releases activeRunId.
+        SessionKey termSession = SessionKey.of("s-jdbc-term-susp");
+        store.create(termSession, "term-susp", Map.of());
+        CommitResult tStarted = store.start(JdbcV1TestFixtures.startCommand(
+                termSession, 0L, null, "r-term-s", "op-ts", "fp-ts", live, BASE));
+        RunKey termRun = tStarted.run().key();
+        openSuspensionWithIntent(store, tStarted, live, "b-ts", 0, "tc-ts", "ek-ts-0");
+        store.submit(
+                termRun, "b-ts",
+                new SuspensionSubmission("item-b-ts-0", 0L, "op-ts-app", "alice", new ApprovalAnswer(true, "ok")),
+                now);
+        ExecutionFence tf2 = store.claim(termRun, "owner-2", now.plusSeconds(1), now.plusSeconds(300))
+                .orElseThrow();
+        StoredRun tNow = store.findRun(termRun).orElseThrow();
+        CommitResult tRunIntent = store.commit(new RunCommit.RecordToolIntentRunning(
+                termRun, tNow.revision(), tStarted.session().tipEntryId(), tf2, "b-ts", 0, 1, List.of()));
+        CommitResult tUnkIntent = store.commit(new RunCommit.CommitToolIntentResult(
+                termRun, tRunIntent.run().revision(), tStarted.session().tipEntryId(), tf2,
+                "b-ts", 0, ToolIntentState.OUTCOME_UNKNOWN, null, List.of()));
+        RunCheckpoint tCp = JdbcV1TestFixtures.checkpoint(
+                termRun, tUnkIntent.run().revision() + 1L, ExecutionPhase.EXECUTE_TOOLS, 0,
+                tStarted.session().tipEntryId(), null, "b-ts");
+        CommitResult tUnkRun = store.commit(new RunCommit.AdvancePhase(
+                termRun, tUnkIntent.run().revision(), tStarted.session().tipEntryId(), tf2,
+                ExecutionPhase.EXECUTE_TOOLS, RunState.OUTCOME_UNKNOWN, tCp, List.of()));
+        OutcomeResolutionRequest termReq = new OutcomeResolutionRequest(
+                termRun, "b-ts", 0, tUnkRun.run().revision(),
+                OutcomeDisposition.TERMINATE_RUN, "ops", "abort", "op-ts-term", null);
+        ToolIntent failedIntent = new ToolIntent(
+                termRun, "b-ts", 0, "tc-ts", "refund_order",
+                JsonObject.builder().put("orderId", "ord-0").build(), "fp-refund_order",
+                store.findIntents(termRun, "b-ts").getFirst().replayPolicy(), "ek-ts-0",
+                ToolIntentState.FAILED, 1, tf2.generation(), JdbcV1TestFixtures.toolResult("abort", true),
+                "ops", "abort", now);
+        CommitResult terminated = store.commit(new RunCommit.ResolveUnknownOutcome(
+                termRun, tUnkRun.run().revision(), tStarted.session().tipEntryId(), tf2,
+                termReq, failedIntent, RunState.FAILED, ExecutionPhase.FINALIZE_RUN,
+                JdbcV1TestFixtures.checkpoint(termRun, tUnkRun.run().revision() + 1L, ExecutionPhase.FINALIZE_RUN, 0,
+                        tStarted.session().tipEntryId(), null, "b-ts"),
+                List.of()));
+        assertEquals(RunState.FAILED, terminated.run().state());
+        assertNull(terminated.session().activeRunId());
+        assertTrue(store.findOpen(termRun).isEmpty());
+        assertEquals(SuspensionState.CANCELLED, store.findBatch(termRun, "b-ts").orElseThrow().state());
     }
 
     private static ChildRunAdmission prepareChild(

@@ -12,6 +12,7 @@ import java.sql.Savepoint;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import javax.sql.DataSource;
 
@@ -19,11 +20,44 @@ import javax.sql.DataSource;
  * Administrative writer for inserting, updating, and deleting skills inside one {@link SkillScope}.
  *
  * <p>Kept separate from {@link JdbcSkillSource} so runtime agent execution stays strictly
- * read-only while management endpoints can mutate tenant partitions using standard ANSI SQL.
+ * read-only while management endpoints mutate tenant partitions inside explicit transactions using
+ * dialect-native atomic upserts with bounded transient deadlock/serialization retries.
  *
  * @author kongweiguang
  */
 public final class JdbcSkillWriter {
+    private static final int MAX_SAVE_ATTEMPTS = 3;
+    private static final int MYSQL_DUPLICATE_KEY_ERROR = 1062;
+    private static final int MYSQL_DEADLOCK_ERROR = 1213;
+
+    private static final String POSTGRES_UPSERT_SQL = """
+            INSERT INTO ja_skill (
+                tenant_id, namespace, name, description, body, disable_model_invocation, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (tenant_id, namespace, name) DO UPDATE SET
+                description = EXCLUDED.description,
+                body = EXCLUDED.body,
+                disable_model_invocation = EXCLUDED.disable_model_invocation,
+                updated_at = EXCLUDED.updated_at
+            """;
+
+    private static final String MYSQL_UPSERT_SQL = """
+            INSERT INTO ja_skill (
+                tenant_id, namespace, name, description, body, disable_model_invocation, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON DUPLICATE KEY UPDATE
+                description = VALUES(description),
+                body = VALUES(body),
+                disable_model_invocation = VALUES(disable_model_invocation),
+                updated_at = VALUES(updated_at)
+            """;
+
+    private static final String H2_UPSERT_SQL = """
+            MERGE INTO ja_skill (
+                tenant_id, namespace, name, description, body, disable_model_invocation, updated_at
+            ) KEY (tenant_id, namespace, name) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """;
+
     private static final String UPDATE_SQL = """
             UPDATE ja_skill
             SET description = ?, body = ?, disable_model_invocation = ?, updated_at = ?
@@ -65,9 +99,9 @@ public final class JdbcSkillWriter {
     /**
      * Atomically inserts or updates a validated skill document within this writer's scope.
      *
-     * <p>Uses standard SQL update-then-insert with a single retry on SQLSTATE class {@code 23}
-     * (unique-key race), using a savepoint when supported so PostgreSQL transactions remain usable
-     * after a duplicate-key conflict.
+     * <p>Uses dialect-native atomic upserts for PostgreSQL, MySQL/MariaDB, and H2, falling back to
+     * savepoint-protected update-then-insert on other dialects only for genuine unique violations.
+     * Retries up to {@value #MAX_SAVE_ATTEMPTS} times on transient serialization or deadlock errors.
      *
      * @param document validated skill document to persist
      * @return the normalized persisted descriptor reflecting the JDBC source id and location
@@ -81,19 +115,68 @@ public final class JdbcSkillWriter {
             boolean originalAutoCommit = connection.getAutoCommit();
             connection.setAutoCommit(false);
             try {
-                upsert(connection, input, document.body(), now);
-                connection.commit();
-            } catch (SQLException | RuntimeException error) {
-                rollbackQuietly(connection, error);
-                throw error;
+                for (int attempt = 1; attempt <= MAX_SAVE_ATTEMPTS; attempt++) {
+                    try {
+                        upsert(connection, input, document.body(), now);
+                        connection.commit();
+                        return savedDescriptor(input);
+                    } catch (SQLException error) {
+                        JdbcSkillSchema.rollbackQuietly(connection, error);
+                        if (attempt < MAX_SAVE_ATTEMPTS && isTransientConflict(error)) {
+                            continue;
+                        }
+                        throw error;
+                    } catch (RuntimeException error) {
+                        JdbcSkillSchema.rollbackQuietly(connection, error);
+                        throw error;
+                    }
+                }
             } finally {
-                restoreAutoCommitQuietly(connection, originalAutoCommit);
+                JdbcSkillSchema.restoreAutoCommitQuietly(connection, originalAutoCommit);
             }
         } catch (SQLException error) {
             throw new SkillSourceException(
                     JdbcSkillSchema.safeSqlMessage("save skill '" + input.name() + "' for " + sourceId, error),
                     error);
         }
+        throw new IllegalStateException("Unreachable save retry exit for skill '" + input.name() + "'");
+    }
+
+    /**
+     * Deletes one skill by validated name strictly within this writer's scope inside an explicit
+     * transaction boundary so pooled non-autoCommit connections always commit or roll back cleanly.
+     *
+     * @param name validated ASCII lowercase kebab-case skill name
+     * @return {@code true} if a row was removed, {@code false} if no matching skill existed
+     * @throws SkillSourceException if deletion fails
+     */
+    public boolean delete(String name) {
+        String validName = SkillDescriptor.requireValidName(name);
+        try (Connection connection = dataSource.getConnection()) {
+            boolean originalAutoCommit = connection.getAutoCommit();
+            connection.setAutoCommit(false);
+            try (PreparedStatement statement = connection.prepareStatement(DELETE_SQL)) {
+                statement.setString(1, scope.tenantId());
+                statement.setString(2, scope.namespace());
+                statement.setString(3, validName);
+                boolean deleted = statement.executeUpdate() > 0;
+                connection.commit();
+                return deleted;
+            } catch (SQLException | RuntimeException error) {
+                JdbcSkillSchema.rollbackQuietly(connection, error);
+                throw error;
+            } finally {
+                JdbcSkillSchema.restoreAutoCommitQuietly(connection, originalAutoCommit);
+            }
+        } catch (SQLException error) {
+            throw new SkillSourceException(
+                    JdbcSkillSchema.safeSqlMessage("delete skill '" + validName + "' for " + sourceId, error),
+                    error);
+        }
+    }
+
+    /** Builds the normalized descriptor returned after a committed save. */
+    private SkillDescriptor savedDescriptor(SkillDescriptor input) {
         return new SkillDescriptor(
                 input.name(),
                 input.description(),
@@ -103,30 +186,35 @@ public final class JdbcSkillWriter {
                 JdbcSkillSource.location(scope, input.name()));
     }
 
-    /**
-     * Deletes one skill by validated name strictly within this writer's scope.
-     *
-     * @param name validated ASCII lowercase kebab-case skill name
-     * @return {@code true} if a row was removed, {@code false} if no matching skill existed
-     * @throws SkillSourceException if deletion fails
-     */
-    public boolean delete(String name) {
-        String validName = SkillDescriptor.requireValidName(name);
-        try (Connection connection = dataSource.getConnection();
-                PreparedStatement statement = connection.prepareStatement(DELETE_SQL)) {
-            statement.setString(1, scope.tenantId());
-            statement.setString(2, scope.namespace());
-            statement.setString(3, validName);
-            return statement.executeUpdate() > 0;
-        } catch (SQLException error) {
-            throw new SkillSourceException(
-                    JdbcSkillSchema.safeSqlMessage("delete skill '" + validName + "' for " + sourceId, error),
-                    error);
+    /** Dispatches to a dialect-native atomic upsert or the savepoint-protected fallback. */
+    private void upsert(
+            Connection connection, SkillDescriptor descriptor, String body, Timestamp now)
+            throws SQLException {
+        String upsertSql = nativeUpsertSql(connection.getMetaData().getDatabaseProductName());
+        if (upsertSql != null) {
+            executeInsertStyle(connection, upsertSql, descriptor, body, now);
+            return;
         }
+        fallbackUpsert(connection, descriptor, body, now);
     }
 
-    /** Performs portable update-then-insert upsert, retrying update once on integrity conflict. */
-    private void upsert(
+    /** Selects the native atomic upsert statement for supported dialects, or {@code null}. */
+    static String nativeUpsertSql(String productName) {
+        String normalized = productName == null ? "" : productName.toLowerCase(Locale.ROOT);
+        if (normalized.contains("postgres")) {
+            return POSTGRES_UPSERT_SQL;
+        }
+        if (JdbcSkillSchema.isMysqlFamily(productName)) {
+            return MYSQL_UPSERT_SQL;
+        }
+        if (normalized.contains("h2")) {
+            return H2_UPSERT_SQL;
+        }
+        return null;
+    }
+
+    /** Performs update-then-insert fallback retrying update once only on genuine unique conflicts. */
+    private void fallbackUpsert(
             Connection connection, SkillDescriptor descriptor, String body, Timestamp now)
             throws SQLException {
         if (executeUpdate(connection, descriptor, body, now) > 0) {
@@ -135,7 +223,7 @@ public final class JdbcSkillWriter {
         boolean useSavepoint = connection.getMetaData().supportsSavepoints();
         Savepoint savepoint = useSavepoint ? connection.setSavepoint("ja_skill_insert") : null;
         try {
-            executeInsert(connection, descriptor, body, now);
+            executeInsertStyle(connection, INSERT_SQL, descriptor, body, now);
         } catch (SQLException insertError) {
             if (!isUniqueViolation(insertError)) {
                 throw insertError;
@@ -167,11 +255,11 @@ public final class JdbcSkillWriter {
         }
     }
 
-    /** Inserts a new row into this writer's tenant and namespace partition. */
-    private void executeInsert(
-            Connection connection, SkillDescriptor descriptor, String body, Timestamp now)
+    /** Binds and executes an insert-ordered statement ({@code INSERT}, {@code ON CONFLICT}, or {@code MERGE}). */
+    private void executeInsertStyle(
+            Connection connection, String sql, SkillDescriptor descriptor, String body, Timestamp now)
             throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement(INSERT_SQL)) {
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, scope.tenantId());
             statement.setString(2, scope.namespace());
             statement.setString(3, descriptor.name());
@@ -183,29 +271,17 @@ public final class JdbcSkillWriter {
         }
     }
 
-    /** Identifies ANSI SQL integrity/unique-key constraint violations across H2, PG, and MySQL. */
-    private static boolean isUniqueViolation(SQLException error) {
+    /** Identifies only genuine unique-key violations without swallowing FK or CHECK failures. */
+    static boolean isUniqueViolation(SQLException error) {
         String state = error.getSQLState();
-        return state != null && state.startsWith("23");
+        return "23505".equals(state) || error.getErrorCode() == MYSQL_DUPLICATE_KEY_ERROR;
     }
 
-    /** Rolls back without hiding the triggering persistence failure. */
-    private static void rollbackQuietly(Connection connection, Throwable primary) {
-        try {
-            connection.rollback();
-        } catch (SQLException rollbackError) {
-            primary.addSuppressed(rollbackError);
-        }
-    }
-
-    /** Restores pooled connection auto-commit state cleanly. */
-    private static void restoreAutoCommitQuietly(Connection connection, boolean originalAutoCommit) {
-        try {
-            if (connection.getAutoCommit() != originalAutoCommit) {
-                connection.setAutoCommit(originalAutoCommit);
-            }
-        } catch (SQLException ignored) {
-            // Connection may already be broken; avoid masking the primary outcome.
-        }
+    /** Identifies retryable serialization failures and deadlocks across PostgreSQL, MySQL, and H2. */
+    static boolean isTransientConflict(SQLException error) {
+        String state = error.getSQLState();
+        return "40001".equals(state)
+                || "40P01".equals(state)
+                || error.getErrorCode() == MYSQL_DEADLOCK_ERROR;
     }
 }

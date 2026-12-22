@@ -8,6 +8,7 @@ import io.github.kongweiguang.ja.agent.execution.intent.ToolIntent;
 import io.github.kongweiguang.ja.agent.execution.intent.ToolIntentState;
 import io.github.kongweiguang.ja.agent.middleware.AgentMiddleware;
 import io.github.kongweiguang.ja.agent.run.RunKey;
+import io.github.kongweiguang.ja.agent.session.SessionConflictException;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalPolicy;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.DefaultToolOutputProjector;
@@ -36,13 +37,16 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
@@ -52,8 +56,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
-import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -78,7 +82,7 @@ public final class ToolBatchExecutor {
     private final ApprovalPolicy approvalPolicy;
     private final List<AgentMiddleware> middlewares;
     private final ExecutionTraceBridge traceBridge;
-    private final Function<CancellationToken, AutoCloseable> permitSupplier;
+    private final BiFunction<RunKey, CancellationToken, AutoCloseable> permitSupplier;
     private final Clock clock;
 
     /** Creates an executor with default output projection, approval policy, no-op trace, and UTC clock. */
@@ -98,13 +102,13 @@ public final class ToolBatchExecutor {
             ApprovalPolicy approvalPolicy,
             List<AgentMiddleware> middlewares,
             ExecutionTraceBridge traceBridge,
-            Function<CancellationToken, AutoCloseable> permitSupplier,
+            BiFunction<RunKey, CancellationToken, AutoCloseable> permitSupplier,
             Clock clock) {
         this.outputProjector = Objects.requireNonNull(outputProjector, "outputProjector");
         this.approvalPolicy = Objects.requireNonNull(approvalPolicy, "approvalPolicy");
         this.middlewares = List.copyOf(Objects.requireNonNull(middlewares, "middlewares"));
         this.traceBridge = traceBridge == null ? ExecutionTraceBridge.noop() : traceBridge;
-        this.permitSupplier = permitSupplier == null ? token -> () -> {
+        this.permitSupplier = permitSupplier == null ? (runKey, token) -> () -> {
             // Optional admission permit omitted.
         } : permitSupplier;
         this.clock = Objects.requireNonNull(clock, "clock");
@@ -230,13 +234,17 @@ public final class ToolBatchExecutor {
                     tool,
                     "Tool outcome is unknown; automatic replay is blocked");
         }
-        if (tool == null) {
-            ToolResult error = ToolResult.error(
-                    safeError("Tool '" + intent.toolName() + "' is no longer registered"));
-            return Plan.preflightRejected(intent, null, error, ToolIntentState.REJECTED);
-        }
-        String currentFingerprint = ToolBatchPreflight.computeToolFingerprint(tool, approvalPolicy);
+        // Check RUNNING before tool presence so an in-flight tool missing from the catalog
+        // settles safely as OUTCOME_UNKNOWN instead of triggering illegal RUNNING -> REJECTED.
         if (state == ToolIntentState.RUNNING) {
+            if (tool == null) {
+                return Plan.outcomeUnknown(
+                        intent,
+                        null,
+                        "In-flight tool '" + intent.toolName()
+                                + "' is no longer registered; manual reconciliation required");
+            }
+            String currentFingerprint = ToolBatchPreflight.computeToolFingerprint(tool, approvalPolicy);
             boolean withinReplayBudget = intent.attempt() <= policy.maxReplayAttempts();
             if (withinReplayBudget
                     && intent.canSafeReplay(tool.flags().replayPolicy(), currentFingerprint, authorized)) {
@@ -247,6 +255,12 @@ public final class ToolBatchExecutor {
                     tool,
                     "In-flight tool cannot satisfy SAFE replay guards; manual reconciliation required");
         }
+        if (tool == null) {
+            ToolResult error = ToolResult.error(
+                    safeError("Tool '" + intent.toolName() + "' is no longer registered"));
+            return Plan.preflightRejected(intent, null, error, ToolIntentState.REJECTED);
+        }
+        String currentFingerprint = ToolBatchPreflight.computeToolFingerprint(tool, approvalPolicy);
         if (!Objects.equals(intent.toolFingerprint(), currentFingerprint)) {
             ToolResult error = ToolResult.error(
                     safeError("Tool definition changed since preflight; tool not executed"));
@@ -255,7 +269,11 @@ public final class ToolBatchExecutor {
         return Plan.executable(intent, tool, intent.attempt() + 1);
     }
 
-    /** Executes parallel-safe calls bounded by {@link ToolExecutionPolicy#maxConcurrent()}. */
+    /**
+     * Executes parallel-safe calls bounded by {@link ToolExecutionPolicy#maxConcurrent()}, awaiting
+     * futures in completion order so fence loss on any peer cancels the shared batch token and
+     * unwinds immediately without blocking behind slower sibling calls.
+     */
     private List<CompletedCall> executeParallel(
             RunKey runKey,
             List<Plan> plans,
@@ -267,6 +285,10 @@ public final class ToolBatchExecutor {
         Semaphore concurrencyGate = new Semaphore(maxConcurrent);
         int poolSize = Math.max(1, plans.size());
         TraceContext callerTrace = traceBridge.capture();
+        AtomicBoolean batchAbortedByFence = new AtomicBoolean();
+        CancellationTokenSource batchCancellation = new CancellationTokenSource();
+        AutoCloseable parentReg = cancellation.onCancel(
+                () -> batchCancellation.cancel(cancellation.reason()));
         try (ExecutorService executor = new ThreadPoolExecutor(
                 0,
                 poolSize,
@@ -274,38 +296,61 @@ public final class ToolBatchExecutor {
                 TimeUnit.SECONDS,
                 new SynchronousQueue<>(),
                 new NamedVirtualThreadFactory("ja-tool-" + runKey.runId() + "-"))) {
+            ExecutorCompletionService<CompletedCall> completionService =
+                    new ExecutorCompletionService<>(executor);
             List<Future<CompletedCall>> futures = new ArrayList<>(plans.size());
+            Map<Future<CompletedCall>, Plan> futurePlans = new IdentityHashMap<>(plans.size());
             for (Plan plan : plans) {
-                if (!plan.isExecutable()) {
-                    futures.add(CompletableFuture.completedFuture(
-                            finalizeNonExecuted(runKey, plan, events, lifecycle)));
-                } else {
-                    futures.add(executor.submit(() -> executeWithGate(
-                            runKey, plan, policy, cancellation, callerTrace, concurrencyGate, events, lifecycle)));
-                }
+                Future<CompletedCall> future = !plan.isExecutable()
+                        ? completionService.submit(() -> finalizeNonExecuted(runKey, plan, events, lifecycle))
+                        : completionService.submit(() -> executeWithGate(
+                                runKey,
+                                plan,
+                                policy,
+                                batchCancellation,
+                                batchAbortedByFence,
+                                callerTrace,
+                                concurrencyGate,
+                                events,
+                                lifecycle));
+                futures.add(future);
+                futurePlans.put(future, plan);
             }
             List<CompletedCall> completed = new ArrayList<>(plans.size());
             IntentFenceLostException fenceLost = null;
             for (int index = 0; index < plans.size(); index++) {
-                Plan plan = plans.get(index);
-                Future<CompletedCall> future = futures.get(index);
-                if (fenceLost != null) {
-                    future.cancel(true);
-                    continue;
-                }
+                Future<CompletedCall> future;
                 try {
-                    completed.add(awaitFuture(runKey, plan, future, cancellation, events, lifecycle));
+                    future = completionService.take();
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                    batchCancellation.cancel("Interrupted while awaiting parallel tool batch");
+                    for (Future<CompletedCall> pending : futures) {
+                        pending.cancel(true);
+                    }
+                    throw JaException.cancelled("Interrupted while awaiting parallel tool batch", error);
+                }
+                Plan plan = futurePlans.get(future);
+                try {
+                    completed.add(awaitFuture(
+                            runKey, plan, future, batchCancellation, batchAbortedByFence, events, lifecycle));
                 } catch (IntentFenceLostException error) {
                     fenceLost = error;
-                    for (int cancelIndex = index + 1; cancelIndex < futures.size(); cancelIndex++) {
-                        futures.get(cancelIndex).cancel(true);
+                    batchAbortedByFence.set(true);
+                    batchCancellation.cancel("Execution fence lost in parallel tool batch");
+                    for (Future<CompletedCall> pending : futures) {
+                        pending.cancel(true);
                     }
+                    break;
                 }
             }
             if (fenceLost != null) {
                 throw fenceLost;
             }
             return completed;
+        } finally {
+            closeQuietly(parentReg, "parent cancellation registration");
+            batchCancellation.close();
         }
     }
 
@@ -318,13 +363,14 @@ public final class ToolBatchExecutor {
             Consumer<AgentEvent> events,
             IntentLifecycleListener lifecycle) {
         TraceContext callerTrace = traceBridge.capture();
+        AtomicBoolean batchAbortedByFence = new AtomicBoolean();
         List<CompletedCall> completed = new ArrayList<>(plans.size());
         for (Plan plan : plans) {
             if (!plan.isExecutable()) {
                 completed.add(finalizeNonExecuted(runKey, plan, events, lifecycle));
             } else {
                 completed.add(executeExecutable(
-                        runKey, plan, policy, cancellation, callerTrace, events, lifecycle));
+                        runKey, plan, policy, cancellation, batchAbortedByFence, callerTrace, events, lifecycle));
             }
         }
         return completed;
@@ -335,7 +381,8 @@ public final class ToolBatchExecutor {
             RunKey runKey,
             Plan plan,
             ToolExecutionPolicy policy,
-            CancellationToken cancellation,
+            CancellationTokenSource batchCancellation,
+            AtomicBoolean batchAbortedByFence,
             TraceContext callerTrace,
             Semaphore concurrencyGate,
             Consumer<AgentEvent> events,
@@ -344,11 +391,23 @@ public final class ToolBatchExecutor {
             concurrencyGate.acquire();
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
-            return closeWithoutExecution(runKey, plan, ABORTED_MESSAGE, events, lifecycle);
+            if (batchAbortedByFence.get()) {
+                return lateDroppedPlaceholder(plan.intent(), plan.tool(), clock.instant());
+            }
+            return closeBeforeDispatch(runKey, plan, ABORTED_MESSAGE, true, events, lifecycle);
         }
         try {
+            if (batchAbortedByFence.get()) {
+                return lateDroppedPlaceholder(plan.intent(), plan.tool(), clock.instant());
+            }
             return executeExecutable(
-                    runKey, plan, policy, cancellation, callerTrace, events, lifecycle);
+                    runKey, plan, policy, batchCancellation, batchAbortedByFence, callerTrace, events, lifecycle);
+        } catch (IntentFenceLostException fenceLost) {
+            // Set the fence-loss flag and cancel the shared batch token BEFORE releasing the
+            // semaphore so queued sibling tasks wake up observing aborted state and never dispatch.
+            batchAbortedByFence.set(true);
+            batchCancellation.cancel("Execution fence lost in parallel tool batch");
+            throw fenceLost;
         } finally {
             concurrencyGate.release();
         }
@@ -418,16 +477,25 @@ public final class ToolBatchExecutor {
         return new CompletedCall(intent, plan.tool(), existing, message);
     }
 
-    /** Closes an executable intent that was cancelled before entering tool execution. */
-    private CompletedCall closeWithoutExecution(
+    /** Closes an executable intent that failed admission or was cancelled before dispatch. */
+    private CompletedCall closeBeforeDispatch(
             RunKey runKey,
             Plan plan,
             String reason,
+            boolean cancelled,
             Consumer<AgentEvent> events,
             IntentLifecycleListener lifecycle) {
+        ToolIntent intent = plan.intent();
+        if (intent.state() == ToolIntentState.RUNNING) {
+            return cancelled
+                    ? handleCancellation(runKey, intent, plan.tool(), Duration.ZERO, events, lifecycle)
+                    : markOutcomeUnknown(
+                            runKey, intent, plan.tool(), reason, Duration.ZERO, clock.instant(), events, lifecycle);
+        }
         Instant now = clock.instant();
         ToolResult error = ToolResult.error(safeError(reason));
-        ToolIntent updated = withState(plan.intent(), ToolIntentState.CANCELLED, error, now);
+        ToolIntentState targetState = cancelled ? ToolIntentState.CANCELLED : ToolIntentState.FAILED;
+        ToolIntent updated = withState(intent, targetState, error, now);
         lifecycle.onOutcome(updated);
         events.accept(new AgentEvent.ToolExecutionEnd(
                 runKey, updated.toolCallId(), updated.toolName(), updated.executionKey(), error));
@@ -441,183 +509,231 @@ public final class ToolBatchExecutor {
         return new CompletedCall(updated, plan.tool(), error, message);
     }
 
+    /** Closes an executable intent that was cancelled before entering tool execution. */
+    private CompletedCall closeWithoutExecution(
+            RunKey runKey,
+            Plan plan,
+            String reason,
+            Consumer<AgentEvent> events,
+            IntentLifecycleListener lifecycle) {
+        return closeBeforeDispatch(runKey, plan, reason, true, events, lifecycle);
+    }
+
     /**
-     * Executes one eligible intent with linked cancellation, timeout gating, admission permit,
-     * trace propagation, and safe-vs-unknown failure classification.
+     * Executes one eligible intent with linked cancellation, synchronized permit ownership acquired
+     * prior to {@code RUNNING} persistence, interruptible timeout wait, and outcome persistence
+     * strictly outside the wait {@code try/catch} so store/fence failures propagate cleanly.
      */
     private CompletedCall executeExecutable(
             RunKey runKey,
             Plan plan,
             ToolExecutionPolicy policy,
             CancellationToken parentCancellation,
+            AtomicBoolean batchAbortedByFence,
             TraceContext callerTrace,
             Consumer<AgentEvent> events,
             IntentLifecycleListener lifecycle) {
         if (parentCancellation.isCancelled()) {
-            return closeWithoutExecution(runKey, plan, ABORTED_MESSAGE, events, lifecycle);
+            if (batchAbortedByFence.get()) {
+                return lateDroppedPlaceholder(plan.intent(), plan.tool(), clock.instant());
+            }
+            return closeBeforeDispatch(runKey, plan, ABORTED_MESSAGE, true, events, lifecycle);
         }
         AgentTool tool = plan.tool();
         ToolIntent intent = plan.intent();
         int nextAttempt = plan.nextAttempt();
-        ToolIntent runningIntent = new ToolIntent(
-                intent.run(),
-                intent.batchId(),
-                intent.callIndex(),
-                intent.toolCallId(),
-                intent.toolName(),
-                intent.arguments(),
-                intent.toolFingerprint(),
-                intent.replayPolicy(),
-                intent.executionKey(),
-                ToolIntentState.RUNNING,
-                nextAttempt,
-                intent.generation(),
-                null,
-                null,
-                null,
-                clock.instant());
-        lifecycle.onRunning(runningIntent, nextAttempt);
-
-        long startedAt = System.nanoTime();
-        Duration timeout = policy.timeout();
-        AtomicBoolean finished = new AtomicBoolean();
-        CompletableFuture<ToolResult> outcome = new CompletableFuture<>();
         CancellationTokenSource toolCancellation = new CancellationTokenSource();
+        CompletableFuture<ToolResult> outcome = new CompletableFuture<>();
         AutoCloseable parentRegistration = parentCancellation.onCancel(() -> {
             toolCancellation.cancel("Parent cancelled: " + parentCancellation.reason());
             outcome.completeExceptionally(JaException.cancelled(parentCancellation.reason()));
         });
-        ToolUpdateSink updates = partial -> publishUpdate(
-                runKey, runningIntent, tool, toolCancellation, partial, finished, events);
-        ToolCallContext callContext = new ToolCallContext(
-                runKey.sessionKey(),
-                runKey,
-                runningIntent.toolCallId(),
-                runningIntent.executionKey(),
-                nextAttempt,
-                toolCancellation,
-                updates);
-
-        events.accept(new AgentEvent.ToolExecutionStart(
-                runKey,
-                runningIntent.toolCallId(),
-                runningIntent.toolName(),
-                runningIntent.executionKey(),
-                nextAttempt,
-                runningIntent.arguments()));
-
-        AtomicReference<AutoCloseable> permitRef = new AtomicReference<>();
-        AtomicBoolean permitReleased = new AtomicBoolean();
-        Runnable releasePermit = () -> {
-            if (permitReleased.compareAndSet(false, true)) {
-                closeQuietly(permitRef.getAndSet(null), "tool admission permit");
-            }
-        };
+        PermitHolder permitHolder = new PermitHolder();
         try {
-            // Dispatch tool invocation onto a dedicated virtual thread so even a synchronously
-            // blocking tool.execute(...) call cannot delay timeout enforcement or cancellation.
-            Thread.ofVirtual()
-                    .name("ja-tool-invoke-" + runningIntent.toolCallId())
-                    .start(() -> {
-                        if (finished.get() || toolCancellation.isCancelled()) {
-                            return;
-                        }
-                        try {
-                            AutoCloseable acquired = permitSupplier.apply(toolCancellation);
-                            permitRef.set(acquired);
+            try {
+                AutoCloseable acquired = permitSupplier.apply(runKey, toolCancellation);
+                if (!permitHolder.attach(acquired)) {
+                    closeQuietly(acquired, "tool admission permit");
+                }
+            } catch (Throwable admissionError) {
+                Throwable cause = unwrap(admissionError);
+                if (batchAbortedByFence.get()) {
+                    return lateDroppedPlaceholder(intent, tool, clock.instant());
+                }
+                boolean cancelled = parentCancellation.isCancelled()
+                        || cause instanceof CancellationException
+                        || (cause instanceof JaException ja && ja.errorCode() == JaErrorCode.CANCELLED);
+                String message = cancelled
+                        ? ABORTED_MESSAGE
+                        : "Tool admission rejected: " + safeMessage(cause);
+                return closeBeforeDispatch(runKey, plan, message, cancelled, events, lifecycle);
+            }
+            if (parentCancellation.isCancelled() || batchAbortedByFence.get()) {
+                if (batchAbortedByFence.get()) {
+                    return lateDroppedPlaceholder(intent, tool, clock.instant());
+                }
+                return closeBeforeDispatch(runKey, plan, ABORTED_MESSAGE, true, events, lifecycle);
+            }
+
+            ToolIntent runningIntent = new ToolIntent(
+                    intent.run(),
+                    intent.batchId(),
+                    intent.callIndex(),
+                    intent.toolCallId(),
+                    intent.toolName(),
+                    intent.arguments(),
+                    intent.toolFingerprint(),
+                    intent.replayPolicy(),
+                    intent.executionKey(),
+                    ToolIntentState.RUNNING,
+                    nextAttempt,
+                    intent.generation(),
+                    null,
+                    intent.resolutionActor(),
+                    intent.resolutionReason(),
+                    clock.instant());
+            lifecycle.onRunning(runningIntent, nextAttempt);
+
+            long startedAt = System.nanoTime();
+            Duration timeout = policy.timeout();
+            AtomicBoolean finished = new AtomicBoolean();
+            AtomicReference<Thread> invokeThread = new AtomicReference<>();
+            ToolUpdateSink updates = partial -> publishUpdate(
+                    runKey, runningIntent, tool, toolCancellation, partial, finished, events);
+            ToolCallContext callContext = new ToolCallContext(
+                    runKey.sessionKey(),
+                    runKey,
+                    runningIntent.toolCallId(),
+                    runningIntent.executionKey(),
+                    nextAttempt,
+                    toolCancellation,
+                    updates);
+
+            events.accept(new AgentEvent.ToolExecutionStart(
+                    runKey,
+                    runningIntent.toolCallId(),
+                    runningIntent.toolName(),
+                    runningIntent.executionKey(),
+                    nextAttempt,
+                    runningIntent.arguments()));
+
+            ToolResult rawResult = null;
+            Throwable waitFailure = null;
+            boolean wonGate = false;
+            try {
+                // Dispatch tool invocation onto a dedicated virtual thread so even a synchronously
+                // blocking tool.execute(...) call cannot delay timeout enforcement or cancellation.
+                Thread started = Thread.ofVirtual()
+                        .name("ja-tool-invoke-" + runningIntent.toolCallId())
+                        .start(() -> {
                             if (finished.get() || toolCancellation.isCancelled()) {
-                                releasePermit.run();
                                 return;
                             }
-                            CompletionStage<ToolResult> stage;
-                            try (TraceScope ignored = traceBridge.activate(callerTrace)) {
-                                stage = tool.execute(
-                                        callContext,
-                                        runningIntent.arguments(),
-                                        toolCancellation,
-                                        updates);
-                            }
-                            if (stage == null) {
-                                releasePermit.run();
-                                if (!finished.get()) {
-                                    outcome.completeExceptionally(JaException.internalError(
-                                            "Tool returned a null CompletionStage", null));
+                            try {
+                                CompletionStage<ToolResult> stage;
+                                try (TraceScope ignored = traceBridge.activate(callerTrace)) {
+                                    stage = tool.execute(
+                                            callContext,
+                                            runningIntent.arguments(),
+                                            toolCancellation,
+                                            updates);
                                 }
-                                return;
-                            }
-                            stage.whenComplete((result, error) -> {
-                                releasePermit.run();
-                                if (finished.get()) {
+                                if (stage == null) {
+                                    permitHolder.release();
+                                    if (!finished.get()) {
+                                        outcome.completeExceptionally(JaException.internalError(
+                                                "Tool returned a null CompletionStage", null));
+                                    }
                                     return;
                                 }
-                                if (error != null) {
+                                stage.whenComplete((result, error) -> {
+                                    permitHolder.release();
+                                    if (finished.get()) {
+                                        return;
+                                    }
+                                    if (error != null) {
+                                        outcome.completeExceptionally(unwrap(error));
+                                    } else if (result == null) {
+                                        outcome.completeExceptionally(JaException.internalError(
+                                                "Tool returned a null result", null));
+                                    } else {
+                                        outcome.complete(result);
+                                    }
+                                });
+                            } catch (Throwable error) {
+                                permitHolder.release();
+                                if (!finished.get()) {
                                     outcome.completeExceptionally(unwrap(error));
-                                } else if (result == null) {
-                                    outcome.completeExceptionally(JaException.internalError(
-                                            "Tool returned a null result", null));
-                                } else {
-                                    outcome.complete(result);
                                 }
-                            });
-                        } catch (Throwable error) {
-                            releasePermit.run();
-                            if (!finished.get()) {
-                                outcome.completeExceptionally(unwrap(error));
                             }
-                        }
-                    });
-            ToolResult rawResult = outcome
-                    .orTimeout(Math.max(1L, timeout.toMillis()), TimeUnit.MILLISECONDS)
-                    .join();
-            if (!finished.compareAndSet(false, true)) {
+                        });
+                invokeThread.set(started);
+                rawResult = outcome.get(Math.max(1L, timeout.toMillis()), TimeUnit.MILLISECONDS);
+                wonGate = finished.compareAndSet(false, true);
+            } catch (Throwable error) {
+                waitFailure = unwrap(error);
+                if (waitFailure instanceof TimeoutException) {
+                    toolCancellation.cancel("Tool timed out after " + timeout);
+                } else if (waitFailure instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                    toolCancellation.cancel("Tool interrupted");
+                }
+                wonGate = finished.compareAndSet(false, true);
+            } finally {
+                finished.set(true);
+                permitHolder.release();
+                if (waitFailure instanceof TimeoutException
+                        || waitFailure instanceof InterruptedException
+                        || parentCancellation.isCancelled()) {
+                    Thread started = invokeThread.get();
+                    if (started != null) {
+                        started.interrupt();
+                    }
+                }
+            }
+            if (!wonGate || batchAbortedByFence.get()) {
                 return lateDroppedPlaceholder(runningIntent, tool, clock.instant());
             }
             Duration duration = elapsedSince(startedAt);
-            return finalizeCompletedTool(
-                    runKey,
-                    runningIntent,
-                    tool,
-                    callContext,
-                    rawResult.withDuration(duration),
-                    events,
-                    lifecycle);
-        } catch (Throwable error) {
-            Throwable cause = unwrap(error);
-            if (cause instanceof TimeoutException) {
-                toolCancellation.cancel("Tool timed out after " + timeout);
+            if (waitFailure == null) {
+                return finalizeCompletedTool(
+                        runKey,
+                        runningIntent,
+                        tool,
+                        callContext,
+                        rawResult.withDuration(duration),
+                        events,
+                        lifecycle);
             }
-            if (!finished.compareAndSet(false, true)) {
-                return lateDroppedPlaceholder(runningIntent, tool, clock.instant());
-            }
-            Duration duration = elapsedSince(startedAt);
-            if (cause instanceof TimeoutException) {
+            if (waitFailure instanceof TimeoutException) {
                 return handleTimeout(
                         runKey, runningIntent, tool, timeout, duration, events, lifecycle);
             }
-            if (cause instanceof ToolOutcomeUnknownException) {
+            if (waitFailure instanceof ToolOutcomeUnknownException) {
                 return markOutcomeUnknown(
                         runKey,
                         runningIntent,
                         tool,
-                        safeMessage(cause),
+                        safeMessage(waitFailure),
                         duration,
                         clock.instant(),
                         events,
                         lifecycle);
             }
-            if (parentCancellation.isCancelled() || cause instanceof CancellationException) {
+            if (parentCancellation.isCancelled()
+                    || waitFailure instanceof CancellationException
+                    || waitFailure instanceof InterruptedException) {
                 return handleCancellation(
                         runKey, runningIntent, tool, duration, events, lifecycle);
             }
             ToolResult errorResult = ToolResult.error(safeError(
-                            "Tool execution failed: " + safeMessage(cause)))
+                            "Tool execution failed: " + safeMessage(waitFailure)))
                     .withDuration(duration);
             return finalizeCompletedTool(
                     runKey, runningIntent, tool, callContext, errorResult, events, lifecycle);
         } finally {
-            finished.set(true);
             closeQuietly(parentRegistration, "parent cancellation registration");
-            releasePermit.run();
+            permitHolder.release();
             toolCancellation.close();
         }
     }
@@ -749,6 +865,8 @@ public final class ToolBatchExecutor {
                         "afterToolCall result");
             }
             result = outputProjector.project(callContext, tool, result);
+        } catch (IntentFenceLostException | SessionConflictException fatal) {
+            throw fatal;
         } catch (RuntimeException error) {
             result = ToolResult.error(safeError(
                             "Tool result processing failed: " + safeMessage(error)))
@@ -811,23 +929,33 @@ public final class ToolBatchExecutor {
         }
     }
 
-    /** Awaits one parallel future while converting unexpected worker failures into closed outcomes. */
+    /** Awaits one parallel future while propagating fence/store conflicts cleanly. */
     private CompletedCall awaitFuture(
             RunKey runKey,
             Plan plan,
             Future<CompletedCall> future,
             CancellationToken cancellation,
+            AtomicBoolean batchAbortedByFence,
             Consumer<AgentEvent> events,
             IntentLifecycleListener lifecycle) {
         try {
             return future.get();
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
+            if (batchAbortedByFence.get()) {
+                return lateDroppedPlaceholder(plan.intent(), plan.tool(), clock.instant());
+            }
             return closeWithoutExecution(runKey, plan, ABORTED_MESSAGE, events, lifecycle);
         } catch (ExecutionException | CancellationException error) {
             Throwable cause = unwrap(error);
             if (cause instanceof IntentFenceLostException fenceLost) {
                 throw fenceLost;
+            }
+            if (cause instanceof SessionConflictException conflict) {
+                throw conflict;
+            }
+            if (batchAbortedByFence.get()) {
+                return lateDroppedPlaceholder(plan.intent(), plan.tool(), clock.instant());
             }
             if (cancellation.isCancelled()) {
                 return closeWithoutExecution(runKey, plan, ABORTED_MESSAGE, events, lifecycle);
@@ -1058,5 +1186,32 @@ public final class ToolBatchExecutor {
             AgentTool tool,
             ToolResult result,
             ToolResultMessage message) {
+    }
+
+    /** Synchronized idempotent holder guaranteeing admission permits never leak across races. */
+    private static final class PermitHolder {
+        private AutoCloseable permit;
+        private boolean closed;
+
+        private synchronized boolean attach(AutoCloseable acquired) {
+            if (closed) {
+                return false;
+            }
+            this.permit = acquired;
+            return true;
+        }
+
+        private void release() {
+            AutoCloseable toClose;
+            synchronized (this) {
+                if (closed) {
+                    return;
+                }
+                closed = true;
+                toClose = permit;
+                permit = null;
+            }
+            closeQuietly(toClose, "tool admission permit");
+        }
     }
 }

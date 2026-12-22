@@ -51,6 +51,25 @@ public record SkillScope(String tenantId, String namespace) {
             throw new SkillValidationException(
                     "Skill scope " + field + " exceeds " + MAX_SEGMENT_LENGTH + " characters");
         }
+        // Reject NUL bytes and unpaired UTF-16 surrogates so JDBC drivers and UTF-8 codecs cannot
+        // truncate, substitute, or alias distinct Java scope identities.
+        for (int index = 0; index < value.length(); index++) {
+            char ch = value.charAt(index);
+            if (ch == '\0') {
+                throw new SkillValidationException(
+                        "Skill scope " + field + " cannot contain NUL characters");
+            }
+            if (Character.isHighSurrogate(ch)) {
+                if (index + 1 >= value.length() || !Character.isLowSurrogate(value.charAt(index + 1))) {
+                    throw new SkillValidationException(
+                            "Skill scope " + field + " contains an unpaired UTF-16 high surrogate");
+                }
+                index++;
+            } else if (Character.isLowSurrogate(ch)) {
+                throw new SkillValidationException(
+                        "Skill scope " + field + " contains an unpaired UTF-16 low surrogate");
+            }
+        }
         return value;
     }
 }

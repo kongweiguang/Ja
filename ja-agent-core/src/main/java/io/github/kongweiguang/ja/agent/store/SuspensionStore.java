@@ -32,6 +32,15 @@ public interface SuspensionStore {
             RunKey runKey, String batchId, SuspensionSubmission submission, Instant now);
 
     /**
+     * Atomically cancels an open ({@code OPEN} or {@code READY}) suspension batch for
+     * {@code runKey}, marking all {@code PENDING} items as {@code CANCELLED} and transitioning the
+     * batch to {@code CANCELLED}.
+     *
+     * @return the updated cancelled batch, or empty when no open or ready batch exists
+     */
+    Optional<SuspensionBatch> cancelOpen(RunKey runKey, String actor, String reason, Instant now);
+
+    /**
      * Scans pending suspension items whose expiration deadline is at or before {@code now} paired
      * with their owning run and batch keys, using a stable {@code afterItemId} keyset cursor.
      */

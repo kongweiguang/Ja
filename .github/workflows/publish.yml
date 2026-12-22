@@ -49,35 +49,46 @@ jobs:
       - name: Run PostgreSQL integration tests
         run: >-
           ./mvnw --batch-mode --no-transfer-progress
-          -pl extensions/ja-agent-store-jdbc -am verify
+          -pl extensions/ja-agent-store-jdbc,extensions/ja-agent-skills-jdbc -am verify
           -DskipUTs=true -Dcheckstyle.skip=true -Dspotbugs.skip=true -Dmaven.javadoc.skip=true
           -Dja.jdbc.it.allowReset=true
           -Dja.jdbc.it.url=jdbc:postgresql://127.0.0.1:5432/ja_test
           -Dja.jdbc.it.username=ja
           -Dja.jdbc.it.password=ja_password
           -Dja.jdbc.it.dialect=POSTGRESQL
-      - name: Assert Failsafe report
+      - name: Assert Failsafe reports
         run: |
           python3 - <<'PY'
           from pathlib import Path
           import xml.etree.ElementTree as ET
 
-          report = Path("extensions/ja-agent-store-jdbc/target/failsafe-reports/TEST-io.github.kongweiguang.ja.agent.store.jdbc.ExternalJdbcDatabaseIT.xml")
-          assert report.is_file(), f"Failsafe report not found: {report}"
-          root = ET.parse(report).getroot()
-          expected_name = "io.github.kongweiguang.ja.agent.store.jdbc.ExternalJdbcDatabaseIT"
-          assert root.attrib.get("name") == expected_name, root.attrib
-          actual = {
-              key: int(root.attrib.get(key, "0"))
-              for key in ("tests", "skipped", "failures", "errors")
-          }
-          assert (
-              actual["tests"] >= 5
-              and actual["skipped"] == 0
-              and actual["failures"] == 0
-              and actual["errors"] == 0
-          ), f"Expected >=5 tests with 0 skipped/failures/errors, got {actual}"
-          print(actual)
+          checks = [
+              (
+                  Path("extensions/ja-agent-store-jdbc/target/failsafe-reports/TEST-io.github.kongweiguang.ja.agent.store.jdbc.ExternalJdbcDatabaseIT.xml"),
+                  "io.github.kongweiguang.ja.agent.store.jdbc.ExternalJdbcDatabaseIT",
+                  5,
+              ),
+              (
+                  Path("extensions/ja-agent-skills-jdbc/target/failsafe-reports/TEST-io.github.kongweiguang.ja.agent.skills.jdbc.ExternalJdbcSkillIT.xml"),
+                  "io.github.kongweiguang.ja.agent.skills.jdbc.ExternalJdbcSkillIT",
+                  1,
+              ),
+          ]
+          for report, expected_name, min_tests in checks:
+              assert report.is_file(), f"Failsafe report not found: {report}"
+              root = ET.parse(report).getroot()
+              assert root.attrib.get("name") == expected_name, root.attrib
+              actual = {
+                  key: int(root.attrib.get(key, "0"))
+                  for key in ("tests", "skipped", "failures", "errors")
+              }
+              assert (
+                  actual["tests"] >= min_tests
+                  and actual["skipped"] == 0
+                  and actual["failures"] == 0
+                  and actual["errors"] == 0
+              ), f"{expected_name}: expected >={min_tests} tests with 0 skipped/failures/errors, got {actual}"
+              print(expected_name, actual)
           PY
 
   mysql-it:
@@ -110,35 +121,46 @@ jobs:
       - name: Run MySQL integration tests
         run: >-
           ./mvnw --batch-mode --no-transfer-progress
-          -pl extensions/ja-agent-store-jdbc -am verify
+          -pl extensions/ja-agent-store-jdbc,extensions/ja-agent-skills-jdbc -am verify
           -DskipUTs=true -Dcheckstyle.skip=true -Dspotbugs.skip=true -Dmaven.javadoc.skip=true
           -Dja.jdbc.it.allowReset=true
           '-Dja.jdbc.it.url=jdbc:mysql://127.0.0.1:3306/ja_test?useSSL=false&allowPublicKeyRetrieval=true'
           -Dja.jdbc.it.username=ja
           -Dja.jdbc.it.password=ja_password
           -Dja.jdbc.it.dialect=MYSQL
-      - name: Assert Failsafe report
+      - name: Assert Failsafe reports
         run: |
           python3 - <<'PY'
           from pathlib import Path
           import xml.etree.ElementTree as ET
 
-          report = Path("extensions/ja-agent-store-jdbc/target/failsafe-reports/TEST-io.github.kongweiguang.ja.agent.store.jdbc.ExternalJdbcDatabaseIT.xml")
-          assert report.is_file(), f"Failsafe report not found: {report}"
-          root = ET.parse(report).getroot()
-          expected_name = "io.github.kongweiguang.ja.agent.store.jdbc.ExternalJdbcDatabaseIT"
-          assert root.attrib.get("name") == expected_name, root.attrib
-          actual = {
-              key: int(root.attrib.get(key, "0"))
-              for key in ("tests", "skipped", "failures", "errors")
-          }
-          assert (
-              actual["tests"] >= 5
-              and actual["skipped"] == 0
-              and actual["failures"] == 0
-              and actual["errors"] == 0
-          ), f"Expected >=5 tests with 0 skipped/failures/errors, got {actual}"
-          print(actual)
+          checks = [
+              (
+                  Path("extensions/ja-agent-store-jdbc/target/failsafe-reports/TEST-io.github.kongweiguang.ja.agent.store.jdbc.ExternalJdbcDatabaseIT.xml"),
+                  "io.github.kongweiguang.ja.agent.store.jdbc.ExternalJdbcDatabaseIT",
+                  5,
+              ),
+              (
+                  Path("extensions/ja-agent-skills-jdbc/target/failsafe-reports/TEST-io.github.kongweiguang.ja.agent.skills.jdbc.ExternalJdbcSkillIT.xml"),
+                  "io.github.kongweiguang.ja.agent.skills.jdbc.ExternalJdbcSkillIT",
+                  1,
+              ),
+          ]
+          for report, expected_name, min_tests in checks:
+              assert report.is_file(), f"Failsafe report not found: {report}"
+              root = ET.parse(report).getroot()
+              assert root.attrib.get("name") == expected_name, root.attrib
+              actual = {
+                  key: int(root.attrib.get(key, "0"))
+                  for key in ("tests", "skipped", "failures", "errors")
+              }
+              assert (
+                  actual["tests"] >= min_tests
+                  and actual["skipped"] == 0
+                  and actual["failures"] == 0
+                  and actual["errors"] == 0
+              ), f"{expected_name}: expected >={min_tests} tests with 0 skipped/failures/errors, got {actual}"
+              print(expected_name, actual)
           PY
 
   publish:

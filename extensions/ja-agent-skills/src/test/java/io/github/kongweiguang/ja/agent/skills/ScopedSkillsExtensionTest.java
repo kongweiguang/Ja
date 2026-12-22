@@ -60,6 +60,7 @@ class ScopedSkillsExtensionTest {
     void skillScopeValidatesSegments() {
         String tooLong = "a".repeat(SkillScope.MAX_SEGMENT_LENGTH + 1);
         SkillScope exactMax = SkillScope.of("a".repeat(SkillScope.MAX_SEGMENT_LENGTH), "ns");
+        SkillScope validPair = SkillScope.of("tenant-\uD83D\uDE80", "ns-\uD83D\uDE00");
 
         assertAll(
                 () -> assertEquals("default", SkillScope.DEFAULT.tenantId()),
@@ -67,12 +68,69 @@ class ScopedSkillsExtensionTest {
                 () -> assertEquals("default", SkillScope.forTenant("acme").namespace()),
                 () -> assertEquals("acme", SkillScope.forTenant("acme").tenantId()),
                 () -> assertEquals(SkillScope.MAX_SEGMENT_LENGTH, exactMax.tenantId().length()),
+                () -> assertEquals("tenant-\uD83D\uDE80", validPair.tenantId()),
                 () -> assertThrows(SkillValidationException.class, () -> SkillScope.of(null, "ns")),
                 () -> assertThrows(SkillValidationException.class, () -> SkillScope.of("  ", "ns")),
                 () -> assertThrows(SkillValidationException.class, () -> SkillScope.of("acme ", "ns")),
                 () -> assertThrows(SkillValidationException.class, () -> SkillScope.of("acme", " ns")),
                 () -> assertThrows(SkillValidationException.class, () -> SkillScope.of(tooLong, "ns")),
-                () -> assertThrows(SkillValidationException.class, () -> SkillScope.of("acme", tooLong)));
+                () -> assertThrows(SkillValidationException.class, () -> SkillScope.of("acme", tooLong)),
+                () -> assertThrows(SkillValidationException.class, () -> SkillScope.of("ac\0me", "ns")),
+                () -> assertThrows(SkillValidationException.class, () -> SkillScope.of("acme", "n\0s")),
+                () -> assertThrows(SkillValidationException.class, () -> SkillScope.of("acme\uD800", "ns")),
+                () -> assertThrows(SkillValidationException.class, () -> SkillScope.of("\uD800x", "ns")),
+                () -> assertThrows(SkillValidationException.class, () -> SkillScope.of("acme", "\uDC00ns")),
+                () -> assertThrows(SkillValidationException.class, () -> SkillScope.of("acme", "ns\uDC00")));
+    }
+
+    /** Verifies directory prompt truncation keeps complete {@code <skill>} nodes and closing XML tag. */
+    @Test
+    void directoryPromptTruncatesAtWholeSkillBoundariesAndPreservesClosingTag() {
+        List<SkillDescriptor> many = new java.util.ArrayList<>();
+        String longDesc = "d".repeat(400);
+        for (int index = 0; index < 80; index++) {
+            String name = String.format("skill-%02d", index);
+            many.add(document(name, longDesc, "body", false).descriptor());
+        }
+
+        String rendered = SkillsExtension.renderDirectoryPrompt(many);
+        int openTags = countOccurrences(rendered, "<skill>");
+        int closeTags = countOccurrences(rendered, "</skill>");
+
+        SkillCatalog catalog = new SkillCatalog(new InMemorySkillSource(
+                "t", List.of(document("alpha", longDesc, "body", false))));
+        SkillsExtension extension = SkillsExtension.scoped(key -> catalog);
+        ContextContribution contribution = extension.snapshot()
+                .contextContributors()
+                .getFirst()
+                .contribute(turnContext(new SessionKey("t", "u", "s")), CancellationToken.none())
+                .toCompletableFuture()
+                .join()
+                .getFirst();
+
+        String tight = SkillsExtension.renderDirectoryPrompt(many.subList(0, 3), 260);
+        assertAll(
+                () -> assertTrue(rendered.length() <= SkillsExtension.MAX_DIRECTORY_CHARS),
+                () -> assertTrue(rendered.contains("<available_skills>\n")),
+                () -> assertTrue(rendered.endsWith("</available_skills>")),
+                () -> assertEquals(openTags, closeTags),
+                () -> assertTrue(openTags > 0 && openTags < many.size()),
+                () -> assertTrue(rendered.contains("skill-00")),
+                () -> assertFalse(rendered.contains("skill-79")),
+                () -> assertTrue(rendered.contains("additional skills omitted")),
+                () -> assertTrue(tight.endsWith("</available_skills>")),
+                () -> assertEquals(countOccurrences(tight, "<skill>"), countOccurrences(tight, "</skill>")),
+                () -> assertTrue(contribution.maxTokens() > contribution.content().length()));
+    }
+
+    private static int countOccurrences(String text, String needle) {
+        int count = 0;
+        int offset = 0;
+        while ((offset = text.indexOf(needle, offset)) >= 0) {
+            count++;
+            offset += needle.length();
+        }
+        return count;
     }
 
     /**

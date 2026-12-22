@@ -101,6 +101,7 @@ public final class JdbcRunDao {
             "UPDATE ja_run SET lease_until_ms = ?, updated_at_ms = ? "
                     + "WHERE tenant_id = ? AND user_id = ? AND session_id = ? AND run_id = ? "
                     + "AND owner_id = ? AND generation = ? "
+                    + "AND (lease_until_ms IS NOT NULL AND lease_until_ms > ?) "
                     + "AND run_state NOT IN ('COMPLETED', 'CANCELLED', 'FAILED')";
 
     private static final String SELECT_RECOVERABLE =
@@ -111,7 +112,12 @@ public final class JdbcRunDao {
                     + "SELECT 1 FROM ja_suspension s "
                     + "WHERE s.tenant_id = r.tenant_id AND s.user_id = r.user_id "
                     + "AND s.session_id = r.session_id AND s.run_id = r.run_id "
-                    + "AND s.suspension_state = 'READY'))) "
+                    + "AND s.suspension_state IN ('READY', 'CANCELLED')) "
+                    + "AND NOT EXISTS ("
+                    + "SELECT 1 FROM ja_suspension s2 "
+                    + "WHERE s2.tenant_id = r.tenant_id AND s2.user_id = r.user_id "
+                    + "AND s2.session_id = r.session_id AND s2.run_id = r.run_id "
+                    + "AND s2.suspension_state = 'OPEN'))) "
                     + "ORDER BY r.run_id ASC LIMIT ?";
 
     private static final String SELECT_RECOVERABLE_AFTER =
@@ -123,7 +129,12 @@ public final class JdbcRunDao {
                     + "SELECT 1 FROM ja_suspension s "
                     + "WHERE s.tenant_id = r.tenant_id AND s.user_id = r.user_id "
                     + "AND s.session_id = r.session_id AND s.run_id = r.run_id "
-                    + "AND s.suspension_state = 'READY'))) "
+                    + "AND s.suspension_state IN ('READY', 'CANCELLED')) "
+                    + "AND NOT EXISTS ("
+                    + "SELECT 1 FROM ja_suspension s2 "
+                    + "WHERE s2.tenant_id = r.tenant_id AND s2.user_id = r.user_id "
+                    + "AND s2.session_id = r.session_id AND s2.run_id = r.run_id "
+                    + "AND s2.suspension_state = 'OPEN'))) "
                     + "ORDER BY r.run_id ASC LIMIT ?";
 
     private final JdbcCodec codec;
@@ -324,7 +335,7 @@ public final class JdbcRunDao {
         }
     }
 
-    /** Renews an active execution lease strictly matching owner id and fencing generation. */
+    /** Renews an active, unexpired execution lease strictly matching owner id and fencing generation. */
     public boolean renew(
             Connection connection,
             RunKey runKey,
@@ -341,6 +352,7 @@ public final class JdbcRunDao {
             JdbcValues.bindRunKey(statement, 3, runKey);
             statement.setString(7, fence.ownerId());
             statement.setLong(8, fence.generation());
+            statement.setLong(9, now.toEpochMilli());
             return statement.executeUpdate() == 1;
         }
     }

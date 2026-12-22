@@ -129,7 +129,7 @@ public final class RecoveryValidator {
         return new RecoveryValidationResult.Valid();
     }
 
-    /** Allows only {@code ACCEPTED}, {@code RUNNING}, and {@code SUSPENDED} with a {@code READY} batch. */
+    /** Allows {@code ACCEPTED}, {@code RUNNING}, {@code CANCEL_REQUESTED}, and {@code SUSPENDED} with {@code READY}/{@code CANCELLED} batch. */
     private static RecoveryValidationResult validateState(
             StoredRun run, SuspensionBatch openSuspension) {
         RunState state = run.state();
@@ -140,15 +140,11 @@ public final class RecoveryValidator {
                     true);
         }
         return switch (state) {
-            case ACCEPTED, RUNNING -> null;
+            case ACCEPTED, RUNNING, CANCEL_REQUESTED -> null;
             case SUSPENDED -> validateSuspendedBatch(openSuspension);
             case OUTCOME_UNKNOWN -> rejected(
                     "RUN_OUTCOME_UNKNOWN",
                     "Run has unknown side-effect outcome; automatic recovery is blocked",
-                    false);
-            case CANCEL_REQUESTED -> rejected(
-                    "RUN_CANCEL_REQUESTED",
-                    "Run cancellation was requested; normal recovery is skipped",
                     false);
             case COMPLETED, CANCELLED, FAILED -> rejected(
                     "RUN_TERMINAL",
@@ -161,7 +157,7 @@ public final class RecoveryValidator {
         };
     }
 
-    /** Ensures suspended runs resume only when their open suspension batch is {@code READY}. */
+    /** Ensures suspended runs resume only when their open suspension batch is {@code READY} or {@code CANCELLED}. */
     private static RecoveryValidationResult validateSuspendedBatch(SuspensionBatch openSuspension) {
         if (openSuspension == null) {
             return rejected(
@@ -169,11 +165,12 @@ public final class RecoveryValidator {
                     "Suspended run has no open suspension batch",
                     true);
         }
-        if (openSuspension.state() != SuspensionState.READY) {
+        if (openSuspension.state() != SuspensionState.READY
+                && openSuspension.state() != SuspensionState.CANCELLED) {
             return rejected(
                     "SUSPENSION_NOT_READY",
                     "Suspension batch '" + openSuspension.batchId()
-                            + "' is in state " + openSuspension.state() + " and not READY",
+                            + "' is in state " + openSuspension.state() + " and not READY or CANCELLED",
                     false);
         }
         return null;

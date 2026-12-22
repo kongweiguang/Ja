@@ -44,8 +44,10 @@ import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.session.SessionTree;
 import io.github.kongweiguang.ja.agent.store.command.StartRunCommand;
 import io.github.kongweiguang.ja.agent.session.attachment.StoredAttachment;
+import io.github.kongweiguang.ja.agent.store.StoredOperation;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.store.command.SuspensionSubmitResult;
+import io.github.kongweiguang.ja.agent.store.transition.RunTransitionRules;
 import io.github.kongweiguang.ja.agent.subrun.InitialContextSeed;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalAnswer;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalRequest;
@@ -161,26 +163,36 @@ public abstract class StoreContractTests {
         SessionKey activeKey = new SessionKey("tenant-a", "user-1", "del-active");
         RunKey activeRun = RunKey.of(activeKey, "run-active");
         store.create(activeKey, "active", Map.of());
-        startRun(activeRun, 0L, null, List.of(), fence("owner-1", 1L, T0.plusSeconds(60)), "op-active", "fp-a");
+        startRun(activeRun, 0L, null, List.of(), liveFence("owner-1", 1L, 300), "op-active", "fp-a");
         assertThrows(SessionBusyException.class, () -> store.delete(activeKey));
 
         // Suspended run
         SessionKey suspendedKey = new SessionKey("tenant-a", "user-1", "del-suspended");
         RunKey suspendedRun = RunKey.of(suspendedKey, "run-susp");
         store.create(suspendedKey, "suspended", Map.of());
-        ExecutionFence suspFence = fence("owner-1", 1L, T0.plusSeconds(60));
+        ExecutionFence suspFence = liveFence("owner-1", 1L, 300);
         CommitResult startedSusp = startRun(suspendedRun, 0L, null, List.of(), suspFence, "op-susp", "fp-s");
+        CommitResult suspCall = store.commit(new RunCommit.AdvancePhase(
+                suspendedRun, startedSusp.run().revision(), startedSusp.session().tipEntryId(), suspFence,
+                ExecutionPhase.CALL_MODEL, RunState.RUNNING,
+                checkpoint(suspendedRun, 1L, ExecutionPhase.CALL_MODEL, startedSusp.session().tipEntryId(), null),
+                List.of()));
+        CommitResult suspPrep = store.commit(new RunCommit.AdvancePhase(
+                suspendedRun, suspCall.run().revision(), suspCall.session().tipEntryId(), suspFence,
+                ExecutionPhase.PREPARE_TOOLS, RunState.RUNNING,
+                checkpoint(suspendedRun, 2L, ExecutionPhase.PREPARE_TOOLS, suspCall.session().tipEntryId(), null),
+                List.of()));
         ToolIntent intent = preparedIntent(suspendedRun, "b1", 0, "tc-1", "pay", "ek-susp-del");
         SuspensionBatch batch = openApprovalBatch(suspendedRun, "b1", "item-1", "tc-1", "pay", T0.plusSeconds(300));
         store.commit(new RunCommit.PrepareToolBatch(
                 suspendedRun,
-                startedSusp.run().revision(),
-                startedSusp.session().tipEntryId(),
+                suspPrep.run().revision(),
+                suspPrep.session().tipEntryId(),
                 suspFence,
                 EntryBatch.of(List.of()),
                 List.of(intent),
-                batch, RunState.SUSPENDED, (checkpoint(suspendedRun, 1L, ExecutionPhase.PREPARE_TOOLS, startedSusp.session().tipEntryId(), "b1")).phase(),
-                checkpoint(suspendedRun, 1L, ExecutionPhase.PREPARE_TOOLS, startedSusp.session().tipEntryId(), "b1"),
+                batch, RunState.SUSPENDED, ExecutionPhase.PREPARE_TOOLS,
+                checkpoint(suspendedRun, 3L, ExecutionPhase.PREPARE_TOOLS, suspPrep.session().tipEntryId(), "b1"),
                 List.of(milestone("suspension_opened", null))));
         assertThrows(SessionBusyException.class, () -> store.delete(suspendedKey));
 
@@ -188,7 +200,7 @@ public abstract class StoreContractTests {
         SessionKey unknownKey = new SessionKey("tenant-a", "user-1", "del-unknown");
         RunKey unknownRun = RunKey.of(unknownKey, "run-unk");
         store.create(unknownKey, "unknown", Map.of());
-        ExecutionFence unkFence = fence("owner-1", 1L, T0.plusSeconds(60));
+        ExecutionFence unkFence = liveFence("owner-1", 1L, 300);
         CommitResult startedUnk = startRun(unknownRun, 0L, null, List.of(), unkFence, "op-unk", "fp-u");
         CommitResult unkCall = store.commit(new RunCommit.AdvancePhase(
                 unknownRun,
@@ -243,7 +255,7 @@ public abstract class StoreContractTests {
         SessionKey key = new SessionKey("tenant-a", "user-1", "tree-session");
         RunKey runKey = RunKey.of(key, "run-tree");
         store.create(key, "tree", Map.of());
-        ExecutionFence f = fence("owner-1", 1L, T0.plusSeconds(60));
+        ExecutionFence f = liveFence("owner-1", 1L, 300);
 
         SessionEntry e1 = userEntry("e1", key, null, 1L, "one", T0);
         SessionEntry e2 = assistantEntry("e2", key, "e1", 2L, "two", T0.plusSeconds(1));
@@ -388,7 +400,7 @@ public abstract class StoreContractTests {
         RunKey run2 = RunKey.of(key, "run-2");
         store.create(key, "idem", Map.of());
 
-        ExecutionFence f = fence("owner-1", 1L, T0.plusSeconds(60));
+        ExecutionFence f = liveFence("owner-1", 1L, 300);
         CommitResult first = startRun(run1, 0L, null, List.of(), f, "op-1", "fp-1");
         assertFalse(first.idempotentReplay());
         assertEquals("run-1", first.session().activeRunId());
@@ -417,26 +429,28 @@ public abstract class StoreContractTests {
         RunKey runKey = RunKey.of(key, "run-lease");
         store.create(key, "lease", Map.of());
 
-        ExecutionFence initialFence = fence("owner-1", 1L, T0.plusSeconds(30));
+        ExecutionFence initialFence = liveFence("owner-1", 1L, 30);
         CommitResult started = startRun(runKey, 0L, null, List.of(), initialFence, "op-lease", "fp-lease");
 
         // Live unexpired lease cannot be stolen.
-        assertTrue(store.claim(runKey, "owner-2", T0.plusSeconds(10), T0.plusSeconds(60)).isEmpty());
+        Instant now = Instant.now();
+        assertTrue(store.claim(runKey, "owner-2", now.minusSeconds(5), now.plusSeconds(60)).isEmpty());
 
         // Renew succeeds only for matching owner and generation.
-        assertFalse(store.renew(runKey, fence("owner-2", 1L, T0.plusSeconds(60)), T0.plusSeconds(90)));
-        assertFalse(store.renew(runKey, fence("owner-1", 99L, T0.plusSeconds(60)), T0.plusSeconds(90)));
-        assertTrue(store.renew(runKey, initialFence, T0.plusSeconds(90)));
+        assertFalse(store.renew(runKey, fence("owner-2", 1L, now.plusSeconds(60)), now.plusSeconds(90)));
+        assertFalse(store.renew(runKey, fence("owner-1", 99L, now.plusSeconds(60)), now.plusSeconds(90)));
+        assertTrue(store.renew(runKey, initialFence, now.plusSeconds(90)));
 
-        // Still live at T0+60s because lease was extended to T0+90s.
-        assertTrue(store.claim(runKey, "owner-2", T0.plusSeconds(60), T0.plusSeconds(120)).isEmpty());
+        // Still live at now+60s because lease was extended to now+90s.
+        assertTrue(store.claim(runKey, "owner-2", now.plusSeconds(60), now.plusSeconds(120)).isEmpty());
 
-        // At lease expiry (T0+90s), owner-2 steals with incremented generation 2.
+        // At lease expiry (now+90s), owner-2 steals with incremented generation 2.
+        Instant expectedLeaseUntil = now.plusSeconds(150).truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
         ExecutionFence reclaimed = store.claim(
-                runKey, "owner-2", T0.plusSeconds(90), T0.plusSeconds(150)).orElseThrow();
+                runKey, "owner-2", now.plusSeconds(90), expectedLeaseUntil).orElseThrow();
         assertEquals("owner-2", reclaimed.ownerId());
         assertEquals(2L, reclaimed.generation());
-        assertEquals(T0.plusSeconds(150), reclaimed.leaseUntil());
+        assertEquals(expectedLeaseUntil, reclaimed.leaseUntil());
 
         // Stale owner-1 fence is rejected by commit.
         assertThrows(
@@ -471,7 +485,7 @@ public abstract class StoreContractTests {
         SessionKey key = new SessionKey("tenant-a", "user-1", "all-commits");
         RunKey runKey = RunKey.of(key, "run-all");
         store.create(key, "all", Map.of());
-        ExecutionFence f1 = fence("owner-1", 1L, T0.plusSeconds(600));
+        ExecutionFence f1 = liveFence("owner-1", 1L, 600);
 
         SessionEntry u1 = userEntry("u1", key, null, 1L, "start", T0);
         CommitResult s = startRun(runKey, 0L, null, List.of(u1), f1, "op-all", "fp-all");
@@ -553,7 +567,7 @@ public abstract class StoreContractTests {
                 new SuspensionSubmission("item-0", 0L, "sub-0", "alice", new ApprovalAnswer(true, "approved")),
                 T0.plusSeconds(5));
         assertTrue(approved.becameReady());
-        ExecutionFence f2 = store.claim(runKey, "owner-2", T0.plusSeconds(6), T0.plusSeconds(600)).orElseThrow();
+        ExecutionFence f2 = store.claim(runKey, "owner-2", T0.plusSeconds(6), Instant.now().plusSeconds(600)).orElseThrow();
         assertEquals(2L, f2.generation());
 
         // 4. RecordToolIntentRunning
@@ -635,7 +649,7 @@ public abstract class StoreContractTests {
         assertEquals(ToolIntentState.SUCCEEDED, store.findIntents(runKey, "batch-1").get(0).state());
 
         // Re-claim run because ResolveUnknownOutcome preserved null fence while moving back to RUNNING.
-        ExecutionFence f3 = store.claim(runKey, "owner-3", T0.plusSeconds(11), T0.plusSeconds(600)).orElseThrow();
+        ExecutionFence f3 = store.claim(runKey, "owner-3", T0.plusSeconds(11), Instant.now().plusSeconds(600)).orElseThrow();
         assertEquals(3L, f3.generation());
 
         // Duplicate resolution replay with same operationKey and payload is idempotent; conflicting payload fails.
@@ -783,8 +797,16 @@ public abstract class StoreContractTests {
         SessionKey key = new SessionKey("tenant-a", "user-1", "unk-terminate");
         RunKey runKey = RunKey.of(key, "run-unk-term");
         store.create(key, "term", Map.of());
-        ExecutionFence f1 = fence("owner-1", 1L, T0.plusSeconds(60));
-        CommitResult s = startRun(runKey, 0L, null, List.of(), f1, "op-ut", "fp-ut");
+        ExecutionFence f1 = liveFence("owner-1", 1L, 300);
+        CommitResult s0 = startRun(runKey, 0L, null, List.of(), f1, "op-ut", "fp-ut");
+        CommitResult sCall = store.commit(new RunCommit.AdvancePhase(
+                runKey, s0.run().revision(), null, f1,
+                ExecutionPhase.CALL_MODEL, RunState.RUNNING,
+                checkpoint(runKey, 1L, ExecutionPhase.CALL_MODEL, null, null), List.of()));
+        CommitResult s = store.commit(new RunCommit.AdvancePhase(
+                runKey, sCall.run().revision(), null, f1,
+                ExecutionPhase.PREPARE_TOOLS, RunState.RUNNING,
+                checkpoint(runKey, 2L, ExecutionPhase.PREPARE_TOOLS, null, null), List.of()));
         ToolIntent intent = preparedIntent(runKey, "b-ut", 0, "tc-ut", "charge", "ek-ut");
         SuspensionBatch batch = openApprovalBatch(runKey, "b-ut", "item-ut", "tc-ut", "charge", T0.plusSeconds(300));
         CommitResult opened = store.commit(new RunCommit.PrepareToolBatch(
@@ -794,15 +816,15 @@ public abstract class StoreContractTests {
                 f1,
                 EntryBatch.of(List.of()),
                 List.of(intent),
-                batch, RunState.SUSPENDED, (checkpoint(runKey, 1L, ExecutionPhase.PREPARE_TOOLS, null, "b-ut")).phase(),
-                checkpoint(runKey, 1L, ExecutionPhase.PREPARE_TOOLS, null, "b-ut"),
+                batch, RunState.SUSPENDED, ExecutionPhase.PREPARE_TOOLS,
+                checkpoint(runKey, 3L, ExecutionPhase.PREPARE_TOOLS, null, "b-ut"),
                 List.of()));
         store.submit(
                 runKey,
                 "b-ut",
                 new SuspensionSubmission("item-ut", 0L, "sub-ut", "alice", new ApprovalAnswer(true, "go")),
                 T0.plusSeconds(1));
-        ExecutionFence f2 = store.claim(runKey, "owner-2", T0.plusSeconds(2), T0.plusSeconds(60)).orElseThrow();
+        ExecutionFence f2 = store.claim(runKey, "owner-2", T0.plusSeconds(2), Instant.now().plusSeconds(300)).orElseThrow();
         CommitResult running = store.commit(new RunCommit.RecordToolIntentRunning(
                 runKey, opened.run().revision(), null, f2, "b-ut", 0, 1, List.of()));
         CommitResult unkIntent = store.commit(new RunCommit.CommitToolIntentResult(
@@ -865,13 +887,22 @@ public abstract class StoreContractTests {
         SessionKey suspKey = new SessionKey("tenant-susp", "user-1", "s-susp");
         RunKey suspRun = RunKey.of(suspKey, "run-susp-open");
         store.create(suspKey, "susp", Map.of());
-        ExecutionFence sf = fence("owner-s", 1L, T0.plusSeconds(10));
-        CommitResult ss = startRun(suspRun, 0L, null, List.of(), sf, "op-so", "fp-so");
+        ExecutionFence sf = liveFence("owner-s", 1L, 300);
+        CommitResult ss0 = startRun(suspRun, 0L, null, List.of(), sf, "op-so", "fp-so");
+        CommitResult ssCall = store.commit(new RunCommit.AdvancePhase(
+                suspRun, ss0.run().revision(), null, sf,
+                ExecutionPhase.CALL_MODEL, RunState.RUNNING,
+                checkpoint(suspRun, 1L, ExecutionPhase.CALL_MODEL, null, null), List.of()));
+        CommitResult ss = store.commit(new RunCommit.AdvancePhase(
+                suspRun, ssCall.run().revision(), null, sf,
+                ExecutionPhase.PREPARE_TOOLS, RunState.RUNNING,
+                checkpoint(suspRun, 2L, ExecutionPhase.PREPARE_TOOLS, null, null), List.of()));
         store.commit(new RunCommit.PrepareToolBatch(
                 suspRun, ss.run().revision(), null, sf, EntryBatch.of(List.of()),
                 List.of(preparedIntent(suspRun, "b-so", 0, "tc-so", "tool", "ek-so")),
-                openApprovalBatch(suspRun, "b-so", "item-so", "tc-so", "tool", T0.plusSeconds(300)), RunState.SUSPENDED, (checkpoint(suspRun, 1L, ExecutionPhase.PREPARE_TOOLS, null, "b-so")).phase(),
-                checkpoint(suspRun, 1L, ExecutionPhase.PREPARE_TOOLS, null, "b-so"),
+                openApprovalBatch(suspRun, "b-so", "item-so", "tc-so", "tool", T0.plusSeconds(300)),
+                RunState.SUSPENDED, ExecutionPhase.PREPARE_TOOLS,
+                checkpoint(suspRun, 3L, ExecutionPhase.PREPARE_TOOLS, null, "b-so"),
                 List.of()));
 
         Instant now = T0.plusSeconds(20);
@@ -890,7 +921,7 @@ public abstract class StoreContractTests {
         SessionKey parentKey = new SessionKey("tenant-a", "user-1", "parent-cap");
         RunKey parentRun = RunKey.of(parentKey, "run-parent");
         store.create(parentKey, "parent", Map.of());
-        startRun(parentRun, 0L, null, List.of(), fence("owner-p", 1L, T0.plusSeconds(60)), "op-parent", "fp-p");
+        startRun(parentRun, 0L, null, List.of(), liveFence("owner-p", 1L, 300), "op-parent", "fp-p");
 
         int attempts = 8;
         int maxConcurrent = 2;
@@ -947,7 +978,7 @@ public abstract class StoreContractTests {
         SessionKey key = new SessionKey("tenant-a", "user-1", "susp-full");
         RunKey runKey = RunKey.of(key, "run-susp-full");
         store.create(key, "susp", Map.of());
-        ExecutionFence f = fence("owner-1", 1L, T0.plusSeconds(60));
+        ExecutionFence f = liveFence("owner-1", 1L, 300);
         CommitResult started = startRun(runKey, 0L, null, List.of(), f, "op-sf", "fp-sf");
 
         ToolIntent i0 = preparedIntent(runKey, "b-mix", 0, "tc-0", "approve_me", "ek-sf-0");
@@ -975,10 +1006,18 @@ public abstract class StoreContractTests {
                                 T0.plusSeconds(30), ItemState.PENDING, null, null, null, null)),
                 T0,
                 null);
+        CommitResult startedCall = store.commit(new RunCommit.AdvancePhase(
+                runKey, started.run().revision(), null, f,
+                ExecutionPhase.CALL_MODEL, RunState.RUNNING,
+                checkpoint(runKey, 1L, ExecutionPhase.CALL_MODEL, null, null), List.of()));
+        CommitResult startedPrep = store.commit(new RunCommit.AdvancePhase(
+                runKey, startedCall.run().revision(), null, f,
+                ExecutionPhase.PREPARE_TOOLS, RunState.RUNNING,
+                checkpoint(runKey, 2L, ExecutionPhase.PREPARE_TOOLS, null, null), List.of()));
         store.commit(new RunCommit.PrepareToolBatch(
-                runKey, started.run().revision(), null, f, EntryBatch.of(List.of()),
-                List.of(i0, i1, i2), batch, RunState.SUSPENDED, (checkpoint(runKey, 1L, ExecutionPhase.PREPARE_TOOLS, null, "b-mix")).phase(),
-                checkpoint(runKey, 1L, ExecutionPhase.PREPARE_TOOLS, null, "b-mix"),
+                runKey, startedPrep.run().revision(), null, f, EntryBatch.of(List.of()),
+                List.of(i0, i1, i2), batch, RunState.SUSPENDED, ExecutionPhase.PREPARE_TOOLS,
+                checkpoint(runKey, 3L, ExecutionPhase.PREPARE_TOOLS, null, "b-mix"),
                 List.of()));
 
         // Wrong answer kind rejected.
@@ -1091,7 +1130,7 @@ public abstract class StoreContractTests {
         assertThrows(JaException.class, () -> store.readAfter(runKey, 0L, -1));
 
         store.create(key, "journal", Map.of());
-        ExecutionFence f = fence("owner-1", 1L, T0.plusSeconds(60));
+        ExecutionFence f = liveFence("owner-1", 1L, 300);
         CommitResult s = startRun(runKey, 0L, null, List.of(), f, "op-j", "fp-j");
         assertEquals(1L, s.journalHighWatermark());
         assertEquals(1L, store.highWatermark(runKey));
@@ -1130,7 +1169,7 @@ public abstract class StoreContractTests {
         store.create(a2, "a2", Map.of());
         store.create(b1, "b1", Map.of());
         store.create(active, "active", Map.of());
-        startRun(RunKey.of(active, "r-act"), 0L, null, List.of(), fence("o", 1L, T0.plusSeconds(60)), "op-act", "fp-act");
+        startRun(RunKey.of(active, "r-act"), 0L, null, List.of(), liveFence("o", 1L, 300), "op-act", "fp-act");
 
         assertEquals(2, store.listSessions("tenant-a", "user-1", 10, 0).size());
         assertEquals(1, store.listSessions("tenant-a", "user-1", 1, 0).size());
@@ -1221,7 +1260,7 @@ public abstract class StoreContractTests {
             String fingerprint) {
         SessionKey childKey = new SessionKey(parentRun.tenantId(), parentRun.userId(), childSessionId);
         RunKey childRunKey = RunKey.of(childKey, childRunId);
-        ExecutionFence childFence = fence("child-owner", 1L, T0.plusSeconds(60));
+        ExecutionFence childFence = liveFence("child-owner", 1L, 300);
         InitialContextSeed seed = new InitialContextSeed(
                 parentRun.sessionKey(), parentRun.runId(), 1L, null, List.of(UserMessage.text("parent ctx")), "bg", 1, T0);
         StoredRun initialRun = new StoredRun(
@@ -1402,6 +1441,96 @@ public abstract class StoreContractTests {
             String id, MediaModality modality, String mimeType, String fileName, byte[] payload) {
         AttachmentRef ref = new AttachmentRef(id, modality, mimeType, fileName, payload.length, sha256Hex(payload));
         return new StoredAttachment(ref, payload);
+    }
+
+    /** Verifies expired leases are rejected on both commit and renew. */
+    @Test
+    void expiredFenceRejectedOnCommitAndRenew() {
+        SessionKey key = new SessionKey("tenant-a", "user-1", "exp-fence");
+        RunKey runKey = RunKey.of(key, "run-exp");
+        store.create(key, "exp", Map.of());
+        ExecutionFence expired = fence("owner-1", 1L, Instant.now().minusSeconds(10));
+        CommitResult started = startRun(runKey, 0L, null, List.of(), expired, "op-exp", "fp-exp");
+
+        assertFalse(store.renew(runKey, expired, Instant.now().plusSeconds(60)));
+        assertThrows(
+                SessionConflictException.class,
+                () -> store.commit(new RunCommit.AdvancePhase(
+                        runKey, started.run().revision(), null, expired,
+                        ExecutionPhase.CALL_MODEL, RunState.RUNNING,
+                        checkpoint(runKey, 1L, ExecutionPhase.CALL_MODEL, null, null),
+                        List.of())));
+    }
+
+    /** Verifies resolution operation lookup via prefix and rejection of non-OUTCOME_UNKNOWN resolution. */
+    @Test
+    void findOperationResolutionPrefixAndRejectNonUnknownResolution() {
+        SessionKey key = new SessionKey("tenant-a", "user-1", "res-prefix");
+        RunKey runKey = RunKey.of(key, "run-rp");
+        store.create(key, "rp", Map.of());
+        ExecutionFence f = liveFence("owner-1", 1L, 300);
+        CommitResult s = startRun(runKey, 0L, null, List.of(), f, "op-rp", "fp-rp");
+        CommitResult m0 = store.commit(new RunCommit.AdvancePhase(
+                runKey, s.run().revision(), null, f,
+                ExecutionPhase.CALL_MODEL, RunState.RUNNING,
+                checkpoint(runKey, 1L, ExecutionPhase.CALL_MODEL, null, null), List.of()));
+        CommitResult m = store.commit(new RunCommit.AdvancePhase(
+                runKey, m0.run().revision(), null, f,
+                ExecutionPhase.PREPARE_TOOLS, RunState.RUNNING,
+                checkpoint(runKey, 2L, ExecutionPhase.PREPARE_TOOLS, null, null), List.of()));
+        ToolIntent i0 = preparedIntent(runKey, "b-rp", 0, "tc-rp", "refund", "ek-rp-0");
+        CommitResult prep = store.commit(new RunCommit.PrepareToolBatch(
+                runKey, m.run().revision(), null, f, EntryBatch.of(List.of()),
+                List.of(i0), null, RunState.RUNNING, ExecutionPhase.EXECUTE_TOOLS,
+                checkpoint(runKey, 3L, ExecutionPhase.EXECUTE_TOOLS, null, "b-rp"), List.of()));
+
+        ToolResult confirmed = ToolResult.text("done");
+        OutcomeResolutionRequest req = new OutcomeResolutionRequest(
+                runKey, "b-rp", 0, prep.run().revision(),
+                OutcomeDisposition.CONFIRM_SUCCEEDED, "auditor", "checked", "op-rp-res", confirmed);
+        ToolIntent resolvedCopy = new ToolIntent(
+                runKey, "b-rp", 0, "tc-rp", "refund", JsonObject.empty(), "fp-refund",
+                ReplayPolicy.NEVER, "ek-rp-0", ToolIntentState.SUCCEEDED, 1, f.generation(),
+                confirmed, "auditor", "checked", T0);
+
+        // Non-OUTCOME_UNKNOWN must fail without writing operation or mutating intent.
+        assertThrows(
+                JaException.class,
+                () -> store.commit(new RunCommit.ResolveUnknownOutcome(
+                        runKey, prep.run().revision(), null, f, req, resolvedCopy,
+                        RunState.RUNNING, ExecutionPhase.EXECUTE_TOOLS,
+                        checkpoint(runKey, 3L, ExecutionPhase.EXECUTE_TOOLS, null, "b-rp"), List.of())));
+        assertTrue(store.findOperation(
+                key, RunTransitionRules.RESOLUTION_OPERATION_PREFIX + "op-rp-res").isEmpty());
+        assertEquals(ToolIntentState.PREPARED, store.findIntents(runKey, "b-rp").getFirst().state());
+
+        CommitResult running = store.commit(new RunCommit.RecordToolIntentRunning(
+                runKey, prep.run().revision(), null, f, "b-rp", 0, 1, List.of()));
+        CommitResult unkIntent = store.commit(new RunCommit.CommitToolIntentResult(
+                runKey, running.run().revision(), null, f, "b-rp", 0,
+                ToolIntentState.OUTCOME_UNKNOWN, null, List.of()));
+        CommitResult unkRun = store.commit(new RunCommit.AdvancePhase(
+                runKey, unkIntent.run().revision(), null, f,
+                ExecutionPhase.EXECUTE_TOOLS, RunState.OUTCOME_UNKNOWN,
+                checkpoint(runKey, 5L, ExecutionPhase.EXECUTE_TOOLS, null, "b-rp"), List.of()));
+        OutcomeResolutionRequest okReq = new OutcomeResolutionRequest(
+                runKey, "b-rp", 0, unkRun.run().revision(),
+                OutcomeDisposition.CONFIRM_SUCCEEDED, "auditor", "checked", "op-rp-res", confirmed);
+        store.commit(new RunCommit.ResolveUnknownOutcome(
+                runKey, unkRun.run().revision(), null, f, okReq, resolvedCopy,
+                RunState.RUNNING, ExecutionPhase.EXECUTE_TOOLS,
+                checkpoint(runKey, 6L, ExecutionPhase.EXECUTE_TOOLS, null, "b-rp"), List.of()));
+
+        Optional<StoredOperation> found = store.findOperation(
+                key, RunTransitionRules.RESOLUTION_OPERATION_PREFIX + "op-rp-res");
+        assertTrue(found.isPresent());
+        assertEquals(RunTransitionRules.resolutionFingerprint(okReq), found.get().requestFingerprint());
+        assertEquals("run-rp", found.get().runId());
+    }
+
+    /** Creates a live execution fence anchored to the current UTC wall clock. */
+    static ExecutionFence liveFence(String ownerId, long generation, long plusSeconds) {
+        return new ExecutionFence(ownerId, generation, Instant.now().plusSeconds(plusSeconds));
     }
 
     /** Creates a concise ExecutionFence token. */

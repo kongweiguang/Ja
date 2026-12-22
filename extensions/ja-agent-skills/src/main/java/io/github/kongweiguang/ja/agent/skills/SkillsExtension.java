@@ -29,6 +29,14 @@ public final class SkillsExtension implements AgentExtension {
     public static final String SECTION_NAME = "ja.skills";
     public static final String READ_SKILL_TOOL_NAME = "read_skill";
     public static final int PROMPT_ORDER = 100;
+    /** Maximum rendered length of the {@code <available_skills>} directory prompt in characters. */
+    static final int MAX_DIRECTORY_CHARS = 16_384;
+
+    private static final String DIRECTORY_HEADER =
+            "The following skills provide specialized instructions for specific tasks.\n"
+                    + "Use read_skill with a skill name to load its complete guide only when the task matches.\n\n"
+                    + "<available_skills>\n";
+    private static final String DIRECTORY_FOOTER = "</available_skills>";
 
     private final SkillCatalog catalog;
     private final SkillCatalogResolver resolver;
@@ -177,9 +185,9 @@ public final class SkillsExtension implements AgentExtension {
                     return CompletableFuture.completedFuture(List.of());
                 }
                 String content = renderDirectoryPrompt(visible);
-                // Length provides a safe upper bound for typical char/token estimators without
-                // truncating closing XML tags mid-directory.
-                int maxTokens = Math.max(1, content.length());
+                // Double the capped character count (clamped to int) so aggressive token estimators
+                // never truncate the closed <available_skills> XML wrapper mid-tag.
+                int maxTokens = (int) Math.min(Integer.MAX_VALUE, Math.max(1L, content.length() * 2L));
                 return CompletableFuture.completedFuture(List.of(new ContextContribution(
                         SECTION_NAME,
                         content,
@@ -215,19 +223,40 @@ public final class SkillsExtension implements AgentExtension {
      * deterministic ordering preserves prompt-cache prefix stability.
      */
     static String renderDirectoryPrompt(List<SkillDescriptor> visible) {
-        StringBuilder content = new StringBuilder()
-                .append("The following skills provide specialized instructions for specific tasks.\n")
-                .append("Use read_skill with a skill name to load its complete guide only when the task matches.\n\n")
-                .append("<available_skills>\n");
-        for (SkillDescriptor descriptor : visible) {
-            content.append("  <skill>\n")
-                    .append("    <name>").append(escapeXml(descriptor.name())).append("</name>\n")
-                    .append("    <description>").append(escapeXml(descriptor.description()))
-                    .append("</description>\n")
-                    .append("  </skill>\n");
+        return renderDirectoryPrompt(visible, MAX_DIRECTORY_CHARS);
+    }
+
+    /**
+     * Renders visible skill entries up to {@code maxChars}, truncating only on whole
+     * {@code <skill>...</skill>} element boundaries so the closing wrapper is never severed.
+     */
+    static String renderDirectoryPrompt(List<SkillDescriptor> visible, int maxChars) {
+        StringBuilder content = new StringBuilder(DIRECTORY_HEADER);
+        int omitted = 0;
+        for (int index = 0; index < visible.size(); index++) {
+            String entry = renderSkillEntry(visible.get(index));
+            if (content.length() + entry.length() + DIRECTORY_FOOTER.length() > maxChars) {
+                omitted = visible.size() - index;
+                break;
+            }
+            content.append(entry);
         }
-        content.append("</available_skills>");
+        if (omitted > 0) {
+            String comment = "  <!-- " + omitted + " additional skills omitted -->\n";
+            if (content.length() + comment.length() + DIRECTORY_FOOTER.length() <= maxChars) {
+                content.append(comment);
+            }
+        }
+        content.append(DIRECTORY_FOOTER);
         return content.toString();
+    }
+
+    /** Renders a single escaped {@code <skill>} XML element with trailing newline. */
+    private static String renderSkillEntry(SkillDescriptor descriptor) {
+        return "  <skill>\n"
+                + "    <name>" + escapeXml(descriptor.name()) + "</name>\n"
+                + "    <description>" + escapeXml(descriptor.description()) + "</description>\n"
+                + "  </skill>\n";
     }
 
     /** Escapes untrusted directory metadata before placing it in the XML-shaped prompt directory. */

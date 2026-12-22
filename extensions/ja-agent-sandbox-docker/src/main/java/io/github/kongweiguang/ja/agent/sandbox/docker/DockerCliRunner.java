@@ -41,6 +41,7 @@ public interface DockerCliRunner {
      * @param timedOut whether the invocation exceeded its timeout and was terminated
      * @param truncated whether either output stream exceeded {@code maxOutputBytes}
      * @param duration monotonic elapsed invocation duration
+     * @param stdinError error summary when writing stdin failed, or {@code null} on clean write
      */
     record DockerCliResult(
             int exitCode,
@@ -48,7 +49,19 @@ public interface DockerCliRunner {
             byte[] stderr,
             boolean timedOut,
             boolean truncated,
-            Duration duration) {
+            Duration duration,
+            String stdinError) {
+        /** Backward-compatible constructor for invocations without stdin write errors. */
+        public DockerCliResult(
+                int exitCode,
+                byte[] stdout,
+                byte[] stderr,
+                boolean timedOut,
+                boolean truncated,
+                Duration duration) {
+            this(exitCode, stdout, stderr, timedOut, truncated, duration, null);
+        }
+
         /** Defensively clones byte buffers and rejects negative durations. */
         public DockerCliResult {
             stdout = stdout == null ? new byte[0] : stdout.clone();
@@ -57,6 +70,11 @@ public interface DockerCliRunner {
             if (duration.isNegative()) {
                 throw new IllegalArgumentException("duration cannot be negative");
             }
+        }
+
+        /** Returns whether writing the optional stdin payload encountered an I/O failure. */
+        public boolean hasStdinError() {
+            return stdinError != null;
         }
 
         /** Returns a defensive copy of captured stdout bytes. */
@@ -95,7 +113,8 @@ public interface DockerCliRunner {
                     && truncated == that.truncated
                     && Arrays.equals(stdout, that.stdout)
                     && Arrays.equals(stderr, that.stderr)
-                    && duration.equals(that.duration);
+                    && duration.equals(that.duration)
+                    && Objects.equals(stdinError, that.stdinError);
         }
 
         /** Uses content-based hashing matching {@link #equals(Object)}. */
@@ -107,6 +126,7 @@ public interface DockerCliRunner {
             result = 31 * result + Boolean.hashCode(timedOut);
             result = 31 * result + Boolean.hashCode(truncated);
             result = 31 * result + duration.hashCode();
+            result = 31 * result + Objects.hashCode(stdinError);
             return result;
         }
 
@@ -118,7 +138,8 @@ public interface DockerCliRunner {
                     + ", stderrBytes=" + stderr.length
                     + ", timedOut=" + timedOut
                     + ", truncated=" + truncated
-                    + ", duration=" + duration + "]";
+                    + ", duration=" + duration
+                    + ", hasStdinError=" + (stdinError != null) + "]";
         }
     }
 }

@@ -4,6 +4,8 @@ package io.github.kongweiguang.ja.agent.skills.jdbc;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.kongweiguang.ja.agent.extension.ExtensionSnapshot;
@@ -17,6 +19,7 @@ import io.github.kongweiguang.ja.agent.skills.SkillDescriptor;
 import io.github.kongweiguang.ja.agent.skills.SkillDiagnostic;
 import io.github.kongweiguang.ja.agent.skills.SkillDocument;
 import io.github.kongweiguang.ja.agent.skills.SkillScope;
+import io.github.kongweiguang.ja.agent.skills.SkillSourceException;
 import io.github.kongweiguang.ja.agent.skills.SkillsExtension;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
@@ -27,14 +30,23 @@ import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.model.Usage;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
+import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.sql.DataSource;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Test;
@@ -56,6 +68,187 @@ class JdbcSkillSourceAndWriterTest {
 
         JdbcSkillSource source = new JdbcSkillSource(dataSource);
         assertTrue(source.list(new ArrayList<>()).isEmpty());
+    }
+
+    /** Verifies MySQL collation predicate accepts only {@code utf8mb4_0900_bin} with {@code NO PAD}. */
+    @Test
+    void noPadIdentityCollationAcceptsOnlyUtf8mb40900BinNoPad() {
+        assertAll(
+                () -> assertTrue(JdbcSkillSchema.isNoPadIdentityCollation("utf8mb4_0900_bin", "NO PAD")),
+                () -> assertTrue(JdbcSkillSchema.isNoPadIdentityCollation("UTF8MB4_0900_BIN", "no pad")),
+                () -> assertFalse(JdbcSkillSchema.isNoPadIdentityCollation("utf8mb4_0900_ai_ci", "NO PAD")),
+                () -> assertFalse(JdbcSkillSchema.isNoPadIdentityCollation("utf8mb4_bin", "PAD SPACE")),
+                () -> assertFalse(JdbcSkillSchema.isNoPadIdentityCollation("utf8mb4_0900_bin", "PAD SPACE")),
+                () -> assertFalse(JdbcSkillSchema.isNoPadIdentityCollation(null, "NO PAD")),
+                () -> assertFalse(JdbcSkillSchema.isNoPadIdentityCollation("utf8mb4_0900_bin", null)));
+    }
+
+    /** Verifies dialect DDL emits {@code utf8mb4_0900_bin} only for MySQL/MariaDB product names. */
+    @Test
+    void createTableSqlEmitsNoPadCollationForMysqlProducts() {
+        String mysqlSql = JdbcSkillSchema.createTableSql("MySQL");
+        String mariadbSql = JdbcSkillSchema.createTableSql("MariaDB");
+        String postgresSql = JdbcSkillSchema.createTableSql("PostgreSQL");
+        String h2Sql = JdbcSkillSchema.createTableSql("H2");
+
+        assertAll(
+                () -> assertTrue(mysqlSql.contains("CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin")),
+                () -> assertTrue(mysqlSql.contains("LONGTEXT")),
+                () -> assertTrue(mysqlSql.contains("DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin")),
+                () -> assertTrue(mariadbSql.contains("utf8mb4_0900_bin")),
+                () -> assertFalse(postgresSql.contains("utf8mb4_0900_bin")),
+                () -> assertFalse(h2Sql.contains("utf8mb4_0900_bin")));
+    }
+
+    /** Verifies dialect upsert selection and SQL error classifiers remain strict. */
+    @Test
+    void writerDialectUpsertAndErrorClassifiersAreStrict() {
+        assertAll(
+                () -> assertTrue(JdbcSkillWriter.nativeUpsertSql("PostgreSQL").contains("ON CONFLICT")),
+                () -> assertTrue(JdbcSkillWriter.nativeUpsertSql("MySQL").contains("ON DUPLICATE KEY UPDATE")),
+                () -> assertTrue(JdbcSkillWriter.nativeUpsertSql("MariaDB").contains("ON DUPLICATE KEY UPDATE")),
+                () -> assertTrue(JdbcSkillWriter.nativeUpsertSql("H2").contains("MERGE INTO")),
+                () -> assertEquals(null, JdbcSkillWriter.nativeUpsertSql("SQLite")),
+                () -> assertTrue(JdbcSkillWriter.isUniqueViolation(new SQLException("dup", "23505"))),
+                () -> assertTrue(JdbcSkillWriter.isUniqueViolation(new SQLException("dup", "23000", 1062))),
+                () -> assertFalse(JdbcSkillWriter.isUniqueViolation(new SQLException("not null", "23502"))),
+                () -> assertFalse(JdbcSkillWriter.isUniqueViolation(new SQLException("fk", "23503"))),
+                () -> assertFalse(JdbcSkillWriter.isUniqueViolation(new SQLException("check", "23514"))),
+                () -> assertTrue(JdbcSkillWriter.isTransientConflict(new SQLException("ser", "40001"))),
+                () -> assertTrue(JdbcSkillWriter.isTransientConflict(new SQLException("deadlock", "40P01"))),
+                () -> assertTrue(JdbcSkillWriter.isTransientConflict(new SQLException("deadlock", "40001", 1213))),
+                () -> assertFalse(JdbcSkillWriter.isTransientConflict(new SQLException("syntax", "42000"))));
+    }
+
+    /** Verifies schema install rejects an existing {@code ja_skill} table with broken PK or columns. */
+    @Test
+    void schemaInstallRejectsIncompatibleExistingTable() throws Exception {
+        DataSource dataSource = newDataSource();
+        try (Connection connection = dataSource.getConnection();
+                Statement statement = connection.createStatement()) {
+            statement.execute("""
+                    CREATE TABLE ja_skill (
+                        tenant_id VARCHAR(128) NOT NULL,
+                        namespace VARCHAR(128) NOT NULL,
+                        name VARCHAR(64) NOT NULL,
+                        description VARCHAR(1024),
+                        body TEXT NOT NULL,
+                        disable_model_invocation BOOLEAN NOT NULL DEFAULT FALSE,
+                        updated_at TIMESTAMP NOT NULL,
+                        PRIMARY KEY (tenant_id, name)
+                    )
+                    """);
+        }
+
+        SkillSourceException error = assertThrows(
+                SkillSourceException.class, () -> JdbcSkillSchema.install(dataSource));
+        assertTrue(error.getMessage().contains("description") || error.getMessage().contains("primary key"));
+    }
+
+    /** Verifies install, save, and delete explicitly commit when connections default to {@code autoCommit=false}. */
+    @Test
+    void installSaveAndDeleteCommitOnNonAutoCommitConnections() {
+        DataSource raw = newDataSource();
+        AtomicInteger commits = new AtomicInteger();
+        DataSource nonAutoCommit = nonAutoCommitDataSource(raw, commits);
+
+        JdbcSkillSchema.install(nonAutoCommit);
+        int afterInstall = commits.get();
+
+        SkillScope scope = SkillScope.forTenant("tx-tenant");
+        JdbcSkillWriter writer = new JdbcSkillWriter(nonAutoCommit, scope);
+        writer.save(document("tx-skill", "tx desc", "tx body", false));
+        int afterSave = commits.get();
+
+        // Read from a fresh raw connection to prove the write was committed, not left uncommitted.
+        JdbcSkillSource reader = new JdbcSkillSource(raw, scope);
+        assertEquals("tx body", reader.load("tx-skill").orElseThrow().body());
+
+        assertTrue(writer.delete("tx-skill"));
+        int afterDelete = commits.get();
+        assertTrue(reader.load("tx-skill").isEmpty());
+
+        assertAll(
+                () -> assertEquals(1, afterInstall),
+                () -> assertEquals(2, afterSave),
+                () -> assertEquals(3, afterDelete));
+    }
+
+    /** Verifies save retries transient serialization errors and commits on a subsequent attempt. */
+    @Test
+    void saveRetriesTransientSerializationConflict() {
+        DataSource raw = newDataSource();
+        JdbcSkillSchema.install(raw);
+        AtomicInteger attempts = new AtomicInteger();
+        AtomicInteger rollbacks = new AtomicInteger();
+        DataSource flaky = transientConflictDataSource(raw, 2, attempts, rollbacks);
+
+        SkillScope scope = SkillScope.forTenant("retry-tenant");
+        SkillDescriptor saved = new JdbcSkillWriter(flaky, scope)
+                .save(document("retry-skill", "retried", "RETRY_BODY", false));
+
+        assertAll(
+                () -> assertNotNull(saved),
+                () -> assertEquals(3, attempts.get()),
+                () -> assertEquals(2, rollbacks.get()),
+                () -> assertEquals("RETRY_BODY", new JdbcSkillSource(raw, scope).load("retry-skill").orElseThrow().body()));
+    }
+
+    /** Verifies save stops after 3 failed transient attempts and surfaces {@link SkillSourceException}. */
+    @Test
+    void saveGivesUpAfterBoundedTransientRetries() {
+        DataSource raw = newDataSource();
+        JdbcSkillSchema.install(raw);
+        AtomicInteger attempts = new AtomicInteger();
+        AtomicInteger rollbacks = new AtomicInteger();
+        DataSource alwaysFails = transientConflictDataSource(raw, 5, attempts, rollbacks);
+
+        SkillScope scope = SkillScope.forTenant("retry-exhausted");
+        assertThrows(
+                SkillSourceException.class,
+                () -> new JdbcSkillWriter(alwaysFails, scope)
+                        .save(document("retry-fail", "fails", "BODY", false)));
+        assertAll(
+                () -> assertEquals(3, attempts.get()),
+                () -> assertEquals(3, rollbacks.get()));
+    }
+
+    /** Verifies same-content saves and concurrent multi-threaded saves remain idempotent and consistent. */
+    @Test
+    void saveIsIdempotentForSameContentAndConcurrentWriters() throws Exception {
+        DataSource dataSource = newDataSource();
+        JdbcSkillSchema.install(dataSource);
+        SkillScope scope = SkillScope.forTenant("concurrent-tenant");
+        JdbcSkillWriter writer = new JdbcSkillWriter(dataSource, scope);
+        JdbcSkillSource source = new JdbcSkillSource(dataSource, scope);
+
+        SkillDocument same = document("idempotent", "Same desc", "SAME_BODY", false);
+        writer.save(same);
+        writer.save(same);
+        assertEquals(1, source.list(new ArrayList<>()).size());
+        assertEquals("SAME_BODY", source.load("idempotent").orElseThrow().body());
+
+        int threads = 8;
+        CountDownLatch ready = new CountDownLatch(threads);
+        CountDownLatch go = new CountDownLatch(1);
+        List<Future<SkillDescriptor>> futures = new ArrayList<>();
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int index = 0; index < threads; index++) {
+                int version = index;
+                futures.add(executor.submit(() -> {
+                    ready.countDown();
+                    go.await();
+                    return writer.save(document("race-skill", "desc-" + version, "body-" + version, false));
+                }));
+            }
+            assertTrue(ready.await(10, TimeUnit.SECONDS));
+            go.countDown();
+            for (Future<SkillDescriptor> future : futures) {
+                assertEquals("race-skill", future.get(15, TimeUnit.SECONDS).name());
+            }
+        }
+        assertEquals(2, source.list(new ArrayList<>()).size());
+        assertTrue(source.load("race-skill").orElseThrow().body().startsWith("body-"));
     }
 
     /** Verifies same-name skills coexist cleanly across tenants and namespaces without overwriting. */
@@ -228,6 +421,71 @@ class JdbcSkillSourceAndWriterTest {
         dataSource.setUser("sa");
         dataSource.setPassword("");
         return dataSource;
+    }
+
+    /** Wraps a DataSource so every returned connection starts with {@code autoCommit=false}. */
+    private static DataSource nonAutoCommitDataSource(DataSource delegate, AtomicInteger commits) {
+        return (DataSource) Proxy.newProxyInstance(
+                DataSource.class.getClassLoader(),
+                new Class<?>[] {DataSource.class},
+                (proxy, method, args) -> {
+                    if ("getConnection".equals(method.getName())) {
+                        Connection raw = (Connection) method.invoke(delegate, args);
+                        raw.setAutoCommit(false);
+                        return wrapConnectionCommits(raw, commits);
+                    }
+                    return method.invoke(delegate, args);
+                });
+    }
+
+    /** Counts explicit commits on a wrapped JDBC connection. */
+    private static Connection wrapConnectionCommits(Connection raw, AtomicInteger commits) {
+        return (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[] {Connection.class},
+                (proxy, method, args) -> {
+                    if ("commit".equals(method.getName())) {
+                        commits.incrementAndGet();
+                    }
+                    return method.invoke(raw, args);
+                });
+    }
+
+    /** Fails the first {@code failCount} prepared updates with SQLState {@code 40001}. */
+    private static DataSource transientConflictDataSource(
+            DataSource delegate, int failCount, AtomicInteger attempts, AtomicInteger rollbacks) {
+        return (DataSource) Proxy.newProxyInstance(
+                DataSource.class.getClassLoader(),
+                new Class<?>[] {DataSource.class},
+                (proxy, method, args) -> {
+                    if ("getConnection".equals(method.getName())) {
+                        Connection raw = (Connection) method.invoke(delegate, args);
+                        return Proxy.newProxyInstance(
+                                Connection.class.getClassLoader(),
+                                new Class<?>[] {Connection.class},
+                                (connProxy, connMethod, connArgs) -> {
+                                    if ("rollback".equals(connMethod.getName())) {
+                                        rollbacks.incrementAndGet();
+                                    }
+                                    if ("prepareStatement".equals(connMethod.getName())) {
+                                        PreparedStatement rawStmt =
+                                                (PreparedStatement) connMethod.invoke(raw, connArgs);
+                                        return Proxy.newProxyInstance(
+                                                PreparedStatement.class.getClassLoader(),
+                                                new Class<?>[] {PreparedStatement.class},
+                                                (stmtProxy, stmtMethod, stmtArgs) -> {
+                                                    if ("executeUpdate".equals(stmtMethod.getName())
+                                                            && attempts.incrementAndGet() <= failCount) {
+                                                        throw new SQLException("Simulated serialization failure", "40001");
+                                                    }
+                                                    return stmtMethod.invoke(rawStmt, stmtArgs);
+                                                });
+                                    }
+                                    return connMethod.invoke(raw, connArgs);
+                                });
+                    }
+                    return method.invoke(delegate, args);
+                });
     }
 
     /** Creates one validated skill document fixture. */

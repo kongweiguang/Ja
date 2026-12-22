@@ -9,6 +9,11 @@ import io.github.kongweiguang.ja.agent.workspace.WorkspacePolicy;
 import io.github.kongweiguang.ja.agent.workspace.WorkspaceProvider;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CharsetEncoder;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -21,13 +26,16 @@ import java.util.Objects;
 /**
  * Pure JDK {@link WorkspaceProvider} backed by host directories and {@link LocalPathPolicy}.
  *
- * <p>In {@link LocalPathPolicy.Mode#SANDBOXED} mode, every {@link SessionKey} maps to its own
- * subdirectory named solely by a length-prefixed SHA-256 digest of {@code (tenantId, userId,
- * sessionId)}. Raw identifiers are never concatenated into filesystem paths, blocking directory
- * traversal and cross-tenant collisions even for hostile session keys.
+ * <p><strong>Isolation semantics:</strong> In {@link LocalPathPolicy.Mode#SANDBOXED} mode, every
+ * {@link SessionKey} maps to its own subdirectory named solely by a length-prefixed SHA-256 digest
+ * of {@code (tenantId, userId, sessionId)}. Raw identifiers are never concatenated into filesystem
+ * paths, blocking directory traversal and cross-tenant collisions even for hostile session keys.
+ * Session directories are additionally verified not to be symlinks or junctions redirecting into
+ * another session's partition.
  *
  * <p>In {@link LocalPathPolicy.Mode#ROOTED} mode, workspaces share the explicitly whitelisted host
- * roots configured on the provider.
+ * roots configured on the provider with <em>no</em> per-session directory isolation; all sessions
+ * resolved through the same rooted provider can access the same whitelisted directories.
  *
  * @author kongweiguang
  */
@@ -63,6 +71,7 @@ public final class LocalWorkspaceProvider implements WorkspaceProvider {
     }
 
     /** Returns the active workspace policy. */
+    @Override
     public WorkspacePolicy policy() {
         return policy;
     }
@@ -86,7 +95,12 @@ public final class LocalWorkspaceProvider implements WorkspaceProvider {
         if (basePathPolicy.mode() == LocalPathPolicy.Mode.SANDBOXED) {
             ensureDirectory(basePathPolicy.primaryRoot());
             Path sessionRoot = basePathPolicy.resolve(partition);
+            if (Files.isSymbolicLink(sessionRoot)) {
+                throw WorkspaceException.accessDenied(
+                        "Session workspace directory cannot be a symbolic link");
+            }
             ensureDirectory(sessionRoot);
+            verifySessionPartitionCanonical(basePathPolicy.primaryRoot(), sessionRoot, partition);
             workspacePathPolicy = LocalPathPolicy.sandboxed(sessionRoot);
             workspaceId = "local-sandbox-" + partition;
         } else {
@@ -126,6 +140,24 @@ public final class LocalWorkspaceProvider implements WorkspaceProvider {
         return sha256Hex(canonical);
     }
 
+    /**
+     * Verifies the realized session root equals {@code primaryRoot/<partition>} exactly so an
+     * in-root symlink or NTFS junction cannot redirect one session into another's directory.
+     */
+    static void verifySessionPartitionCanonical(Path primaryRoot, Path sessionRoot, String partition) {
+        try {
+            Path expected = primaryRoot.toRealPath().resolve(partition);
+            Path actual = sessionRoot.toRealPath();
+            if (!actual.equals(expected)) {
+                throw WorkspaceException.accessDenied(
+                        "Session workspace directory resolves outside its assigned partition");
+            }
+        } catch (IOException error) {
+            throw WorkspaceException.accessDenied(
+                    "Failed to verify canonical session workspace directory");
+        }
+    }
+
     /** Creates missing workspace directories, translating I/O failures into {@link WorkspaceException}. */
     private static void ensureDirectory(Path dir) {
         try {
@@ -135,11 +167,21 @@ public final class LocalWorkspaceProvider implements WorkspaceProvider {
         }
     }
 
-    /** Computes lowercase hexadecimal SHA-256 over UTF-8 bytes. */
+    /**
+     * Computes lowercase hexadecimal SHA-256 over strictly encoded UTF-8 bytes so unpaired
+     * UTF-16 surrogates fail fast instead of silently mapping to {@code U+FFFD}.
+     */
     private static String sha256Hex(String value) {
         try {
+            CharsetEncoder encoder = StandardCharsets.UTF_8.newEncoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT);
+            ByteBuffer encoded = encoder.encode(CharBuffer.wrap(value));
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            return HexFormat.of().formatHex(digest.digest(value.getBytes(StandardCharsets.UTF_8)));
+            digest.update(encoded);
+            return HexFormat.of().formatHex(digest.digest());
+        } catch (CharacterCodingException error) {
+            throw new IllegalArgumentException("Input contains invalid UTF-16 sequence", error);
         } catch (NoSuchAlgorithmException error) {
             throw new IllegalStateException("SHA-256 algorithm is unavailable", error);
         }

@@ -42,6 +42,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -195,12 +196,28 @@ public final class RequestPlanner {
      */
     public List<ContextContribution> collectContributions(
             TurnContext turnContext, CancellationToken cancellation) {
+        return collectContributions(turnContext, cancellation, null);
+    }
+
+    /**
+     * Collects contributions using an optional turn-frozen contributor snapshot so tools, prompt
+     * sections, and contributors derive from a single atomic extension view.
+     */
+    public List<ContextContribution> collectContributions(
+            TurnContext turnContext,
+            CancellationToken cancellation,
+            List<ContextContributor> overrideContributors) {
         Objects.requireNonNull(turnContext, "turnContext");
         CancellationToken token = cancellation == null ? CancellationToken.none() : cancellation;
         token.throwIfCancelled();
-        List<ContextContributor> activeContributors = contributorsSupplier != null
-                ? List.copyOf(Objects.requireNonNull(contributorsSupplier.get(), "contributors"))
-                : contributors;
+        List<ContextContributor> activeContributors;
+        if (overrideContributors != null) {
+            activeContributors = List.copyOf(overrideContributors);
+        } else if (contributorsSupplier != null) {
+            activeContributors = List.copyOf(Objects.requireNonNull(contributorsSupplier.get(), "contributors"));
+        } else {
+            activeContributors = contributors;
+        }
         if (activeContributors.isEmpty()) {
             return List.of();
         }
@@ -225,7 +242,20 @@ public final class RequestPlanner {
      * @return validated, metered, fingerprinted, and optionally budget-reserved request plan
      */
     public PlannedRequest prepare(TurnPlanningInput input) {
+        return prepare(input, null, null);
+    }
+
+    /**
+     * Runs request planning against an optional per-session {@link ContextManager} override and
+     * optional turn-frozen contributor snapshot, preventing cross-tenant anchor/calibration leakage.
+     */
+    public PlannedRequest prepare(
+            TurnPlanningInput input,
+            ContextManager sessionContextManager,
+            List<ContextContributor> overrideContributors) {
         Objects.requireNonNull(input, "input");
+        ContextManager effectiveContextManager =
+                sessionContextManager != null ? sessionContextManager : this.contextManager;
         CancellationToken cancellation = input.cancellation();
         cancellation.throwIfCancelled();
 
@@ -239,7 +269,7 @@ public final class RequestPlanner {
 
         List<ContextContribution> contributions = input.cachedContributions() != null
                 ? normalizeContributions(input.cachedContributions())
-                : collectContributions(turnContext, cancellation);
+                : collectContributions(turnContext, cancellation, overrideContributors);
         cancellation.throwIfCancelled();
 
         String stableSystemPrompt = formatStableSystemPrompt(
@@ -271,7 +301,7 @@ public final class RequestPlanner {
         long responseSchemaTokens = resolveResponseSchemaTokens(input);
         // Prompt sections are already rendered into stableSystemPrompt; pass List.of() here so
         // token accounting and request fingerprinting never double-count section text.
-        ContextUsage usage = contextManager.measure(
+        ContextUsage usage = effectiveContextManager.measure(
                 input.readView(),
                 contextPolicy,
                 effectiveModel,
@@ -282,7 +312,7 @@ public final class RequestPlanner {
                 input.responseFormat(),
                 responseSchemaTokens,
                 projected);
-        contextManager.assertFixedOverheadWithinBudget(usage, contextPolicy);
+        effectiveContextManager.assertFixedOverheadWithinBudget(usage, contextPolicy);
 
         String fingerprint = ContextManager.requestFingerprint(
                 stableSystemPrompt,
@@ -437,31 +467,79 @@ public final class RequestPlanner {
         }
     }
 
-    /** Invokes one contributor asynchronously while enforcing both timeout and cancellation. */
+    /**
+     * Invokes one contributor on a virtual thread so even synchronously blocking JDBC contributors
+     * are strictly bounded by {@code contributorTimeout} and cooperative {@link CancellationToken}.
+     */
     private List<ContextContribution> invokeContributor(
             ContextContributor contributor, TurnContext turnContext, CancellationToken token) {
-        CompletionStage<List<ContextContribution>> stage =
-                contributor.contribute(turnContext, token);
-        if (stage == null) {
-            return List.of();
+        CompletableFuture<List<ContextContribution>> future = new CompletableFuture<>();
+        AtomicReference<Thread> workerRef = new AtomicReference<>();
+        AtomicReference<CompletionStage<List<ContextContribution>>> stageRef = new AtomicReference<>();
+        AutoCloseable registration = token.onCancel(() -> {
+            cancelStage(stageRef.get());
+            future.cancel(true);
+            Thread worker = workerRef.get();
+            if (worker != null) {
+                worker.interrupt();
+            }
+        });
+        Thread worker = Thread.ofVirtual()
+                .name("ja-context-contributor")
+                .start(() -> {
+                    if (token.isCancelled() || future.isDone()) {
+                        return;
+                    }
+                    try {
+                        CompletionStage<List<ContextContribution>> stage =
+                                contributor.contribute(turnContext, token);
+                        if (stage == null) {
+                            future.complete(List.of());
+                            return;
+                        }
+                        stageRef.set(stage);
+                        if (token.isCancelled() || future.isDone()) {
+                            cancelStage(stage);
+                            return;
+                        }
+                        stage.whenComplete((result, error) -> {
+                            if (error != null) {
+                                future.completeExceptionally(error);
+                            } else {
+                                future.complete(result == null ? List.of() : result);
+                            }
+                        });
+                    } catch (Throwable error) {
+                        future.completeExceptionally(error);
+                    }
+                });
+        workerRef.set(worker);
+        if (token.isCancelled()) {
+            cancelStage(stageRef.get());
+            future.cancel(true);
+            worker.interrupt();
         }
-        CompletableFuture<List<ContextContribution>> future = stage.toCompletableFuture();
-        AutoCloseable registration = token.onCancel(() -> future.cancel(true));
         try {
             List<ContextContribution> result =
                     future.get(contributorTimeout.toMillis(), TimeUnit.MILLISECONDS);
             token.throwIfCancelled();
             return result == null ? List.of() : result;
         } catch (CancellationException error) {
+            cancelStage(stageRef.get());
+            worker.interrupt();
             String reason = token.reason();
             throw JaException.cancelled(reason == null ? "Context contribution cancelled" : reason, error);
         } catch (TimeoutException error) {
+            cancelStage(stageRef.get());
             future.cancel(true);
+            worker.interrupt();
             token.throwIfCancelled();
             throw JaException.networkTimeout(
                     "Context contributor timed out after " + contributorTimeout, error);
         } catch (InterruptedException error) {
+            cancelStage(stageRef.get());
             future.cancel(true);
+            worker.interrupt();
             Thread.currentThread().interrupt();
             throw JaException.cancelled("Interrupted while collecting context contributions", error);
         } catch (ExecutionException error) {
@@ -478,6 +556,18 @@ public final class RequestPlanner {
                     "Context contributor failed", cause == null ? error : cause);
         } finally {
             closeQuietly(registration);
+        }
+    }
+
+    /** Best-effort cancellation for an underlying async contributor stage. */
+    private static void cancelStage(CompletionStage<?> stage) {
+        if (stage == null) {
+            return;
+        }
+        try {
+            stage.toCompletableFuture().cancel(true);
+        } catch (RuntimeException ignored) {
+            // Non-CompletableFuture stage cancellation is optional.
         }
     }
 

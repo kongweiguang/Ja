@@ -63,6 +63,7 @@ import io.github.kongweiguang.ja.ai.model.UserMessage;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -83,7 +84,7 @@ import org.junit.jupiter.params.provider.EnumSource;
  * @author kongweiguang
  */
 class RunEngineRecoveryAndIntentTest {
-    private static final Instant BASE_TIME = Instant.parse("2026-12-22T08:00:00Z");
+    private static final Instant BASE_TIME = Instant.now().truncatedTo(ChronoUnit.SECONDS);
 
     /** RT04: validates every one of the 6 orthogonal {@link ExecutionPhase} checkpoints for recovery. */
     @ParameterizedTest
@@ -524,6 +525,19 @@ class RunEngineRecoveryAndIntentTest {
                         null)),
                 BASE_TIME,
                 null);
+        RunCheckpoint expCheckpoint = new RunCheckpoint(
+                suspStart.run().key(),
+                suspStart.run().revision() + 1L,
+                suspStart.checkpoint().phase(),
+                suspStart.checkpoint().turnIndex(),
+                suspStart.session().tipEntryId(),
+                suspStart.checkpoint().assistantEntryId(),
+                overdueBatch.batchId(),
+                suspStart.checkpoint().profile(),
+                suspStart.checkpoint().turn(),
+                suspStart.checkpoint().accounting(),
+                suspStart.checkpoint().output(),
+                suspStart.checkpoint().queues());
         store.commit(new RunCommit.PrepareToolBatch(
                 suspStart.run().key(),
                 suspStart.run().revision(),
@@ -531,8 +545,10 @@ class RunEngineRecoveryAndIntentTest {
                 suspStart.run().fence(),
                 EntryBatch.of(List.of()),
                 List.of(),
-                overdueBatch, RunState.SUSPENDED, (suspStart.checkpoint()).phase(),
-                suspStart.checkpoint(),
+                overdueBatch,
+                RunState.SUSPENDED,
+                suspStart.checkpoint().phase(),
+                expCheckpoint,
                 List.of()));
 
         // Create one orphaned RUNNING run whose lease expired.
@@ -700,8 +716,19 @@ class RunEngineRecoveryAndIntentTest {
                 null,
                 null,
                 BASE_TIME);
-        RunCheckpoint cp = withRevisionAndTip(
-                started.checkpoint(), started.run().revision() + 1L, started.session().tipEntryId());
+        RunCheckpoint cp = new RunCheckpoint(
+                started.run().key(),
+                started.run().revision() + 1L,
+                ExecutionPhase.EXECUTE_TOOLS,
+                started.checkpoint().turnIndex(),
+                started.session().tipEntryId(),
+                started.checkpoint().assistantEntryId(),
+                "batch-ord",
+                started.checkpoint().profile(),
+                started.checkpoint().turn(),
+                started.checkpoint().accounting(),
+                started.checkpoint().output(),
+                started.checkpoint().queues());
 
         CommitResult committed = store.commit(new RunCommit.PrepareToolBatch(
                 started.run().key(),
@@ -718,6 +745,8 @@ class RunEngineRecoveryAndIntentTest {
 
         assertEquals(RunState.RUNNING, committed.run().state());
         assertEquals(ExecutionPhase.EXECUTE_TOOLS, committed.run().phase());
+        assertEquals(ExecutionPhase.EXECUTE_TOOLS, committed.checkpoint().phase());
+        assertEquals("batch-ord", committed.checkpoint().batchId());
         assertEquals(started.run().fence(), committed.run().fence());
         assertEquals(1, store.findIntents(started.run().key(), "batch-ord").size());
     }

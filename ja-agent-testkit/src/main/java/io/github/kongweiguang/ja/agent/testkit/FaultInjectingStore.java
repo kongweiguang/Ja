@@ -16,6 +16,7 @@ import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.session.SessionTree;
 import io.github.kongweiguang.ja.agent.store.command.StartRunCommand;
 import io.github.kongweiguang.ja.agent.session.attachment.StoredAttachment;
+import io.github.kongweiguang.ja.agent.store.StoredOperation;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.store.command.SuspensionSubmitResult;
 import io.github.kongweiguang.ja.agent.subrun.InitialContextSeed;
@@ -213,6 +214,12 @@ public final class FaultInjectingStore implements AgentStore {
         return delegate.findRun(runKey);
     }
 
+    /** Delegates persisted operation lookup including resolution-prefixed keys. */
+    @Override
+    public Optional<StoredOperation> findOperation(SessionKey sessionKey, String operationKey) {
+        return delegate.findOperation(sessionKey, operationKey);
+    }
+
     /** Delegates session run listing. */
     @Override
     public List<StoredRun> listRuns(SessionKey sessionKey) {
@@ -272,6 +279,13 @@ public final class FaultInjectingStore implements AgentStore {
     public SuspensionSubmitResult submit(
             RunKey runKey, String batchId, SuspensionSubmission submission, Instant now) {
         return delegate.submit(runKey, batchId, submission, now);
+    }
+
+    /** Delegates atomic cancellation of an open or ready suspension batch. */
+    @Override
+    public Optional<SuspensionBatch> cancelOpen(
+            RunKey runKey, String actor, String reason, Instant now) {
+        return delegate.cancelOpen(runKey, actor, reason, now);
     }
 
     /** Delegates overdue suspension scanning. */

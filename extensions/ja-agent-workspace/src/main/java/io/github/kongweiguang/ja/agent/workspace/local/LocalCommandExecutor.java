@@ -9,6 +9,7 @@ import io.github.kongweiguang.ja.agent.workspace.command.CommandResult;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import java.io.ByteArrayOutputStream;
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -16,6 +17,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -40,7 +42,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 final class LocalCommandExecutor implements CommandExecutor {
     private static final int DRAIN_BUFFER_BYTES = 4096;
     private static final long DRAIN_JOIN_TIMEOUT_MILLIS = 2000L;
+    private static final long POST_CLOSE_JOIN_TIMEOUT_MILLIS = 500L;
     private static final long DESTROY_WAIT_SECONDS = 5L;
+    private static final int MAX_DESTROY_PASSES = 3;
+    private static final long DESTROY_RETRY_PAUSE_MILLIS = 25L;
 
     private final LocalPathPolicy pathPolicy;
     private final WorkspacePolicy policy;
@@ -89,6 +94,16 @@ final class LocalCommandExecutor implements CommandExecutor {
 
             Process started = process;
             cancelRegistration = token.onCancel(() -> destroyProcessTree(started));
+            // Close the start-vs-cancel race window in case token cancelled before onCancel registered.
+            if (token.isCancelled()) {
+                destroyProcessTree(started);
+                closeProcessStreams(started);
+                started.waitFor(DESTROY_WAIT_SECONDS, TimeUnit.SECONDS);
+                String reason = token.reason();
+                future.completeExceptionally(
+                        JaException.cancelled(reason == null ? "Command execution cancelled" : reason));
+                return;
+            }
 
             BoundedStreamCollector stdoutCollector = new BoundedStreamCollector(policy.maxCommandOutputBytes());
             BoundedStreamCollector stderrCollector = new BoundedStreamCollector(policy.maxCommandOutputBytes());
@@ -103,13 +118,22 @@ final class LocalCommandExecutor implements CommandExecutor {
             boolean cancelled = token.isCancelled();
             boolean timedOut = !finished && !cancelled;
 
-            if (!finished) {
+            if (!finished || cancelled) {
                 destroyProcessTree(started);
                 started.waitFor(DESTROY_WAIT_SECONDS, TimeUnit.SECONDS);
             }
 
-            joinQuietly(stdoutThread);
-            joinQuietly(stderrThread);
+            boolean stdoutDone = joinQuietly(stdoutThread, DRAIN_JOIN_TIMEOUT_MILLIS);
+            boolean stderrDone = joinQuietly(stderrThread, DRAIN_JOIN_TIMEOUT_MILLIS);
+            if (!stdoutDone || !stderrDone) {
+                closeProcessStreams(started);
+                if (!stdoutDone) {
+                    joinQuietly(stdoutThread, POST_CLOSE_JOIN_TIMEOUT_MILLIS);
+                }
+                if (!stderrDone) {
+                    joinQuietly(stderrThread, POST_CLOSE_JOIN_TIMEOUT_MILLIS);
+                }
+            }
 
             Duration elapsed = Duration.ofNanos(Math.max(0L, System.nanoTime() - startNanos));
             if (cancelled) {
@@ -158,19 +182,62 @@ final class LocalCommandExecutor implements CommandExecutor {
         }
     }
 
-    /** Terminates descendants first and then the root process to avoid orphaned subprocess trees. */
-    private static void destroyProcessTree(Process process) {
-        try {
-            process.toHandle().descendants().forEach(ProcessHandle::destroyForcibly);
-        } catch (RuntimeException ignored) {
-            // Best-effort descendant cleanup; proceed to destroy the root process.
+    /**
+     * Iteratively reaps descendants and terminates the root process across bounded passes so
+     * subprocesses spawned during teardown cannot survive cancellation or timeout.
+     */
+    static void destroyProcessTree(Process process) {
+        for (int pass = 0; pass < MAX_DESTROY_PASSES; pass++) {
+            boolean foundLive = false;
+            try {
+                List<ProcessHandle> descendants = process.toHandle().descendants().toList();
+                for (ProcessHandle descendant : descendants) {
+                    if (descendant.isAlive()) {
+                        foundLive = true;
+                        descendant.destroyForcibly();
+                    }
+                }
+            } catch (RuntimeException ignored) {
+                // Best-effort descendant cleanup; proceed to destroy the root process.
+            }
+            process.destroyForcibly();
+            if (!foundLive && !process.isAlive()) {
+                break;
+            }
+            if (pass + 1 < MAX_DESTROY_PASSES) {
+                try {
+                    Thread.sleep(DESTROY_RETRY_PAUSE_MILLIS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
         }
-        process.destroyForcibly();
     }
 
-    /** Waits briefly for a stream drainer so an inherited pipe in a grandchild cannot hang forever. */
-    private static void joinQuietly(Thread thread) throws InterruptedException {
-        thread.join(DRAIN_JOIN_TIMEOUT_MILLIS);
+    /** Forces child pipe closure so orphaned inherited descriptors cannot keep drainers pinned. */
+    private static void closeProcessStreams(Process process) {
+        closeStreamQuietly(process.getOutputStream());
+        closeStreamQuietly(process.getInputStream());
+        closeStreamQuietly(process.getErrorStream());
+    }
+
+    /** Closes a process stream ignoring errors from already-closed or broken pipes. */
+    private static void closeStreamQuietly(Closeable stream) {
+        if (stream == null) {
+            return;
+        }
+        try {
+            stream.close();
+        } catch (IOException ignored) {
+            // Closing pipes during teardown is best-effort.
+        }
+    }
+
+    /** Waits briefly for a stream drainer and reports whether it exited before the timeout. */
+    private static boolean joinQuietly(Thread thread, long timeoutMillis) throws InterruptedException {
+        thread.join(timeoutMillis);
+        return !thread.isAlive();
     }
 
     /** Releases the cancellation hook without masking completion outcomes. */

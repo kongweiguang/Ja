@@ -4,14 +4,18 @@ package io.github.kongweiguang.ja.agent.sandbox.docker;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.kongweiguang.ja.agent.tool.ToolOutcomeUnknownException;
 import io.github.kongweiguang.ja.agent.workspace.WorkspaceException;
 import io.github.kongweiguang.ja.agent.workspace.WorkspacePolicy;
 import io.github.kongweiguang.ja.agent.workspace.file.FileContent;
 import io.github.kongweiguang.ja.agent.workspace.file.FileInfo;
+import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -77,7 +81,164 @@ class DockerWorkspaceFilesTest {
         assertEquals("--", argv.get(scriptIdx + 1));
         assertEquals("/workspace/" + hostile, argv.get(scriptIdx + 2));
         assertEquals("/workspace", argv.get(scriptIdx + 3));
+        assertEquals("/workspace/dir/$(id); rm -rf ", argv.get(scriptIdx + 4));
+        assertEquals("5", argv.get(scriptIdx + 5));
         assertTrue(argv.contains("-i"));
+    }
+
+    @Test
+    void scriptsEnforceUnconditionalConfinementParentArgAndExpectedBytes() {
+        String statScript = DockerWorkspaceFiles.STAT_SCRIPT;
+        assertTrue(statScript.contains("readlink -f -- \"$target\""));
+        assertFalse(statScript.contains("if [ -L \"$target\" ]; then"));
+
+        String deleteScript = DockerWorkspaceFiles.DELETE_SCRIPT;
+        int parentCheckIdx = deleteScript.indexOf("real_parent=$(readlink -f -- \"$parent\"");
+        int symlinkBranchIdx = deleteScript.indexOf("if [ -L \"$target\" ]; then");
+        assertTrue(parentCheckIdx >= 0 && symlinkBranchIdx > parentCheckIdx);
+        assertTrue(deleteScript.contains("parent=\"$3\""));
+
+        String writeScript = DockerWorkspaceFiles.WRITE_SCRIPT;
+        assertTrue(writeScript.contains("parent=\"$3\""));
+        assertTrue(writeScript.contains("expected_bytes=\"$4\""));
+        int byteCheckIdx = writeScript.indexOf("written=$(wc -c < \"$tmp\" | tr -d ' ')");
+        int mvIdx = writeScript.indexOf("mv -f -- \"$tmp\" \"$target\"");
+        assertTrue(byteCheckIdx >= 0 && mvIdx > byteCheckIdx);
+        assertTrue(writeScript.contains("if [ \"$written\" != \"$expected_bytes\" ]; then exit 49; fi"));
+        assertFalse(writeScript.contains("$(dirname"));
+
+        AtomicReference<List<String>> deleteArgv = new AtomicReference<>();
+        DockerWorkspaceFiles files = createFiles(
+                WorkspacePolicy.builder().allowCommands(true).build(),
+                (argv, stdin, timeout, maxBytes, cancel) -> {
+                    deleteArgv.set(List.copyOf(argv));
+                    return ok("");
+                });
+        assertTrue(files.delete("a/b\n/c.txt", CancellationToken.none()));
+        List<String> argv = deleteArgv.get();
+        int scriptIdx = argv.indexOf("-c") + 1;
+        assertEquals(DockerWorkspaceFiles.DELETE_SCRIPT, argv.get(scriptIdx));
+        assertEquals("/workspace/a/b\n/c.txt", argv.get(scriptIdx + 2));
+        assertEquals("/workspace", argv.get(scriptIdx + 3));
+        assertEquals("/workspace/a/b\n", argv.get(scriptIdx + 4));
+
+        DockerWorkspaceFiles mismatch = createFiles(
+                WorkspacePolicy.builder().allowCommands(true).build(),
+                (argv2, stdin, timeout, maxBytes, cancel) -> exit(49));
+        WorkspaceException mismatchErr = assertThrows(
+                WorkspaceException.class,
+                () -> mismatch.write("a.txt", FileContent.ofUtf8("hi"), CancellationToken.none()));
+        assertEquals(JaErrorCode.INTERNAL_ERROR, mismatchErr.errorCode());
+    }
+
+    @Test
+    void listRejectsTruncatedOutputAndMissingNulTerminator() {
+        DockerWorkspaceFiles truncated = createFiles(
+                WorkspacePolicy.builder().allowCommands(true).build(),
+                (argv, stdin, timeout, maxBytes, cancel) -> new DockerCliRunner.DockerCliResult(
+                        0,
+                        "F\t12\t1700000001\ta.txt\0".getBytes(StandardCharsets.UTF_8),
+                        new byte[0],
+                        false,
+                        true,
+                        Duration.ofMillis(1L)));
+        assertThrows(WorkspaceException.class, () -> truncated.list("", CancellationToken.none()));
+
+        DockerWorkspaceFiles missingNul = createFiles(
+                WorkspacePolicy.builder().allowCommands(true).build(),
+                (argv, stdin, timeout, maxBytes, cancel) -> ok("F\t12\t1700000001\tpartial"));
+        assertThrows(WorkspaceException.class, () -> missingNul.list("", CancellationToken.none()));
+    }
+
+    @Test
+    void writeAndDeleteClassifyTimeoutDisconnectAndStdinErrorsProperly() {
+        WorkspacePolicy policy = WorkspacePolicy.builder().allowCommands(true).build();
+        DockerWorkspaceFiles timedOut = createFiles(
+                policy,
+                (argv, stdin, timeout, maxBytes, cancel) -> new DockerCliRunner.DockerCliResult(
+                        -1, new byte[0], new byte[0], true, false, Duration.ofSeconds(1L)));
+        assertThrows(
+                ToolOutcomeUnknownException.class,
+                () -> timedOut.write("a.txt", FileContent.ofUtf8("hi"), CancellationToken.none()));
+        assertThrows(
+                ToolOutcomeUnknownException.class,
+                () -> timedOut.delete("a.txt", CancellationToken.none()));
+        assertThrows(
+                WorkspaceException.class,
+                () -> timedOut.read("a.txt", CancellationToken.none()));
+        assertThrows(
+                WorkspaceException.class,
+                () -> timedOut.stat("a.txt", CancellationToken.none()));
+        assertThrows(
+                WorkspaceException.class,
+                () -> timedOut.list("", CancellationToken.none()));
+
+        DockerWorkspaceFiles disconnected125 = createFiles(
+                policy,
+                (argv, stdin, timeout, maxBytes, cancel) -> new DockerCliRunner.DockerCliResult(
+                        125,
+                        new byte[0],
+                        "Cannot connect to the Docker daemon".getBytes(StandardCharsets.UTF_8),
+                        false,
+                        false,
+                        Duration.ofMillis(5L)));
+        assertThrows(
+                ToolOutcomeUnknownException.class,
+                () -> disconnected125.write("a.txt", FileContent.ofUtf8("hi"), CancellationToken.none()));
+        assertThrows(
+                ToolOutcomeUnknownException.class,
+                () -> disconnected125.delete("a.txt", CancellationToken.none()));
+
+        DockerWorkspaceFiles disconnectedMinusOne = createFiles(
+                policy,
+                (argv, stdin, timeout, maxBytes, cancel) -> exit(-1));
+        assertThrows(
+                ToolOutcomeUnknownException.class,
+                () -> disconnectedMinusOne.write("a.txt", FileContent.ofUtf8("hi"), CancellationToken.none()));
+        assertThrows(
+                ToolOutcomeUnknownException.class,
+                () -> disconnectedMinusOne.delete("a.txt", CancellationToken.none()));
+
+        DockerWorkspaceFiles ioFailure = createFiles(
+                policy,
+                (argv, stdin, timeout, maxBytes, cancel) -> {
+                    throw WorkspaceException.ioFailure("broken pipe", new IOException("closed"));
+                });
+        assertThrows(
+                ToolOutcomeUnknownException.class,
+                () -> ioFailure.write("a.txt", FileContent.ofUtf8("hi"), CancellationToken.none()));
+        assertThrows(
+                ToolOutcomeUnknownException.class,
+                () -> ioFailure.delete("a.txt", CancellationToken.none()));
+
+        DockerWorkspaceFiles stdinErrorExitZero = createFiles(
+                policy,
+                (argv, stdin, timeout, maxBytes, cancel) -> new DockerCliRunner.DockerCliResult(
+                        0,
+                        "F\t2\t1700000000\n".getBytes(StandardCharsets.UTF_8),
+                        new byte[0],
+                        false,
+                        false,
+                        Duration.ofMillis(1L),
+                        "IOException: broken pipe"));
+        assertThrows(
+                ToolOutcomeUnknownException.class,
+                () -> stdinErrorExitZero.write("a.txt", FileContent.ofUtf8("hi"), CancellationToken.none()));
+
+        DockerWorkspaceFiles stdinErrorExit49 = createFiles(
+                policy,
+                (argv, stdin, timeout, maxBytes, cancel) -> new DockerCliRunner.DockerCliResult(
+                        49,
+                        new byte[0],
+                        new byte[0],
+                        false,
+                        false,
+                        Duration.ofMillis(1L),
+                        "IOException: broken pipe"));
+        WorkspaceException deterministic = assertThrows(
+                WorkspaceException.class,
+                () -> stdinErrorExit49.write("a.txt", FileContent.ofUtf8("hi"), CancellationToken.none()));
+        assertInstanceOf(WorkspaceException.class, deterministic);
     }
 
     @Test

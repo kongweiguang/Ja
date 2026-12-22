@@ -101,10 +101,16 @@ public final class JdbcSuspensionDao {
     private static final String SELECT_ITEMS_BY_BATCH_FOR_UPDATE =
             SELECT_ITEMS_BY_BATCH + " FOR UPDATE";
 
-    private static final String EXISTS_READY_FOR_RUN =
-            "SELECT 1 FROM ja_suspension "
-                    + "WHERE tenant_id = ? AND user_id = ? AND session_id = ? AND run_id = ? "
-                    + "AND suspension_state = 'READY' LIMIT 1";
+    private static final String EXISTS_CLAIMABLE_FOR_RUN =
+            "SELECT 1 FROM ja_suspension s "
+                    + "WHERE s.tenant_id = ? AND s.user_id = ? AND s.session_id = ? AND s.run_id = ? "
+                    + "AND s.suspension_state IN ('READY', 'CANCELLED') "
+                    + "AND NOT EXISTS ("
+                    + "SELECT 1 FROM ja_suspension s2 "
+                    + "WHERE s2.tenant_id = s.tenant_id AND s2.user_id = s.user_id "
+                    + "AND s2.session_id = s.session_id AND s2.run_id = s.run_id "
+                    + "AND s2.suspension_state = 'OPEN') "
+                    + "LIMIT 1";
 
     private static final String EXISTS_NON_TERMINAL_FOR_SESSION =
             "SELECT 1 FROM ja_suspension "
@@ -301,10 +307,13 @@ public final class JdbcSuspensionDao {
         return Optional.of(hydrate(connection, header, forUpdate));
     }
 
-    /** Returns {@code true} when {@code runKey} has at least one {@code READY} suspension batch. */
-    public boolean hasReadySuspension(Connection connection, RunKey runKey) throws SQLException {
+    /**
+     * Returns {@code true} when {@code runKey} has at least one {@code READY} or {@code CANCELLED}
+     * suspension batch and no remaining {@code OPEN} batch.
+     */
+    public boolean hasClaimableSuspension(Connection connection, RunKey runKey) throws SQLException {
         Objects.requireNonNull(runKey, "runKey");
-        try (PreparedStatement statement = connection.prepareStatement(EXISTS_READY_FOR_RUN)) {
+        try (PreparedStatement statement = connection.prepareStatement(EXISTS_CLAIMABLE_FOR_RUN)) {
             JdbcValues.bindRunKey(statement, 1, runKey);
             try (ResultSet rows = statement.executeQuery()) {
                 return rows.next();

@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Default {@link DockerCliRunner} backed directly by {@link ProcessBuilder}.
@@ -63,7 +64,8 @@ public final class ProcessDockerCliRunner implements DockerCliRunner {
             Process started = process;
             cancelRegistration = token.onCancel(() -> destroyProcessTree(started));
 
-            Thread stdinThread = startStdinWriter(started, payload);
+            AtomicReference<String> stdinError = new AtomicReference<>();
+            Thread stdinThread = startStdinWriter(started, payload, stdinError);
             BoundedStreamCollector stdoutCollector = new BoundedStreamCollector(maxOutputBytes);
             BoundedStreamCollector stderrCollector = new BoundedStreamCollector(maxOutputBytes);
             Thread stdoutThread = Thread.ofVirtual()
@@ -101,7 +103,8 @@ public final class ProcessDockerCliRunner implements DockerCliRunner {
                     stderrCollector.toByteArray(),
                     timedOut,
                     truncated,
-                    elapsed);
+                    elapsed,
+                    stdinError.get());
         } catch (InterruptedException error) {
             if (process != null) {
                 destroyProcessTree(process);
@@ -140,8 +143,14 @@ public final class ProcessDockerCliRunner implements DockerCliRunner {
         return copy;
     }
 
-    /** Writes optional stdin bytes asynchronously and closes the stream immediately afterwards. */
-    private static Thread startStdinWriter(Process process, byte[] payload) {
+    /**
+     * Writes optional stdin bytes asynchronously and closes the stream immediately afterwards.
+     *
+     * <p>Records any write {@link IOException} on {@code stdinError} so mutating callers can detect
+     * truncated or broken stdin pipes instead of silently assuming full payload delivery.
+     */
+    private static Thread startStdinWriter(
+            Process process, byte[] payload, AtomicReference<String> stdinError) {
         return Thread.ofVirtual()
                 .name("ja-docker-stdin")
                 .start(() -> {
@@ -150,8 +159,11 @@ public final class ProcessDockerCliRunner implements DockerCliRunner {
                             out.write(payload);
                             out.flush();
                         }
-                    } catch (IOException ignored) {
-                        // Child may exit or reject stdin before payload transmission completes.
+                    } catch (IOException error) {
+                        String detail = error.getMessage();
+                        stdinError.set(detail == null || detail.isBlank()
+                                ? error.getClass().getSimpleName()
+                                : error.getClass().getSimpleName() + ": " + detail);
                     }
                 });
     }

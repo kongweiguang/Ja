@@ -77,7 +77,7 @@ import org.junit.jupiter.api.io.TempDir;
  * @author kongweiguang
  */
 class SessionTreeAndCompactionTest {
-    private static final Instant NOW = Instant.parse("2026-01-01T00:00:00Z");
+    private static final Instant NOW = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
     private static final Instant LEASE_UNTIL = NOW.plusSeconds(300L);
     private static final ModelRef MODEL = ModelRef.mock("test-model");
 

@@ -25,19 +25,36 @@ public record SessionKey(String tenantId, String userId, String sessionId) {
      * equal across primary keys, unique indexes, foreign keys, and operation bindings.
      */
     public SessionKey {
-        tenantId = tenantId == null || tenantId.isBlank() ? DEFAULT_TENANT : requireUnpadded(tenantId, "tenantId");
-        userId = userId == null || userId.isBlank() ? DEFAULT_USER : requireUnpadded(userId, "userId");
+        tenantId = tenantId == null || tenantId.isBlank() ? DEFAULT_TENANT : requireValidIdentity(tenantId, "tenantId");
+        userId = userId == null || userId.isBlank() ? DEFAULT_USER : requireValidIdentity(userId, "userId");
         Objects.requireNonNull(sessionId, "sessionId");
         if (sessionId.isBlank()) {
             throw new IllegalArgumentException("sessionId cannot be blank");
         }
-        sessionId = requireUnpadded(sessionId, "sessionId");
+        sessionId = requireValidIdentity(sessionId, "sessionId");
     }
 
-    /** Rejects leading or trailing whitespace at identity boundaries to block PAD SPACE equivalence. */
-    private static String requireUnpadded(String value, String name) {
+    /**
+     * Rejects leading/trailing whitespace (PAD SPACE SQL equivalence), NUL bytes, and unpaired
+     * UTF-16 surrogates that corrupt UTF-8 persistence or cause cross-backend key divergence.
+     */
+    private static String requireValidIdentity(String value, String name) {
         if (!value.equals(value.trim())) {
             throw new IllegalArgumentException(name + " cannot have leading or trailing whitespace");
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if (ch == '\0') {
+                throw new IllegalArgumentException(name + " cannot contain NUL characters");
+            }
+            if (Character.isHighSurrogate(ch)) {
+                if (i + 1 >= value.length() || !Character.isLowSurrogate(value.charAt(i + 1))) {
+                    throw new IllegalArgumentException(name + " cannot contain unpaired UTF-16 surrogates");
+                }
+                i++;
+            } else if (Character.isLowSurrogate(ch)) {
+                throw new IllegalArgumentException(name + " cannot contain unpaired UTF-16 surrogates");
+            }
         }
         return value;
     }

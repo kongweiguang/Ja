@@ -29,6 +29,9 @@ import javax.sql.DataSource;
  * @author kongweiguang
  */
 public final class JdbcSkillSource implements SkillSource {
+    /** Bounded query timeout in seconds applied to read-only skill queries. */
+    static final int QUERY_TIMEOUT_SECONDS = 15;
+
     private static final String LIST_SQL = """
             SELECT name, description, disable_model_invocation
             FROM ja_skill
@@ -92,6 +95,7 @@ public final class JdbcSkillSource implements SkillSource {
         List<SkillDescriptor> result = new ArrayList<>();
         try (Connection connection = dataSource.getConnection();
                 PreparedStatement statement = connection.prepareStatement(LIST_SQL)) {
+            statement.setQueryTimeout(QUERY_TIMEOUT_SECONDS);
             statement.setString(1, scope.tenantId());
             statement.setString(2, scope.namespace());
             try (ResultSet rows = statement.executeQuery()) {
@@ -129,6 +133,7 @@ public final class JdbcSkillSource implements SkillSource {
         String validName = SkillDescriptor.requireValidName(name);
         try (Connection connection = dataSource.getConnection();
                 PreparedStatement statement = connection.prepareStatement(LOAD_SQL)) {
+            statement.setQueryTimeout(QUERY_TIMEOUT_SECONDS);
             statement.setString(1, scope.tenantId());
             statement.setString(2, scope.namespace());
             statement.setString(3, validName);

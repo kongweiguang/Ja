@@ -339,6 +339,12 @@ class CompactionAndSessionLifecycleTest {
         }
 
         @Override
+        public Optional<SuspensionBatch> cancelOpen(
+                RunKey runKey, String actor, String reason, Instant now) {
+            return delegate.cancelOpen(runKey, actor, reason, now);
+        }
+
+        @Override
         public SuspensionSubmitResult submit(
                 RunKey runKey, String batchId, SuspensionSubmission submission, Instant now) {
             return delegate.submit(runKey, batchId, submission, now);

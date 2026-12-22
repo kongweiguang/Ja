@@ -197,7 +197,7 @@ final class ApprovalScenarioAndFaultInjectionTest {
         SessionKey key = SessionKey.of("s-fault");
         faultStore.create(key, "Faults", Map.of());
         RunKey runKey = RunKey.of(key, "r-fault");
-        ExecutionFence fence = new ExecutionFence("owner-1", 1L, t0.plusSeconds(60L));
+        ExecutionFence fence = new ExecutionFence("owner-1", 1L, Instant.now().plusSeconds(300L));
         SessionEntry entry = SessionEntry.message(
                 "e-1",
                 key.sessionId(),

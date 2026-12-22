@@ -157,8 +157,13 @@ public final class ExtensionRegistry {
      * catalog is returned directly to avoid unnecessary per-turn copying.
      */
     public ToolCatalog currentToolCatalog(ToolCatalog baseTools) {
+        return mergeToolCatalog(baseTools, catalogView.get());
+    }
+
+    /** Merges immutable base tools with an already-captured {@link CatalogView} for a single turn. */
+    public ToolCatalog mergeToolCatalog(ToolCatalog baseTools, CatalogView view) {
         Objects.requireNonNull(baseTools, "baseTools");
-        CatalogView view = catalogView.get();
+        Objects.requireNonNull(view, "view");
         if (view.tools().isEmpty() && baseTools.isFrozen()) {
             return baseTools;
         }
@@ -179,8 +184,13 @@ public final class ExtensionRegistry {
      * duplicate names and sorting deterministically by {@code (order, name)}.
      */
     public List<PromptSection> currentPromptSections(List<PromptSection> baseSections) {
+        return mergePromptSections(baseSections, catalogView.get());
+    }
+
+    /** Merges base prompt sections with an already-captured {@link CatalogView} for a single turn. */
+    public List<PromptSection> mergePromptSections(List<PromptSection> baseSections, CatalogView view) {
         Objects.requireNonNull(baseSections, "baseSections");
-        CatalogView view = catalogView.get();
+        Objects.requireNonNull(view, "view");
         if (view.promptSections().isEmpty()) {
             return sortUniquePromptSections(baseSections);
         }
@@ -196,8 +206,14 @@ public final class ExtensionRegistry {
      * snapshot so tenant-scoped extensions stay synchronized with refreshes.
      */
     public List<ContextContributor> currentContextContributors(List<ContextContributor> baseContributors) {
+        return mergeContextContributors(baseContributors, catalogView.get());
+    }
+
+    /** Merges base context contributors with an already-captured {@link CatalogView} for a single turn. */
+    public List<ContextContributor> mergeContextContributors(
+            List<ContextContributor> baseContributors, CatalogView view) {
         Objects.requireNonNull(baseContributors, "baseContributors");
-        CatalogView view = catalogView.get();
+        Objects.requireNonNull(view, "view");
         if (view.contextContributors().isEmpty()) {
             return List.copyOf(baseContributors);
         }

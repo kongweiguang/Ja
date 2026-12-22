@@ -18,6 +18,8 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Container-backed {@link CommandExecutor} invoking {@code docker exec} with direct {@code argv}
@@ -38,7 +40,18 @@ import java.util.concurrent.CompletionStage;
 public final class DockerCommandExecutor implements CommandExecutor {
     public static final String EXECUTION_KEY_ENV = "JA_EXECUTION_KEY";
 
+    private static final Logger LOG = LoggerFactory.getLogger(DockerCommandExecutor.class);
     private static final int DOCKER_CLI_ERROR_EXIT_CODE = 125;
+    private static final int CONTROL_MAX_OUTPUT_BYTES = 4096;
+    private static final Duration KILL_TIMEOUT = Duration.ofSeconds(5L);
+
+    /** Fixed POSIX script checking that a subdirectory resolves strictly under the workspace root. */
+    static final String VERIFY_WORKDIR_SCRIPT =
+            "set -eu\n"
+                    + "target=\"$1\"\n"
+                    + "root=\"$2\"\n"
+                    + "real=$(readlink -f -- \"$target\" 2>/dev/null) || exit 45\n"
+                    + "case \"$real\" in \"$root\"|\"$root\"/*) ;; *) exit 45 ;; esac\n";
 
     /** Fixed POSIX script checking active container processes for an exact {@code JA_EXECUTION_KEY}. */
     static final String LOOKUP_EXECUTION_SCRIPT =
@@ -53,6 +66,37 @@ public final class DockerCommandExecutor implements CommandExecutor {
                     + "done\n"
                     + "echo UNKNOWN\n";
 
+    /**
+     * Fixed POSIX script terminating active container processes carrying the exact
+     * {@code JA_EXECUTION_KEY}, sending SIGTERM first and escalating to SIGKILL if any survive.
+     */
+    static final String KILL_EXECUTION_SCRIPT =
+            "set -eu\n"
+                    + "needle=\"JA_EXECUTION_KEY=$1\"\n"
+                    + "found=0\n"
+                    + "for envfile in /proc/[0-9]*/environ; do\n"
+                    + "  if [ ! -r \"$envfile\" ]; then continue; fi\n"
+                    + "  pid=${envfile#/proc/}\n"
+                    + "  pid=${pid%/environ}\n"
+                    + "  if [ \"$pid\" = \"$$\" ]; then continue; fi\n"
+                    + "  if tr '\\0' '\\n' < \"$envfile\" | grep -Fqx -- \"$needle\"; then\n"
+                    + "    kill -TERM \"$pid\" 2>/dev/null || true\n"
+                    + "    found=1\n"
+                    + "  fi\n"
+                    + "done\n"
+                    + "if [ \"$found\" -eq 1 ]; then\n"
+                    + "  sleep 1\n"
+                    + "  for envfile in /proc/[0-9]*/environ; do\n"
+                    + "    if [ ! -r \"$envfile\" ]; then continue; fi\n"
+                    + "    pid=${envfile#/proc/}\n"
+                    + "    pid=${pid%/environ}\n"
+                    + "    if [ \"$pid\" = \"$$\" ]; then continue; fi\n"
+                    + "    if tr '\\0' '\\n' < \"$envfile\" | grep -Fqx -- \"$needle\"; then\n"
+                    + "      kill -KILL \"$pid\" 2>/dev/null || true\n"
+                    + "    fi\n"
+                    + "  done\n"
+                    + "fi\n";
+
     private static final List<String> DAEMON_DISCONNECT_MARKERS = List.of(
             "cannot connect to the docker daemon",
             "error during connect",
@@ -62,11 +106,12 @@ public final class DockerCommandExecutor implements CommandExecutor {
             "unexpected eof",
             "lost connection",
             "daemon is not running",
-            "context deadline exceeded",
-            "docker.sock");
+            "is the docker daemon running",
+            "permission denied while trying to connect",
+            "context deadline exceeded");
 
     /**
-     * Minimal reconciliation result returned by {@link #lookupExecution(String, String)}.
+     * Minimal reconciliation result returned by {@link #lookupExecution(String)}.
      *
      * <p>Without an in-container sidecar journal, exited processes leave no durable exit record, so
      * absence is intentionally reported as {@link #UNKNOWN} rather than falsely implying success or
@@ -109,14 +154,12 @@ public final class DockerCommandExecutor implements CommandExecutor {
 
     /**
      * Performs a lightweight, best-effort check for an active process tagged with
-     * {@code JA_EXECUTION_KEY} inside {@code containerId}.
+     * {@code JA_EXECUTION_KEY} strictly inside this executor's bound container.
      *
-     * <p>This avoids introducing a heavy in-container daemon while enabling operators to confirm
-     * whether a timed-out command is still actively running before choosing recovery actions.
+     * <p>Binding to {@code this.containerId} prevents callers from probing arbitrary containers
+     * on the Docker host while enabling reconciliation of timed-out commands without a sidecar.
      */
-    public ExecutionStatus lookupExecution(String targetContainerId, String executionKey) {
-        String safeContainerId = DockerSandboxOptions.requireSafeCliToken(
-                targetContainerId, "containerId");
+    public ExecutionStatus lookupExecution(String executionKey) {
         if (executionKey == null || executionKey.isBlank()) {
             throw new IllegalArgumentException("executionKey cannot be blank");
         }
@@ -126,7 +169,7 @@ public final class DockerCommandExecutor implements CommandExecutor {
         List<String> argv = List.of(
                 options.dockerBinary(),
                 "exec",
-                safeContainerId,
+                containerId,
                 "sh",
                 "-c",
                 LOOKUP_EXECUTION_SCRIPT,
@@ -154,18 +197,24 @@ public final class DockerCommandExecutor implements CommandExecutor {
             CommandRequest request,
             CancellationToken token,
             CompletableFuture<CommandResult> future) {
+        boolean dispatched = false;
+        String executionKey = request.executionKey();
         try {
             token.throwIfCancelled();
             String workDir = DockerWorkspaceFiles.resolveContainerPath(
                     options.workspaceDir(), request.workingDirectory());
-            String executionKey = request.executionKey();
             if (executionKey != null && executionKey.indexOf('\0') >= 0) {
                 throw new IllegalArgumentException("executionKey cannot contain NUL byte");
+            }
+            if (!workDir.equals(options.workspaceDir())) {
+                verifyWorkDirConfinement(workDir, token);
+                token.throwIfCancelled();
             }
             Duration timeout = request.timeout() != null
                     ? request.timeout()
                     : policy.commandTimeout();
             List<String> argv = buildExecArgv(workDir, executionKey, request.argv());
+            dispatched = true;
             DockerCliRunner.DockerCliResult result = cliRunner.run(
                     argv,
                     new byte[0],
@@ -173,12 +222,14 @@ public final class DockerCommandExecutor implements CommandExecutor {
                     policy.maxCommandOutputBytes(),
                     token);
             if (token.isCancelled()) {
+                killExecutionQuietly(executionKey);
                 String reason = token.reason();
                 future.completeExceptionally(
                         JaException.cancelled(reason == null ? "Command execution cancelled" : reason));
                 return;
             }
             if (result.timedOut()) {
+                killExecutionQuietly(executionKey);
                 future.completeExceptionally(new ToolOutcomeUnknownException(
                         "Docker command timed out after " + result.duration().toMillis()
                                 + " ms; container side effects may be incomplete"
@@ -204,13 +255,16 @@ public final class DockerCommandExecutor implements CommandExecutor {
             future.completeExceptionally(error);
         } catch (JaException error) {
             if (error.errorCode() == JaErrorCode.CANCELLED) {
+                if (dispatched) {
+                    killExecutionQuietly(executionKey);
+                }
                 future.completeExceptionally(error);
                 return;
             }
             if (error instanceof WorkspaceException && error.errorCode() == JaErrorCode.INTERNAL_ERROR) {
                 future.completeExceptionally(new ToolOutcomeUnknownException(
                         "Docker CLI transport failure during command execution; outcome is unknown"
-                                + keySuffix(request.executionKey()),
+                                + keySuffix(executionKey),
                         error));
                 return;
             }
@@ -218,10 +272,73 @@ public final class DockerCommandExecutor implements CommandExecutor {
         } catch (UncheckedIOException error) {
             future.completeExceptionally(new ToolOutcomeUnknownException(
                     "Docker CLI I/O failure during command execution; outcome is unknown"
-                            + keySuffix(request.executionKey()),
+                            + keySuffix(executionKey),
                     error));
         } catch (RuntimeException error) {
             future.completeExceptionally(error);
+        }
+    }
+
+    /**
+     * Verifies inside the container that a requested subdirectory resolves strictly within
+     * {@code workspaceDir} before {@code docker exec -w} runs, blocking symlink escapes.
+     */
+    private void verifyWorkDirConfinement(String workDir, CancellationToken token) {
+        List<String> argv = List.of(
+                options.dockerBinary(),
+                "exec",
+                containerId,
+                "sh",
+                "-c",
+                VERIFY_WORKDIR_SCRIPT,
+                "--",
+                workDir,
+                options.workspaceDir());
+        DockerCliRunner.DockerCliResult result = cliRunner.run(
+                argv,
+                new byte[0],
+                policy.commandTimeout(),
+                CONTROL_MAX_OUTPUT_BYTES,
+                token);
+        if (result.timedOut() || result.exitCode() != 0) {
+            throw WorkspaceException.accessDenied(
+                    "Working directory escapes workspace root or failed confinement check: " + workDir);
+        }
+    }
+
+    /**
+     * Best-effort termination for orphaned in-container processes after CLI timeout or cancel.
+     * Failures are logged only and never mask the caller's primary outcome-unknown or cancel error.
+     */
+    private void killExecutionQuietly(String executionKey) {
+        if (executionKey == null || executionKey.isBlank()) {
+            return;
+        }
+        List<String> argv = List.of(
+                options.dockerBinary(),
+                "exec",
+                containerId,
+                "sh",
+                "-c",
+                KILL_EXECUTION_SCRIPT,
+                "--",
+                executionKey);
+        Duration cleanupTimeout = policy.commandTimeout().compareTo(KILL_TIMEOUT) < 0
+                ? policy.commandTimeout()
+                : KILL_TIMEOUT;
+        try {
+            cliRunner.run(
+                    argv,
+                    new byte[0],
+                    cleanupTimeout,
+                    CONTROL_MAX_OUTPUT_BYTES,
+                    CancellationToken.none());
+        } catch (RuntimeException error) {
+            LOG.warn(
+                    "Best-effort termination failed for executionKey={} in container={}",
+                    executionKey,
+                    containerId,
+                    error);
         }
     }
 
@@ -241,7 +358,8 @@ public final class DockerCommandExecutor implements CommandExecutor {
         return argv;
     }
 
-    private static boolean isDaemonDisconnect(DockerCliRunner.DockerCliResult result) {
+    /** Shared daemon-disconnect rule reused by file mutations for P1-16 unknown-outcome mapping. */
+    static boolean isDaemonDisconnect(DockerCliRunner.DockerCliResult result) {
         if (result.exitCode() == -1) {
             return true;
         }

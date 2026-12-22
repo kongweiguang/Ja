@@ -52,6 +52,7 @@ import io.github.kongweiguang.ja.agent.delivery.LiveEventChannel;
 import io.github.kongweiguang.ja.agent.store.codec.MessageCodec;
 import io.github.kongweiguang.ja.agent.session.OperationKeys;
 import io.github.kongweiguang.ja.agent.store.command.RunCommit;
+import io.github.kongweiguang.ja.agent.store.RunEventJournal;
 import io.github.kongweiguang.ja.agent.store.RunExecutionStore;
 import io.github.kongweiguang.ja.agent.session.SessionBusyException;
 import io.github.kongweiguang.ja.agent.session.SessionConflictException;
@@ -69,10 +70,12 @@ import io.github.kongweiguang.ja.agent.store.StoredOperation;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.store.SuspensionStore;
 import io.github.kongweiguang.ja.agent.store.command.SuspensionSubmitResult;
+import io.github.kongweiguang.ja.agent.store.transition.RunTransitionRules;
 import io.github.kongweiguang.ja.agent.subrun.ChildRunHandle;
 import io.github.kongweiguang.ja.agent.subrun.ChildRunRequest;
 import io.github.kongweiguang.ja.agent.suspension.ChildWaitResult;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionState;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionSubmission;
 import io.github.kongweiguang.ja.agent.tool.ToolCatalog;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
@@ -171,6 +174,7 @@ public final class AgentSession implements AutoCloseable {
             SessionStore sessionStore,
             RunExecutionStore runStore,
             SuspensionStore suspensionStore,
+            RunEventJournal eventJournal,
             LiveEventChannel liveEventChannel,
             SuspensionService suspensionService,
             RecoveryValidator recoveryValidator,
@@ -188,6 +192,7 @@ public final class AgentSession implements AutoCloseable {
             String systemPrompt,
             List<PromptSection> basePromptSections,
             Function<List<PromptSection>, List<PromptSection>> promptSectionsResolver,
+            Function<RunProfile, RunEngine.TurnCatalogSnapshot> turnCatalogSnapshotSupplier,
             Integer maxTokens,
             List<AgentMiddleware> middlewares,
             ExecutorService executor,
@@ -201,6 +206,7 @@ public final class AgentSession implements AutoCloseable {
             Objects.requireNonNull(sessionStore, "sessionStore");
             Objects.requireNonNull(runStore, "runStore");
             Objects.requireNonNull(suspensionStore, "suspensionStore");
+            Objects.requireNonNull(eventJournal, "eventJournal");
             Objects.requireNonNull(suspensionService, "suspensionService");
             Objects.requireNonNull(recoveryValidator, "recoveryValidator");
             Objects.requireNonNull(subRunExecutor, "subRunExecutor");
@@ -217,6 +223,7 @@ public final class AgentSession implements AutoCloseable {
             systemPrompt = systemPrompt == null ? "" : systemPrompt;
             basePromptSections = basePromptSections == null ? List.of() : List.copyOf(basePromptSections);
             Objects.requireNonNull(promptSectionsResolver, "promptSectionsResolver");
+            Objects.requireNonNull(turnCatalogSnapshotSupplier, "turnCatalogSnapshotSupplier");
             middlewares = middlewares == null ? List.of() : List.copyOf(middlewares);
             Objects.requireNonNull(executor, "executor");
             Objects.requireNonNull(clock, "clock");
@@ -500,14 +507,11 @@ public final class AgentSession implements AutoCloseable {
                 || checkpointOpt.isEmpty()
                 || targetOpt.isEmpty()
                 || targetOpt.get().state() != ToolIntentState.OUTCOME_UNKNOWN) {
-            // Give the store a chance to replay an already-committed operationKey even after the
-            // run has moved past OUTCOME_UNKNOWN or reached a terminal state.
-            if (targetOpt.isPresent()) {
-                Optional<CommitResult> replay = tryReplayResolution(
-                        stored, checkpointOpt.orElse(null), targetOpt.get(), request, now);
-                if (replay.isPresent()) {
-                    return replay.get();
-                }
+            // Strictly read-only replay lookup so invalid probes never mutate durable state.
+            Optional<CommitResult> replay = tryReplayResolution(
+                    stored, checkpointOpt.orElse(null), request);
+            if (replay.isPresent()) {
+                return replay.get();
             }
             if (stored.state() != RunState.OUTCOME_UNKNOWN) {
                 throw JaException.runOutcomeUnknown(
@@ -573,8 +577,12 @@ public final class AgentSession implements AutoCloseable {
                 nextCheckpoint,
                 drafts);
         CommitResult result = deps.runStore().commit(commit);
-        if (!result.idempotentReplay() && result.run().state() == RunState.RUNNING) {
-            dispatchResolvedRun(result.run());
+        if (!result.idempotentReplay()) {
+            if (result.run().state() == RunState.RUNNING) {
+                dispatchResolvedRun(result.run());
+            } else if (result.run().state().isTerminal()) {
+                completeAndEvictParkedRun(result.run(), request.reason());
+            }
         }
         return result;
     }
@@ -1185,6 +1193,8 @@ public final class AgentSession implements AutoCloseable {
                 deps.toolCatalogSupplier(),
                 effectiveSystemPrompt,
                 promptSectionsSupplier,
+                () -> deps.turnCatalogSnapshotSupplier().apply(profile),
+                contextManager,
                 maxTokens,
                 temperature,
                 steeringQueue::drain,
@@ -1361,17 +1371,72 @@ public final class AgentSession implements AutoCloseable {
         }
         try {
             Instant now = deps.clock().instant();
+            String safeReason = SensitiveDataSanitizer.sanitizeDiagnostic(reason, MAX_DIAGNOSTIC_CHARS);
+            if (stored.state() == RunState.SUSPENDED) {
+                Optional<SuspensionBatch> openBatch = deps.suspensionStore().findOpen(runKey);
+                if (openBatch.isPresent() && openBatch.get().state() == SuspensionState.OPEN) {
+                    deps.suspensionStore().cancelOpen(runKey, "user:abort", safeReason, now);
+                }
+            }
             ExecutionFence effectiveFence = stored.fence();
+            boolean claimedNow = false;
             if (effectiveFence == null) {
                 effectiveFence = deps.runStore()
                         .claim(runKey, deps.instanceId(), now, now.plus(deps.leaseDuration()))
                         .orElse(null);
+                claimedNow = effectiveFence != null;
             }
             if (effectiveFence == null) {
                 return;
             }
-            String safeReason = SensitiveDataSanitizer.sanitizeDiagnostic(reason, MAX_DIAGNOSTIC_CHARS);
+            if (claimedNow) {
+                stored = deps.runStore().findRun(runKey).orElse(stored);
+                if (stored.state().isTerminal()) {
+                    return;
+                }
+            }
             String tipEntryId = snapshot().tipEntryId();
+            if (stored.state() != RunState.CANCEL_REQUESTED
+                    && !stored.state().canTransitionTo(RunState.CANCELLED)
+                    && stored.state().canTransitionTo(RunState.CANCEL_REQUESTED)) {
+                RunCheckpoint existingCp = deps.runStore().findCheckpoint(runKey).orElse(null);
+                RunCheckpoint cancelCp = existingCp != null
+                        ? new RunCheckpoint(
+                                existingCp.key(),
+                                Math.addExact(stored.revision(), 1L),
+                                ExecutionPhase.FINALIZE_RUN,
+                                existingCp.turnIndex(),
+                                existingCp.expectedTipEntryId(),
+                                existingCp.assistantEntryId(),
+                                existingCp.batchId(),
+                                existingCp.profile(),
+                                existingCp.turn(),
+                                existingCp.accounting(),
+                                existingCp.output(),
+                                existingCp.queues())
+                        : new RunCheckpoint(
+                                runKey,
+                                Math.addExact(stored.revision(), 1L),
+                                ExecutionPhase.FINALIZE_RUN,
+                                0,
+                                tipEntryId,
+                                null,
+                                null,
+                                stored.profile(),
+                                TurnSnapshot.initial(0),
+                                stored.accounting(),
+                                OutputProgress.none(),
+                                PendingQueues.empty());
+                stored = deps.runStore().commit(new RunCommit.AdvancePhase(
+                        runKey,
+                        stored.revision(),
+                        tipEntryId,
+                        effectiveFence,
+                        ExecutionPhase.FINALIZE_RUN,
+                        RunState.CANCEL_REQUESTED,
+                        cancelCp,
+                        List.of())).run();
+            }
             StoredRun terminal = new StoredRun(
                     runKey,
                     RunState.CANCELLED,
@@ -1682,61 +1747,67 @@ public final class AgentSession implements AutoCloseable {
     }
 
     /**
-     * Probes the store for an idempotent replay of {@code request.operationKey()} when the run or
-     * intent has already moved past {@code OUTCOME_UNKNOWN}. Propagates key-reuse conflicts.
+     * Completes and evicts a parked {@code OUTCOME_UNKNOWN} run handle when an operator resolves
+     * it via {@code TERMINATE_RUN}, freeing the session slot so subsequent runs proceed immediately.
+     */
+    private void completeAndEvictParkedRun(StoredRun terminalRun, String reason) {
+        DefaultAgentRun<?> parked;
+        synchronized (stateLock) {
+            parked = suspendedRunsById.remove(terminalRun.runId());
+            if (parked == null && activeRun != null && activeRun.runId().equals(terminalRun.runId())) {
+                parked = activeRun;
+            }
+        }
+        if (parked == null) {
+            return;
+        }
+        String safeReason = SensitiveDataSanitizer.sanitizeDiagnostic(reason, MAX_DIAGNOSTIC_CHARS);
+        JaException failure = JaException.runOutcomeUnknown(safeReason);
+        AgentResult<Object> terminalResult = new AgentResult<>(
+                terminalRun.key(),
+                terminalRun.state(),
+                null,
+                null,
+                terminalRun.accounting().consumedUsage(),
+                terminalRun.accounting(),
+                terminalRun.accounting().turnCount(),
+                terminalRun.accounting().activeDuration(),
+                failure,
+                safeReason);
+        parked.complete(terminalResult);
+    }
+
+    /**
+     * Performs a strictly read-only lookup for an already-committed resolution operationKey when
+     * the run or intent has already moved past {@code OUTCOME_UNKNOWN}. Propagates key-reuse conflicts.
      */
     private Optional<CommitResult> tryReplayResolution(
             StoredRun stored,
             RunCheckpoint existingCheckpoint,
-            ToolIntent target,
-            OutcomeResolutionRequest request,
-            Instant now) {
-        ExecutionFence probeFence = resolveFenceForResolution(stored, target, now);
-        String tipEntryId = existingCheckpoint != null
-                ? existingCheckpoint.expectedTipEntryId()
-                : snapshot().tipEntryId();
-        RunCheckpoint probeCheckpoint = existingCheckpoint != null
-                ? existingCheckpoint
-                : new RunCheckpoint(
-                        stored.key(),
-                        stored.revision(),
-                        ExecutionPhase.FINALIZE_RUN,
-                        0,
-                        tipEntryId,
-                        null,
-                        request.batchId(),
-                        stored.profile(),
-                        TurnSnapshot.initial(0),
-                        stored.accounting(),
-                        OutputProgress.none(),
-                        PendingQueues.empty());
-        RunState targetState = request.disposition() == OutcomeDisposition.TERMINATE_RUN
-                ? RunState.FAILED
-                : RunState.RUNNING;
-        ExecutionPhase nextPhase = request.disposition() == OutcomeDisposition.TERMINATE_RUN
-                ? ExecutionPhase.FINALIZE_RUN
-                : ExecutionPhase.EXECUTE_TOOLS;
-        RunCommit.ResolveUnknownOutcome probe = new RunCommit.ResolveUnknownOutcome(
-                stored.key(),
-                request.expectedRevision(),
-                tipEntryId,
-                probeFence,
-                request,
-                target,
-                targetState,
-                nextPhase,
-                probeCheckpoint,
-                List.of());
-        try {
-            CommitResult result = deps.runStore().commit(probe);
-            return result.idempotentReplay() ? Optional.of(result) : Optional.empty();
-        } catch (SessionConflictException conflict) {
-            if (conflict.getMessage() != null
-                    && conflict.getMessage().startsWith("Resolution operationKey '")) {
-                throw conflict;
-            }
+            OutcomeResolutionRequest request) {
+        String lookupKey = RunTransitionRules.RESOLUTION_OPERATION_PREFIX + request.operationKey();
+        Optional<StoredOperation> existingOp = deps.runStore().findOperation(key, lookupKey);
+        if (existingOp.isEmpty()) {
             return Optional.empty();
         }
+        StoredOperation bound = existingOp.get();
+        String fingerprint = RunTransitionRules.resolutionFingerprint(request);
+        if (!bound.requestFingerprint().equals(fingerprint)) {
+            throw new SessionConflictException(
+                    key.sessionId(),
+                    "Resolution operationKey '" + request.operationKey()
+                            + "' was already used with a different disposition");
+        }
+        if (!stored.runId().equals(bound.runId())) {
+            throw new SessionConflictException(
+                    key.sessionId(),
+                    "Resolution operationKey '" + request.operationKey()
+                            + "' is bound to a different run");
+        }
+        SessionSnapshot sessionSnapshot = snapshot();
+        long watermark = deps.eventJournal().highWatermark(stored.key());
+        return Optional.of(new CommitResult(
+                sessionSnapshot, stored, existingCheckpoint, watermark, true));
     }
 
     /** Builds the updated {@link ToolIntent} reflecting an operator disposition. */

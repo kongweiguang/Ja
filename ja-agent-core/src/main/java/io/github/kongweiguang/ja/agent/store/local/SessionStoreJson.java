@@ -138,6 +138,14 @@ final class SessionStoreJson {
                 .build());
     }
 
+    /** Builds a {@code suspension-cancel} line persisting a cancelled suspension batch. */
+    static String suspensionCancelLine(SuspensionBatch batch) {
+        return toJson(JsonObject.builder()
+                .put("kind", "suspension-cancel")
+                .put("suspension", StoreRecordCodec.suspensionBatchToJson(batch))
+                .build());
+    }
+
     /** Reads a required string field from a parsed JSONL object. */
     static String requiredString(JsonObject object, String name) {
         JsonValue value = object.get(name);

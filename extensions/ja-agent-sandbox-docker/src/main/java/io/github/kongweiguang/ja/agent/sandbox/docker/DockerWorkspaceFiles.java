@@ -1,12 +1,16 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.sandbox.docker;
 
+import io.github.kongweiguang.ja.agent.tool.ToolOutcomeUnknownException;
 import io.github.kongweiguang.ja.agent.workspace.WorkspaceException;
 import io.github.kongweiguang.ja.agent.workspace.WorkspaceFiles;
 import io.github.kongweiguang.ja.agent.workspace.WorkspacePolicy;
 import io.github.kongweiguang.ja.agent.workspace.file.FileContent;
 import io.github.kongweiguang.ja.agent.workspace.file.FileInfo;
+import io.github.kongweiguang.ja.ai.error.JaErrorCode;
+import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
+import java.io.UncheckedIOException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -35,17 +39,16 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
     private static final int EXIT_WRONG_TYPE = 46;
     private static final int EXIT_TOO_LARGE = 47;
     private static final int EXIT_NOT_EMPTY = 48;
+    private static final int EXIT_BYTE_MISMATCH = 49;
 
-    /** Fixed POSIX script: checks confinement and prints {@code kind\tsize\tmtime}. */
+    /** Fixed POSIX script: unconditionally verifies confinement and prints {@code kind\tsize\tmtime}. */
     static final String STAT_SCRIPT =
             "set -eu\n"
                     + "target=\"$1\"\n"
                     + "root=\"$2\"\n"
                     + "if [ ! -e \"$target\" ] && [ ! -L \"$target\" ]; then exit 44; fi\n"
-                    + "if [ -L \"$target\" ]; then\n"
-                    + "  real=$(readlink -f -- \"$target\" 2>/dev/null) || exit 45\n"
-                    + "  case \"$real\" in \"$root\"|\"$root\"/*) ;; *) exit 45 ;; esac\n"
-                    + "fi\n"
+                    + "real=$(readlink -f -- \"$target\" 2>/dev/null) || exit 45\n"
+                    + "case \"$real\" in \"$root\"|\"$root\"/*) ;; *) exit 45 ;; esac\n"
                     + "if [ -d \"$target\" ]; then kind=D; size=0; else kind=F; size=$(wc -c < \"$target\" | tr -d ' '); fi\n"
                     + "mtime=$(stat -c %Y -- \"$target\" 2>/dev/null || date -r \"$target\" +%s 2>/dev/null || echo 0)\n"
                     + "printf '%s\\t%s\\t%s\\n' \"$kind\" \"$size\" \"$mtime\"\n";
@@ -87,16 +90,22 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
                     + "if [ \"$size\" -gt \"$max_bytes\" ]; then exit 47; fi\n"
                     + "cat -- \"$target\"\n";
 
-    /** Fixed POSIX script: checks ancestor confinement, writes stdin atomically via sibling temp file. */
+    /**
+     * Fixed POSIX script: verifies ancestor confinement, buffers stdin to a sibling temp file,
+     * checks exact byte count against {@code $4}, and atomically replaces the target.
+     */
     static final String WRITE_SCRIPT =
             "set -eu\n"
                     + "target=\"$1\"\n"
                     + "root=\"$2\"\n"
+                    + "parent=\"$3\"\n"
+                    + "expected_bytes=\"$4\"\n"
                     + "if [ -d \"$target\" ]; then exit 46; fi\n"
-                    + "parent=$(dirname -- \"$target\")\n"
                     + "probe=\"$parent\"\n"
                     + "while [ ! -e \"$probe\" ] && [ ! -L \"$probe\" ] && [ \"$probe\" != \"/\" ] && [ \"$probe\" != \".\" ]; do\n"
-                    + "  probe=$(dirname -- \"$probe\")\n"
+                    + "  next=${probe%/*}\n"
+                    + "  if [ \"$next\" = \"$probe\" ]; then break; fi\n"
+                    + "  probe=${next:-/}\n"
                     + "done\n"
                     + "real_probe=$(readlink -f -- \"$probe\" 2>/dev/null) || exit 45\n"
                     + "case \"$real_probe\" in \"$root\"|\"$root\"/*) ;; *) exit 45 ;; esac\n"
@@ -110,17 +119,25 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
                     + "tmp=$(mktemp \"$parent/.ja-tmp-XXXXXX\")\n"
                     + "trap 'rm -f -- \"$tmp\"' EXIT\n"
                     + "cat > \"$tmp\"\n"
+                    + "written=$(wc -c < \"$tmp\" | tr -d ' ')\n"
+                    + "if [ \"$written\" != \"$expected_bytes\" ]; then exit 49; fi\n"
                     + "mv -f -- \"$tmp\" \"$target\"\n"
                     + "trap - EXIT\n"
                     + "size=$(wc -c < \"$target\" | tr -d ' ')\n"
                     + "mtime=$(stat -c %Y -- \"$target\" 2>/dev/null || date -r \"$target\" +%s 2>/dev/null || echo 0)\n"
                     + "printf 'F\\t%s\\t%s\\n' \"$size\" \"$mtime\"\n";
 
-    /** Fixed POSIX script: deletes a confined file, symlink, or empty directory. */
+    /**
+     * Fixed POSIX script: verifies parent confinement unconditionally first before inspecting or
+     * deleting a confined file, symlink, or empty directory.
+     */
     static final String DELETE_SCRIPT =
             "set -eu\n"
                     + "target=\"$1\"\n"
                     + "root=\"$2\"\n"
+                    + "parent=\"$3\"\n"
+                    + "real_parent=$(readlink -f -- \"$parent\" 2>/dev/null) || exit 45\n"
+                    + "case \"$real_parent\" in \"$root\"|\"$root\"/*) ;; *) exit 45 ;; esac\n"
                     + "if [ ! -e \"$target\" ] && [ ! -L \"$target\" ]; then exit 44; fi\n"
                     + "if [ -L \"$target\" ]; then\n"
                     + "  real_target=$(readlink -f -- \"$target\" 2>/dev/null) || exit 45\n"
@@ -128,9 +145,6 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
                     + "  rm -- \"$target\"\n"
                     + "  exit 0\n"
                     + "fi\n"
-                    + "parent=$(dirname -- \"$target\")\n"
-                    + "real_parent=$(readlink -f -- \"$parent\" 2>/dev/null) || exit 45\n"
-                    + "case \"$real_parent\" in \"$root\"|\"$root\"/*) ;; *) exit 45 ;; esac\n"
                     + "if [ -d \"$target\" ]; then rmdir -- \"$target\" || exit 48; else rm -- \"$target\"; fi\n";
 
     private final String containerId;
@@ -163,6 +177,11 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
                 argv, new byte[0], policy.maxCommandOutputBytes(), token);
         if (result.exitCode() != 0) {
             throw mapExitFailure("list", logical, result);
+        }
+        if (result.truncated()) {
+            throw WorkspaceException.ioFailure(
+                    "Docker workspace directory listing truncated for '" + displayPath(logical) + "'",
+                    null);
         }
         List<FileInfo> entries = parseListOutput(logical, result.stdoutUtf8(), policy.maxListEntries());
         entries.sort(Comparator.comparing(FileInfo::path));
@@ -214,9 +233,31 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
             throw WorkspaceException.invalidPath("Cannot write directly to workspace root");
         }
         String target = toContainerPath(options.workspaceDir(), logical);
-        List<String> argv = execArgv(true, WRITE_SCRIPT, target, options.workspaceDir());
-        DockerCliRunner.DockerCliResult result = runCli(
-                argv, content.content(), policy.maxCommandOutputBytes(), token);
+        String parent = parentContainerPath(options.workspaceDir(), logical);
+        byte[] payload = content.content();
+        List<String> argv = execArgv(
+                true,
+                WRITE_SCRIPT,
+                target,
+                options.workspaceDir(),
+                parent,
+                Integer.toString(payload.length));
+        DockerCliRunner.DockerCliResult result = runMutatingCli(
+                "write", logical, argv, payload, token);
+        if (result.hasStdinError()) {
+            if (isDeterministicFileExit(result.exitCode())) {
+                throw mapExitFailure("write", logical, result);
+            }
+            if (result.exitCode() == 0) {
+                throw new ToolOutcomeUnknownException(
+                        "Docker workspace write encountered stdin error for '" + logical
+                                + "' despite exitCode=0; outcome is unknown: " + result.stdinError());
+            }
+            throw WorkspaceException.ioFailure(
+                    "Docker workspace write failed sending stdin for '" + logical
+                            + "' (exitCode=" + result.exitCode() + "): " + result.stdinError(),
+                    null);
+        }
         if (result.exitCode() != 0) {
             throw mapExitFailure("write", logical, result);
         }
@@ -233,9 +274,10 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
             throw WorkspaceException.accessDenied("Cannot delete workspace root directory");
         }
         String target = toContainerPath(options.workspaceDir(), logical);
-        List<String> argv = execArgv(false, DELETE_SCRIPT, target, options.workspaceDir());
-        DockerCliRunner.DockerCliResult result = runCli(
-                argv, new byte[0], policy.maxCommandOutputBytes(), token);
+        String parent = parentContainerPath(options.workspaceDir(), logical);
+        List<String> argv = execArgv(false, DELETE_SCRIPT, target, options.workspaceDir(), parent);
+        DockerCliRunner.DockerCliResult result = runMutatingCli(
+                "delete", logical, argv, new byte[0], token);
         if (result.exitCode() == EXIT_NOT_FOUND) {
             return false;
         }
@@ -308,6 +350,18 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
         return String.join("/", kept);
     }
 
+    /**
+     * Computes the normalized container parent directory in Java so shell scripts never invoke
+     * {@code $(dirname ...)}, which strips trailing newlines from directory names.
+     */
+    static String parentContainerPath(String workspaceDir, String normalizedLogical) {
+        int lastSlash = normalizedLogical.lastIndexOf('/');
+        if (lastSlash < 0) {
+            return workspaceDir;
+        }
+        return toContainerPath(workspaceDir, normalizedLogical.substring(0, lastSlash));
+    }
+
     private static String toContainerPath(String workspaceDir, String normalizedLogical) {
         String resolved = normalizedLogical.isEmpty()
                 ? workspaceDir
@@ -349,6 +403,68 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
         return result;
     }
 
+    /**
+     * Executes side-effecting file mutations ({@code write}, {@code delete}) and classifies
+     * post-dispatch timeout, daemon disconnect, and transport failures as
+     * {@link ToolOutcomeUnknownException} so the runtime records {@code OUTCOME_UNKNOWN}.
+     */
+    private DockerCliRunner.DockerCliResult runMutatingCli(
+            String operation,
+            String logical,
+            List<String> argv,
+            byte[] stdin,
+            CancellationToken token) {
+        String target = displayPath(logical);
+        DockerCliRunner.DockerCliResult result;
+        try {
+            result = cliRunner.run(
+                    argv, stdin, policy.commandTimeout(), policy.maxCommandOutputBytes(), token);
+        } catch (JaException error) {
+            if (isAmbiguousTransportFailure(error)) {
+                throw new ToolOutcomeUnknownException(
+                        "Docker workspace " + operation + " transport failure for '" + target
+                                + "'; outcome is unknown",
+                        error);
+            }
+            throw error;
+        } catch (UncheckedIOException error) {
+            throw new ToolOutcomeUnknownException(
+                    "Docker workspace " + operation + " I/O failure for '" + target
+                            + "'; outcome is unknown",
+                    error);
+        }
+        if (result.timedOut()) {
+            throw new ToolOutcomeUnknownException(
+                    "Docker workspace " + operation + " timed out after "
+                            + result.duration().toMillis() + " ms for '" + target
+                            + "'; outcome is unknown");
+        }
+        if (DockerCommandExecutor.isDaemonDisconnect(result)) {
+            throw new ToolOutcomeUnknownException(
+                    "Docker daemon connection lost during " + operation + " for '" + target
+                            + "' (exitCode=" + result.exitCode() + "); outcome is unknown: "
+                            + summarizeError(result.stderrUtf8()));
+        }
+        return result;
+    }
+
+    private static boolean isAmbiguousTransportFailure(JaException error) {
+        if (error.errorCode() == JaErrorCode.CANCELLED || !(error instanceof WorkspaceException)) {
+            return false;
+        }
+        return error.errorCode() == JaErrorCode.INTERNAL_ERROR
+                || error.errorCode() == JaErrorCode.TOOL_TIMEOUT;
+    }
+
+    private static boolean isDeterministicFileExit(int exitCode) {
+        return exitCode == EXIT_NOT_FOUND
+                || exitCode == EXIT_ESCAPE
+                || exitCode == EXIT_WRONG_TYPE
+                || exitCode == EXIT_TOO_LARGE
+                || exitCode == EXIT_NOT_EMPTY
+                || exitCode == EXIT_BYTE_MISMATCH;
+    }
+
     private static RuntimeException mapExitFailure(
             String operation, String logical, DockerCliRunner.DockerCliResult result) {
         String target = displayPath(logical);
@@ -371,6 +487,12 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
                 return WorkspaceException.invalidPath(
                         "Directory is not empty and cannot be deleted: " + target);
             }
+            case EXIT_BYTE_MISMATCH -> {
+                return WorkspaceException.ioFailure(
+                        "Docker workspace write byte count mismatch for '" + target
+                                + "'; target file was not overwritten",
+                        null);
+            }
             default -> {
                 return WorkspaceException.ioFailure(
                         "Docker workspace " + operation + " failed for '" + target
@@ -385,6 +507,11 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
         List<FileInfo> entries = new ArrayList<>();
         if (output.isEmpty()) {
             return entries;
+        }
+        if (output.charAt(output.length() - 1) != '\0') {
+            throw WorkspaceException.ioFailure(
+                    "Incomplete directory listing output from Docker container (missing NUL terminator)",
+                    null);
         }
         String[] records = output.split("\0");
         for (String record : records) {

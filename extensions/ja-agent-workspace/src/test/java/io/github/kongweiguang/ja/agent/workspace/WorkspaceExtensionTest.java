@@ -38,10 +38,11 @@ class WorkspaceExtensionTest {
         Path root = tempDir.resolve("ext");
         WorkspacePolicy defaultPolicy = WorkspacePolicy.defaults();
         LocalWorkspaceProvider defaultProvider = LocalWorkspaceProvider.sandboxed(root, defaultPolicy);
-        WorkspaceExtension defaultExt = new WorkspaceExtension(defaultProvider, defaultPolicy);
+        WorkspaceExtension defaultExt = new WorkspaceExtension(defaultProvider);
 
         Map<String, AgentTool> defaultTools = indexByName(defaultExt);
         assertEquals(4, defaultTools.size());
+        assertEquals(defaultPolicy, defaultExt.policy());
         assertFalse(defaultTools.containsKey("execute_command"));
         assertReadFlags(defaultTools.get("list_files").flags());
         assertReadFlags(defaultTools.get("read_file").flags());
@@ -50,10 +51,11 @@ class WorkspaceExtensionTest {
 
         WorkspacePolicy cmdPolicy = defaultPolicy.toBuilder().allowCommands(true).build();
         LocalWorkspaceProvider cmdProvider = LocalWorkspaceProvider.sandboxed(root, cmdPolicy);
-        WorkspaceExtension cmdExt = new WorkspaceExtension(cmdProvider, cmdPolicy);
+        WorkspaceExtension cmdExt = new WorkspaceExtension(cmdProvider);
 
         Map<String, AgentTool> cmdTools = indexByName(cmdExt);
         assertEquals(5, cmdTools.size());
+        assertEquals(cmdPolicy, cmdExt.policy());
         assertTrue(cmdTools.containsKey("execute_command"));
         assertWriteFlags(cmdTools.get("execute_command").flags());
 
@@ -64,10 +66,23 @@ class WorkspaceExtensionTest {
     }
 
     @Test
+    void usesDefaultProviderPolicyWhenProviderDoesNotOverride() {
+        WorkspaceProvider minimalProvider = (context, cancellation) -> {
+            throw new UnsupportedOperationException("not needed for registration test");
+        };
+        assertEquals(WorkspacePolicy.defaults(), minimalProvider.policy());
+
+        WorkspaceExtension extension = new WorkspaceExtension(minimalProvider);
+        Map<String, AgentTool> tools = indexByName(extension);
+        assertEquals(4, tools.size());
+        assertFalse(tools.containsKey("execute_command"));
+    }
+
+    @Test
     void executesWriteReadListDeleteFlowThroughAgentTools() throws Exception {
         WorkspacePolicy policy = WorkspacePolicy.defaults();
         LocalWorkspaceProvider provider = LocalWorkspaceProvider.sandboxed(tempDir.resolve("tools-flow"), policy);
-        WorkspaceExtension extension = new WorkspaceExtension(provider, policy);
+        WorkspaceExtension extension = new WorkspaceExtension(provider);
         Map<String, AgentTool> tools = indexByName(extension);
         ToolCallContext ctx = context();
 

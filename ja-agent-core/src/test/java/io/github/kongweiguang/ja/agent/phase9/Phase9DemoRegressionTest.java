@@ -277,7 +277,7 @@ class Phase9DemoRegressionTest {
     @Test
     void resolveUnknownOutcomeTerminatePopulatesErrorAndReplaysIdempotently() {
         Phase9TestFixtures.MutableClock clock =
-                new Phase9TestFixtures.MutableClock(Instant.parse("2026-01-01T00:00:00Z"));
+                new Phase9TestFixtures.MutableClock(Instant.now());
         InMemoryAgentStore store = new InMemoryAgentStore();
         Phase9TestFixtures.ScriptedProvider provider = new Phase9TestFixtures.ScriptedProvider();
 
@@ -336,7 +336,7 @@ class Phase9DemoRegressionTest {
     @Test
     void resolveUnknownOutcomeReplaysIdempotentlyAfterCompletion() throws Exception {
         Phase9TestFixtures.MutableClock clock =
-                new Phase9TestFixtures.MutableClock(Instant.parse("2026-01-01T00:00:00Z"));
+                new Phase9TestFixtures.MutableClock(Instant.now());
         InMemoryAgentStore store = new InMemoryAgentStore();
         Phase9TestFixtures.ScriptedProvider provider = new Phase9TestFixtures.ScriptedProvider()
                 .enqueueText("completed after confirm");

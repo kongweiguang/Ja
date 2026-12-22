@@ -51,6 +51,7 @@ import io.github.kongweiguang.ja.ai.model.DocumentContent;
 import io.github.kongweiguang.ja.ai.model.Message;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Clock;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
@@ -84,6 +85,7 @@ final class SessionState {
     /** Reserved actor identity accepted by the store for trusted clock-driven expirations. */
     static final String SYSTEM_EXPIRY_ACTOR = "system:expiry";
 
+    private final Clock clock;
     private SessionSnapshot snapshot;
     private final List<SessionEntry> entries = new ArrayList<>();
     private final Map<String, SessionEntry> entriesById = new LinkedHashMap<>();
@@ -99,22 +101,42 @@ final class SessionState {
     private final Map<RunBatchKey, SuspensionBatch> suspensions = new LinkedHashMap<>();
     private final Map<String, List<JournalEvent>> journal = new LinkedHashMap<>();
 
-    /** Creates state from an existing header during JSONL replay. */
+    /** Creates state from an existing header during JSONL replay using UTC system clock. */
     SessionState(SessionSnapshot snapshot) {
-        this.snapshot = Objects.requireNonNull(snapshot, "snapshot");
+        this(snapshot, Clock.systemUTC());
     }
 
-    /** Creates a brand-new empty version-zero session state. */
+    /** Creates state from an existing header during JSONL replay with an explicit clock. */
+    SessionState(SessionSnapshot snapshot, Clock clock) {
+        this.snapshot = Objects.requireNonNull(snapshot, "snapshot");
+        this.clock = Objects.requireNonNull(clock, "clock");
+    }
+
+    /** Creates a brand-new empty version-zero session state using UTC system clock. */
     static SessionState create(SessionKey key, String title, Map<String, String> metadata) {
+        return create(key, title, metadata, Clock.systemUTC());
+    }
+
+    /** Creates a brand-new empty version-zero session state with an explicit clock. */
+    static SessionState create(
+            SessionKey key, String title, Map<String, String> metadata, Clock clock) {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(metadata, "metadata");
-        Instant now = nowMillis();
-        return new SessionState(new SessionSnapshot(key, 0L, null, null, title, metadata, now, now, null));
+        Objects.requireNonNull(clock, "clock");
+        Instant now = nowMillis(clock);
+        return new SessionState(
+                new SessionSnapshot(key, 0L, null, null, title, metadata, now, now, null), clock);
     }
 
     /** Builds and validates a child session state from one prepared {@link ChildRunAdmission}. */
     static ChildBuildResult fromChildAdmission(ChildRunAdmission admission) {
+        return fromChildAdmission(admission, Clock.systemUTC());
+    }
+
+    /** Builds and validates a child session state from one prepared {@link ChildRunAdmission}. */
+    static ChildBuildResult fromChildAdmission(ChildRunAdmission admission, Clock clock) {
         Objects.requireNonNull(admission, "admission");
+        Objects.requireNonNull(clock, "clock");
         SessionSnapshot target = admission.snapshot();
         SessionState state = new SessionState(new SessionSnapshot(
                 target.key(),
@@ -125,7 +147,7 @@ final class SessionState {
                 target.metadata(),
                 target.createdAt(),
                 target.createdAt(),
-                null));
+                null), clock);
         List<SessionEntry> validatedEntries = state.validateEntries(0L, null, admission.initialBatch().entries());
         state.validateAttachments(admission.initialBatch().attachments(), validatedEntries);
         state.applyAttachments(admission.initialBatch().attachments());
@@ -153,16 +175,29 @@ final class SessionState {
             Map<String, String> metadata,
             InitialContextSeed seed,
             List<StoredAttachment> attachments) {
+        return seeded(childKey, title, metadata, seed, attachments, Clock.systemUTC());
+    }
+
+    /** Creates a seeded child session with an explicit clock matching the owning store. */
+    static SeededBuildResult seeded(
+            SessionKey childKey,
+            String title,
+            Map<String, String> metadata,
+            InitialContextSeed seed,
+            List<StoredAttachment> attachments,
+            Clock clock) {
         Objects.requireNonNull(childKey, "childKey");
         Objects.requireNonNull(metadata, "metadata");
         Objects.requireNonNull(seed, "seed");
+        Objects.requireNonNull(clock, "clock");
         List<StoredAttachment> explicitAttachments = List.copyOf(
                 Objects.requireNonNull(attachments, "attachments"));
         seed.validateTargetSession(childKey);
-        Instant now = nowMillis();
+        Instant now = nowMillis(clock);
         Instant entryTime = seed.capturedAt();
         SessionState state = new SessionState(
-                new SessionSnapshot(childKey, 0L, null, null, title, metadata, now, now, null));
+                new SessionSnapshot(childKey, 0L, null, null, title, metadata, now, now, null),
+                clock);
         boolean[] usedExplicit = new boolean[explicitAttachments.size()];
         List<StoredAttachment> derivedAttachments = new ArrayList<>();
         AttachmentWriter writer = attachment -> {
@@ -513,8 +548,15 @@ final class SessionState {
         return List.copyOf(page);
     }
 
-    /** Checks an operation binding for idempotent replay on child admissions or run starts. */
+    /** Checks an operation binding (including resolution-prefixed keys) for idempotent replay. */
     synchronized Optional<OperationBinding> findOperation(String operationKey) {
+        if (operationKey.startsWith(RunTransitionRules.RESOLUTION_OPERATION_PREFIX)) {
+            String raw = operationKey.substring(RunTransitionRules.RESOLUTION_OPERATION_PREFIX.length());
+            ResolutionBinding binding = resolutionOperations.get(raw);
+            return binding == null
+                    ? Optional.empty()
+                    : Optional.of(new OperationBinding(binding.fingerprint(), binding.runId()));
+        }
         return Optional.ofNullable(operations.get(operationKey));
     }
 
@@ -712,17 +754,19 @@ final class SessionState {
         return Optional.of(updated);
     }
 
-    /** Renews an active lease strictly matching {@code fence.ownerId()} and {@code fence.generation()}. */
+    /** Renews an active, unexpired lease strictly matching {@code fence.ownerId()} and {@code fence.generation()}. */
     synchronized Optional<StoredRun> renew(RunKey runKey, ExecutionFence fence, Instant newLeaseUntil) {
         Objects.requireNonNull(runKey, "runKey");
         Objects.requireNonNull(fence, "fence");
         Objects.requireNonNull(newLeaseUntil, "newLeaseUntil");
+        Instant now = nowMillis();
         StoredRun run = runs.get(runKey.runId());
         if (run == null
                 || !run.key().equals(runKey)
                 || run.state().isTerminal()
                 || run.fence() == null
-                || !run.fence().matches(fence.ownerId(), fence.generation())) {
+                || !run.fence().matches(fence.ownerId(), fence.generation())
+                || run.fence().isExpiredAt(now)) {
             return Optional.empty();
         }
         ExecutionFence renewed = new ExecutionFence(fence.ownerId(), fence.generation(), newLeaseUntil);
@@ -738,7 +782,7 @@ final class SessionState {
                 run.errorCode(),
                 run.errorMessage(),
                 run.terminalResultJson(),
-                nowMillis(),
+                now,
                 run.completedAt());
         runs.put(updated.runId(), updated);
         return Optional.of(updated);
@@ -798,16 +842,12 @@ final class SessionState {
         }
         Instant now = nowMillis();
         // OUTCOME_UNKNOWN explicitly releases live execution leases and survives restarts, so human
-        // disposition must only enforce owner/generation matching when an unexpired lease exists.
+        // disposition must only enforce owner/generation matching and expiry when an unexpired lease exists.
         boolean allowRestartDisposition = commit instanceof RunCommit.ResolveUnknownOutcome
                 && run.state() == RunState.OUTCOME_UNKNOWN
                 && (run.fence() == null || run.fence().isExpiredAt(now));
-        if (!allowRestartDisposition
-                && (run.fence() == null
-                        || !run.fence().matches(commit.fence().ownerId(), commit.fence().generation()))) {
-            throw new SessionConflictException(
-                    snapshot.sessionId(),
-                    "Execution fence mismatch for run '" + runKey.runId() + "'");
+        if (!allowRestartDisposition) {
+            RunTransitionRules.verifyActiveFence(snapshot, run, commit.fence(), now);
         }
         if (commit.expectedRevision() != run.revision()) {
             throw new SessionConflictException(
@@ -953,6 +993,23 @@ final class SessionState {
                 readyAt);
         suspensions.put(batchKey, updatedBatch);
         return new SuspensionSubmitResult(updatedBatch, updatedItem, false, allResolved);
+    }
+
+    /** Atomically cancels an open ({@code OPEN} or {@code READY}) suspension batch for {@code runKey}. */
+    synchronized Optional<SuspensionBatch> cancelOpen(
+            RunKey runKey, String actor, String reason, Instant now) {
+        Objects.requireNonNull(runKey, "runKey");
+        Objects.requireNonNull(now, "now");
+        Instant timestamp = now.truncatedTo(ChronoUnit.MILLIS);
+        for (Map.Entry<RunBatchKey, SuspensionBatch> entry : suspensions.entrySet()) {
+            SuspensionBatch batch = entry.getValue();
+            if (batch.run().equals(runKey) && !batch.state().isTerminal()) {
+                SuspensionBatch cancelled = cancelBatch(batch, actor, timestamp);
+                entry.setValue(cancelled);
+                return Optional.of(cancelled);
+            }
+        }
+        return Optional.empty();
     }
 
     /** Replays one {@code snapshot} header mutation from JSONL. */
@@ -1171,7 +1228,13 @@ final class SessionState {
                 snapshot.version(), snapshot.tipEntryId(), c.entries().entries());
         validateAttachments(c.entries().attachments(), validatedEntries);
         List<ToolIntent> sortedIntents = validateIntentsForRun(run.key(), c.intents());
+        RunTransitionRules.verifyPrepareToolBatch(run, c, sortedIntents);
         for (ToolIntent intent : sortedIntents) {
+            if (intents.containsKey(new RunBatchKey(run.runId(), intent.batchId()))) {
+                throw JaException.invalidArgument(
+                        "ToolIntent batch '" + intent.batchId() + "' is already prepared for run '"
+                                + run.runId() + "'");
+            }
             validateExecutionKeyAvailable(intent);
         }
 
@@ -1405,11 +1468,27 @@ final class SessionState {
             updatedSuspensions.add(consumed);
         }
 
+        List<ToolIntent> mergedIntents = sortedIntents;
+        if (!sortedIntents.isEmpty()) {
+            List<ToolIntent> existingBatch = intents.getOrDefault(
+                    new RunBatchKey(run.runId(), batchId), List.of());
+            Map<Integer, ToolIntent> existingByIndex = new HashMap<>(existingBatch.size());
+            for (ToolIntent existing : existingBatch) {
+                existingByIndex.put(existing.callIndex(), existing);
+            }
+            List<ToolIntent> preserved = new ArrayList<>(sortedIntents.size());
+            for (ToolIntent incoming : sortedIntents) {
+                preserved.add(RunTransitionRules.preserveAuthoritativeAudit(
+                        existingByIndex.get(incoming.callIndex()), incoming));
+            }
+            mergedIntents = List.copyOf(preserved);
+        }
+
         applyAttachments(c.toolResultsBatch().attachments());
         SessionSnapshot updatedSnapshot = applyEntriesAndSlot(
                 validatedEntries, snapshot.activeRunId(), now);
-        if (!sortedIntents.isEmpty()) {
-            replaceBatchIntents(new RunBatchKey(run.runId(), batchId), sortedIntents);
+        if (!mergedIntents.isEmpty()) {
+            replaceBatchIntents(new RunBatchKey(run.runId(), batchId), mergedIntents);
         }
         for (SuspensionBatch consumed : updatedSuspensions) {
             suspensions.put(new RunBatchKey(run.runId(), consumed.batchId()), consumed);
@@ -1438,7 +1517,7 @@ final class SessionState {
                 validatedEntries,
                 refsOf(c.toolResultsBatch().attachments()),
                 false,
-                sortedIntents,
+                mergedIntents,
                 updatedSuspensions,
                 events,
                 null,
@@ -1471,6 +1550,7 @@ final class SessionState {
                             + " in batch " + resolution.batchId());
         }
         ToolIntent current = batchIntents.get(index);
+        RunTransitionRules.verifyResolveUnknownOutcome(run, current, c);
         current.state().transitionTo(c.updatedIntent().state());
         validateExecutionKeyAvailable(c.updatedIntent());
 
@@ -1481,6 +1561,10 @@ final class SessionState {
                 resolution.operationKey(), new ResolutionBinding(resolutionFingerprint, run.runId()));
 
         boolean terminal = c.targetState().isTerminal();
+        List<SuspensionBatch> cancelledSuspensions = List.of();
+        if (terminal) {
+            cancelledSuspensions = cancelOpenSuspensions(run.key(), resolution.actor(), now);
+        }
         // Always release the fence on manual resolution so the next worker must claim a fresh
         // monotonically fenced lease instead of inheriting an operator placeholder or stale lease.
         ExecutionFence nextFence = null;
@@ -1535,7 +1619,7 @@ final class SessionState {
                 List.of(),
                 clearCheckpoint,
                 List.of(c.updatedIntent()),
-                List.of(),
+                cancelledSuspensions,
                 events,
                 resolution.operationKey(),
                 resolutionFingerprint);
@@ -1593,42 +1677,7 @@ final class SessionState {
         validateAttachments(c.finalBatch().attachments(), validatedEntries);
         applyAttachments(c.finalBatch().attachments());
 
-        List<SuspensionBatch> cancelledSuspensions = new ArrayList<>();
-        for (Map.Entry<RunBatchKey, SuspensionBatch> entry : suspensions.entrySet()) {
-            SuspensionBatch batch = entry.getValue();
-            if (batch.run().equals(run.key()) && !batch.state().isTerminal()) {
-                List<SuspensionItem> cancelledItems = new ArrayList<>(batch.items().size());
-                for (SuspensionItem item : batch.items()) {
-                    if (item.state() == ItemState.PENDING) {
-                        cancelledItems.add(new SuspensionItem(
-                                item.itemId(),
-                                item.ordinal(),
-                                item.intentId(),
-                                item.request(),
-                                item.expiresAt(),
-                                ItemState.CANCELLED,
-                                item.answer(),
-                                item.actor(),
-                                item.operationKey(),
-                                now));
-                    } else {
-                        cancelledItems.add(item);
-                    }
-                }
-                SuspensionBatch cancelled = new SuspensionBatch(
-                        batch.batchId(),
-                        batch.run(),
-                        Math.addExact(batch.revision(), 1L),
-                        SuspensionState.CANCELLED,
-                        cancelledItems,
-                        batch.createdAt(),
-                        batch.readyAt());
-                cancelledSuspensions.add(cancelled);
-            }
-        }
-        for (SuspensionBatch cancelled : cancelledSuspensions) {
-            suspensions.put(new RunBatchKey(run.runId(), cancelled.batchId()), cancelled);
-        }
+        List<SuspensionBatch> cancelledSuspensions = cancelOpenSuspensions(run.key(), null, now);
 
         String nextActiveRunId = run.runId().equals(snapshot.activeRunId())
                 ? null
@@ -1861,13 +1910,7 @@ final class SessionState {
 
     /** Computes the canonical idempotency fingerprint for an operator outcome resolution. */
     private static String resolutionFingerprint(OutcomeResolutionRequest resolution) {
-        return resolution.batchId()
-                + ":"
-                + resolution.callIndex()
-                + ":"
-                + resolution.disposition()
-                + ":"
-                + resolution.actor();
+        return RunTransitionRules.resolutionFingerprint(resolution);
     }
 
     /**
@@ -1967,7 +2010,7 @@ final class SessionState {
             return false;
         }
         if (run.state() == RunState.SUSPENDED) {
-            return hasReadySuspension(run.runId());
+            return hasClaimableSuspension(run.runId());
         }
         return run.state() == RunState.ACCEPTED
                 || run.state() == RunState.RUNNING
@@ -1978,13 +2021,70 @@ final class SessionState {
         return isClaimable(run, now);
     }
 
-    private boolean hasReadySuspension(String runId) {
+    /**
+     * Returns whether a suspended run has at least one {@code READY} or {@code CANCELLED} batch
+     * and no remaining {@code OPEN} batch so cancellation can wake a run without letting historical
+     * cancelled batches bypass an active wait.
+     */
+    private boolean hasClaimableSuspension(String runId) {
+        boolean claimable = false;
         for (SuspensionBatch batch : suspensions.values()) {
-            if (batch.run().runId().equals(runId) && batch.state() == SuspensionState.READY) {
-                return true;
+            if (!batch.run().runId().equals(runId)) {
+                continue;
+            }
+            if (batch.state() == SuspensionState.OPEN) {
+                return false;
+            }
+            if (batch.state() == SuspensionState.READY
+                    || batch.state() == SuspensionState.CANCELLED) {
+                claimable = true;
             }
         }
-        return false;
+        return claimable;
+    }
+
+    /** Cancels all non-terminal ({@code OPEN} or {@code READY}) suspension batches owned by {@code runKey}. */
+    private List<SuspensionBatch> cancelOpenSuspensions(RunKey runKey, String actor, Instant now) {
+        List<SuspensionBatch> cancelled = new ArrayList<>();
+        for (Map.Entry<RunBatchKey, SuspensionBatch> entry : suspensions.entrySet()) {
+            SuspensionBatch batch = entry.getValue();
+            if (batch.run().equals(runKey) && !batch.state().isTerminal()) {
+                SuspensionBatch updated = cancelBatch(batch, actor, now);
+                entry.setValue(updated);
+                cancelled.add(updated);
+            }
+        }
+        return cancelled.isEmpty() ? List.of() : List.copyOf(cancelled);
+    }
+
+    /** Builds a {@code CANCELLED} copy of {@code batch}, cancelling all {@code PENDING} items. */
+    private static SuspensionBatch cancelBatch(SuspensionBatch batch, String actor, Instant now) {
+        List<SuspensionItem> cancelledItems = new ArrayList<>(batch.items().size());
+        for (SuspensionItem item : batch.items()) {
+            if (item.state() == ItemState.PENDING) {
+                cancelledItems.add(new SuspensionItem(
+                        item.itemId(),
+                        item.ordinal(),
+                        item.intentId(),
+                        item.request(),
+                        item.expiresAt(),
+                        ItemState.CANCELLED,
+                        item.answer(),
+                        actor != null && !actor.isBlank() ? actor : item.actor(),
+                        item.operationKey(),
+                        now));
+            } else {
+                cancelledItems.add(item);
+            }
+        }
+        return new SuspensionBatch(
+                batch.batchId(),
+                batch.run(),
+                Math.addExact(batch.revision(), 1L),
+                SuspensionState.CANCELLED,
+                cancelledItems,
+                batch.createdAt(),
+                batch.readyAt());
     }
 
     private void ensureNotBusyForHeaderMutation() {
@@ -2079,8 +2179,12 @@ final class SessionState {
         }
     }
 
-    private static Instant nowMillis() {
-        return Instant.now().truncatedTo(ChronoUnit.MILLIS);
+    private Instant nowMillis() {
+        return nowMillis(clock);
+    }
+
+    private static Instant nowMillis(Clock clock) {
+        return clock.instant().truncatedTo(ChronoUnit.MILLIS);
     }
 
     /** Composite key isolating tool-intent and suspension batches per run inside one session. */
