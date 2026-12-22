@@ -10,8 +10,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.kongweiguang.ja.agent.extension.ExtensionRegistry;
 import io.github.kongweiguang.ja.agent.extension.ExtensionSnapshot;
 import io.github.kongweiguang.ja.agent.extension.ResourceOwnership;
+import io.github.kongweiguang.ja.agent.tool.ToolCatalog;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import java.net.URI;
@@ -200,6 +202,83 @@ class McpExtensionResilienceTest {
             assertEquals(2, listCalls.get());
             assertEquals(2L, extension.catalogSnapshot("dyn").orElseThrow().version());
         }
+        assertTrue(closed.get());
+    }
+
+    /**
+     * Verifies {@code tools/list_changed} propagates through {@code onSnapshotChanged} so
+     * {@link ExtensionRegistry} publishes refreshed catalogs for new turns while keeping frozen
+     * snapshots captured earlier intact.
+     */
+    @Test
+    void snapshotChangedPropagatesToExtensionRegistryWithoutMutatingFrozenCatalogs()
+            throws Exception {
+        AtomicBoolean closed = new AtomicBoolean();
+        AtomicReference<Runnable> listChanged = new AtomicReference<>();
+        AtomicReference<String> toolName = new AtomicReference<>("v1");
+        McpServerConfig serverConfig = new McpServerConfig(
+                "reg", URI.create("http://localhost/mcp"), Map.of(), Duration.ofSeconds(2L), false, null);
+
+        McpExtension extension = new McpExtension(
+                List.of(serverConfig),
+                ignored -> new McpClient() {
+                    @Override
+                    public void initialize(CancellationToken cancellation) {
+                    }
+
+                    @Override
+                    public List<McpToolDescriptor> listTools(CancellationToken cancellation) {
+                        return List.of(new McpToolDescriptor(
+                                toolName.get(), "Dynamic tool", JsonObject.empty()));
+                    }
+
+                    @Override
+                    public McpCallResult callTool(
+                            String name, JsonObject arguments, CancellationToken cancellation) {
+                        return new McpCallResult(List.of(), false, JsonObject.empty());
+                    }
+
+                    @Override
+                    public AutoCloseable onToolsListChanged(Runnable callback) {
+                        listChanged.set(callback);
+                        return () -> listChanged.compareAndSet(callback, null);
+                    }
+
+                    @Override
+                    public McpServerStatus probe(CancellationToken cancellation) {
+                        return new McpServerStatus(
+                                "reg", serverConfig.endpoint(), true, 1, null, Instant.now());
+                    }
+
+                    @Override
+                    public void close() {
+                        closed.set(true);
+                    }
+                },
+                ResourceOwnership.OWNED,
+                null,
+                Duration.ofMillis(30L));
+
+        ExtensionRegistry registry = new ExtensionRegistry();
+        registry.register(extension);
+        ExtensionRegistry.CatalogView frozenTurnView = registry.currentView();
+        ToolCatalog frozenCatalog = registry.mergeToolCatalog(new ToolCatalog().freeze(), frozenTurnView);
+        assertEquals("mcp_reg_v1", frozenCatalog.tools().getFirst().definition().name());
+
+        toolName.set("v2");
+        listChanged.get().run();
+
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3L);
+        while (registry.findSnapshot("mcp").orElseThrow().version() < 2L
+                && System.nanoTime() < deadline) {
+            Thread.sleep(15L);
+        }
+        assertEquals(2L, registry.findSnapshot("mcp").orElseThrow().version());
+        ToolCatalog refreshedCatalog = registry.currentToolCatalog(new ToolCatalog().freeze());
+        assertEquals("mcp_reg_v2", refreshedCatalog.tools().getFirst().definition().name());
+        assertEquals("mcp_reg_v1", frozenCatalog.tools().getFirst().definition().name());
+
+        registry.closeOwned();
         assertTrue(closed.get());
     }
 

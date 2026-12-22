@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.agent.delivery.wire;
 
 import io.github.kongweiguang.ja.agent.context.CompactionOutcome;
 import io.github.kongweiguang.ja.agent.context.ContextUsage;
+import io.github.kongweiguang.ja.agent.delivery.DeliveryMode;
 import io.github.kongweiguang.ja.agent.delivery.WireFrame;
 import io.github.kongweiguang.ja.agent.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.governance.MoneyAmount;
@@ -88,21 +89,38 @@ public final class AgentEventWireCodec {
     }
 
     /**
-     * Encodes one live or replayed {@link AgentEvent} together with dual-channel cursor fields.
+     * Encodes one live {@link AgentEvent} together with dual-channel cursor fields, defaulting
+     * {@code deliveryMode} to {@link DeliveryMode#LIVE}.
+     */
+    public String encodeEvent(
+            AgentEvent event, long journalCursor, long streamEpoch, long liveSequence) {
+        return encodeEvent(event, journalCursor, streamEpoch, liveSequence, DeliveryMode.LIVE);
+    }
+
+    /**
+     * Encodes one live or replayed {@link AgentEvent} together with dual-channel cursor fields and
+     * an explicit {@link DeliveryMode}.
      *
      * @param event non-null domain event
      * @param journalCursor latest committed durable journal cursor observed
      * @param streamEpoch active live-channel epoch identifier
      * @param liveSequence live event sequence within {@code streamEpoch}
+     * @param deliveryMode non-null origin mode ({@code REPLAY} or {@code LIVE})
      * @return redacted JSON string
      */
     public String encodeEvent(
-            AgentEvent event, long journalCursor, long streamEpoch, long liveSequence) {
+            AgentEvent event,
+            long journalCursor,
+            long streamEpoch,
+            long liveSequence,
+            DeliveryMode deliveryMode) {
         Objects.requireNonNull(event, "event");
+        Objects.requireNonNull(deliveryMode, "deliveryMode");
         String eventType = AgentEvent.eventType(event);
         JsonObject.Builder builder = JsonObject.builder()
                 .put("event", eventType)
                 .put("id", formatFrameId(journalCursor, streamEpoch, liveSequence))
+                .put("deliveryMode", deliveryMode.name())
                 .put("journalCursor", journalCursor)
                 .put("streamEpoch", streamEpoch)
                 .put("liveSequence", liveSequence)
@@ -114,15 +132,23 @@ public final class AgentEventWireCodec {
 
     /** Encodes one persisted {@link JournalEvent} milestone with its redacted payload. */
     public String encodeJournalEvent(JournalEvent event) {
-        return encodeJournalEvent(event, 0L);
+        return encodeJournalEvent(event, 0L, DeliveryMode.REPLAY);
     }
 
     /** Encodes one persisted {@link JournalEvent} milestone tagged with {@code streamEpoch}. */
     public String encodeJournalEvent(JournalEvent event, long streamEpoch) {
+        return encodeJournalEvent(event, streamEpoch, DeliveryMode.REPLAY);
+    }
+
+    /** Encodes one persisted {@link JournalEvent} milestone tagged with epoch and delivery mode. */
+    public String encodeJournalEvent(
+            JournalEvent event, long streamEpoch, DeliveryMode deliveryMode) {
         Objects.requireNonNull(event, "event");
+        Objects.requireNonNull(deliveryMode, "deliveryMode");
         JsonObject.Builder builder = JsonObject.builder()
                 .put("event", event.eventType())
                 .put("id", formatFrameId(event.cursor(), streamEpoch, 0L))
+                .put("deliveryMode", deliveryMode.name())
                 .put("journalCursor", event.cursor())
                 .put("streamEpoch", streamEpoch)
                 .put("liveSequence", 0L)
@@ -283,7 +309,7 @@ public final class AgentEventWireCodec {
                 .build();
     }
 
-    /** Recursively redacts credential-bearing keys and secret-like strings in any JSON object. */
+    /** Recursively redacts credential-bearing keys and omits opaque provider replay signatures. */
     private static JsonObject sanitizeJsonObject(JsonObject raw) {
         if (raw == null) {
             return JsonObject.empty();
@@ -291,6 +317,9 @@ public final class AgentEventWireCodec {
         JsonObject.Builder builder = JsonObject.builder();
         for (Map.Entry<String, JsonValue> entry : raw.fields().entrySet()) {
             String key = entry.getKey();
+            if (isExcludedReplaySignatureKey(key)) {
+                continue;
+            }
             if (SensitiveDataSanitizer.isSensitiveKeyName(key)) {
                 builder.put(key, REDACTED);
             } else {
@@ -300,28 +329,62 @@ public final class AgentEventWireCodec {
         return builder.build();
     }
 
-    /** Builds a {@link WireFrame} carrying a dual-cursor identifier for one {@link AgentEvent}. */
+    /** Identifies opaque provider replay-signature fields excluded from user-facing wire payloads. */
+    private static boolean isExcludedReplaySignatureKey(String key) {
+        if (key == null) {
+            return false;
+        }
+        StringBuilder compact = new StringBuilder(key.length());
+        for (int i = 0; i < key.length(); i++) {
+            char c = Character.toLowerCase(key.charAt(i));
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+                compact.append(c);
+            }
+        }
+        String normalized = compact.toString();
+        return "thoughtsignature".equals(normalized) || "thinkingsignature".equals(normalized);
+    }
+
+    /** Builds a live {@link WireFrame} carrying a dual-cursor identifier for one {@link AgentEvent}. */
     public WireFrame eventFrame(
             AgentEvent event, long journalCursor, long streamEpoch, long liveSequence) {
+        return eventFrame(event, journalCursor, streamEpoch, liveSequence, DeliveryMode.LIVE);
+    }
+
+    /** Builds a {@link WireFrame} tagged with an explicit {@link DeliveryMode}. */
+    public WireFrame eventFrame(
+            AgentEvent event,
+            long journalCursor,
+            long streamEpoch,
+            long liveSequence,
+            DeliveryMode deliveryMode) {
         Objects.requireNonNull(event, "event");
+        Objects.requireNonNull(deliveryMode, "deliveryMode");
         return WireFrame.of(
                 formatFrameId(journalCursor, streamEpoch, liveSequence),
                 AgentEvent.eventType(event),
-                encodeEvent(event, journalCursor, streamEpoch, liveSequence));
+                encodeEvent(event, journalCursor, streamEpoch, liveSequence, deliveryMode));
     }
 
     /** Builds a {@link WireFrame} for one replayed {@link JournalEvent}. */
     public WireFrame journalFrame(JournalEvent event) {
-        return journalFrame(event, 0L);
+        return journalFrame(event, 0L, DeliveryMode.REPLAY);
     }
 
     /** Builds a {@link WireFrame} for one replayed {@link JournalEvent} carrying {@code streamEpoch}. */
     public WireFrame journalFrame(JournalEvent event, long streamEpoch) {
+        return journalFrame(event, streamEpoch, DeliveryMode.REPLAY);
+    }
+
+    /** Builds a {@link WireFrame} for one {@link JournalEvent} tagged with epoch and delivery mode. */
+    public WireFrame journalFrame(
+            JournalEvent event, long streamEpoch, DeliveryMode deliveryMode) {
         Objects.requireNonNull(event, "event");
+        Objects.requireNonNull(deliveryMode, "deliveryMode");
         return WireFrame.of(
                 formatFrameId(event.cursor(), streamEpoch, 0L),
                 event.eventType(),
-                encodeJournalEvent(event, streamEpoch));
+                encodeJournalEvent(event, streamEpoch, deliveryMode));
     }
 
     /** Builds an empty keep-alive heartbeat frame. */
@@ -627,14 +690,12 @@ public final class AgentEventWireCodec {
                 putOptionalString(b, "textSignature", t.textSignature());
                 yield b.build();
             }
-            case ThinkingContent t -> {
-                JsonObject.Builder b = JsonObject.builder()
-                        .put("type", "thinking")
-                        .put("thinking", sanitizeText(t.thinking()))
-                        .put("redacted", t.redacted());
-                putOptionalString(b, "thinkingSignature", t.thinkingSignature());
-                yield b.build();
-            }
+            case ThinkingContent t -> JsonObject.builder()
+                    .put("type", "thinking")
+                    .put("thinking", sanitizeText(t.thinking()))
+                    .put("redacted", t.redacted())
+                    // AI-02: omit opaque thinkingSignature from user-facing SSE payloads.
+                    .build();
             case ToolCall tc -> {
                 JsonObject.Builder b = JsonObject.builder()
                         .put("type", "tool_call")
@@ -642,6 +703,7 @@ public final class AgentEventWireCodec {
                         .put("name", tc.name())
                         .put("arguments", sanitizeJsonObject(tc.arguments()));
                 putOptionalSanitizedString(b, "argumentsError", tc.argumentsError());
+                // AI-02: omit opaque thoughtSignature from user-facing SSE payloads.
                 yield b.build();
             }
             case ImageContent image -> JsonObject.builder()

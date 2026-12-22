@@ -1,14 +1,15 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.delivery;
 
-import io.github.kongweiguang.ja.agent.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.ai.stream.EventSubscriber;
 import io.github.kongweiguang.ja.ai.stream.SequencedEvent;
+import java.time.Instant;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Default in-process {@link LiveEventChannel} backed by per-run copy-on-write subscriber lists.
@@ -21,27 +22,26 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * @author kongweiguang
  */
 public final class InMemoryLiveEventChannel implements LiveEventChannel {
-    private final ConcurrentHashMap<RunKey, CopyOnWriteArrayList<SubscriberEntry>> subscribers =
-            new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<RunKey, RunBucket> buckets = new ConcurrentHashMap<>();
 
     /**
-     * Publishes one sequenced live event to every active subscriber registered for {@code runKey}.
+     * Publishes one live run event to every active subscriber registered for {@code runKey}.
      *
      * <p>Subscribers are expected to buffer asynchronously and return promptly; a failing
      * subscriber is evicted immediately and notified via {@link EventSubscriber#onError(Throwable)}
      * on a best-effort basis.
      */
     @Override
-    public void publish(RunKey runKey, SequencedEvent<AgentEvent> event) {
+    public void publish(RunKey runKey, LiveRunEvent event) {
         Objects.requireNonNull(runKey, "runKey");
         Objects.requireNonNull(event, "event");
-        CopyOnWriteArrayList<SubscriberEntry> bucket = subscribers.get(runKey);
-        if (bucket == null || bucket.isEmpty()) {
+        RunBucket bucket = buckets.get(runKey);
+        if (bucket == null || bucket.subscribers.isEmpty()) {
             return;
         }
-        SequencedEvent<SequencedEvent<AgentEvent>> envelope =
-                new SequencedEvent<>(event.sequence(), event.timestamp(), event);
-        for (SubscriberEntry entry : bucket) {
+        SequencedEvent<LiveRunEvent> envelope =
+                new SequencedEvent<>(bucket.nextEnvelopeSequence(), Instant.now(), event);
+        for (SubscriberEntry entry : bucket.subscribers) {
             if (!entry.isActive()) {
                 continue;
             }
@@ -62,16 +62,14 @@ public final class InMemoryLiveEventChannel implements LiveEventChannel {
      * entry to a list that is simultaneously being pruned by the last unsubscribe.
      */
     @Override
-    public AutoCloseable subscribe(
-            RunKey runKey, EventSubscriber<SequencedEvent<AgentEvent>> subscriber) {
+    public AutoCloseable subscribe(RunKey runKey, EventSubscriber<LiveRunEvent> subscriber) {
         Objects.requireNonNull(runKey, "runKey");
         Objects.requireNonNull(subscriber, "subscriber");
         SubscriberEntry entry = new SubscriberEntry(subscriber);
-        subscribers.compute(runKey, (key, existing) -> {
-            CopyOnWriteArrayList<SubscriberEntry> list =
-                    existing != null ? existing : new CopyOnWriteArrayList<>();
-            list.add(entry);
-            return list;
+        buckets.compute(runKey, (key, existing) -> {
+            RunBucket bucket = existing != null ? existing : new RunBucket();
+            bucket.subscribers.add(entry);
+            return bucket;
         });
         return () -> removeEntry(runKey, entry);
     }
@@ -79,13 +77,13 @@ public final class InMemoryLiveEventChannel implements LiveEventChannel {
     /** Returns the number of active subscribers currently registered for {@code runKey}. */
     public int subscriberCount(RunKey runKey) {
         Objects.requireNonNull(runKey, "runKey");
-        CopyOnWriteArrayList<SubscriberEntry> bucket = subscribers.get(runKey);
-        return bucket == null ? 0 : bucket.size();
+        RunBucket bucket = buckets.get(runKey);
+        return bucket == null ? 0 : bucket.subscribers.size();
     }
 
     /** Returns the number of distinct runs currently holding at least one live subscriber. */
     public int activeRunCount() {
-        return subscribers.size();
+        return buckets.size();
     }
 
     /** Deactivates and removes one entry idempotently, pruning the map bucket when empty. */
@@ -93,16 +91,16 @@ public final class InMemoryLiveEventChannel implements LiveEventChannel {
         if (!entry.deactivate()) {
             return false;
         }
-        subscribers.computeIfPresent(runKey, (key, list) -> {
-            list.remove(entry);
-            return list.isEmpty() ? null : list;
+        buckets.computeIfPresent(runKey, (key, bucket) -> {
+            bucket.subscribers.remove(entry);
+            return bucket.subscribers.isEmpty() ? null : bucket;
         });
         return true;
     }
 
     /** Delivers an eviction failure without allowing a faulty error callback to disrupt publish. */
     private static void notifyErrorSafely(
-            EventSubscriber<SequencedEvent<AgentEvent>> subscriber, RuntimeException failure) {
+            EventSubscriber<LiveRunEvent> subscriber, RuntimeException failure) {
         try {
             subscriber.onError(failure);
         } catch (RuntimeException ignored) {
@@ -110,18 +108,28 @@ public final class InMemoryLiveEventChannel implements LiveEventChannel {
         }
     }
 
+    /** Per-run subscriber list paired with a strictly positive monotonic envelope sequence. */
+    private static final class RunBucket {
+        private final CopyOnWriteArrayList<SubscriberEntry> subscribers = new CopyOnWriteArrayList<>();
+        private final AtomicLong envelopeSequence = new AtomicLong();
+
+        private long nextEnvelopeSequence() {
+            return envelopeSequence.incrementAndGet();
+        }
+    }
+
     /** Tracks one subscriber together with its one-shot active flag for idempotent removal. */
     private static final class SubscriberEntry {
-        private final EventSubscriber<SequencedEvent<AgentEvent>> subscriber;
+        private final EventSubscriber<LiveRunEvent> subscriber;
         private final AtomicBoolean active = new AtomicBoolean(true);
 
         /** Creates an active registration wrapper for one subscriber callback. */
-        private SubscriberEntry(EventSubscriber<SequencedEvent<AgentEvent>> subscriber) {
+        private SubscriberEntry(EventSubscriber<LiveRunEvent> subscriber) {
             this.subscriber = subscriber;
         }
 
         /** Returns the underlying subscriber callback. */
-        private EventSubscriber<SequencedEvent<AgentEvent>> subscriber() {
+        private EventSubscriber<LiveRunEvent> subscriber() {
             return subscriber;
         }
 

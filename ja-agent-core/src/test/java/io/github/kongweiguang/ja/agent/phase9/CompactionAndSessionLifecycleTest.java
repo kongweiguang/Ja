@@ -21,6 +21,13 @@ import io.github.kongweiguang.ja.agent.run.AgentRun;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
 import io.github.kongweiguang.ja.agent.store.AgentStore;
+import io.github.kongweiguang.ja.agent.store.CancelRequest;
+import io.github.kongweiguang.ja.agent.store.CancelResult;
+import io.github.kongweiguang.ja.agent.store.DueSuspensionCursor;
+import io.github.kongweiguang.ja.agent.store.RecoveryCursor;
+import io.github.kongweiguang.ja.agent.store.RenewResult;
+import io.github.kongweiguang.ja.agent.store.RetentionBatchResult;
+import io.github.kongweiguang.ja.agent.store.RunStatus;
 import io.github.kongweiguang.ja.agent.store.command.ChildRunAdmission;
 import io.github.kongweiguang.ja.agent.store.command.CommitResult;
 import io.github.kongweiguang.ja.agent.context.CompactionPayload;
@@ -279,8 +286,18 @@ class CompactionAndSessionLifecycleTest {
         }
 
         @Override
-        public boolean renew(RunKey runKey, ExecutionFence fence, Instant newLeaseUntil) {
+        public RenewResult renew(RunKey runKey, ExecutionFence fence, Instant newLeaseUntil) {
             return delegate.renew(runKey, fence, newLeaseUntil);
+        }
+
+        @Override
+        public CancelResult requestCancel(CancelRequest request) {
+            return delegate.requestCancel(request);
+        }
+
+        @Override
+        public Map<RunKey, RunStatus> findRunStatuses(java.util.Collection<RunKey> keys) {
+            return delegate.findRunStatuses(keys);
         }
 
         @Override
@@ -319,8 +336,8 @@ class CompactionAndSessionLifecycleTest {
         }
 
         @Override
-        public List<StoredRun> findRecoverable(Instant now, int limit, String afterRunId) {
-            return delegate.findRecoverable(now, limit, afterRunId);
+        public List<StoredRun> findRecoverable(Instant now, int limit, RecoveryCursor after) {
+            return delegate.findRecoverable(now, limit, after);
         }
 
         @Override
@@ -351,8 +368,8 @@ class CompactionAndSessionLifecycleTest {
         }
 
         @Override
-        public List<DueSuspension> findDue(Instant now, int limit, String afterItemId) {
-            return delegate.findDue(now, limit, afterItemId);
+        public List<DueSuspension> findDue(Instant now, int limit, DueSuspensionCursor after) {
+            return delegate.findDue(now, limit, after);
         }
 
         @Override
@@ -389,6 +406,11 @@ class CompactionAndSessionLifecycleTest {
         @Override
         public void purge(SessionKey key) {
             delegate.purge(key);
+        }
+
+        @Override
+        public RetentionBatchResult purgeArchivedSessionsBefore(Instant cutoff, int batchSize) {
+            return delegate.purgeArchivedSessionsBefore(cutoff, batchSize);
         }
     }
 }

@@ -25,6 +25,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -60,6 +61,7 @@ public final class McpExtension implements AgentExtension {
 
     private final List<ServerBinding> bindings;
     private final List<AutoCloseable> listChangedRegistrations;
+    private final List<Runnable> snapshotChangedListeners = new CopyOnWriteArrayList<>();
     private final ResourceOwnership ownership;
     private final ExecutionTraceBridge traceBridge;
     private final Duration refreshCoalesceDelay;
@@ -238,6 +240,19 @@ public final class McpExtension implements AgentExtension {
         return snapshotRef.get();
     }
 
+    /**
+     * Registers a listener invoked after a refresh publishes an updated {@link ExtensionSnapshot}.
+     *
+     * <p>Callbacks run outside {@code refreshLock} so registries can read {@link #snapshot()}
+     * without introducing lock-order deadlocks.
+     */
+    @Override
+    public AutoCloseable onSnapshotChanged(Runnable listener) {
+        Objects.requireNonNull(listener, "listener");
+        snapshotChangedListeners.add(listener);
+        return () -> snapshotChangedListeners.remove(listener);
+    }
+
     /** Returns healthy discovered tools from the current atomic snapshot. */
     public List<AgentTool> tools() {
         return snapshot().tools();
@@ -285,6 +300,7 @@ public final class McpExtension implements AgentExtension {
     /** Refreshes every server with explicit cooperative cancellation and failure isolation. */
     public List<McpServerStatus> refresh(CancellationToken cancellation) {
         Objects.requireNonNull(cancellation, "cancellation");
+        final List<McpServerStatus> publishedStatuses;
         synchronized (refreshLock) {
             ensureOpen();
             cancellation.throwIfCancelled();
@@ -327,11 +343,11 @@ public final class McpExtension implements AgentExtension {
                         discoveredTools.add(tool);
                     }
                 }
-                statuses = List.copyOf(discoveredStatuses);
+                publishedStatuses = List.copyOf(discoveredStatuses);
+                statuses = publishedStatuses;
                 catalogSnapshotsRef.set(Collections.unmodifiableMap(serverCatalogs));
                 snapshotRef.set(new ExtensionSnapshot(ID, nextVersion, discoveredTools, List.of()));
                 started = true;
-                return List.copyOf(discoveredStatuses);
             } finally {
                 for (DiscoveryTask task : tasks) {
                     if (!task.future().isDone()) {
@@ -342,6 +358,9 @@ public final class McpExtension implements AgentExtension {
                 executor.shutdownNow();
             }
         }
+        // Notify outside refreshLock so listeners can safely read snapshot() without deadlock.
+        notifySnapshotChanged();
+        return publishedStatuses;
     }
 
     /**
@@ -364,6 +383,7 @@ public final class McpExtension implements AgentExtension {
             for (AutoCloseable registration : listChangedRegistrations) {
                 closeRegistration(registration);
             }
+            snapshotChangedListeners.clear();
             if (ownership == ResourceOwnership.OWNED) {
                 for (ServerBinding binding : bindings) {
                     if (binding.client() == null) {
@@ -379,6 +399,20 @@ public final class McpExtension implements AgentExtension {
         }
         if (workerToInterrupt != null) {
             workerToInterrupt.interrupt();
+        }
+    }
+
+    /** Notifies snapshot-change subscribers without letting one failing listener block others. */
+    private void notifySnapshotChanged() {
+        if (closed) {
+            return;
+        }
+        for (Runnable listener : snapshotChangedListeners) {
+            try {
+                listener.run();
+            } catch (RuntimeException error) {
+                LOGGER.warn("MCP snapshot change listener failed: {}", safeMessage(error));
+            }
         }
     }
 

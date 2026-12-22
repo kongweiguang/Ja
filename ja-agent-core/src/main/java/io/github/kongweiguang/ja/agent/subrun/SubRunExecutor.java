@@ -3,6 +3,8 @@ package io.github.kongweiguang.ja.agent.subrun;
 
 import io.github.kongweiguang.ja.agent.profile.RunProfileSnapshot;
 import io.github.kongweiguang.ja.agent.run.RunKey;
+import io.github.kongweiguang.ja.agent.store.CancelRequest;
+import io.github.kongweiguang.ja.agent.store.CancelResult;
 import io.github.kongweiguang.ja.agent.suspension.ChildWaitResult;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import java.time.Duration;
@@ -56,13 +58,16 @@ public interface SubRunExecutor {
             CancellationToken cancellation);
 
     /**
-     * Requests cooperative and durable cancellation for one child run strictly scoped to {@code parentRun}.
+     * Requests cooperative and durable cancellation for one child run strictly scoped to {@code parent}.
      *
-     * @param parentRun tenant-scoped identity of the owning parent run
-     * @param childRun tenant-scoped identity of the child run to cancel
-     * @param reason optional diagnostic cancellation reason
+     * <p>Returns the authoritative store-observed state so callers distinguish an accepted
+     * {@code CANCEL_REQUESTED} intent from a converged {@code CANCELLED} terminal state.
+     *
+     * @param parent tenant-scoped identity of the owning parent run
+     * @param request durable cancel request naming the target child run, operation key, actor, and reason
+     * @return authoritative cancellation result from the execution store
      */
-    void cancelChild(RunKey parentRun, RunKey childRun, String reason);
+    CancelResult cancelChild(RunKey parent, CancelRequest request);
 
     /**
      * Looks up a child run's current or terminal result strictly within {@code parentRun}'s ownership scope.

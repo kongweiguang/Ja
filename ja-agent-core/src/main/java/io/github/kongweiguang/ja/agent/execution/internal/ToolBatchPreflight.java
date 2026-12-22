@@ -25,6 +25,7 @@ import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.tool.ToolCatalog;
 import io.github.kongweiguang.ja.agent.tool.ToolFlags;
+import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
 import io.github.kongweiguang.ja.ai.error.JaException;
@@ -276,8 +277,10 @@ public final class ToolBatchPreflight {
     }
 
     /**
-     * Computes the deterministic SHA-256 fingerprint over tool name, canonical parameter schema,
-     * replay policy, read-only flag, effective approval requirement, and approval policy revision.
+     * Computes the deterministic SHA-256 fingerprint over tool name, authoritative
+     * {@link ToolOrigin} (including MCP server id and remote tool name), canonical parameter schema,
+     * replay policy, read-only flag, effective approval requirement, approval policy revision, and
+     * environment fingerprint.
      */
     public static String computeToolFingerprint(AgentTool tool, ApprovalPolicy policy) {
         Objects.requireNonNull(tool, "tool");
@@ -296,11 +299,13 @@ public final class ToolBatchPreflight {
             AgentTool tool, boolean requiresApproval, String policyRevision) {
         ToolDefinition definition = Objects.requireNonNull(tool.definition(), "tool.definition");
         ToolFlags flags = Objects.requireNonNull(tool.flags(), "tool.flags");
+        ToolOrigin origin = Objects.requireNonNull(tool.origin(), "tool.origin");
         String schemaJson = StructuredOutputJson.canonical(definition.parameters());
         String envFingerprint = tool.environmentFingerprint();
         String normalizedEnv = envFingerprint == null ? "" : envFingerprint;
         String normalizedPolicy = policyRevision == null ? "" : policyRevision;
         String material = definition.name()
+                + "|origin:" + origin.canonicalKey()
                 + "|"
                 + schemaJson
                 + "|"
@@ -339,43 +344,46 @@ public final class ToolBatchPreflight {
                     executionKey,
                     ToolIntentState.CANCELLED,
                     ABORTED_MESSAGE,
-                    now);
-        }
-        if (!profile.isToolAllowed(call.name()) || !profile.isMcpToolAllowed(call.name())) {
-            String message = safeError(
-                    "Tool '" + call.name() + "' is not allowed by profile '"
-                            + profile.profileId() + "'");
-            return resolved(
-                    runKey,
-                    batchId,
-                    callIndex,
-                    call,
-                    call.arguments(),
-                    fallbackFingerprint(call.name()),
-                    ReplayPolicy.NEVER,
-                    executionKey,
-                    ToolIntentState.REJECTED,
-                    message,
-                    now);
-        }
-        if (allowedTurnTools != null && !allowedTurnTools.contains(call.name())) {
-            String message = safeError(
-                    "Tool '" + call.name() + "' is not allowed by the current turn plan");
-            return resolved(
-                    runKey,
-                    batchId,
-                    callIndex,
-                    call,
-                    call.arguments(),
-                    fallbackFingerprint(call.name()),
-                    ReplayPolicy.NEVER,
-                    executionKey,
-                    ToolIntentState.REJECTED,
-                    message,
-                    now);
+                    now,
+                    ToolOrigin.local());
         }
         AgentTool tool = resolveTool(tools, call.name());
         if (tool == null) {
+            if (!profile.isToolAllowed(call.name())) {
+                String message = safeError(
+                        "Tool '" + call.name() + "' is not allowed by profile '"
+                                + profile.profileId() + "'");
+                return resolved(
+                        runKey,
+                        batchId,
+                        callIndex,
+                        call,
+                        call.arguments(),
+                        fallbackFingerprint(call.name()),
+                        ReplayPolicy.NEVER,
+                        executionKey,
+                        ToolIntentState.REJECTED,
+                        message,
+                        now,
+                        ToolOrigin.local());
+            }
+            if (allowedTurnTools != null && !allowedTurnTools.contains(call.name())) {
+                String message = safeError(
+                        "Tool '" + call.name() + "' is not allowed by the current turn plan");
+                return resolved(
+                        runKey,
+                        batchId,
+                        callIndex,
+                        call,
+                        call.arguments(),
+                        fallbackFingerprint(call.name()),
+                        ReplayPolicy.NEVER,
+                        executionKey,
+                        ToolIntentState.REJECTED,
+                        message,
+                        now,
+                        ToolOrigin.local());
+            }
             if (WAIT_SUBTASKS_TOOL.equals(call.name())) {
                 if (approvalPolicy.requiresApproval(call.name())) {
                     return resolved(
@@ -391,7 +399,8 @@ public final class ToolBatchPreflight {
                             safeError("Tool '" + call.name()
                                     + "' requires explicit approval and cannot be bypassed by "
                                     + "built-in suspension tool '" + call.name() + "'"),
-                            now);
+                            now,
+                            ToolOrigin.local());
                 }
                 Optional<ChildWaitRequest> delegated = childWaitResolver.apply(runKey, call);
                 if (delegated.isPresent()) {
@@ -405,7 +414,8 @@ public final class ToolBatchPreflight {
                             fallbackFingerprint(call.name()),
                             ReplayPolicy.SAFE,
                             executionKey,
-                            now);
+                            now,
+                            ToolOrigin.local());
                     SuspensionItem item = pendingItem(
                             batchId,
                             nextSuspensionOrdinal,
@@ -426,7 +436,44 @@ public final class ToolBatchPreflight {
                     executionKey,
                     ToolIntentState.FAILED,
                     safeError("Unknown tool: " + call.name()),
-                    now);
+                    now,
+                    ToolOrigin.local());
+        }
+        ToolOrigin origin = Objects.requireNonNull(tool.origin(), "tool.origin");
+        if (!profile.permits(tool)) {
+            String message = safeError(
+                    "Tool '" + call.name() + "' is not allowed by profile '"
+                            + profile.profileId() + "'");
+            return resolved(
+                    runKey,
+                    batchId,
+                    callIndex,
+                    call,
+                    call.arguments(),
+                    computeToolFingerprint(tool, approvalPolicy),
+                    ReplayPolicy.NEVER,
+                    executionKey,
+                    ToolIntentState.REJECTED,
+                    message,
+                    now,
+                    origin);
+        }
+        if (allowedTurnTools != null && !allowedTurnTools.contains(call.name())) {
+            String message = safeError(
+                    "Tool '" + call.name() + "' is not allowed by the current turn plan");
+            return resolved(
+                    runKey,
+                    batchId,
+                    callIndex,
+                    call,
+                    call.arguments(),
+                    computeToolFingerprint(tool, approvalPolicy),
+                    ReplayPolicy.NEVER,
+                    executionKey,
+                    ToolIntentState.REJECTED,
+                    message,
+                    now,
+                    origin);
         }
         String fingerprint = computeToolFingerprint(tool, approvalPolicy);
         ReplayPolicy replayPolicy = tool.flags().replayPolicy();
@@ -442,7 +489,8 @@ public final class ToolBatchPreflight {
                     executionKey,
                     ToolIntentState.FAILED,
                     safeError("Invalid tool arguments: " + call.argumentsError()),
-                    now);
+                    now,
+                    origin);
         }
         CallState state = new CallState(call.arguments());
         ToolCallContext callContext = new ToolCallContext(
@@ -468,7 +516,8 @@ public final class ToolBatchPreflight {
                         ToolIntentState.FAILED,
                         safeError("Tool arguments failed Schema validation: "
                                 + String.join("; ", initialErrors)),
-                        now);
+                        now,
+                        origin);
             }
             for (ToolGuardrail guardrail : guardrails) {
                 applyDecision(tool, state, guardrail.evaluate(callContext, tool, state.arguments));
@@ -484,7 +533,8 @@ public final class ToolBatchPreflight {
                             executionKey,
                             state.terminalState,
                             state.terminalMessage,
-                            now);
+                            now,
+                            origin);
                 }
             }
             for (AgentMiddleware middleware : middlewares) {
@@ -501,7 +551,8 @@ public final class ToolBatchPreflight {
                             executionKey,
                             state.terminalState,
                             state.terminalMessage,
-                            now);
+                            now,
+                            origin);
                 }
             }
             List<String> finalErrors = validate(tool, state.arguments);
@@ -518,7 +569,8 @@ public final class ToolBatchPreflight {
                         ToolIntentState.FAILED,
                         safeError("Tool arguments failed Schema validation: "
                                 + String.join("; ", finalErrors)),
-                        now);
+                        now,
+                        origin);
             }
             return buildPreparedOutcome(
                     runKey,
@@ -532,7 +584,8 @@ public final class ToolBatchPreflight {
                     replayPolicy,
                     executionKey,
                     nextSuspensionOrdinal,
-                    now);
+                    now,
+                    origin);
         } catch (RuntimeException error) {
             return resolved(
                     runKey,
@@ -545,7 +598,8 @@ public final class ToolBatchPreflight {
                     executionKey,
                     ToolIntentState.FAILED,
                     safeError("Tool preflight failed: " + safeMessage(error)),
-                    now);
+                    now,
+                    origin);
         }
     }
 
@@ -562,7 +616,8 @@ public final class ToolBatchPreflight {
             ReplayPolicy replayPolicy,
             String executionKey,
             int nextSuspensionOrdinal,
-            Instant now) {
+            Instant now,
+            ToolOrigin origin) {
         boolean policyApproval = approvalPolicy.requiresApproval(tool);
         if ((policyApproval || state.askApproval != null)
                 && (state.askInput != null
@@ -584,7 +639,8 @@ public final class ToolBatchPreflight {
                     safeError("Tool '" + call.name()
                             + "' requires explicit approval and cannot be bypassed by "
                             + bypassSource),
-                    now);
+                    now,
+                    origin);
         }
         if (AskUserTool.TOOL_NAME.equals(call.name())) {
             InputRequest request;
@@ -602,7 +658,8 @@ public final class ToolBatchPreflight {
                         executionKey,
                         ToolIntentState.FAILED,
                         safeError(safeMessage(error)),
-                        now);
+                        now,
+                        origin);
             }
             ToolIntent intent = preparedIntent(
                     runKey,
@@ -613,7 +670,8 @@ public final class ToolBatchPreflight {
                     fingerprint,
                     replayPolicy,
                     executionKey,
-                    now);
+                    now,
+                    origin);
             SuspensionItem item = pendingItem(
                     batchId,
                     nextSuspensionOrdinal,
@@ -636,7 +694,8 @@ public final class ToolBatchPreflight {
                         fingerprint,
                         replayPolicy,
                         executionKey,
-                        now);
+                        now,
+                        origin);
                 SuspensionItem item = pendingItem(
                         batchId,
                         nextSuspensionOrdinal,
@@ -658,7 +717,8 @@ public final class ToolBatchPreflight {
                     fingerprint,
                     replayPolicy,
                     executionKey,
-                    now);
+                    now,
+                    origin);
             SuspensionItem item = pendingItem(
                     batchId,
                     nextSuspensionOrdinal,
@@ -686,7 +746,8 @@ public final class ToolBatchPreflight {
                     fingerprint,
                     replayPolicy,
                     executionKey,
-                    now);
+                    now,
+                    origin);
             Instant expiresAt = now.plus(approvalPolicy.timeoutFor(tool.definition().name()));
             SuspensionItem item = pendingItem(
                     batchId, nextSuspensionOrdinal, intent.intentId(), approvalRequest, expiresAt);
@@ -701,7 +762,8 @@ public final class ToolBatchPreflight {
                 fingerprint,
                 replayPolicy,
                 executionKey,
-                now);
+                now,
+                origin);
         return new PreparedCall(intent, null);
     }
 
@@ -781,7 +843,8 @@ public final class ToolBatchPreflight {
             String fingerprint,
             ReplayPolicy replayPolicy,
             String executionKey,
-            Instant now) {
+            Instant now,
+            ToolOrigin origin) {
         return new ToolIntent(
                 runKey,
                 batchId,
@@ -798,7 +861,8 @@ public final class ToolBatchPreflight {
                 null,
                 null,
                 null,
-                now);
+                now,
+                origin);
     }
 
     /** Creates one already-closed preflight {@link ToolIntent} carrying its safe error result. */
@@ -813,7 +877,8 @@ public final class ToolBatchPreflight {
             String executionKey,
             ToolIntentState state,
             String message,
-            Instant now) {
+            Instant now,
+            ToolOrigin origin) {
         ToolResult errorResult = ToolResult.error(message);
         ToolIntent intent = new ToolIntent(
                 runKey,
@@ -831,7 +896,8 @@ public final class ToolBatchPreflight {
                 errorResult,
                 PREFLIGHT_ACTOR,
                 message,
-                now);
+                now,
+                origin);
         return new PreparedCall(intent, null);
     }
 
@@ -857,7 +923,8 @@ public final class ToolBatchPreflight {
 
     /** Builds a deterministic placeholder fingerprint when no tool definition exists. */
     private static String fallbackFingerprint(String toolName) {
-        return sha256Hex(toolName + "|{}|NEVER|false|false");
+        return sha256Hex(
+                toolName + "|origin:" + ToolOrigin.local().canonicalKey() + "|{}|NEVER|false|false");
     }
 
     /** Computes a lowercase hexadecimal SHA-256 digest over UTF-8 text. */

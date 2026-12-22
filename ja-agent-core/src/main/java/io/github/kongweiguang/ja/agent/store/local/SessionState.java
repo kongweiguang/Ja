@@ -17,8 +17,13 @@ import io.github.kongweiguang.ja.agent.store.command.ChildRunAdmission;
 import io.github.kongweiguang.ja.agent.store.command.CommitResult;
 import io.github.kongweiguang.ja.agent.context.CompactionPayload;
 import io.github.kongweiguang.ja.agent.session.EntryType;
+import io.github.kongweiguang.ja.agent.store.CancelRequest;
+import io.github.kongweiguang.ja.agent.store.CancelResult;
+import io.github.kongweiguang.ja.agent.store.DueSuspensionCursor;
 import io.github.kongweiguang.ja.agent.store.JournalEvent;
 import io.github.kongweiguang.ja.agent.store.JournalEventDraft;
+import io.github.kongweiguang.ja.agent.store.RecoveryCursor;
+import io.github.kongweiguang.ja.agent.store.RenewResult;
 import io.github.kongweiguang.ja.agent.store.codec.MessageCodec;
 import io.github.kongweiguang.ja.agent.session.OperationKeys;
 import io.github.kongweiguang.ja.agent.store.command.RunCommit;
@@ -444,6 +449,56 @@ final class SessionState {
         }
     }
 
+    /**
+     * Checks whether this session can be permanently purged by retention maintenance.
+     *
+     * <p>Requires an archive timestamp strictly before {@code cutoff}, no active run slot, only
+     * terminal runs, no open suspension batches, and no unresolved {@code OUTCOME_UNKNOWN} tool
+     * intents. Parent-child cross-session references are validated separately by the owning store.
+     */
+    synchronized boolean isEligibleForRetentionPurge(Instant cutoff) {
+        Objects.requireNonNull(cutoff, "cutoff");
+        if (snapshot.archivedAt() == null || !snapshot.archivedAt().isBefore(cutoff)) {
+            return false;
+        }
+        if (snapshot.activeRunId() != null) {
+            return false;
+        }
+        for (StoredRun run : runs.values()) {
+            if (!run.state().isTerminal()) {
+                return false;
+            }
+        }
+        for (SuspensionBatch batch : suspensions.values()) {
+            if (!batch.state().isTerminal()) {
+                return false;
+            }
+        }
+        for (List<ToolIntent> batchIntents : intents.values()) {
+            for (ToolIntent intent : batchIntents) {
+                if (intent.state() == ToolIntentState.OUTCOME_UNKNOWN) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Collects parent session keys that cannot be purged because this session contains a child run
+     * that is either non-terminal or still belongs to an unarchived session.
+     */
+    synchronized void collectProtectedParentKeys(Set<SessionKey> protectedParents) {
+        Objects.requireNonNull(protectedParents, "protectedParents");
+        boolean sessionUnarchived = snapshot.archivedAt() == null;
+        for (StoredRun run : runs.values()) {
+            if (run.parentSessionId() != null && (!run.state().isTerminal() || sessionUnarchived)) {
+                protectedParents.add(new SessionKey(
+                        snapshot.key().tenantId(), snapshot.key().userId(), run.parentSessionId()));
+            }
+        }
+    }
+
     /** Finds a stored attachment copy by id (memory store path). */
     synchronized Optional<StoredAttachment> findAttachment(String attachmentId) {
         Objects.requireNonNull(attachmentId, "attachmentId");
@@ -567,15 +622,16 @@ final class SessionState {
                 runs.get(runId),
                 checkpoints.get(runId),
                 highWatermark(runId),
+                List.of(),
                 true);
     }
 
-    /** Collects runs in this session eligible for lease claim/recovery matching {@code afterRunId}. */
-    synchronized List<StoredRun> findRecoverable(Instant now, String afterRunId) {
+    /** Collects runs in this session eligible for lease claim/recovery strictly after {@code after}. */
+    synchronized List<StoredRun> findRecoverable(Instant now, RecoveryCursor after) {
         Objects.requireNonNull(now, "now");
         List<StoredRun> matches = new ArrayList<>();
         for (StoredRun run : runs.values()) {
-            if (afterRunId != null && run.runId().compareTo(afterRunId) <= 0) {
+            if (after != null && RecoveryCursor.of(run).compareTo(after) <= 0) {
                 continue;
             }
             if (isRecoverable(run, now)) {
@@ -585,9 +641,8 @@ final class SessionState {
         return matches;
     }
 
-    /** Collects pending expired items in {@code OPEN} suspension batches matching {@code afterItemId}. */
-    /** Returns all overdue pending suspension items after the cursor paired with run/batch keys. */
-    synchronized List<DueSuspension> findDue(Instant now, String afterItemId) {
+    /** Collects overdue pending suspension items in {@code OPEN} batches strictly after {@code after}. */
+    synchronized List<DueSuspension> findDue(Instant now, DueSuspensionCursor after) {
         Objects.requireNonNull(now, "now");
         List<DueSuspension> matches = new ArrayList<>();
         for (SuspensionBatch batch : suspensions.values()) {
@@ -602,10 +657,11 @@ final class SessionState {
                 if (effectiveExpiry.isAfter(now)) {
                     continue;
                 }
-                if (afterItemId != null && item.itemId().compareTo(afterItemId) <= 0) {
+                DueSuspension candidate = new DueSuspension(batch.run(), batch.batchId(), item);
+                if (after != null && DueSuspensionCursor.of(candidate).compareTo(after) <= 0) {
                     continue;
                 }
-                matches.add(new DueSuspension(batch.run(), batch.batchId(), item));
+                matches.add(candidate);
             }
         }
         return matches;
@@ -633,6 +689,7 @@ final class SessionState {
                     runs.get(existing.runId()),
                     checkpoints.get(existing.runId()),
                     highWatermark(existing.runId()),
+                    List.of(),
                     true);
             return new StartDelta(replay, List.of(), List.of(), List.of());
         }
@@ -681,7 +738,8 @@ final class SessionState {
                 incomingRun.terminalResultJson(),
                 incomingRun.createdAt(),
                 now,
-                incomingRun.completedAt());
+                incomingRun.completedAt(),
+                incomingRun.cancellation());
 
         applyAttachments(command.initialBatch().attachments());
         SessionSnapshot updatedSnapshot = applyEntriesAndSlot(
@@ -699,6 +757,7 @@ final class SessionState {
                 storedRun,
                 command.checkpoint(),
                 highWatermark(storedRun.runId()),
+                appendedEvents,
                 false);
         return new StartDelta(
                 result,
@@ -755,28 +814,30 @@ final class SessionState {
         return Optional.of(updated);
     }
 
-    /** Renews an active, unexpired lease strictly matching {@code fence.ownerId()} and {@code fence.generation()}. */
-    synchronized Optional<StoredRun> renew(RunKey runKey, ExecutionFence fence, Instant newLeaseUntil) {
+    /**
+     * Renews an active, unexpired lease strictly matching {@code fence.ownerId()} and
+     * {@code fence.generation()}, preserving ownership and extending {@code leaseUntil} even when
+     * a durable cancellation intent awaits cooperative shutdown.
+     */
+    synchronized RenewOutcome renew(RunKey runKey, ExecutionFence fence, Instant newLeaseUntil) {
         Objects.requireNonNull(runKey, "runKey");
         Objects.requireNonNull(fence, "fence");
         Objects.requireNonNull(newLeaseUntil, "newLeaseUntil");
         Instant now = nowMillis();
         StoredRun run = runs.get(runKey.runId());
-        if (run == null
-                || !run.key().equals(runKey)
-                || run.state().isTerminal()
-                || run.fence() == null
-                || !run.fence().matches(fence.ownerId(), fence.generation())
-                || run.fence().isExpiredAt(now)) {
-            return Optional.empty();
+        if (run == null || !run.key().equals(runKey)) {
+            return RenewOutcome.lost();
         }
-        ExecutionFence renewed = new ExecutionFence(fence.ownerId(), fence.generation(), newLeaseUntil);
+        RenewResult renewResult = RunTransitionRules.evaluateRenew(run, fence, now, newLeaseUntil);
+        if (!renewResult.isOwned()) {
+            return RenewOutcome.lost();
+        }
         StoredRun updated = copyRun(
                 run,
                 run.state(),
                 run.phase(),
                 run.revision(),
-                renewed,
+                renewResult.fence(),
                 run.firstEntryId(),
                 run.finalEntryId(),
                 run.accounting(),
@@ -786,7 +847,111 @@ final class SessionState {
                 now,
                 run.completedAt());
         runs.put(updated.runId(), updated);
-        return Optional.of(updated);
+        return new RenewOutcome(renewResult, updated);
+    }
+
+    /**
+     * Durably records a monotonic cancellation intent following {@link RunTransitionRules#planCancel}.
+     *
+     * <p>Never mutates {@code ownerId}, {@code generation}, or {@code run_revision} for live
+     * non-terminal leases so in-flight non-{@code SAFE} tool results can still commit cleanly.
+     */
+    synchronized CancelDelta requestCancel(CancelRequest request) {
+        Objects.requireNonNull(request, "request");
+        RunKey runKey = request.runKey();
+        StoredRun run = runs.get(runKey.runId());
+        if (run == null || !run.key().equals(runKey)) {
+            throw new SessionConflictException(
+                    snapshot.sessionId(), "Unknown run: " + runKey.runId());
+        }
+        Instant now = nowMillis();
+        RunTransitionRules.CancelPlan plan = RunTransitionRules.planCancel(run, request, now);
+        if (run.state().isTerminal()) {
+            return new CancelDelta(
+                    plan.toResult(runKey), false, snapshot, run, false, List.of(), List.of());
+        }
+
+        boolean stateChanged = plan.targetState() != run.state();
+        boolean intentAdded = plan.newlyRequested();
+        List<SuspensionBatch> cancelledSuspensions = plan.closeOpenSuspension()
+                ? cancelOpenSuspensions(runKey, request.actor(), now)
+                : List.of();
+
+        boolean clearCheckpoint = false;
+        SessionSnapshot updatedSnapshot = snapshot;
+        StoredRun updatedRun = run;
+        List<JournalEvent> appendedEvents = List.of();
+
+        if (stateChanged || intentAdded) {
+            long nextRevision = run.revision();
+            ExecutionFence nextFence = run.fence();
+            ExecutionPhase nextPhase = run.phase();
+            Instant completedAt = run.completedAt();
+            if (plan.targetState().isTerminal()) {
+                nextRevision = Math.addExact(run.revision(), 1L);
+                nextFence = null;
+                nextPhase = ExecutionPhase.FINALIZE_RUN;
+                completedAt = now;
+                checkpoints.remove(run.runId());
+                clearCheckpoint = true;
+                if (run.runId().equals(snapshot.activeRunId())) {
+                    updatedSnapshot = new SessionSnapshot(
+                            snapshot.key(),
+                            Math.addExact(snapshot.version(), 1L),
+                            snapshot.tipEntryId(),
+                            null,
+                            snapshot.title(),
+                            snapshot.metadata(),
+                            snapshot.createdAt(),
+                            now,
+                            snapshot.archivedAt());
+                    snapshot = updatedSnapshot;
+                }
+            }
+            updatedRun = new StoredRun(
+                    run.key(),
+                    plan.targetState(),
+                    nextPhase,
+                    nextRevision,
+                    nextFence,
+                    run.firstEntryId(),
+                    run.finalEntryId(),
+                    run.profile(),
+                    run.accounting(),
+                    run.outputContractId(),
+                    run.outputContractFingerprint(),
+                    run.parentSessionId(),
+                    run.parentRunId(),
+                    run.subrunDepth(),
+                    run.errorCode(),
+                    run.errorMessage(),
+                    run.terminalResultJson(),
+                    run.createdAt(),
+                    now,
+                    completedAt,
+                    plan.effectiveIntent());
+            runs.put(updatedRun.runId(), updatedRun);
+
+            String eventType = plan.targetState().isTerminal() ? "run_cancelled" : "run_cancel_requested";
+            JsonObject payload = JsonObject.builder()
+                    .put("operationKey", plan.effectiveIntent().operationKey())
+                    .put("actor", plan.effectiveIntent().actor())
+                    .put("reason", plan.effectiveIntent().reason())
+                    .put("state", plan.targetState().name())
+                    .build();
+            appendedEvents = appendJournalDrafts(
+                    runKey, List.of(new JournalEventDraft(eventType, null, payload)), now);
+        }
+
+        boolean persisted = stateChanged || intentAdded || !cancelledSuspensions.isEmpty();
+        return new CancelDelta(
+                plan.toResult(runKey),
+                persisted,
+                updatedSnapshot,
+                updatedRun,
+                clearCheckpoint,
+                cancelledSuspensions,
+                appendedEvents);
     }
 
     /**
@@ -826,6 +991,7 @@ final class SessionState {
                                 run,
                                 checkpoints.get(run.runId()),
                                 highWatermark(run.runId()),
+                                List.of(),
                                 true),
                         List.of(),
                         List.of(),
@@ -1135,6 +1301,35 @@ final class SessionState {
         suspensions.put(new RunBatchKey(loggedBatch.run().runId(), loggedBatch.batchId()), loggedBatch);
     }
 
+    /** Replays one atomic {@code run-cancel} record from JSONL. */
+    synchronized void replayRunCancel(
+            SessionSnapshot loggedSnapshot,
+            StoredRun loggedRun,
+            boolean clearCheckpoint,
+            List<SuspensionBatch> loggedSuspensions,
+            List<JournalEvent> loggedEvents) {
+        Objects.requireNonNull(loggedSnapshot, "loggedSnapshot");
+        Objects.requireNonNull(loggedRun, "loggedRun");
+        if (!snapshot.key().equals(loggedSnapshot.key())
+                || loggedSnapshot.version() < snapshot.version()
+                || !snapshot.createdAt().equals(loggedSnapshot.createdAt())) {
+            throw JaException.protocolError("Invalid session snapshot transition during run-cancel replay");
+        }
+        if (!snapshot.key().equals(loggedRun.sessionKey())) {
+            throw JaException.protocolError("Run cancel belongs to a different session during replay");
+        }
+        snapshot = loggedSnapshot;
+        runs.put(loggedRun.runId(), loggedRun);
+        recordFenceGeneration(loggedRun);
+        if (clearCheckpoint) {
+            checkpoints.remove(loggedRun.runId());
+        }
+        for (SuspensionBatch batch : loggedSuspensions) {
+            suspensions.put(new RunBatchKey(batch.run().runId(), batch.batchId()), batch);
+        }
+        replayJournalEvents(loggedRun.runId(), loggedEvents);
+    }
+
     private CommitDelta applyAdvancePhase(
             StoredRun run, RunCommit.AdvancePhase c, long nextRevision, Instant now) {
         run.state().transitionTo(c.targetState());
@@ -1159,7 +1354,7 @@ final class SessionState {
         checkpoints.put(updatedRun.runId(), c.checkpoint());
         List<JournalEvent> events = appendJournalDrafts(run.key(), c.events(), now);
         CommitResult result = new CommitResult(
-                snapshot, updatedRun, c.checkpoint(), highWatermark(run.runId()), false);
+                snapshot, updatedRun, c.checkpoint(), highWatermark(run.runId()), events, false);
         return new CommitDelta(
                 result, List.of(), List.of(), false, List.of(), List.of(), events, null, null);
     }
@@ -1201,7 +1396,7 @@ final class SessionState {
         checkpoints.put(updatedRun.runId(), c.checkpoint());
         List<JournalEvent> events = appendJournalDrafts(run.key(), c.events(), now);
         CommitResult result = new CommitResult(
-                updatedSnapshot, updatedRun, c.checkpoint(), highWatermark(run.runId()), false);
+                updatedSnapshot, updatedRun, c.checkpoint(), highWatermark(run.runId()), events, false);
         return new CommitDelta(
                 result,
                 validatedEntries,
@@ -1279,7 +1474,7 @@ final class SessionState {
         checkpoints.put(updatedRun.runId(), c.checkpoint());
         List<JournalEvent> events = appendJournalDrafts(run.key(), c.events(), now);
         CommitResult result = new CommitResult(
-                updatedSnapshot, updatedRun, c.checkpoint(), highWatermark(run.runId()), false);
+                updatedSnapshot, updatedRun, c.checkpoint(), highWatermark(run.runId()), events, false);
         return new CommitDelta(
                 result,
                 validatedEntries,
@@ -1305,6 +1500,7 @@ final class SessionState {
                     "Unknown tool intent callIndex " + c.callIndex() + " in batch " + c.batchId());
         }
         ToolIntent current = batchIntents.get(index);
+        RunTransitionRules.verifyToolStartAllowed(run, current);
         current.state().transitionTo(ToolIntentState.RUNNING);
         ToolIntent updatedIntent = new ToolIntent(
                 current.run(),
@@ -1322,7 +1518,8 @@ final class SessionState {
                 current.result(),
                 current.resolutionActor(),
                 current.resolutionReason(),
-                now);
+                now,
+                current.origin());
         List<ToolIntent> updatedList = new ArrayList<>(batchIntents);
         updatedList.set(index, updatedIntent);
         replaceBatchIntents(batchKey, updatedList);
@@ -1347,7 +1544,7 @@ final class SessionState {
             checkpoints.put(updatedRun.runId(), updatedCheckpoint);
         }
         CommitResult result = new CommitResult(
-                snapshot, updatedRun, updatedCheckpoint, highWatermark(run.runId()), false);
+                snapshot, updatedRun, updatedCheckpoint, highWatermark(run.runId()), events, false);
         return new CommitDelta(
                 result,
                 List.of(),
@@ -1373,7 +1570,7 @@ final class SessionState {
                     "Unknown tool intent callIndex " + c.callIndex() + " in batch " + c.batchId());
         }
         ToolIntent current = batchIntents.get(index);
-        current.state().transitionTo(c.state());
+        RunTransitionRules.verifyToolResultCommitAllowed(run, current, c.state());
         ToolIntent updatedIntent = new ToolIntent(
                 current.run(),
                 current.batchId(),
@@ -1390,7 +1587,8 @@ final class SessionState {
                 c.result(),
                 current.resolutionActor(),
                 current.resolutionReason(),
-                now);
+                now,
+                current.origin());
         List<ToolIntent> updatedList = new ArrayList<>(batchIntents);
         updatedList.set(index, updatedIntent);
         replaceBatchIntents(batchKey, updatedList);
@@ -1415,7 +1613,7 @@ final class SessionState {
             checkpoints.put(updatedRun.runId(), updatedCheckpoint);
         }
         CommitResult result = new CommitResult(
-                snapshot, updatedRun, updatedCheckpoint, highWatermark(run.runId()), false);
+                snapshot, updatedRun, updatedCheckpoint, highWatermark(run.runId()), events, false);
         return new CommitDelta(
                 result,
                 List.of(),
@@ -1524,7 +1722,7 @@ final class SessionState {
         checkpoints.put(updatedRun.runId(), c.checkpoint());
         List<JournalEvent> events = appendJournalDrafts(run.key(), c.events(), now);
         CommitResult result = new CommitResult(
-                updatedSnapshot, updatedRun, c.checkpoint(), highWatermark(run.runId()), false);
+                updatedSnapshot, updatedRun, c.checkpoint(), highWatermark(run.runId()), events, false);
         return new CommitDelta(
                 result,
                 validatedEntries,
@@ -1569,6 +1767,7 @@ final class SessionState {
 
         List<ToolIntent> updatedList = new ArrayList<>(batchIntents);
         updatedList.set(index, c.updatedIntent());
+        RunTransitionRules.verifyNoRemainingOutcomeUnknownForResume(run, updatedList, c.targetState());
         replaceBatchIntents(batchKey, updatedList);
         resolutionOperations.put(
                 resolution.operationKey(), new ResolutionBinding(resolutionFingerprint, run.runId()));
@@ -1625,7 +1824,7 @@ final class SessionState {
         }
         List<JournalEvent> events = appendJournalDrafts(run.key(), c.events(), now);
         CommitResult result = new CommitResult(
-                updatedSnapshot, updatedRun, nextCheckpoint, highWatermark(run.runId()), false);
+                updatedSnapshot, updatedRun, nextCheckpoint, highWatermark(run.runId()), events, false);
         return new CommitDelta(
                 result,
                 List.of(),
@@ -1665,7 +1864,7 @@ final class SessionState {
         checkpoints.put(updatedRun.runId(), c.checkpoint());
         List<JournalEvent> events = appendJournalDrafts(run.key(), c.events(), now);
         CommitResult result = new CommitResult(
-                updatedSnapshot, updatedRun, c.checkpoint(), highWatermark(run.runId()), false);
+                updatedSnapshot, updatedRun, c.checkpoint(), highWatermark(run.runId()), events, false);
         return new CommitDelta(
                 result,
                 validatedEntries,
@@ -1738,12 +1937,13 @@ final class SessionState {
                 terminalResultJson,
                 run.createdAt(),
                 now,
-                completedAt);
+                completedAt,
+                RunTransitionRules.preserveCancellation(run.cancellation(), requested.cancellation()));
         runs.put(terminalRun.runId(), terminalRun);
         checkpoints.remove(run.runId());
         List<JournalEvent> events = appendJournalDrafts(run.key(), c.events(), now);
         CommitResult result = new CommitResult(
-                updatedSnapshot, terminalRun, null, highWatermark(run.runId()), false);
+                updatedSnapshot, terminalRun, null, highWatermark(run.runId()), events, false);
         return new CommitDelta(
                 result,
                 validatedEntries,
@@ -2173,7 +2373,8 @@ final class SessionState {
                 terminalResultJson,
                 base.createdAt(),
                 updatedAt,
-                completedAt);
+                completedAt,
+                base.cancellation());
     }
 
     private static List<AttachmentRef> refsOf(List<StoredAttachment> attachments) {
@@ -2217,6 +2418,24 @@ final class SessionState {
 
     /** Stored idempotency binding for outcome-resolution submissions. */
     private record ResolutionBinding(String fingerprint, String runId) {
+    }
+
+    /** Renewal outcome pairing the public {@link RenewResult} with the updated run for JSONL logging. */
+    record RenewOutcome(RenewResult result, StoredRun updatedRun) {
+        static RenewOutcome lost() {
+            return new RenewOutcome(RenewResult.fenceLost(), null);
+        }
+    }
+
+    /** Delta emitted by {@link #requestCancel(CancelRequest)} for atomic JSONL persistence. */
+    record CancelDelta(
+            CancelResult result,
+            boolean persisted,
+            SessionSnapshot snapshot,
+            StoredRun run,
+            boolean clearCheckpoint,
+            List<SuspensionBatch> suspensions,
+            List<JournalEvent> journalEvents) {
     }
 
     /** Delta emitted by {@link #start(StartRunCommand)} for durable JSONL persistence. */

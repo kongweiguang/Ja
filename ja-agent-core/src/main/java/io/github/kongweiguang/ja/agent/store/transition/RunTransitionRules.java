@@ -2,6 +2,7 @@
 package io.github.kongweiguang.ja.agent.store.transition;
 
 import io.github.kongweiguang.ja.agent.execution.RunCheckpoint;
+import io.github.kongweiguang.ja.agent.execution.intent.OutcomeDisposition;
 import io.github.kongweiguang.ja.agent.execution.intent.OutcomeResolutionRequest;
 import io.github.kongweiguang.ja.agent.execution.intent.ToolIntent;
 import io.github.kongweiguang.ja.agent.execution.intent.ToolIntentState;
@@ -10,10 +11,15 @@ import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
 import io.github.kongweiguang.ja.agent.session.SessionConflictException;
 import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
+import io.github.kongweiguang.ja.agent.store.CancelRequest;
+import io.github.kongweiguang.ja.agent.store.CancelResult;
+import io.github.kongweiguang.ja.agent.store.CancellationIntent;
+import io.github.kongweiguang.ja.agent.store.RenewResult;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.store.command.RunCommit;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionItem;
 import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
+import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.json.JsonArray;
@@ -27,7 +33,9 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.HexFormat;
@@ -186,8 +194,202 @@ public final class RunTransitionRules {
     }
 
     /**
+     * Pure transition plan produced when evaluating a {@link CancelRequest} against the current
+     * durable {@link StoredRun} snapshot.
+     *
+     * @param targetState resulting durable run state (unchanged while another owner holds a live
+     *     lease, or when the run is {@code OUTCOME_UNKNOWN} or already terminal)
+     * @param effectiveIntent monotonic cancellation intent to persist (never overwrites an earlier
+     *     intent), or {@code null} when the run was already terminal without one
+     * @param newlyRequested {@code true} when this request persists the first cancellation intent
+     * @param terminal {@code true} when the run is already in a terminal state
+     * @param closeOpenSuspension {@code true} when the store should atomically cancel an open
+     *     suspension batch in the same transaction
+     */
+    public record CancelPlan(
+            RunState targetState,
+            CancellationIntent effectiveIntent,
+            boolean newlyRequested,
+            boolean terminal,
+            boolean closeOpenSuspension) {
+
+        /** Converts this plan into the public {@link CancelResult} returned to callers. */
+        public CancelResult toResult(RunKey runKey) {
+            return new CancelResult(
+                    Objects.requireNonNull(runKey, "runKey"),
+                    targetState,
+                    newlyRequested,
+                    terminal);
+        }
+    }
+
+    /**
+     * Evaluates a {@link CancelRequest} under the single cross-store cancellation matrix so Memory,
+     * JSONL, and JDBC stores never diverge.
+     *
+     * <p>Key invariants enforced here:
+     * <ul>
+     *   <li>Terminal runs return idempotently with {@code newlyRequested=false, terminal=true}.
+     *   <li>Persisted {@link CancellationIntent} values are monotonic and never overwritten.
+     *   <li>While a run is {@code RUNNING} (or another owner holds a live unexpired lease),
+     *       callers must never mutate {@code ownerId}, {@code generation}, or {@code run_revision};
+     *       the owner observes cancellation via {@link RenewResult#isCancelRequested()} and closes
+     *       safely.
+     *   <li>{@code OUTCOME_UNKNOWN} always remains {@code OUTCOME_UNKNOWN} pending operator review.
+     *   <li>{@code ACCEPTED} without a live lease converges directly to {@code CANCELLED};
+     *       {@code SUSPENDED} closes any open suspension batch and converges to {@code CANCELLED}
+     *       when no live lease exists.
+     * </ul>
+     */
+    public static CancelPlan planCancel(StoredRun run, CancelRequest request, Instant now) {
+        Objects.requireNonNull(run, "run");
+        Objects.requireNonNull(request, "request");
+        Objects.requireNonNull(now, "now");
+        if (!run.key().equals(request.runKey())) {
+            throw JaException.invalidArgument("CancelRequest runKey must match target run key");
+        }
+        if (run.state().isTerminal()) {
+            return new CancelPlan(run.state(), run.cancellation(), false, true, false);
+        }
+        boolean newlyRequested = run.cancellation() == null;
+        CancellationIntent effective = newlyRequested
+                ? new CancellationIntent(
+                        request.operationKey(),
+                        request.actor(),
+                        request.reason(),
+                        now.truncatedTo(ChronoUnit.MILLIS))
+                : run.cancellation();
+        boolean hasLiveLease = run.fence() != null && !run.fence().isExpiredAt(now);
+        return switch (run.state()) {
+            case OUTCOME_UNKNOWN -> new CancelPlan(
+                    RunState.OUTCOME_UNKNOWN, effective, newlyRequested, false, false);
+            case SUSPENDED -> new CancelPlan(
+                    hasLiveLease ? RunState.SUSPENDED : RunState.CANCELLED,
+                    effective,
+                    newlyRequested,
+                    !hasLiveLease,
+                    true);
+            case ACCEPTED -> new CancelPlan(
+                    hasLiveLease ? RunState.ACCEPTED : RunState.CANCELLED,
+                    effective,
+                    newlyRequested,
+                    !hasLiveLease,
+                    false);
+            case RUNNING, CANCEL_REQUESTED -> new CancelPlan(
+                    run.state(), effective, newlyRequested, false, false);
+            default -> new CancelPlan(run.state(), effective, newlyRequested, true, false);
+        };
+    }
+
+    /**
+     * Preserves an already-persisted {@link CancellationIntent} monotonically so subsequent
+     * execution commits can never clear or overwrite an earlier cancellation request.
+     */
+    public static CancellationIntent preserveCancellation(
+            CancellationIntent existing, CancellationIntent incoming) {
+        return existing != null ? existing : incoming;
+    }
+
+    /**
+     * Evaluates lease renewal consistently across all stores.
+     *
+     * <p>When the fence owner and generation match and the lease is unexpired on a non-terminal
+     * run, renewal always extends {@code leaseUntil} even if cancellation was requested, returning
+     * {@link RenewResult#cancelRequested} so the owning node finishes cleanup without losing
+     * exclusive ownership.
+     */
+    public static RenewResult evaluateRenew(
+            StoredRun run, ExecutionFence requestedFence, Instant now, Instant newLeaseUntil) {
+        Objects.requireNonNull(requestedFence, "requestedFence");
+        Objects.requireNonNull(now, "now");
+        Objects.requireNonNull(newLeaseUntil, "newLeaseUntil");
+        if (run == null
+                || run.state().isTerminal()
+                || run.fence() == null
+                || !run.fence().matches(requestedFence.ownerId(), requestedFence.generation())
+                || run.fence().isExpiredAt(now)) {
+            return RenewResult.fenceLost();
+        }
+        ExecutionFence renewed = new ExecutionFence(
+                run.fence().ownerId(),
+                run.fence().generation(),
+                newLeaseUntil.truncatedTo(ChronoUnit.MILLIS));
+        if (run.isCancelRequested()) {
+            CancellationIntent intent = run.cancellation() != null
+                    ? run.cancellation()
+                    : new CancellationIntent(
+                            "legacy-cancel",
+                            "system",
+                            "legacy CANCEL_REQUESTED state",
+                            run.updatedAt());
+            return RenewResult.cancelRequested(renewed, intent);
+        }
+        return RenewResult.renewed(renewed);
+    }
+
+    /**
+     * Rejects starting a {@code PREPARED} tool intent when cancellation has already been requested
+     * so no new external side effect begins after cancellation is accepted.
+     */
+    public static void verifyToolStartAllowed(StoredRun run, ToolIntent intent) {
+        Objects.requireNonNull(run, "run");
+        Objects.requireNonNull(intent, "intent");
+        if (intent.state() == ToolIntentState.PREPARED && run.isCancelRequested()) {
+            throw JaException.cancelled(
+                    "Cannot start tool intent '" + intent.intentId()
+                            + "' because cancellation has been requested for run '"
+                            + run.runId() + "'");
+        }
+    }
+
+    /**
+     * Validates a tool intent result transition while explicitly permitting already-{@code RUNNING}
+     * intents (including non-{@code SAFE} tools) to persist their confirmed outcome even after a
+     * {@link CancellationIntent} has been recorded.
+     */
+    public static void verifyToolResultCommitAllowed(
+            StoredRun run, ToolIntent existing, ToolIntentState targetState) {
+        Objects.requireNonNull(run, "run");
+        Objects.requireNonNull(existing, "existing");
+        Objects.requireNonNull(targetState, "targetState");
+        existing.state().transitionTo(targetState);
+    }
+
+    /**
+     * Returns {@code true} when any intent in {@code intents} remains in
+     * {@link ToolIntentState#OUTCOME_UNKNOWN}, preventing premature resumption of parallel batches.
+     */
+    public static boolean hasRemainingOutcomeUnknown(Collection<ToolIntent> intents) {
+        Objects.requireNonNull(intents, "intents");
+        for (ToolIntent intent : intents) {
+            if (intent != null && intent.state() == ToolIntentState.OUTCOME_UNKNOWN) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Prevents leaving {@link RunState#OUTCOME_UNKNOWN} while sibling intents in the same batch
+     * still await operator resolution.
+     */
+    public static void verifyNoRemainingOutcomeUnknownForResume(
+            StoredRun run, Collection<ToolIntent> batchIntents, RunState targetState) {
+        Objects.requireNonNull(run, "run");
+        Objects.requireNonNull(batchIntents, "batchIntents");
+        Objects.requireNonNull(targetState, "targetState");
+        if (targetState != RunState.OUTCOME_UNKNOWN && hasRemainingOutcomeUnknown(batchIntents)) {
+            throw JaException.runOutcomeUnknown(
+                    "Run '" + run.runId()
+                            + "' cannot transition to " + targetState
+                            + " while sibling tool intents remain OUTCOME_UNKNOWN");
+        }
+    }
+
+    /**
      * Enforces that manual outcome resolution applies strictly when both the run and target tool
-     * intent are in {@code OUTCOME_UNKNOWN}.
+     * intent are in {@code OUTCOME_UNKNOWN}, and blocks {@link OutcomeDisposition#AUTHORIZE_RETRY}
+     * once cancellation has been requested.
      */
     public static void verifyResolveUnknownOutcome(
             StoredRun run, ToolIntent current, RunCommit.ResolveUnknownOutcome commit) {
@@ -203,6 +405,13 @@ public final class RunTransitionRules {
             throw JaException.runOutcomeUnknown(
                     "ToolIntent '" + current.intentId()
                             + "' is not in OUTCOME_UNKNOWN state (actual: " + current.state() + ")");
+        }
+        if (run.isCancelRequested()
+                && commit.resolution().disposition() == OutcomeDisposition.AUTHORIZE_RETRY) {
+            throw JaException.cancelled(
+                    "Cannot AUTHORIZE_RETRY for tool intent '" + current.intentId()
+                            + "' because cancellation has been requested for run '"
+                            + run.runId() + "'");
         }
     }
 
@@ -253,9 +462,11 @@ public final class RunTransitionRules {
         String resolutionReason = existing.resolutionReason() != null
                 ? existing.resolutionReason()
                 : incoming.resolutionReason();
+        ToolOrigin origin = existing.origin();
         if (generation == incoming.generation()
                 && Objects.equals(resolutionActor, incoming.resolutionActor())
-                && Objects.equals(resolutionReason, incoming.resolutionReason())) {
+                && Objects.equals(resolutionReason, incoming.resolutionReason())
+                && Objects.equals(origin, incoming.origin())) {
             return incoming;
         }
         return new ToolIntent(
@@ -274,7 +485,8 @@ public final class RunTransitionRules {
                 incoming.result(),
                 resolutionActor,
                 resolutionReason,
-                incoming.updatedAt());
+                incoming.updatedAt(),
+                origin);
     }
 
     /**

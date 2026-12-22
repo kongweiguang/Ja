@@ -18,6 +18,7 @@ import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.CancellationTokenSource;
 import io.github.kongweiguang.ja.ai.stream.DefaultEventStream;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
+import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import java.time.Duration;
 import java.util.Arrays;
@@ -28,6 +29,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -113,12 +115,13 @@ public final class MockModelProvider implements ModelProvider {
         return this;
     }
 
-    /** Starts replaying the queued script through the standard assistant event protocol. */
+    /** Starts replaying the queued script through the standard assistant event protocol and sink. */
     @Override
     public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-            CompletionRequest request, CancellationToken cancellation) {
+            CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(cancellation, "cancellation");
+        Objects.requireNonNull(sink, "sink");
         if (!supports(request.model())) {
             throw JaException.invalidArgument("Mock provider requires ModelApi.MOCK");
         }
@@ -132,7 +135,8 @@ public final class MockModelProvider implements ModelProvider {
                 DefaultEventStream.DEFAULT_SUBSCRIBER_CAPACITY,
                 DefaultEventStream.DEFAULT_HISTORY_CAPACITY,
                 () -> requestCancellation.cancel("Stream cancelled"));
-        Thread.startVirtualThread(() -> execute(request, requestCancellation, parentRegistration, stream));
+        Thread.startVirtualThread(
+                () -> execute(request, requestCancellation, parentRegistration, stream, sink));
         return stream;
     }
 
@@ -141,8 +145,13 @@ public final class MockModelProvider implements ModelProvider {
             CompletionRequest request,
             CancellationTokenSource requestCancellation,
             AutoCloseable parentRegistration,
-            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream) {
-        AssistantMessageAccumulator accumulator = new AssistantMessageAccumulator(request, stream);
+            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
+            ModelEventSink sink) {
+        AtomicReference<Throwable> sinkFailure = new AtomicReference<>();
+        ModelEventSink guardedSink =
+                AbstractStreamingProvider.guardedSink(sink, requestCancellation, sinkFailure);
+        AssistantMessageAccumulator accumulator =
+                new AssistantMessageAccumulator(request, stream, guardedSink);
         try {
             requestCancellation.throwIfCancelled();
             accumulator.start();
@@ -186,15 +195,18 @@ public final class MockModelProvider implements ModelProvider {
             }
             AssistantMessage message = accumulator.complete(
                     toolCalled ? StopReason.TOOL_USE : StopReason.STOP, usage, null);
-            stream.complete(new AssistantMessageEvent.Done(message.stopReason(), message), message);
+            accumulator.completeStream(
+                    new AssistantMessageEvent.Done(message.stopReason(), message), message);
         } catch (Throwable error) {
-            JaException failure = requestCancellation.isCancelled()
-                    ? JaException.cancelled(requestCancellation.reason(), error)
-                    : error instanceof JaException jaException
-                            ? jaException
-                            : JaException.internalError("Mock provider failed", error);
-            AssistantMessage message = accumulator.error(failure);
-            stream.fail(new AssistantMessageEvent.Error(message.stopReason(), message, failure), failure);
+            Throwable recordedSinkFailure = sinkFailure.get();
+            JaException failure = recordedSinkFailure != null
+                    ? AbstractStreamingProvider.normalizeSinkFailure(recordedSinkFailure)
+                    : requestCancellation.isCancelled()
+                            ? JaException.cancelled(requestCancellation.reason(), error)
+                            : error instanceof JaException jaException
+                                    ? jaException
+                                    : JaException.internalError("Mock provider failed", error);
+            AbstractStreamingProvider.failTerminal(accumulator, stream, failure, sinkFailure);
         } finally {
             running.set(false);
             closeRegistration(parentRegistration);

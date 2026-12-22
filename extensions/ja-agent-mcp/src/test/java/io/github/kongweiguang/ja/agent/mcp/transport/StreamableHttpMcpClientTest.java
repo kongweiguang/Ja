@@ -34,6 +34,10 @@ import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.model.TextContent;
+import io.github.kongweiguang.ja.ai.spi.HttpRequestSpec;
+import io.github.kongweiguang.ja.ai.spi.HttpResponseSpec;
+import io.github.kongweiguang.ja.ai.spi.HttpTransport;
+import io.github.kongweiguang.ja.ai.spi.SseEventListener;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.CancellationTokenSource;
 import io.github.kongweiguang.ja.ai.http.OkHttpTransport;
@@ -49,7 +53,11 @@ import io.github.kongweiguang.ja.agent.mcp.McpServerConfig;
 import io.github.kongweiguang.ja.agent.mcp.McpServerStatus;
 import io.github.kongweiguang.ja.agent.mcp.McpToolDescriptor;
 import java.net.URI;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -688,8 +696,162 @@ class StreamableHttpMcpClientTest {
         }
     }
 
+    /**
+     * Verifies bounded LRU+TTL eviction never drops actively borrowed sessions and that a stale
+     * generation's 404 response cannot invalidate a newer session generation for the same key.
+     */
+    @Test
+    void boundedSessionCacheProtectsActiveBorrowsAndIsolatesStale404() throws Exception {
+        MutableClock clock = new MutableClock(Instant.parse("2026-01-01T00:00:00Z"));
+        CountDownLatch t1InFlight = new CountDownLatch(1);
+        CountDownLatch releaseT1 = new CountDownLatch(1);
+        AtomicInteger callCount = new AtomicInteger();
+
+        HttpTransport transport = new HttpTransport() {
+            @Override
+            public HttpResponseSpec execute(HttpRequestSpec request, CancellationToken cancellation) {
+                int seq = callCount.incrementAndGet();
+                JsonObject body = new JacksonJsonCodec().parseObject(request.body());
+                String method = body.getString("method");
+                long id = body.containsKey("id") ? body.getInt("id") : -1L;
+                if ("initialize".equals(method)) {
+                    String tenant = request.headers().get("X-Scope");
+                    return new HttpResponseSpec(
+                            200,
+                            Map.of(
+                                    "Content-Type", "application/json",
+                                    "Mcp-Session-Id", tenant + "-sess-" + seq),
+                            initializeResult(id));
+                }
+                if ("notifications/initialized".equals(method)) {
+                    return new HttpResponseSpec(202, Map.of(), "");
+                }
+                if ("tools/call".equals(method)) {
+                    String sessionId = request.headers().get("Mcp-Session-Id");
+                    if ("t1".equals(request.headers().get("X-Scope")) && sessionId != null
+                            && sessionId.startsWith("t1-sess-")) {
+                        if (t1InFlight.getCount() > 0) {
+                            t1InFlight.countDown();
+                            try {
+                                releaseT1.await(5L, TimeUnit.SECONDS);
+                            } catch (InterruptedException error) {
+                                Thread.currentThread().interrupt();
+                            }
+                            return new HttpResponseSpec(404, Map.of(), "stale expired");
+                        }
+                    }
+                    return new HttpResponseSpec(
+                            200,
+                            Map.of("Content-Type", "application/json"),
+                            callResult(id, "ok-" + sessionId));
+                }
+                throw new AssertionError("Unexpected method: " + method);
+            }
+
+            @Override
+            public void streamSse(
+                    HttpRequestSpec request, SseEventListener listener, CancellationToken cancellation) {
+                throw new UnsupportedOperationException();
+            }
+        };
+
+        McpServerConfig cfg = new McpServerConfig(
+                "lru", URI.create("http://localhost/mcp"), Map.of(), Duration.ofSeconds(5L), false, null);
+        McpCredentialResolver resolver = context -> context.sessionKey() == null
+                ? Map.of()
+                : Map.of("X-Scope", context.sessionKey().tenantId());
+        McpRequestContext t1 = McpRequestContext.of("lru", new SessionKey("t1", "u", "s"));
+        McpRequestContext t2 = McpRequestContext.of("lru", new SessionKey("t2", "u", "s"));
+        McpRequestContext t3 = McpRequestContext.of("lru", new SessionKey("t3", "u", "s"));
+
+        try (StreamableHttpMcpClient client = new StreamableHttpMcpClient(
+                cfg,
+                transport,
+                new JacksonJsonCodec(),
+                false,
+                resolver,
+                ExecutionTraceBridge.noop(),
+                McpEndpointPolicy.allowAbsoluteHttp(),
+                2,
+                Duration.ofMinutes(5L),
+                clock)) {
+            client.initialize(t1, CancellationToken.none());
+            client.initialize(t2, CancellationToken.none());
+            String t1FirstSession = client.sessionId(t1);
+            assertEquals(2, client.cachedSessionCount());
+
+            // Start an active call on t1 (generation 1) and hold it open.
+            AtomicReference<Throwable> t1Failure = new AtomicReference<>();
+            CountDownLatch t1Done = new CountDownLatch(1);
+            Thread t1Worker = Thread.startVirtualThread(() -> {
+                try {
+                    client.callTool("echo", JsonObject.empty(), t1, CancellationToken.none());
+                } catch (Throwable error) {
+                    t1Failure.set(error);
+                } finally {
+                    t1Done.countDown();
+                }
+            });
+            assertTrue(t1InFlight.await(3L, TimeUnit.SECONDS));
+
+            // Advance past TTL and add t3: t2 (idle expired) is evicted, active t1 is protected!
+            clock.advance(Duration.ofMinutes(6L));
+            client.initialize(t3, CancellationToken.none());
+            assertTrue(client.isInitialized(t1));
+            assertEquals(t1FirstSession, client.sessionId(t1));
+            assertFalse(client.isInitialized(t2));
+            assertTrue(client.isInitialized(t3));
+            assertEquals(2, client.cachedSessionCount());
+
+            // Release stale t1 request -> 404 expires generation 1 cleanly without affecting t3.
+            releaseT1.countDown();
+            assertTrue(t1Done.await(3L, TimeUnit.SECONDS));
+            JaException expired = assertInstanceOf(JaException.class, t1Failure.get());
+            assertEquals(404, expired.httpStatus());
+            assertFalse(client.isInitialized(t1));
+            assertTrue(client.isInitialized(t3));
+
+            // Re-initialize t1 under a fresh generation and verify cache stays bounded.
+            client.initialize(t1, CancellationToken.none());
+            assertTrue(client.isInitialized(t1));
+            assertNotEquals(t1FirstSession, client.sessionId(t1));
+            assertEquals(2, client.cachedSessionCount());
+            t1Worker.join(1_000L);
+        }
+    }
+
     /** Creates a real OkHttp-backed client against the current test server. */
     private StreamableHttpMcpClient newClient(Duration timeout) {
         return new StreamableHttpMcpClient(config(server, "test", timeout, false));
+    }
+
+    /** Controllable clock for deterministic TTL expiry assertions. */
+    private static final class MutableClock extends Clock {
+        private final AtomicReference<Instant> current;
+
+        /** Initializes the clock at a fixed starting instant. */
+        private MutableClock(Instant initial) {
+            this.current = new AtomicReference<>(initial);
+        }
+
+        /** Moves the clock forward by {@code duration}. */
+        private void advance(Duration duration) {
+            current.updateAndGet(now -> now.plus(duration));
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return current.get();
+        }
     }
 }

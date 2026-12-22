@@ -42,6 +42,7 @@ import java.util.Objects;
  * @param createdAt creation timestamp truncated to milliseconds
  * @param updatedAt last update timestamp truncated to milliseconds
  * @param completedAt terminal completion timestamp truncated to milliseconds, nullable
+ * @param cancellation optional durable cancellation intent requested without seizing ownership
  */
 public record StoredRun(
         RunKey key,
@@ -63,7 +64,54 @@ public record StoredRun(
         JsonObject terminalResultJson,
         Instant createdAt,
         Instant updatedAt,
-        Instant completedAt) {
+        Instant completedAt,
+        CancellationIntent cancellation) {
+    /** Creates a run record with no persisted cancellation intent. */
+    public StoredRun(
+            RunKey key,
+            RunState state,
+            ExecutionPhase phase,
+            long revision,
+            ExecutionFence fence,
+            String firstEntryId,
+            String finalEntryId,
+            RunProfileSnapshot profile,
+            RunAccounting accounting,
+            String outputContractId,
+            String outputContractFingerprint,
+            String parentSessionId,
+            String parentRunId,
+            int subrunDepth,
+            String errorCode,
+            String errorMessage,
+            JsonObject terminalResultJson,
+            Instant createdAt,
+            Instant updatedAt,
+            Instant completedAt) {
+        this(
+                key,
+                state,
+                phase,
+                revision,
+                fence,
+                firstEntryId,
+                finalEntryId,
+                profile,
+                accounting,
+                outputContractId,
+                outputContractFingerprint,
+                parentSessionId,
+                parentRunId,
+                subrunDepth,
+                errorCode,
+                errorMessage,
+                terminalResultJson,
+                createdAt,
+                updatedAt,
+                completedAt,
+                null);
+    }
+
     /** Validates invariants and normalizes persisted timestamps to millisecond precision. */
     public StoredRun {
         key = Objects.requireNonNull(key, "key");
@@ -104,6 +152,14 @@ public record StoredRun(
     /** Returns the owning session identifier string. */
     public String sessionId() {
         return key.sessionKey().sessionId();
+    }
+
+    /**
+     * Returns {@code true} when a durable cancellation intent is recorded or the run state is
+     * {@code CANCEL_REQUESTED}.
+     */
+    public boolean isCancelRequested() {
+        return cancellation != null || state == RunState.CANCEL_REQUESTED;
     }
 
     /** Allows null while rejecting blank optional identifiers. */

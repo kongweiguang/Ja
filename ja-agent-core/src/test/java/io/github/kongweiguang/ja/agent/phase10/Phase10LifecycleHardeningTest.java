@@ -41,7 +41,14 @@ import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.session.SessionTree;
 import io.github.kongweiguang.ja.agent.session.attachment.StoredAttachment;
 import io.github.kongweiguang.ja.agent.store.AgentStore;
+import io.github.kongweiguang.ja.agent.store.CancelRequest;
+import io.github.kongweiguang.ja.agent.store.CancelResult;
+import io.github.kongweiguang.ja.agent.store.DueSuspensionCursor;
 import io.github.kongweiguang.ja.agent.store.JournalEvent;
+import io.github.kongweiguang.ja.agent.store.RecoveryCursor;
+import io.github.kongweiguang.ja.agent.store.RenewResult;
+import io.github.kongweiguang.ja.agent.store.RetentionBatchResult;
+import io.github.kongweiguang.ja.agent.store.RunStatus;
 import io.github.kongweiguang.ja.agent.store.StoredOperation;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.store.codec.MessageCodec;
@@ -95,6 +102,7 @@ import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.CancellationTokenSource;
 import io.github.kongweiguang.ja.ai.stream.DefaultEventStream;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
+import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 import java.lang.reflect.Field;
 import java.time.Duration;
 import java.time.Instant;
@@ -272,7 +280,8 @@ class Phase10LifecycleHardeningTest {
 
             @Override
             public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-                    CompletionRequest request, CancellationToken cancellation) {
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                ModelEventSink safeSink = sink == null ? ModelEventSink.noop() : sink;
                 int call = callSeq.incrementAndGet();
                 if (call == 1) {
                     DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream =
@@ -287,14 +296,17 @@ class Phase10LifecycleHardeningTest {
                         AssistantMessage msg = Phase9TestFixtures.assistantMessage(
                                 List.of(TextContent.of("run1-done")), StopReason.STOP, Usage.ZERO,
                                 request.model());
-                        stream.complete(new AssistantMessageEvent.Done(StopReason.STOP, msg), msg);
+                        AssistantMessageEvent.Done done =
+                                new AssistantMessageEvent.Done(StopReason.STOP, msg);
+                        safeSink.accept(done);
+                        stream.complete(done, msg);
                     });
                     return stream;
                 }
                 AssistantMessage msg = Phase9TestFixtures.assistantMessage(
                         List.of(TextContent.of("reused-ok")), StopReason.STOP, Usage.ZERO,
                         request.model());
-                return Phase9TestFixtures.ScriptedProvider.emitAssistant(msg, List.of(), null);
+                return Phase9TestFixtures.ScriptedProvider.emitAssistant(msg, List.of(), null, safeSink);
             }
         };
 
@@ -310,17 +322,25 @@ class Phase10LifecycleHardeningTest {
             AgentRun<String> run1 = session1.prompt("hold-permit");
             assertTrue(run1InStream.await(5L, TimeUnit.SECONDS));
 
-            AgentRun<String> run2 = session2.prompt("blocked-on-admission");
-            // Give the worker thread a brief moment to enter acquireRun() before aborting.
+            AtomicReference<Throwable> startFailure = new AtomicReference<>();
+            CountDownLatch startExited = new CountDownLatch(1);
+            Thread waiter = Thread.ofVirtual().start(() -> {
+                try {
+                    session2.prompt("blocked-on-admission");
+                } catch (Throwable error) {
+                    startFailure.set(error);
+                } finally {
+                    startExited.countDown();
+                }
+            });
+            // Give the caller thread a brief moment to block in acquireBlockingRunPermit().
             Thread.sleep(60L);
-            run2.abort("Cancelled before admission");
+            waiter.interrupt();
 
-            AgentResult<String> result2 = run2.result().toCompletableFuture()
-                    .get(3L, TimeUnit.SECONDS);
-            assertEquals(RunState.CANCELLED, result2.state());
-            StoredRun stored2 = runtime.store().findRun(run2.runKey()).orElseThrow();
-            assertEquals(RunState.CANCELLED, stored2.state());
-            assertNull(stored2.fence());
+            assertTrue(startExited.await(3L, TimeUnit.SECONDS));
+            JaException cancelled = assertInstanceOf(JaException.class, startFailure.get());
+            assertEquals(JaErrorCode.CANCELLED, cancelled.errorCode());
+            assertTrue(runtime.store().listRuns(session2.key()).isEmpty());
             assertTrue(session2.isIdle());
 
             releaseRun1.countDown();
@@ -456,13 +476,14 @@ class Phase10LifecycleHardeningTest {
 
             @Override
             public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-                    CompletionRequest request, CancellationToken cancellation) {
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                ModelEventSink safeSink = sink == null ? ModelEventSink.noop() : sink;
                 String prompt = request.messages().toString();
                 if (prompt.contains("e2e-fast-child")) {
                     AssistantMessage done = Phase9TestFixtures.assistantMessage(
                             List.of(TextContent.of("child-1-result")), StopReason.STOP,
                             Usage.ZERO, request.model());
-                    return Phase9TestFixtures.ScriptedProvider.emitAssistant(done, List.of(), null);
+                    return Phase9TestFixtures.ScriptedProvider.emitAssistant(done, List.of(), null, safeSink);
                 }
                 if (prompt.contains("e2e-slow-child")) {
                     DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream =
@@ -480,7 +501,10 @@ class Phase10LifecycleHardeningTest {
                         AssistantMessage done = Phase9TestFixtures.assistantMessage(
                                 List.of(TextContent.of("child-2-late")), StopReason.STOP,
                                 Usage.ZERO, request.model());
-                        stream.complete(new AssistantMessageEvent.Done(StopReason.STOP, done), done);
+                        AssistantMessageEvent.Done doneEvent =
+                                new AssistantMessageEvent.Done(StopReason.STOP, done);
+                        safeSink.accept(doneEvent);
+                        stream.complete(doneEvent, done);
                     });
                     return stream;
                 }
@@ -490,7 +514,7 @@ class Phase10LifecycleHardeningTest {
                             Phase9TestFixtures.assistantMessage(
                                     List.of(ToolCall.of("sp-1", "spawn_pair", JsonObject.empty())),
                                     StopReason.TOOL_USE, Usage.ZERO, request.model()),
-                            List.of(), null);
+                            List.of(), null, safeSink);
                 }
                 if (turn == 2) {
                     JsonObject waitArgs = JsonObject.builder()
@@ -504,13 +528,13 @@ class Phase10LifecycleHardeningTest {
                             Phase9TestFixtures.assistantMessage(
                                     List.of(ToolCall.of("w-1", WaitSubtasksTool.TOOL_NAME, waitArgs)),
                                     StopReason.TOOL_USE, Usage.ZERO, request.model()),
-                            List.of(), null);
+                            List.of(), null, safeSink);
                 }
                 return Phase9TestFixtures.ScriptedProvider.emitAssistant(
                         Phase9TestFixtures.assistantMessage(
                                 List.of(TextContent.of("timeout-handled")), StopReason.STOP,
                                 Usage.ZERO, request.model()),
-                        List.of(), null);
+                        List.of(), null, safeSink);
             }
         };
 
@@ -1277,7 +1301,8 @@ class Phase10LifecycleHardeningTest {
 
             @Override
             public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-                    CompletionRequest request, CancellationToken cancellation) {
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                ModelEventSink safeSink = sink == null ? ModelEventSink.noop() : sink;
                 if (request.messages().toString().contains("flaky-slow-child")) {
                     DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream =
                             new DefaultEventStream<>();
@@ -1294,7 +1319,10 @@ class Phase10LifecycleHardeningTest {
                         AssistantMessage done = Phase9TestFixtures.assistantMessage(
                                 List.of(TextContent.of("late-done")), StopReason.STOP,
                                 Usage.ZERO, request.model());
-                        stream.complete(new AssistantMessageEvent.Done(StopReason.STOP, done), done);
+                        AssistantMessageEvent.Done doneEvent =
+                                new AssistantMessageEvent.Done(StopReason.STOP, done);
+                        safeSink.accept(doneEvent);
+                        stream.complete(doneEvent, done);
                     });
                     return stream;
                 }
@@ -1304,7 +1332,7 @@ class Phase10LifecycleHardeningTest {
                             Phase9TestFixtures.assistantMessage(
                                     List.of(ToolCall.of("sp-flaky", "spawn_slow", JsonObject.empty())),
                                     StopReason.TOOL_USE, Usage.ZERO, request.model()),
-                            List.of(), null);
+                            List.of(), null, safeSink);
                 }
                 if (turn == 2) {
                     JsonObject waitArgs = JsonObject.builder()
@@ -1316,13 +1344,13 @@ class Phase10LifecycleHardeningTest {
                             Phase9TestFixtures.assistantMessage(
                                     List.of(ToolCall.of("w-flaky", WaitSubtasksTool.TOOL_NAME, waitArgs)),
                                     StopReason.TOOL_USE, Usage.ZERO, request.model()),
-                            List.of(), null);
+                            List.of(), null, safeSink);
                 }
                 return Phase9TestFixtures.ScriptedProvider.emitAssistant(
                         Phase9TestFixtures.assistantMessage(
                                 List.of(TextContent.of("recovered-after-transient-error")),
                                 StopReason.STOP, Usage.ZERO, request.model()),
-                        List.of(), null);
+                        List.of(), null, safeSink);
             }
         };
 
@@ -1830,8 +1858,18 @@ class Phase10LifecycleHardeningTest {
         }
 
         @Override
-        public boolean renew(RunKey runKey, ExecutionFence fence, Instant newLeaseUntil) {
+        public RenewResult renew(RunKey runKey, ExecutionFence fence, Instant newLeaseUntil) {
             return delegate.renew(runKey, fence, newLeaseUntil);
+        }
+
+        @Override
+        public CancelResult requestCancel(CancelRequest request) {
+            return delegate.requestCancel(request);
+        }
+
+        @Override
+        public Map<RunKey, RunStatus> findRunStatuses(java.util.Collection<RunKey> keys) {
+            return delegate.findRunStatuses(keys);
         }
 
         @Override
@@ -1875,8 +1913,8 @@ class Phase10LifecycleHardeningTest {
         }
 
         @Override
-        public List<StoredRun> findRecoverable(Instant now, int limit, String afterRunId) {
-            return delegate.findRecoverable(now, limit, afterRunId);
+        public List<StoredRun> findRecoverable(Instant now, int limit, RecoveryCursor after) {
+            return delegate.findRecoverable(now, limit, after);
         }
 
         @Override
@@ -1907,8 +1945,8 @@ class Phase10LifecycleHardeningTest {
         }
 
         @Override
-        public List<DueSuspension> findDue(Instant now, int limit, String afterItemId) {
-            return delegate.findDue(now, limit, afterItemId);
+        public List<DueSuspension> findDue(Instant now, int limit, DueSuspensionCursor after) {
+            return delegate.findDue(now, limit, after);
         }
 
         @Override
@@ -1944,6 +1982,11 @@ class Phase10LifecycleHardeningTest {
         @Override
         public void purge(SessionKey key) {
             delegate.purge(key);
+        }
+
+        @Override
+        public RetentionBatchResult purgeArchivedSessionsBefore(Instant cutoff, int batchSize) {
+            return delegate.purgeArchivedSessionsBefore(cutoff, batchSize);
         }
     }
 }

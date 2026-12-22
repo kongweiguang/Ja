@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.agent.mcp.transport;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -125,6 +126,128 @@ class StdioMcpTransportTest {
         }
     }
 
+    /** Verifies a child process that stops reading stdin times out cleanly instead of hanging forever. */
+    @Test
+    void blockedStdinWriteTimesOutWithinDeadline() throws Exception {
+        Path javaExecutable = findJavaExecutable();
+        Assumptions.assumeTrue(javaExecutable != null, "java executable unavailable");
+        Path classesDir = Path.of(
+                StdioEchoServer.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        List<String> command = List.of(
+                javaExecutable.toString(),
+                "-cp",
+                classesDir.toString(),
+                StdioEchoServer.class.getName(),
+                "ignore-stdin");
+
+        try (StdioMcpTransport transport = new StdioMcpTransport(
+                "stdio-blocked-stdin",
+                command,
+                Map.of(),
+                null,
+                Duration.ofMillis(200L))) {
+            JsonObject hugeRequest = JsonObject.builder()
+                    .put("jsonrpc", "2.0")
+                    .put("id", 9L)
+                    .put("method", "bulk")
+                    .put("params", JsonObject.builder().put("payload", "x".repeat(512 * 1024)).build())
+                    .build();
+            long start = System.nanoTime();
+            McpTransportException error = assertThrows(
+                    McpTransportException.class,
+                    () -> transport.sendRequest(
+                            hugeRequest,
+                            Map.of(),
+                            McpRequestContext.of("stdio-blocked-stdin"),
+                            CancellationToken.none()));
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertEquals(JaErrorCode.NETWORK_TIMEOUT, error.errorCode());
+            assertEquals(DispatchState.MAY_HAVE_BEEN_SENT, error.dispatchState());
+            assertTrue(elapsedMillis < 3_000L, "Expected bounded write timeout, took " + elapsedMillis + "ms");
+        }
+    }
+
+    /** Verifies oversized newline-less stdout frames fail fast without unbounded allocation. */
+    @Test
+    void hugeNewlineLessStdoutFrameIsRejectedWithoutOom() throws Exception {
+        Path javaExecutable = findJavaExecutable();
+        Assumptions.assumeTrue(javaExecutable != null, "java executable unavailable");
+        Path classesDir = Path.of(
+                StdioEchoServer.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        List<String> command = List.of(
+                javaExecutable.toString(),
+                "-cp",
+                classesDir.toString(),
+                StdioEchoServer.class.getName(),
+                "flood-stdout");
+
+        try (StdioMcpTransport transport = new StdioMcpTransport(
+                "stdio-flood",
+                command,
+                Map.of(),
+                null,
+                Duration.ofSeconds(3L),
+                new JacksonJsonCodec(),
+                8,
+                1024,
+                512,
+                256)) {
+            JsonObject request = JsonObject.builder()
+                    .put("jsonrpc", "2.0")
+                    .put("id", 1L)
+                    .put("method", "ping")
+                    .put("params", JsonObject.empty())
+                    .build();
+            McpTransportException error = assertThrows(
+                    McpTransportException.class,
+                    () -> transport.sendRequest(
+                            request,
+                            Map.of(),
+                            McpRequestContext.of("stdio-flood"),
+                            CancellationToken.none()));
+            assertEquals(JaErrorCode.PROTOCOL_ERROR, error.errorCode());
+            assertEquals(DispatchState.MAY_HAVE_BEEN_SENT, error.dispatchState());
+            assertTrue(error.getMessage().contains("exceeds maximum allowed size"));
+        }
+    }
+
+    /** Verifies unexpected subprocess exit while a request is in flight reports {@link DispatchState#MAY_HAVE_BEEN_SENT}. */
+    @Test
+    void subprocessCrashMidCallReportsMaybeSent() throws Exception {
+        Path javaExecutable = findJavaExecutable();
+        Assumptions.assumeTrue(javaExecutable != null, "java executable unavailable");
+        Path classesDir = Path.of(
+                StdioEchoServer.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        List<String> command = List.of(
+                javaExecutable.toString(),
+                "-cp",
+                classesDir.toString(),
+                StdioEchoServer.class.getName());
+
+        try (StdioMcpTransport transport = new StdioMcpTransport(
+                "stdio-crash",
+                command,
+                Map.of(),
+                null,
+                Duration.ofSeconds(3L))) {
+            JsonObject request = JsonObject.builder()
+                    .put("jsonrpc", "2.0")
+                    .put("id", 4L)
+                    .put("method", "crash")
+                    .put("params", JsonObject.empty())
+                    .build();
+            McpTransportException error = assertThrows(
+                    McpTransportException.class,
+                    () -> transport.sendRequest(
+                            request,
+                            Map.of(),
+                            McpRequestContext.of("stdio-crash"),
+                            CancellationToken.none()));
+            assertEquals(DispatchState.MAY_HAVE_BEEN_SENT, error.dispatchState());
+            assertInstanceOf(JaException.class, error);
+        }
+    }
+
     /** Resolves the current JVM launcher across Windows and Unix platforms. */
     private static Path findJavaExecutable() {
         String javaHome = System.getProperty("java.home");
@@ -146,8 +269,22 @@ class StdioMcpTransportTest {
         private StdioEchoServer() {
         }
 
-        /** Echoes ping responses, emits {@code tools/list_changed}, and writes test stderr lines. */
+        /** Echoes ping responses, simulates hangs/crashes/floods, and writes test stderr lines. */
         public static void main(String[] args) throws Exception {
+            if (args.length > 0 && "ignore-stdin".equals(args[0])) {
+                Thread.sleep(10_000L);
+                return;
+            }
+            if (args.length > 0 && "flood-stdout".equals(args[0])) {
+                byte[] chunk = new byte[1024];
+                java.util.Arrays.fill(chunk, (byte) 'a');
+                for (int i = 0; i < 64; i++) {
+                    System.out.write(chunk);
+                }
+                System.out.flush();
+                Thread.sleep(5_000L);
+                return;
+            }
             BufferedReader reader = new BufferedReader(
                     new InputStreamReader(System.in, StandardCharsets.UTF_8));
             BufferedWriter writer = new BufferedWriter(
@@ -159,6 +296,10 @@ class StdioMcpTransportTest {
                 if (line.contains("\"hang\"")) {
                     Thread.sleep(5_000L);
                     continue;
+                }
+                if (line.contains("\"crash\"")) {
+                    System.exit(2);
+                    return;
                 }
                 if (line.contains("\"ping\"")) {
                     stderr.write("stderr-dropped\n");

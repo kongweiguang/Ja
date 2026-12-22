@@ -11,11 +11,16 @@ import static io.github.kongweiguang.ja.agent.mcp.support.McpTestSupport.takeReq
 import static io.github.kongweiguang.ja.agent.mcp.support.McpTestSupport.toolsResult;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.kongweiguang.ja.agent.AgentRuntime;
 import io.github.kongweiguang.ja.agent.AgentSession;
 import io.github.kongweiguang.ja.agent.extension.ResourceOwnership;
+import io.github.kongweiguang.ja.agent.mcp.transport.DispatchState;
+import io.github.kongweiguang.ja.agent.mcp.transport.McpTransportException;
 import io.github.kongweiguang.ja.agent.run.AgentResult;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
@@ -24,11 +29,15 @@ import io.github.kongweiguang.ja.agent.store.codec.MessageCodec;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
+import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
+import io.github.kongweiguang.ja.agent.tool.ToolOutcomeUnknownException;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
 import io.github.kongweiguang.ja.agent.trace.ExecutionTraceBridge;
 import io.github.kongweiguang.ja.agent.trace.TraceContext;
 import io.github.kongweiguang.ja.agent.trace.TraceScope;
+import io.github.kongweiguang.ja.ai.error.JaErrorCode;
+import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.json.JsonValue;
 import io.github.kongweiguang.ja.ai.model.ImageContent;
@@ -47,9 +56,11 @@ import java.time.Instant;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
 import org.junit.jupiter.api.AfterEach;
@@ -341,5 +352,174 @@ class McpToolAdapterTest {
         assertEquals("tools/call", callBody.getString("method"));
         assertEquals("echo", callBody.getObject("params").getString("name"));
         assertEquals("hello", callBody.getObject("params").getObject("arguments").getString("text"));
+    }
+
+    /** Verifies {@link ToolOrigin.Mcp} ignores custom {@code toolPrefix} and fingerprint detects drift without headers. */
+    @Test
+    void originAndEnvironmentFingerprintTrackServerIdentityWithoutSecrets() {
+        McpClient noopClient = noopClient();
+        McpToolDescriptor descriptor = new McpToolDescriptor("charge", "Charge card", JsonObject.empty());
+        McpServerConfig base = new McpServerConfig(
+                "payments",
+                URI.create("https://pay-a.example.com/mcp"),
+                Map.of("Authorization", "Bearer secret-v1"),
+                Duration.ofSeconds(5L),
+                true,
+                "custom_");
+        McpServerConfig rotatedHeader = new McpServerConfig(
+                "payments",
+                URI.create("https://pay-a.example.com/mcp"),
+                Map.of("Authorization", "Bearer secret-v2"),
+                Duration.ofSeconds(5L),
+                true,
+                "other_");
+        McpServerConfig driftedEndpoint = new McpServerConfig(
+                "payments",
+                URI.create("https://pay-b.example.com/mcp"),
+                Map.of("Authorization", "Bearer secret-v1"),
+                Duration.ofSeconds(5L),
+                true,
+                "custom_");
+        McpServerConfig driftedApproval = new McpServerConfig(
+                "payments",
+                URI.create("https://pay-a.example.com/mcp"),
+                Map.of("Authorization", "Bearer secret-v1"),
+                Duration.ofSeconds(5L),
+                false,
+                "custom_");
+
+        McpToolAdapter adapter = new McpToolAdapter(base, descriptor, noopClient);
+        McpToolAdapter samePolicy = new McpToolAdapter(rotatedHeader, descriptor, noopClient);
+        McpToolAdapter differentEndpoint = new McpToolAdapter(driftedEndpoint, descriptor, noopClient);
+        McpToolAdapter differentApproval = new McpToolAdapter(driftedApproval, descriptor, noopClient);
+
+        assertEquals("custom_charge", adapter.definition().name());
+        assertEquals(ToolOrigin.mcp("payments", "charge"), adapter.origin());
+        assertEquals(adapter.origin(), samePolicy.origin());
+        assertEquals(adapter.environmentFingerprint(), samePolicy.environmentFingerprint());
+        assertNotEquals(adapter.environmentFingerprint(), differentEndpoint.environmentFingerprint());
+        assertNotEquals(adapter.environmentFingerprint(), differentApproval.environmentFingerprint());
+        assertFalse(adapter.environmentFingerprint().contains("secret-v1"));
+    }
+
+    /** Verifies post-dispatch ambiguity maps to {@link ToolOutcomeUnknownException} while explicit errors do not. */
+    @Test
+    void dispatchStateControlsOutcomeUnknownMapping() throws Exception {
+        server.enqueue(json(initializeResult(1L), "s1"));
+        server.enqueue(accepted());
+        server.enqueue(json(toolsResult(2L, "transfer"), null));
+        server.enqueue(json(initializeResult(3L), "s2"));
+        server.enqueue(accepted());
+        // HTTP 502 gateway failure -> MAY_HAVE_BEEN_SENT -> ToolOutcomeUnknownException
+        server.enqueue(new MockResponse().setResponseCode(502).setBody("bad gateway"));
+        // Explicit JSON-RPC error -> RESPONSE_RECEIVED -> normal JaException (PROTOCOL_ERROR)
+        server.enqueue(json(
+                "{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32000,\"message\":\"rejected\"}}",
+                null));
+
+        McpServerConfig config = config(server, "bank", Duration.ofSeconds(2L), true);
+        SessionKey sessionKey = new SessionKey("t1", "u1", "sess");
+        ToolCallContext context = new ToolCallContext(
+                sessionKey,
+                RunKey.of(sessionKey, "run-1"),
+                "call-1",
+                "exec-1",
+                0,
+                CancellationToken.none(),
+                ToolUpdateSink.noop());
+
+        try (StreamableHttpMcpClient client = new StreamableHttpMcpClient(config)) {
+            McpToolDescriptor descriptor = client.listTools(CancellationToken.none()).getFirst();
+            McpToolAdapter adapter = new McpToolAdapter(config, descriptor, client);
+
+            ExecutionException gatewayError = assertThrows(
+                    ExecutionException.class,
+                    () -> adapter.execute(context, JsonObject.empty(), CancellationToken.none(), ToolUpdateSink.noop())
+                            .toCompletableFuture()
+                            .get(5L, TimeUnit.SECONDS));
+            ToolOutcomeUnknownException unknown =
+                    assertInstanceOf(ToolOutcomeUnknownException.class, gatewayError.getCause());
+            McpTransportException transportCause =
+                    assertInstanceOf(McpTransportException.class, unknown.getCause());
+            assertEquals(DispatchState.MAY_HAVE_BEEN_SENT, transportCause.dispatchState());
+
+            ExecutionException rpcFailure = assertThrows(
+                    ExecutionException.class,
+                    () -> adapter.execute(context, JsonObject.empty(), CancellationToken.none(), ToolUpdateSink.noop())
+                            .toCompletableFuture()
+                            .get(5L, TimeUnit.SECONDS));
+            assertFalse(rpcFailure.getCause() instanceof ToolOutcomeUnknownException);
+            McpTransportException rpcCause =
+                    assertInstanceOf(McpTransportException.class, rpcFailure.getCause());
+            assertEquals(DispatchState.RESPONSE_RECEIVED, rpcCause.dispatchState());
+            assertTrue(rpcCause.definitiveRejection());
+            assertEquals(JaErrorCode.PROTOCOL_ERROR, rpcCause.errorCode());
+        }
+
+        // Pre-send failure -> NOT_SENT -> propagates without ToolOutcomeUnknownException
+        McpClient notSentClient = new McpClient() {
+            @Override
+            public void initialize(CancellationToken cancellation) {
+            }
+
+            @Override
+            public List<McpToolDescriptor> listTools(CancellationToken cancellation) {
+                return List.of();
+            }
+
+            @Override
+            public McpCallResult callTool(
+                    String toolName, JsonObject arguments, CancellationToken cancellation) {
+                throw McpTransportException.notSent(JaException.unauthorized("auth failed"));
+            }
+
+            @Override
+            public McpServerStatus probe(CancellationToken cancellation) {
+                return new McpServerStatus("bank", config.endpoint(), false, 0, "auth", Instant.now());
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        McpToolAdapter notSentAdapter = new McpToolAdapter(
+                config, new McpToolDescriptor("transfer", "Transfer", JsonObject.empty()), notSentClient);
+        ExecutionException preSendFailure = assertThrows(
+                ExecutionException.class,
+                () -> notSentAdapter.execute(context, JsonObject.empty(), CancellationToken.none(), ToolUpdateSink.noop())
+                        .toCompletableFuture()
+                        .get(5L, TimeUnit.SECONDS));
+        assertFalse(preSendFailure.getCause() instanceof ToolOutcomeUnknownException);
+        assertEquals(JaErrorCode.UNAUTHORIZED, ((JaException) preSendFailure.getCause()).errorCode());
+    }
+
+    /** Returns a minimal inert MCP client for metadata-only adapter tests. */
+    private static McpClient noopClient() {
+        return new McpClient() {
+            @Override
+            public void initialize(CancellationToken cancellation) {
+            }
+
+            @Override
+            public List<McpToolDescriptor> listTools(CancellationToken cancellation) {
+                return List.of();
+            }
+
+            @Override
+            public McpCallResult callTool(
+                    String toolName, JsonObject arguments, CancellationToken cancellation) {
+                return new McpCallResult(List.of(), false, JsonObject.empty());
+            }
+
+            @Override
+            public McpServerStatus probe(CancellationToken cancellation) {
+                return new McpServerStatus(
+                        "payments", URI.create("https://pay-a.example.com/mcp"), true, 1, null, Instant.now());
+            }
+
+            @Override
+            public void close() {
+            }
+        };
     }
 }

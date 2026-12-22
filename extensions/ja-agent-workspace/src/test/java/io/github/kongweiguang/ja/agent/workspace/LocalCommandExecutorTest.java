@@ -123,6 +123,34 @@ class LocalCommandExecutorTest {
     }
 
     @Test
+    void clampsCallerSuppliedTimeoutToPolicyCeiling() throws Exception {
+        WorkspacePolicy policy = WorkspacePolicy.builder()
+                .allowCommands(true)
+                .commandTimeout(Duration.ofMillis(400L))
+                .build();
+        LocalWorkspaceProvider provider = LocalWorkspaceProvider.sandboxed(tempDir.resolve("cmd-clamp"), policy);
+        String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        String script = "public class LongSleep { public static void main(String[] a) throws Exception { "
+                + "Thread.sleep(20000L); } }";
+
+        try (Workspace ws = provider.acquire(context(), CancellationToken.none())) {
+            ws.files().write("LongSleep.java", FileContent.ofUtf8(script), CancellationToken.none());
+            CommandExecutor executor = ws.commands().orElseThrow();
+
+            long startNanos = System.nanoTime();
+            CommandResult result = executor.execute(
+                    new CommandRequest(List.of(javaBin, "LongSleep.java"), "", Duration.ofSeconds(30L), "k-clamp"),
+                    CancellationToken.none())
+                    .toCompletableFuture()
+                    .get(10L, TimeUnit.SECONDS);
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+
+            assertTrue(result.timedOut());
+            assertTrue(elapsedMillis < 8000L, "Expected timeout clamped to 400ms ceiling, took " + elapsedMillis + "ms");
+        }
+    }
+
+    @Test
     void cancelsImmediatelyAfterStartAndReapsDescendantProcesses() throws Exception {
         WorkspacePolicy policy = WorkspacePolicy.builder()
                 .allowCommands(true)

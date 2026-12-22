@@ -87,7 +87,7 @@ final class ExternalJdbcDatabaseSupport {
         }
     }
 
-    /** Drops all 10 Ja 1.0 tables in reverse foreign-key order for clean reruns. */
+    /** Drops all 11 Ja 1.0 tables in reverse foreign-key order for clean reruns. */
     static void dropJaTables(DataSource dataSource) throws SQLException {
         try (Connection connection = dataSource.getConnection();
                 Statement statement = connection.createStatement()) {

@@ -267,4 +267,51 @@ final class ApprovalScenarioAndFaultInjectionTest {
 
         faultStore.clearFaults();
     }
+
+    /**
+     * Verifies before-start skips delegate persistence while after-start throws after the run is
+     * durably stored, supporting ambiguous admission ({@code RUN_ADMISSION_OUTCOME_UNKNOWN}) tests.
+     */
+    @Test
+    void faultInjectingStoreInjectsBeforeAndAfterStartFaults() {
+        InMemoryAgentStore delegate = new InMemoryAgentStore();
+        FaultInjectingStore faultStore = new FaultInjectingStore(delegate);
+        Instant t0 = ManualClock.DEFAULT_INITIAL;
+        SessionKey key = SessionKey.of("s-start-fault");
+        faultStore.create(key, "Start Faults", Map.of());
+        RunKey runKey = RunKey.of(key, "r-start-fault");
+        ExecutionFence fence = new ExecutionFence("owner-1", 1L, Instant.now().plusSeconds(300L));
+        SessionEntry entry = SessionEntry.message(
+                "e-1",
+                key.sessionId(),
+                null,
+                1L,
+                new UserMessage(List.of(TextContent.of("start")), t0),
+                t0);
+        RunProfileSnapshot profile = RunProfileSnapshot.fromProfile(
+                RunProfile.defaults("start-fault-profile", MOCK_MODEL), "1.0", "fp", key);
+        StoredRun initialRun = new StoredRun(
+                runKey, RunState.ACCEPTED, ExecutionPhase.PREPARE_TURN, 0L, fence,
+                "e-1", null, profile, RunAccounting.ZERO,
+                null, null, null, null, 0, null, null, null, t0, t0, null);
+        RunCheckpoint cp0 = new RunCheckpoint(
+                runKey, 0L, ExecutionPhase.PREPARE_TURN, 0, "e-1", null, null,
+                profile, TurnSnapshot.initial(0), RunAccounting.ZERO,
+                OutputProgress.none(), PendingQueues.empty());
+        StartRunCommand command = new StartRunCommand(
+                key, 0L, null, EntryBatch.single(entry), initialRun, cp0,
+                "op-start-fault", "fp-start-fault", fence, List.of());
+
+        faultStore.failOnceBeforeStart(
+                ignored -> true, () -> new IllegalStateException("crash before start"));
+        Assertions.assertThrows(IllegalStateException.class, () -> faultStore.start(command));
+        Assertions.assertTrue(delegate.findRun(runKey).isEmpty());
+
+        faultStore.failOnceAfterStart(
+                ignored -> true, () -> new IllegalStateException("ack lost after start"));
+        Assertions.assertThrows(IllegalStateException.class, () -> faultStore.start(command));
+        Assertions.assertTrue(delegate.findRun(runKey).isPresent());
+
+        faultStore.clearFaults();
+    }
 }

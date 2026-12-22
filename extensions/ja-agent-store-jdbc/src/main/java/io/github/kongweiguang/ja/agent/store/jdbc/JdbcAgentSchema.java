@@ -21,18 +21,25 @@ import java.util.Set;
 import javax.sql.DataSource;
 
 /**
- * Clean-slate Ja 1.0 relational schema owner for the 10-table JDBC session and run store.
+ * Clean-slate Ja 1.0 relational schema owner for the 11-table JDBC session and run store
+ * ({@code ja_schema_version} plus 10 store tables).
  *
- * <p>Every table carries the full partition prefix {@code (tenant_id, user_id, session_id)} so
- * equal identifiers never collide across tenant boundaries and every query uses a uniform key
- * shape with zero column-alias drift. Declarative table specifications drive DDL generation,
- * MySQL 8.4 {@code utf8mb4} index key-length verification, and strict metadata validation so
- * installation accepts only an empty database or an exact matching 1.0 schema and rejects legacy
- * {@code 0.3.x} or structurally mismatched layouts.
+ * <p>Every store table carries the full partition prefix {@code (tenant_id, user_id, session_id)}
+ * so equal identifiers never collide across tenant boundaries and every query uses a uniform key
+ * shape with zero column-alias drift. Declarative table specifications drive both live installation
+ * and {@link #ddlScript(JdbcDialect)}, MySQL 8.4 {@code utf8mb4} index key-length verification, and
+ * strict metadata validation so installation accepts only an empty database or an exact matching
+ * 1.0 schema and rejects legacy {@code 0.3.x} or structurally mismatched layouts.
  *
  * @author kongweiguang
  */
 public final class JdbcAgentSchema {
+    /** Shared component schema version tracking table. */
+    public static final String SCHEMA_VERSION_TABLE = "ja_schema_version";
+    /** Component identifier recorded in {@code ja_schema_version} for the JDBC agent store. */
+    public static final String COMPONENT = "agent-store";
+    /** Current schema version expected and installed by this store release. */
+    public static final int CURRENT_SCHEMA_VERSION = 1;
     /** Session header and write-slot table. */
     public static final String SESSION_TABLE = "ja_session";
     /** Append-only tree entry table. */
@@ -74,6 +81,7 @@ public final class JdbcAgentSchema {
      */
     private static final long MIN_LARGE_COLUMN_SIZE = AttachmentLimits.DEFAULT_MAX_FILE_BYTES;
 
+    private static final int COMPONENT_WIDTH = 64;
     private static final int TENANT_ID_WIDTH = 128;
     private static final int USER_ID_WIDTH = 128;
     private static final int SESSION_ID_WIDTH = 128;
@@ -96,6 +104,11 @@ public final class JdbcAgentSchema {
     private static final int TITLE_WIDTH = 255;
     private static final int MIME_WIDTH = 128;
     private static final int FILE_NAME_WIDTH = 255;
+
+    private static final List<ColumnSpec> SCHEMA_VERSION_COLUMNS = List.of(
+            varchar("component", COMPONENT_WIDTH, false),
+            integer("schema_version", false),
+            bigint("installed_at_ms", false));
 
     private static final List<ColumnSpec> SESSION_COLUMNS = List.of(
             varchar("tenant_id", TENANT_ID_WIDTH, false),
@@ -168,6 +181,7 @@ public final class JdbcAgentSchema {
             largeJson("terminal_result_json", true),
             varchar("error_code", CODE_WIDTH, true),
             largeJson("error_message", true),
+            largeJson("cancellation_json", true),
             bigint("created_at_ms", false),
             bigint("updated_at_ms", false),
             bigint("completed_at_ms", true));
@@ -204,6 +218,7 @@ public final class JdbcAgentSchema {
             largeJson("result_json", true),
             varchar("resolution_actor", ACTOR_WIDTH, true),
             largeJson("resolution_reason", true),
+            largeJson("tool_origin_json", true),
             bigint("created_at_ms", false),
             bigint("updated_at_ms", false));
 
@@ -261,6 +276,13 @@ public final class JdbcAgentSchema {
 
     /** Ordered in FK-safe installation sequence from roots to leaf tables. */
     private static final List<TableSpec> TABLES = List.of(
+            new TableSpec(
+                    SCHEMA_VERSION_TABLE,
+                    SCHEMA_VERSION_COLUMNS,
+                    List.of("component"),
+                    List.of(),
+                    List.of(),
+                    List.of()),
             new TableSpec(
                     SESSION_TABLE,
                     SESSION_COLUMNS,
@@ -384,16 +406,20 @@ public final class JdbcAgentSchema {
     private JdbcAgentSchema() {
     }
 
-    /** Returns the immutable list of all 10 Ja 1.0 schema table names in FK-safe order. */
+    /** Returns the immutable list of all 11 Ja 1.0 schema table names in FK-safe order. */
     static List<String> allTables() {
         return ALL_TABLES;
     }
 
     /**
-     * Installs the clean-slate 10-table Ja 1.0 schema idempotently and verifies metadata.
+     * Installs the clean-slate 11-table Ja 1.0 schema idempotently and verifies metadata before
+     * recording {@code component='agent-store'} in {@code ja_schema_version}.
      *
-     * <p>Any detected {@code 0.3.x} legacy table or incompatible pre-existing table definition
-     * fails immediately with {@link SessionStorageException} before dependent DDL executes.
+     * <p>Any detected {@code 0.3.x} legacy table, incompatible pre-existing table definition, or
+     * mismatched {@code ja_schema_version} row fails immediately with
+     * {@link SessionStorageException} before dependent DDL executes. On MySQL, where DDL commits
+     * implicitly, deferring the version upsert until verification succeeds prevents partial installs
+     * from masquerading as valid schemas.
      */
     public static void install(DataSource dataSource) {
         Objects.requireNonNull(dataSource, "dataSource");
@@ -402,6 +428,7 @@ public final class JdbcAgentSchema {
             boolean h2PostgresMode = JdbcDialect.h2PostgresMode(connection);
             rejectLegacyTables(connection, dialect);
             rejectIncompatibleExistingTables(connection, dialect);
+            rejectMismatchedSchemaVersion(connection, dialect);
             for (TableSpec table : TABLES) {
                 execute(connection, createTableSql(dialect, h2PostgresMode, table.name()));
             }
@@ -415,9 +442,77 @@ public final class JdbcAgentSchema {
                             index.createSql(table.name()));
                 }
             }
-            verify(connection);
+            verify(connection, false);
+            upsertSchemaVersion(connection, System.currentTimeMillis());
             return null;
         });
+    }
+
+    /**
+     * Renders a complete, deterministic DDL script for {@code dialect} directly from the same
+     * declarative {@link TableSpec} metadata used by {@link #install(DataSource)}.
+     *
+     * <p>Includes {@code CREATE TABLE IF NOT EXISTS} statements, secondary indexes, and an
+     * idempotent {@code ja_schema_version} seed statement for {@code component='agent-store'}.
+     *
+     * @param dialect target relational dialect
+     * @return complete SQL script with LF newlines
+     */
+    public static String ddlScript(JdbcDialect dialect) {
+        Objects.requireNonNull(dialect, "dialect");
+        StringBuilder script = new StringBuilder(4096);
+        script.append("-- Ja 1.0 Agent Store DDL (").append(dialect.name()).append(")\n");
+        script.append("-- Component: ").append(COMPONENT)
+                .append(", schema_version: ").append(CURRENT_SCHEMA_VERSION).append("\n\n");
+        for (TableSpec table : TABLES) {
+            String createSql = createTableSql(dialect, false, table.name());
+            script.append(stripTrailingNewline(createSql)).append(";\n\n");
+        }
+        for (TableSpec table : TABLES) {
+            for (IndexSpec index : table.indexes()) {
+                String createSql = index.createSql(table.name());
+                if (dialect.supportsCreateIndexIfNotExists()) {
+                    int marker = createSql.indexOf("CREATE INDEX ");
+                    createSql = createSql.substring(0, marker + "CREATE INDEX ".length())
+                            + "IF NOT EXISTS "
+                            + createSql.substring(marker + "CREATE INDEX ".length());
+                } else {
+                    script.append("-- MySQL index creation is non-idempotent; ")
+                            .append("run once on a fresh schema.\n");
+                }
+                script.append(createSql).append(";\n");
+            }
+        }
+        script.append('\n');
+        script.append("-- Replace installed_at_ms (0) with deployment epoch millis if desired.\n");
+        script.append(schemaVersionSeedSql(dialect)).append('\n');
+        return script.toString();
+    }
+
+    /** Produces the dialect-specific idempotent seed upsert for {@code ja_schema_version}. */
+    private static String schemaVersionSeedSql(JdbcDialect dialect) {
+        return switch (dialect) {
+            case H2 -> "MERGE INTO " + SCHEMA_VERSION_TABLE
+                    + " (component, schema_version, installed_at_ms) KEY (component) VALUES ('"
+                    + COMPONENT + "', " + CURRENT_SCHEMA_VERSION + ", 0);";
+            case POSTGRESQL -> "INSERT INTO " + SCHEMA_VERSION_TABLE
+                    + " (component, schema_version, installed_at_ms) VALUES ('"
+                    + COMPONENT + "', " + CURRENT_SCHEMA_VERSION + ", 0)"
+                    + " ON CONFLICT (component) DO UPDATE SET"
+                    + " schema_version = EXCLUDED.schema_version,"
+                    + " installed_at_ms = EXCLUDED.installed_at_ms;";
+            case MYSQL -> "INSERT INTO " + SCHEMA_VERSION_TABLE
+                    + " (component, schema_version, installed_at_ms) VALUES ('"
+                    + COMPONENT + "', " + CURRENT_SCHEMA_VERSION + ", 0)"
+                    + " ON DUPLICATE KEY UPDATE"
+                    + " schema_version = VALUES(schema_version),"
+                    + " installed_at_ms = VALUES(installed_at_ms);";
+        };
+    }
+
+    /** Removes a single trailing newline so generated scripts append semicolons cleanly. */
+    private static String stripTrailingNewline(String sql) {
+        return sql.endsWith("\n") ? sql.substring(0, sql.length() - 1) : sql;
     }
 
     /**
@@ -518,9 +613,10 @@ public final class JdbcAgentSchema {
     }
 
     /**
-     * Verifies all 10 tables, columns, nullability, primary keys, unique constraints, composite
-     * foreign keys with {@code ON DELETE CASCADE}, secondary indexes, large-object capacities,
-     * absence of legacy {@code 0.3.x} tables, and MySQL {@code utf8mb4_0900_bin} collations.
+     * Verifies all 11 tables, {@code ja_schema_version} compatibility, columns, nullability,
+     * primary keys, unique constraints, composite foreign keys with {@code ON DELETE CASCADE},
+     * secondary indexes, large-object capacities, absence of legacy {@code 0.3.x} tables, and
+     * MySQL {@code utf8mb4_0900_bin} collations.
      *
      * @return {@code true} when the complete Ja 1.0 schema is usable
      * @throws SessionStorageException when the schema is absent, legacy, or mismatched
@@ -528,15 +624,16 @@ public final class JdbcAgentSchema {
     public static boolean verify(DataSource dataSource) {
         Objects.requireNonNull(dataSource, "dataSource");
         try (Connection connection = dataSource.getConnection()) {
-            verify(connection);
+            verify(connection, true);
             return true;
         } catch (SQLException error) {
             throw JdbcTransactions.storage("verify schema", error);
         }
     }
 
-    /** Verifies through an existing connection so installation validates before committing. */
-    private static void verify(Connection connection) throws SQLException {
+    /** Verifies through an existing connection so installation validates before recording version. */
+    private static void verify(Connection connection, boolean requireVersionRow)
+            throws SQLException {
         JdbcDialect dialect = JdbcDialect.detect(connection);
         rejectLegacyTables(connection, dialect);
         Map<String, TableRef> resolved = new LinkedHashMap<>();
@@ -584,6 +681,78 @@ public final class JdbcAgentSchema {
         }
         if (dialect == JdbcDialect.MYSQL) {
             verifyMysqlExactIdentityCollation(connection, resolved);
+        }
+        verifySchemaVersionRow(connection, requireVersionRow);
+    }
+
+    /** Fails fast when an already-installed {@code ja_schema_version} row diverges from v1. */
+    private static void rejectMismatchedSchemaVersion(Connection connection, JdbcDialect dialect)
+            throws SQLException {
+        if (findTable(connection, dialect, SCHEMA_VERSION_TABLE) == null) {
+            return;
+        }
+        verifySchemaVersionRow(connection, false);
+    }
+
+    /** Checks the {@code agent-store} row in {@code ja_schema_version} against {@link #CURRENT_SCHEMA_VERSION}. */
+    private static void verifySchemaVersionRow(Connection connection, boolean requireVersionRow)
+            throws SQLException {
+        String sql = "SELECT schema_version FROM " + SCHEMA_VERSION_TABLE
+                + " WHERE component = ?";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, COMPONENT);
+            try (ResultSet rows = statement.executeQuery()) {
+                if (!rows.next()) {
+                    if (requireVersionRow) {
+                        throw new SessionStorageException(
+                                "Missing schema version row in " + SCHEMA_VERSION_TABLE
+                                        + " for component '" + COMPONENT + "'",
+                                null);
+                    }
+                    return;
+                }
+                int version = rows.getInt("schema_version");
+                if (version != CURRENT_SCHEMA_VERSION) {
+                    throw new SessionStorageException(
+                            "Schema version mismatch for component '" + COMPONENT
+                                    + "': expected " + CURRENT_SCHEMA_VERSION
+                                    + " but found " + version,
+                            null);
+                }
+            }
+        }
+    }
+
+    /**
+     * Portably records {@code (component, schema_version, installed_at_ms)} using
+     * update-then-insert so H2 (default and compatibility modes), PostgreSQL, and MySQL behave
+     * identically even under concurrent installs.
+     */
+    private static void upsertSchemaVersion(Connection connection, long installedAtMs)
+            throws SQLException {
+        String updateSql = "UPDATE " + SCHEMA_VERSION_TABLE
+                + " SET schema_version = ?, installed_at_ms = ? WHERE component = ?";
+        try (PreparedStatement update = connection.prepareStatement(updateSql)) {
+            update.setInt(1, CURRENT_SCHEMA_VERSION);
+            update.setLong(2, installedAtMs);
+            update.setString(3, COMPONENT);
+            if (update.executeUpdate() == 1) {
+                return;
+            }
+        }
+        String insertSql = "INSERT INTO " + SCHEMA_VERSION_TABLE
+                + " (component, schema_version, installed_at_ms) VALUES (?, ?, ?)";
+        try (PreparedStatement insert = connection.prepareStatement(insertSql)) {
+            insert.setString(1, COMPONENT);
+            insert.setInt(2, CURRENT_SCHEMA_VERSION);
+            insert.setLong(3, installedAtMs);
+            insert.executeUpdate();
+        } catch (SQLException error) {
+            if (JdbcValues.isDuplicateKey(error)) {
+                verifySchemaVersionRow(connection, true);
+                return;
+            }
+            throw error;
         }
     }
 
@@ -1251,10 +1420,11 @@ public final class JdbcAgentSchema {
                 && "NO PAD".equalsIgnoreCase(padAttribute.trim());
     }
 
-    /** Returns whether a column participates in exact tenant, session, entity, or key identity. */
+    /** Returns whether a column participates in exact tenant, session, entity, component, or key identity. */
     private static boolean isIdentityColumn(String column) {
         String normalized = normalize(column);
         return normalized.equals("id")
+                || normalized.equals("component")
                 || normalized.endsWith("_id")
                 || normalized.endsWith("_key");
     }

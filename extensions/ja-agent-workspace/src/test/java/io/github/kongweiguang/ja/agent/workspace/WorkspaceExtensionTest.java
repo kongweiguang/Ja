@@ -12,6 +12,7 @@ import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.tool.ToolFlags;
+import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
 import io.github.kongweiguang.ja.agent.workspace.local.LocalWorkspaceProvider;
@@ -44,6 +45,8 @@ class WorkspaceExtensionTest {
         assertEquals(4, defaultTools.size());
         assertEquals(defaultPolicy, defaultExt.policy());
         assertFalse(defaultTools.containsKey("execute_command"));
+        ToolOrigin expectedOrigin = ToolOrigin.extension(WorkspaceExtension.EXTENSION_NAME);
+        defaultTools.values().forEach(tool -> assertEquals(expectedOrigin, tool.origin()));
         assertReadFlags(defaultTools.get("list_files").flags());
         assertReadFlags(defaultTools.get("read_file").flags());
         assertWriteFlags(defaultTools.get("write_file").flags());
@@ -57,6 +60,7 @@ class WorkspaceExtensionTest {
         assertEquals(5, cmdTools.size());
         assertEquals(cmdPolicy, cmdExt.policy());
         assertTrue(cmdTools.containsKey("execute_command"));
+        assertEquals(expectedOrigin, cmdTools.get("execute_command").origin());
         assertWriteFlags(cmdTools.get("execute_command").flags());
 
         // Environment fingerprint changes whenever policy or command enablement changes.
@@ -150,6 +154,48 @@ class WorkspaceExtensionTest {
                 .get();
         assertFalse(deleteRes.isError());
         assertTrue(deleteRes.text().contains("Deleted"));
+    }
+
+    @Test
+    void listFilesToolReportsScanTruncationInTextAndDetails() throws Exception {
+        WorkspacePolicy policy = WorkspacePolicy.builder()
+                .maxListEntries(10)
+                .maxScannedEntries(3)
+                .build();
+        LocalWorkspaceProvider provider = LocalWorkspaceProvider.sandboxed(tempDir.resolve("tools-trunc"), policy);
+        WorkspaceExtension extension = new WorkspaceExtension(provider);
+        Map<String, AgentTool> tools = indexByName(extension);
+        ToolCallContext ctx = context();
+
+        for (int i = 0; i < 6; i++) {
+            ToolResult writeRes = tools.get("write_file")
+                    .execute(
+                            ctx,
+                            JsonObject.builder()
+                                    .put("path", "many/f-" + i + ".txt")
+                                    .put("content", "ok")
+                                    .build(),
+                            CancellationToken.none(),
+                            ToolUpdateSink.noop())
+                    .toCompletableFuture()
+                    .get();
+            assertFalse(writeRes.isError());
+        }
+
+        ToolResult listRes = tools.get("list_files")
+                .execute(
+                        ctx,
+                        JsonObject.builder().put("path", "many").build(),
+                        CancellationToken.none(),
+                        ToolUpdateSink.noop())
+                .toCompletableFuture()
+                .get();
+        assertFalse(listRes.isError());
+        assertTrue(listRes.text().contains("truncated after scanning 3 entries"));
+        io.github.kongweiguang.ja.ai.json.JsonObject details =
+                (io.github.kongweiguang.ja.ai.json.JsonObject) listRes.details();
+        assertEquals(Boolean.TRUE, details.getBoolean("truncated"));
+        assertEquals(3, details.getInt("scannedEntries"));
     }
 
     private static Map<String, AgentTool> indexByName(WorkspaceExtension extension) {

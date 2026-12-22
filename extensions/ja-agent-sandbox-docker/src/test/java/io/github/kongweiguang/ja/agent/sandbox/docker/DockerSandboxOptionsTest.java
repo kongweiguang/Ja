@@ -32,9 +32,21 @@ class DockerSandboxOptionsTest {
         assertFalse(options.readOnlyRootfs());
         assertTrue(options.reuseContainer());
         assertEquals("ja-sandbox-", options.containerPrefix());
+        assertEquals("default", options.namespace());
+        assertEquals(64, options.maxReusableContainers());
+        assertEquals(Duration.ofMinutes(30L), options.containerIdleTtl());
+        assertEquals(DockerSecurityPolicy.defaults(), options.securityPolicy());
+        assertEquals(256, options.securityPolicy().pidsLimit());
+        assertEquals(256L * 1024L * 1024L, options.securityPolicy().workspaceTmpfsBytes());
+        assertEquals(64L * 1024L * 1024L, options.securityPolicy().temporaryDirectoryBytes());
         assertNull(options.containerUser());
         assertTrue(options.env().isEmpty());
         assertTrue(options.policy().allowCommands());
+
+        DockerSecurityPolicy hardened = DockerSecurityPolicy.hardened("1000:1000");
+        assertTrue(hardened.readOnlyRootfs());
+        assertEquals("1000:1000", hardened.containerUser());
+        assertEquals(DockerSecurityPolicy.DEFAULT_PIDS_LIMIT, hardened.pidsLimit());
     }
 
     @Test
@@ -81,6 +93,24 @@ class DockerSandboxOptionsTest {
                 () -> DockerSandboxOptions.builder("alpine:3.20").putEnv("BAD-KEY", "v").build());
         assertThrows(IllegalArgumentException.class,
                 () -> DockerSandboxOptions.builder("alpine:3.20").putEnv("GOOD_KEY", "a\0b").build());
+        assertThrows(IllegalArgumentException.class,
+                () -> DockerSandboxOptions.builder("alpine:3.20").namespace("-bad").build());
+        assertThrows(IllegalArgumentException.class,
+                () -> DockerSandboxOptions.builder("alpine:3.20").namespace("bad/ns").build());
+        assertThrows(IllegalArgumentException.class,
+                () -> DockerSandboxOptions.builder("alpine:3.20").maxReusableContainers(0).build());
+        assertThrows(IllegalArgumentException.class,
+                () -> DockerSandboxOptions.builder("alpine:3.20").containerIdleTtl(Duration.ZERO).build());
+        assertThrows(IllegalArgumentException.class,
+                () -> DockerSandboxOptions.builder("alpine:3.20").containerIdleTtl(Duration.ofSeconds(-1L)).build());
+        assertThrows(IllegalArgumentException.class,
+                () -> new DockerSecurityPolicy(true, "1000", 0, 1024L, 1024L));
+        assertThrows(IllegalArgumentException.class,
+                () -> new DockerSecurityPolicy(true, "1000", 64, 0L, 1024L));
+        assertThrows(IllegalArgumentException.class,
+                () -> new DockerSecurityPolicy(true, "1000", 64, 1024L, -1L));
+        assertThrows(IllegalArgumentException.class,
+                () -> new DockerSecurityPolicy(true, "--root", 64, 1024L, 1024L));
     }
 
     @Test
@@ -119,6 +149,27 @@ class DockerSandboxOptionsTest {
         assertNotEquals(base.digest(), base.toBuilder().readOnlyRootfs(true).build().digest());
         assertNotEquals(base.digest(), base.toBuilder().reuseContainer(false).build().digest());
         assertNotEquals(base.digest(), base.toBuilder().containerUser("1000:1000").build().digest());
+        assertNotEquals(base.digest(), base.toBuilder().namespace("team-b").build().digest());
+        assertNotEquals(base.digest(), base.toBuilder().maxReusableContainers(8).build().digest());
+        assertNotEquals(base.digest(), base.toBuilder().containerIdleTtl(Duration.ofMinutes(5L)).build().digest());
+        assertNotEquals(
+                base.digest(),
+                base.toBuilder()
+                        .securityPolicy(new DockerSecurityPolicy(false, null, 128, 256L * 1024L * 1024L, 64L * 1024L * 1024L))
+                        .build()
+                        .digest());
+        assertNotEquals(
+                base.digest(),
+                base.toBuilder()
+                        .securityPolicy(new DockerSecurityPolicy(false, null, 256, 128L * 1024L * 1024L, 64L * 1024L * 1024L))
+                        .build()
+                        .digest());
+        assertNotEquals(
+                base.digest(),
+                base.toBuilder()
+                        .securityPolicy(new DockerSecurityPolicy(false, null, 256, 256L * 1024L * 1024L, 32L * 1024L * 1024L))
+                        .build()
+                        .digest());
         assertNotEquals(
                 base.digest(),
                 base.toBuilder()

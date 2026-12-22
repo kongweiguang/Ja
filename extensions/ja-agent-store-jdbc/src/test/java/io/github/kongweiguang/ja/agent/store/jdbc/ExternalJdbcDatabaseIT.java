@@ -23,8 +23,11 @@ import io.github.kongweiguang.ja.agent.store.command.CommitResult;
 import io.github.kongweiguang.ja.agent.context.CompactionPayload;
 import io.github.kongweiguang.ja.agent.session.EntryBatch;
 import io.github.kongweiguang.ja.agent.session.EntryType;
+import io.github.kongweiguang.ja.agent.store.DueSuspensionCursor;
 import io.github.kongweiguang.ja.agent.store.JournalEvent;
 import io.github.kongweiguang.ja.agent.store.JournalEventDraft;
+import io.github.kongweiguang.ja.agent.store.LeaseStatus;
+import io.github.kongweiguang.ja.agent.store.RenewResult;
 import io.github.kongweiguang.ja.agent.store.codec.MessageCodec;
 import io.github.kongweiguang.ja.agent.store.command.RunCommit;
 import io.github.kongweiguang.ja.agent.session.SessionBusyException;
@@ -73,7 +76,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * Exercises the clean-slate 10-table Ja 1.0 JDBC store against real PostgreSQL 16 and MySQL 8.4
+ * Exercises the clean-slate 11-table Ja 1.0 JDBC store against real PostgreSQL 16 and MySQL 8.4
  * instances configured through Maven properties or environment variables (DB03, DB04).
  *
  * <p>Requires explicit {@code -Dja.jdbc.it.allowReset=true} on disposable test databases. Each test
@@ -116,7 +119,7 @@ class ExternalJdbcDatabaseIT {
         store = new JdbcAgentStore(dataSource);
     }
 
-    /** 1. Confirms idempotent 10-table schema installation and metadata verification. */
+    /** 1. Confirms idempotent 11-table schema installation and metadata verification. */
     @Test
     void schemaInstallAndVerifyIsIdempotentAndMatchesExpectedDialect() {
         if (expectedDialect != null) {
@@ -282,14 +285,16 @@ class ExternalJdbcDatabaseIT {
                 key, 0L, null, "run-hb", "op-hb", "fp-hb", owner1, t0));
         RunKey runKey = started.run().key();
 
-        assertTrue(clocked.renew(runKey, owner1, t0.plusSeconds(300)));
+        RenewResult renewed = clocked.renew(runKey, owner1, t0.plusSeconds(300));
+        assertTrue(renewed.isOwned());
+        assertEquals(LeaseStatus.RENEWED, renewed.status());
         assertTrue(clocked.claim(runKey, "owner-2", t0.plusSeconds(60), t0.plusSeconds(600)).isEmpty());
 
         ExecutionFence owner2 = clocked.claim(
                         runKey, "owner-2", t0.plusSeconds(301), t0.plusSeconds(600))
                 .orElseThrow();
         assertEquals(2L, owner2.generation());
-        assertFalse(clocked.renew(runKey, owner1, t0.plusSeconds(900)));
+        assertEquals(LeaseStatus.FENCE_LOST, clocked.renew(runKey, owner1, t0.plusSeconds(900)).status());
 
         RunCheckpoint cp = JdbcV1TestFixtures.checkpoint(
                 runKey, 1L, ExecutionPhase.CALL_MODEL, 0, started.session().tipEntryId(), null, null);
@@ -418,7 +423,7 @@ class ExternalJdbcDatabaseIT {
 
         List<DueSuspension> page1 = clocked.findDue(t0, 1, null);
         assertEquals(List.of("item-a"), page1.stream().map(DueSuspension::itemId).toList());
-        List<DueSuspension> page2 = clocked.findDue(t0, 5, "item-a");
+        List<DueSuspension> page2 = clocked.findDue(t0, 5, DueSuspensionCursor.of(page1.getLast()));
         assertEquals(List.of("item-b"), page2.stream().map(DueSuspension::itemId).toList());
 
         DueSuspension first = page1.getFirst();

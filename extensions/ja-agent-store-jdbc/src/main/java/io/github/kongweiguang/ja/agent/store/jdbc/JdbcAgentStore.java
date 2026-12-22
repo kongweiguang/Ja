@@ -18,7 +18,15 @@ import io.github.kongweiguang.ja.agent.store.transition.RunTransitionRules;
 import io.github.kongweiguang.ja.agent.store.command.ChildRunAdmission;
 import io.github.kongweiguang.ja.agent.store.command.CommitResult;
 import io.github.kongweiguang.ja.agent.session.EntryType;
+import io.github.kongweiguang.ja.agent.store.CancelRequest;
+import io.github.kongweiguang.ja.agent.store.CancelResult;
+import io.github.kongweiguang.ja.agent.store.CancellationIntent;
+import io.github.kongweiguang.ja.agent.store.DueSuspensionCursor;
 import io.github.kongweiguang.ja.agent.store.JournalEvent;
+import io.github.kongweiguang.ja.agent.store.RecoveryCursor;
+import io.github.kongweiguang.ja.agent.store.RenewResult;
+import io.github.kongweiguang.ja.agent.store.RetentionBatchResult;
+import io.github.kongweiguang.ja.agent.store.RunStatus;
 import io.github.kongweiguang.ja.agent.store.codec.MessageCodec;
 import io.github.kongweiguang.ja.agent.session.OperationKeys;
 import io.github.kongweiguang.ja.agent.store.command.RunCommit;
@@ -46,6 +54,7 @@ import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionItem;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionState;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionSubmission;
+import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.json.JsonCodec;
@@ -70,6 +79,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -364,7 +374,8 @@ public final class JdbcAgentStore implements AgentStore {
                     incoming.terminalResultJson(),
                     incoming.createdAt(),
                     now,
-                    incoming.completedAt());
+                    incoming.completedAt(),
+                    incoming.cancellation());
 
             entryDao.insertEntries(connection, sessionKey, entries);
             attachmentDao.validateAndInsert(
@@ -381,9 +392,15 @@ public final class JdbcAgentStore implements AgentStore {
                     storedRun.runId(),
                     now);
             checkpointDao.upsert(connection, command.checkpoint(), now);
-            long watermark = journalDao.append(connection, storedRun.key(), command.events(), now);
+            JdbcJournalDao.AppendResult journal = journalDao.append(
+                    connection, storedRun.key(), command.events(), now);
             return new CommitResult(
-                    updatedSession, storedRun, command.checkpoint(), watermark, false);
+                    updatedSession,
+                    storedRun,
+                    command.checkpoint(),
+                    journal.highWatermark(),
+                    journal.appendedEvents(),
+                    false);
         });
     }
 
@@ -438,20 +455,98 @@ public final class JdbcAgentStore implements AgentStore {
         });
     }
 
-    /** Renews an active execution lease only when {@code fence} matches owner and generation. */
+    /**
+     * Renews an active execution lease only when {@code fence} matches owner and generation,
+     * still extending the lease when cancellation has been requested so the owner finishes cleanup
+     * safely without losing exclusive ownership.
+     */
     @Override
-    public boolean renew(RunKey runKey, ExecutionFence fence, Instant newLeaseUntil) {
+    public RenewResult renew(RunKey runKey, ExecutionFence fence, Instant newLeaseUntil) {
         Objects.requireNonNull(runKey, "runKey");
         Objects.requireNonNull(fence, "fence");
         Objects.requireNonNull(newLeaseUntil, "newLeaseUntil");
         return JdbcTransactions.execute(dataSource, "renew run lease", connection -> {
             boolean forUpdate = JdbcTransactions.supportsForUpdate(connection);
             if (sessionDao.lock(connection, runKey.sessionKey(), forUpdate).isEmpty()) {
-                return false;
+                return RenewResult.fenceLost();
             }
-            return runDao.renew(
-                    connection, runKey, fence, newLeaseUntil, JdbcTransactions.nowMillis(clock));
+            Optional<JdbcRunDao.RunRecord> maybeRecord = runDao.lockRun(connection, runKey, forUpdate);
+            if (maybeRecord.isEmpty()) {
+                return RenewResult.fenceLost();
+            }
+            Instant now = JdbcTransactions.nowMillis(clock);
+            RenewResult evaluation = RunTransitionRules.evaluateRenew(
+                    maybeRecord.get().run(), fence, now, newLeaseUntil);
+            if (!evaluation.isOwned()) {
+                return evaluation;
+            }
+            boolean extended = runDao.renew(
+                    connection, runKey, fence, evaluation.fence().leaseUntil(), now);
+            return extended ? evaluation : RenewResult.fenceLost();
         });
+    }
+
+    /**
+     * Durably records a monotonic {@link CancellationIntent} without mutating {@code owner_id},
+     * {@code generation}, or {@code run_revision} while another owner holds a live lease.
+     */
+    @Override
+    public CancelResult requestCancel(CancelRequest request) {
+        Objects.requireNonNull(request, "request");
+        return JdbcTransactions.execute(dataSource, "request run cancel", connection -> {
+            boolean forUpdate = JdbcTransactions.supportsForUpdate(connection);
+            RunKey runKey = request.runKey();
+            SessionSnapshot session = requireSession(connection, runKey.sessionKey(), forUpdate);
+            JdbcRunDao.RunRecord record = runDao.lockRun(connection, runKey, forUpdate)
+                    .orElseThrow(() -> new SessionConflictException(
+                            session.sessionId(), "Unknown run: " + runKey.runId()));
+            StoredRun run = record.run();
+            Instant now = JdbcTransactions.nowMillis(clock);
+            RunTransitionRules.CancelPlan plan = RunTransitionRules.planCancel(run, request, now);
+            if (run.state().isTerminal()) {
+                return plan.toResult(runKey);
+            }
+            CancellationIntent effective = plan.effectiveIntent();
+            if (plan.closeOpenSuspension()) {
+                for (SuspensionBatch batch : suspensionDao.findOpenOrReadyForRun(
+                        connection, runKey, forUpdate)) {
+                    cancelSuspensionBatch(connection, batch, effective.actor(), now);
+                }
+            }
+            if (plan.targetState() == RunState.CANCELLED) {
+                runDao.convergeCancelled(connection, runKey, effective, now);
+                checkpointDao.delete(connection, runKey);
+                if (run.runId().equals(session.activeRunId())) {
+                    SessionSnapshot released = new SessionSnapshot(
+                            session.key(),
+                            Math.addExact(session.version(), 1L),
+                            session.tipEntryId(),
+                            null,
+                            session.title(),
+                            session.metadata(),
+                            session.createdAt(),
+                            now,
+                            session.archivedAt());
+                    sessionDao.updateHeader(connection, released);
+                }
+            } else if (plan.newlyRequested()) {
+                runDao.updateCancellationIntent(connection, runKey, effective, now);
+            }
+            return plan.toResult(runKey);
+        });
+    }
+
+    /** Batch-loads lightweight {@link RunStatus} projections without large JSON columns. */
+    @Override
+    public Map<RunKey, RunStatus> findRunStatuses(Collection<RunKey> keys) {
+        Objects.requireNonNull(keys, "keys");
+        if (keys.isEmpty()) {
+            return Map.of();
+        }
+        return JdbcTransactions.read(
+                dataSource,
+                "find run statuses",
+                connection -> runDao.findRunStatuses(connection, keys));
     }
 
     /** Executes one atomic {@link RunCommit} transaction across all affected store tables. */
@@ -589,14 +684,14 @@ public final class JdbcAgentStore implements AgentStore {
                 connection -> intentDao.findAllForRun(connection, runKey));
     }
 
-    /** Scans recoverable runs ordered deterministically by {@code run_id} with keyset pagination. */
+    /** Scans recoverable runs ordered deterministically by composite {@link RecoveryCursor}. */
     @Override
-    public List<StoredRun> findRecoverable(Instant now, int limit, String afterRunId) {
+    public List<StoredRun> findRecoverable(Instant now, int limit, RecoveryCursor after) {
         Objects.requireNonNull(now, "now");
         return JdbcTransactions.read(
                 dataSource,
                 "find recoverable runs",
-                connection -> runDao.findRecoverable(connection, now, limit, afterRunId));
+                connection -> runDao.findRecoverable(connection, now, limit, after));
     }
 
     /**
@@ -681,10 +776,15 @@ public final class JdbcAgentStore implements AgentStore {
                     childRun.runId(),
                     target.updatedAt());
             checkpointDao.upsert(connection, admission.initialCheckpoint(), target.updatedAt());
-            long watermark = journalDao.append(
+            JdbcJournalDao.AppendResult journal = journalDao.append(
                     connection, childRun.key(), admission.events(), target.updatedAt());
             return Optional.of(new CommitResult(
-                    target, childRun, admission.initialCheckpoint(), watermark, false));
+                    target,
+                    childRun,
+                    admission.initialCheckpoint(),
+                    journal.highWatermark(),
+                    journal.appendedEvents(),
+                    false));
         });
     }
 
@@ -861,14 +961,14 @@ public final class JdbcAgentStore implements AgentStore {
         });
     }
 
-    /** Scans expired pending suspension items ordered deterministically by {@code item_id}. */
+    /** Scans expired pending suspension items ordered deterministically by composite {@link DueSuspensionCursor}. */
     @Override
-    public List<DueSuspension> findDue(Instant now, int limit, String afterItemId) {
+    public List<DueSuspension> findDue(Instant now, int limit, DueSuspensionCursor after) {
         Objects.requireNonNull(now, "now");
         return JdbcTransactions.read(
                 dataSource,
                 "find due suspensions",
-                connection -> suspensionDao.findDue(connection, now, limit, afterItemId));
+                connection -> suspensionDao.findDue(connection, now, limit, after));
     }
 
     /** Reads up to {@code limit} milestone journal events strictly after {@code afterCursor}. */
@@ -949,6 +1049,59 @@ public final class JdbcAgentStore implements AgentStore {
         delete(key);
     }
 
+    /**
+     * Safely purges up to {@code batchSize} archived sessions whose {@code archived_at_ms} is
+     * strictly before {@code cutoff}.
+     *
+     * <p>Candidates are sorted in canonical {@link #SESSION_KEY_ORDER} before locking to avoid
+     * deadlocks with {@link #admitChildRun(ChildRunAdmission)}. Any session with an active slot,
+     * non-terminal run, open/ready suspension, {@code OUTCOME_UNKNOWN} tool intent, or non-terminal
+     * / unarchived child run outside this purge is retained untouched along with its operation
+     * bindings and journal history.
+     */
+    @Override
+    public RetentionBatchResult purgeArchivedSessionsBefore(Instant cutoff, int batchSize) {
+        Objects.requireNonNull(cutoff, "cutoff");
+        if (batchSize < 0) {
+            throw JaException.invalidArgument("batchSize cannot be negative");
+        }
+        if (batchSize == 0) {
+            return RetentionBatchResult.EMPTY;
+        }
+        return JdbcTransactions.execute(dataSource, "purge archived sessions", connection -> {
+            boolean forUpdate = JdbcTransactions.supportsForUpdate(connection);
+            List<SessionKey> candidates = new ArrayList<>(
+                    maintenanceDao.findArchivedSessionsBefore(connection, cutoff, batchSize));
+            if (candidates.isEmpty()) {
+                return RetentionBatchResult.EMPTY;
+            }
+            candidates.sort(SESSION_KEY_ORDER);
+            int purged = 0;
+            int skipped = 0;
+            for (SessionKey candidate : candidates) {
+                Optional<SessionSnapshot> locked = sessionDao.lock(connection, candidate, forUpdate);
+                if (locked.isEmpty()) {
+                    skipped++;
+                    continue;
+                }
+                SessionSnapshot session = locked.get();
+                if (session.archivedAt() == null
+                        || !session.archivedAt().isBefore(cutoff)
+                        || session.activeRunId() != null
+                        || runDao.hasNonTerminalRun(connection, candidate)
+                        || suspensionDao.hasNonTerminalSuspension(connection, candidate)
+                        || intentDao.hasOutcomeUnknownForSession(connection, candidate)
+                        || runDao.hasBlockedChildOutsideSession(connection, candidate, cutoff)) {
+                    skipped++;
+                    continue;
+                }
+                sessionDao.delete(connection, candidate);
+                purged++;
+            }
+            return new RetentionBatchResult(candidates.size(), purged, skipped);
+        });
+    }
+
     private CommitResult applyAdvancePhase(
             Connection connection,
             SessionSnapshot session,
@@ -977,8 +1130,10 @@ public final class JdbcAgentStore implements AgentStore {
                 run.completedAt());
         runDao.updateRun(connection, updatedRun, generation);
         checkpointDao.upsert(connection, c.checkpoint(), now);
-        long watermark = journalDao.append(connection, run.key(), c.events(), now);
-        return new CommitResult(session, updatedRun, c.checkpoint(), watermark, false);
+        JdbcJournalDao.AppendResult journal = journalDao.append(
+                connection, run.key(), c.events(), now);
+        return new CommitResult(
+                session, updatedRun, c.checkpoint(), journal.highWatermark(), journal.appendedEvents(), false);
     }
 
     private CommitResult applyCommitModelResponse(
@@ -1026,8 +1181,10 @@ public final class JdbcAgentStore implements AgentStore {
                 run.completedAt());
         runDao.updateRun(connection, updatedRun, generation);
         checkpointDao.upsert(connection, c.checkpoint(), now);
-        long watermark = journalDao.append(connection, run.key(), c.events(), now);
-        return new CommitResult(updatedSession, updatedRun, c.checkpoint(), watermark, false);
+        JdbcJournalDao.AppendResult journal = journalDao.append(
+                connection, run.key(), c.events(), now);
+        return new CommitResult(
+                updatedSession, updatedRun, c.checkpoint(), journal.highWatermark(), journal.appendedEvents(), false);
     }
 
     private CommitResult applyPrepareToolBatch(
@@ -1104,8 +1261,10 @@ public final class JdbcAgentStore implements AgentStore {
                 run.completedAt());
         runDao.updateRun(connection, updatedRun, generation);
         checkpointDao.upsert(connection, c.checkpoint(), now);
-        long watermark = journalDao.append(connection, run.key(), c.events(), now);
-        return new CommitResult(updatedSession, updatedRun, c.checkpoint(), watermark, false);
+        JdbcJournalDao.AppendResult journal = journalDao.append(
+                connection, run.key(), c.events(), now);
+        return new CommitResult(
+                updatedSession, updatedRun, c.checkpoint(), journal.highWatermark(), journal.appendedEvents(), false);
     }
 
     private CommitResult applyRecordToolIntentRunning(
@@ -1120,6 +1279,7 @@ public final class JdbcAgentStore implements AgentStore {
                 .orElseThrow(() -> JaException.invalidArgument(
                         "Unknown tool intent callIndex " + c.callIndex()
                                 + " in batch " + c.batchId()));
+        RunTransitionRules.verifyToolStartAllowed(run, current);
         current.state().transitionTo(ToolIntentState.RUNNING);
         ToolIntent updatedIntent = new ToolIntent(
                 current.run(),
@@ -1137,7 +1297,8 @@ public final class JdbcAgentStore implements AgentStore {
                 current.result(),
                 current.resolutionActor(),
                 current.resolutionReason(),
-                now);
+                now,
+                current.origin());
         intentDao.upsert(connection, updatedIntent, now);
         StoredRun updatedRun = copyRun(
                 run,
@@ -1156,8 +1317,10 @@ public final class JdbcAgentStore implements AgentStore {
         runDao.updateRun(connection, updatedRun, generation);
         RunCheckpoint checkpoint = advanceCheckpointRevision(
                 connection, run.key(), nextRevision, now);
-        long watermark = journalDao.append(connection, run.key(), c.events(), now);
-        return new CommitResult(session, updatedRun, checkpoint, watermark, false);
+        JdbcJournalDao.AppendResult journal = journalDao.append(
+                connection, run.key(), c.events(), now);
+        return new CommitResult(
+                session, updatedRun, checkpoint, journal.highWatermark(), journal.appendedEvents(), false);
     }
 
     private CommitResult applyCommitToolIntentResult(
@@ -1172,7 +1335,7 @@ public final class JdbcAgentStore implements AgentStore {
                 .orElseThrow(() -> JaException.invalidArgument(
                         "Unknown tool intent callIndex " + c.callIndex()
                                 + " in batch " + c.batchId()));
-        current.state().transitionTo(c.state());
+        RunTransitionRules.verifyToolResultCommitAllowed(run, current, c.state());
         ToolIntent updatedIntent = new ToolIntent(
                 current.run(),
                 current.batchId(),
@@ -1189,7 +1352,8 @@ public final class JdbcAgentStore implements AgentStore {
                 c.result(),
                 current.resolutionActor(),
                 current.resolutionReason(),
-                now);
+                now,
+                current.origin());
         intentDao.upsert(connection, updatedIntent, now);
         StoredRun updatedRun = copyRun(
                 run,
@@ -1208,8 +1372,10 @@ public final class JdbcAgentStore implements AgentStore {
         runDao.updateRun(connection, updatedRun, generation);
         RunCheckpoint checkpoint = advanceCheckpointRevision(
                 connection, run.key(), nextRevision, now);
-        long watermark = journalDao.append(connection, run.key(), c.events(), now);
-        return new CommitResult(session, updatedRun, checkpoint, watermark, false);
+        JdbcJournalDao.AppendResult journal = journalDao.append(
+                connection, run.key(), c.events(), now);
+        return new CommitResult(
+                session, updatedRun, checkpoint, journal.highWatermark(), journal.appendedEvents(), false);
     }
 
     private CommitResult applyCommitToolBatch(
@@ -1280,8 +1446,35 @@ public final class JdbcAgentStore implements AgentStore {
             }
             List<ToolIntent> preserved = new ArrayList<>(sortedIntents.size());
             for (ToolIntent incoming : sortedIntents) {
-                preserved.add(RunTransitionRules.preserveAuthoritativeAudit(
-                        existingByIndex.get(incoming.callIndex()), incoming));
+                ToolIntent existing = existingByIndex.get(incoming.callIndex());
+                ToolIntent preservedAudit = RunTransitionRules.preserveAuthoritativeAudit(
+                        existing, incoming);
+                // Guard against preserveAuthoritativeAudit dropping non-local ToolOrigin when
+                // rebuilding an intent snapshot with merged audit metadata.
+                ToolOrigin authoritativeOrigin = existing != null
+                        ? existing.origin()
+                        : incoming.origin();
+                if (!Objects.equals(preservedAudit.origin(), authoritativeOrigin)) {
+                    preservedAudit = new ToolIntent(
+                            preservedAudit.run(),
+                            preservedAudit.batchId(),
+                            preservedAudit.callIndex(),
+                            preservedAudit.toolCallId(),
+                            preservedAudit.toolName(),
+                            preservedAudit.arguments(),
+                            preservedAudit.toolFingerprint(),
+                            preservedAudit.replayPolicy(),
+                            preservedAudit.executionKey(),
+                            preservedAudit.state(),
+                            preservedAudit.attempt(),
+                            preservedAudit.generation(),
+                            preservedAudit.result(),
+                            preservedAudit.resolutionActor(),
+                            preservedAudit.resolutionReason(),
+                            preservedAudit.updatedAt(),
+                            authoritativeOrigin);
+                }
+                preserved.add(preservedAudit);
             }
             mergedIntents = List.copyOf(preserved);
         }
@@ -1319,8 +1512,10 @@ public final class JdbcAgentStore implements AgentStore {
                 run.completedAt());
         runDao.updateRun(connection, updatedRun, generation);
         checkpointDao.upsert(connection, c.checkpoint(), now);
-        long watermark = journalDao.append(connection, run.key(), c.events(), now);
-        return new CommitResult(updatedSession, updatedRun, c.checkpoint(), watermark, false);
+        JdbcJournalDao.AppendResult journal = journalDao.append(
+                connection, run.key(), c.events(), now);
+        return new CommitResult(
+                updatedSession, updatedRun, c.checkpoint(), journal.highWatermark(), journal.appendedEvents(), false);
     }
 
     private CommitResult applyResolveUnknownOutcome(
@@ -1354,6 +1549,14 @@ public final class JdbcAgentStore implements AgentStore {
                                 + " in batch " + resolution.batchId()));
         RunTransitionRules.verifyResolveUnknownOutcome(run, current, c);
         current.state().transitionTo(c.updatedIntent().state());
+        List<ToolIntent> batchIntents = intentDao.findBatch(connection, run.key(), resolution.batchId());
+        List<ToolIntent> postResolutionIntents = new ArrayList<>(batchIntents.size());
+        for (ToolIntent item : batchIntents) {
+            postResolutionIntents.add(
+                    item.callIndex() == resolution.callIndex() ? c.updatedIntent() : item);
+        }
+        RunTransitionRules.verifyNoRemainingOutcomeUnknownForResume(
+                run, postResolutionIntents, c.targetState());
         if (intentDao.isExecutionKeyOwnedByOther(connection, c.updatedIntent())) {
             throw JaException.invalidArgument(
                     "Duplicate tool intent executionKey: " + c.updatedIntent().executionKey());
@@ -1413,8 +1616,10 @@ public final class JdbcAgentStore implements AgentStore {
         } else {
             checkpointDao.upsert(connection, c.checkpoint(), now);
         }
-        long watermark = journalDao.append(connection, run.key(), c.events(), now);
-        return new CommitResult(updatedSession, updatedRun, nextCheckpoint, watermark, false);
+        JdbcJournalDao.AppendResult journal = journalDao.append(
+                connection, run.key(), c.events(), now);
+        return new CommitResult(
+                updatedSession, updatedRun, nextCheckpoint, journal.highWatermark(), journal.appendedEvents(), false);
     }
 
     private CommitResult applyCommitCompaction(
@@ -1456,8 +1661,10 @@ public final class JdbcAgentStore implements AgentStore {
                 run.completedAt());
         runDao.updateRun(connection, updatedRun, generation);
         checkpointDao.upsert(connection, c.checkpoint(), now);
-        long watermark = journalDao.append(connection, run.key(), c.events(), now);
-        return new CommitResult(updatedSession, updatedRun, c.checkpoint(), watermark, false);
+        JdbcJournalDao.AppendResult journal = journalDao.append(
+                connection, run.key(), c.events(), now);
+        return new CommitResult(
+                updatedSession, updatedRun, c.checkpoint(), journal.highWatermark(), journal.appendedEvents(), false);
     }
 
     private CommitResult applyFinishRun(
@@ -1539,11 +1746,15 @@ public final class JdbcAgentStore implements AgentStore {
                 terminalResultJson,
                 run.createdAt(),
                 now,
-                completedAt);
+                completedAt,
+                RunTransitionRules.preserveCancellation(
+                        run.cancellation(), requested.cancellation()));
         runDao.updateRun(connection, terminalRun, generation);
         checkpointDao.delete(connection, run.key());
-        long watermark = journalDao.append(connection, run.key(), c.events(), now);
-        return new CommitResult(updatedSession, terminalRun, null, watermark, false);
+        JdbcJournalDao.AppendResult journal = journalDao.append(
+                connection, run.key(), c.events(), now);
+        return new CommitResult(
+                updatedSession, terminalRun, null, journal.highWatermark(), journal.appendedEvents(), false);
     }
 
     private SessionSnapshot lockParentAndChild(
@@ -1589,7 +1800,8 @@ public final class JdbcAgentStore implements AgentStore {
         }
         RunCheckpoint currentCheckpoint = checkpointDao.find(connection, run.key()).orElse(null);
         long watermark = journalDao.highWatermark(connection, run.key());
-        return Optional.of(new CommitResult(session, run, currentCheckpoint, watermark, true));
+        return Optional.of(
+                new CommitResult(session, run, currentCheckpoint, watermark, List.of(), true));
     }
 
     /** Advances the stored checkpoint revision so {@code run.revision() == checkpoint.revision()}. */
@@ -1685,7 +1897,7 @@ public final class JdbcAgentStore implements AgentStore {
                         session.sessionId(), "Bound run missing for replay: " + binding.runId()));
         RunCheckpoint checkpoint = checkpointDao.find(connection, runKey).orElse(null);
         long watermark = journalDao.highWatermark(connection, runKey);
-        return new CommitResult(session, run, checkpoint, watermark, true);
+        return new CommitResult(session, run, checkpoint, watermark, List.of(), true);
     }
 
     private List<SessionEntry> validateEntries(
@@ -1937,7 +2149,8 @@ public final class JdbcAgentStore implements AgentStore {
                 terminalResultJson,
                 base.createdAt(),
                 updatedAt,
-                completedAt);
+                completedAt,
+                base.cancellation());
     }
 
     /** Prepared entries and resolved attachments for a seeded child session. */

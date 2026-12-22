@@ -33,6 +33,7 @@ import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Timestamp;
@@ -58,16 +59,103 @@ import org.junit.jupiter.api.Test;
  * @author kongweiguang
  */
 class JdbcSkillSourceAndWriterTest {
-    /** Verifies schema installation is idempotent when invoked repeatedly. */
+    /** Verifies schema installation is idempotent, records {@code ja_schema_version}, and passes verify. */
     @Test
-    void schemaInstallIsIdempotent() {
+    void schemaInstallIsIdempotentAndRecordsVersion() throws Exception {
         DataSource dataSource = newDataSource();
 
         JdbcSkillSchema.install(dataSource);
         JdbcSkillSchema.install(dataSource);
 
+        assertTrue(JdbcSkillSchema.verify(dataSource));
+        try (Connection connection = dataSource.getConnection();
+                PreparedStatement statement = connection.prepareStatement(
+                        "SELECT schema_version, installed_at_ms FROM "
+                                + JdbcSkillSchema.SCHEMA_VERSION_TABLE + " WHERE component = ?")) {
+            statement.setString(1, JdbcSkillSchema.COMPONENT);
+            try (ResultSet rows = statement.executeQuery()) {
+                assertTrue(rows.next());
+                assertEquals(JdbcSkillSchema.CURRENT_SCHEMA_VERSION, rows.getInt("schema_version"));
+                assertTrue(rows.getLong("installed_at_ms") > 0L);
+            }
+        }
         JdbcSkillSource source = new JdbcSkillSource(dataSource);
         assertTrue(source.list(new ArrayList<>()).isEmpty());
+    }
+
+    /** Verifies verify and install fail fast on missing or mismatched {@code ja_schema_version} rows. */
+    @Test
+    void schemaVerifyAndInstallRejectMissingOrMismatchedVersion() throws Exception {
+        DataSource missingVersionDs = newDataSource();
+        JdbcSkillSchema.install(missingVersionDs);
+        try (Connection connection = missingVersionDs.getConnection();
+                Statement statement = connection.createStatement()) {
+            statement.executeUpdate(
+                    "DELETE FROM " + JdbcSkillSchema.SCHEMA_VERSION_TABLE
+                            + " WHERE component = '" + JdbcSkillSchema.COMPONENT + "'");
+        }
+        SkillSourceException missingError = assertThrows(
+                SkillSourceException.class, () -> JdbcSkillSchema.verify(missingVersionDs));
+        assertTrue(missingError.getMessage().contains("Missing schema version row"));
+
+        DataSource mismatchDs = newDataSource();
+        JdbcSkillSchema.install(mismatchDs);
+        try (Connection connection = mismatchDs.getConnection();
+                Statement statement = connection.createStatement()) {
+            statement.executeUpdate(
+                    "UPDATE " + JdbcSkillSchema.SCHEMA_VERSION_TABLE
+                            + " SET schema_version = 99 WHERE component = '"
+                            + JdbcSkillSchema.COMPONENT + "'");
+        }
+        SkillSourceException verifyMismatch = assertThrows(
+                SkillSourceException.class, () -> JdbcSkillSchema.verify(mismatchDs));
+        SkillSourceException installMismatch = assertThrows(
+                SkillSourceException.class, () -> JdbcSkillSchema.install(mismatchDs));
+        assertAll(
+                () -> assertTrue(verifyMismatch.getMessage().contains("mismatch")),
+                () -> assertTrue(installMismatch.getMessage().contains("mismatch")));
+    }
+
+    /** Verifies {@code ddlScript(Dialect)} covers all dialects and executes idempotently on H2. */
+    @Test
+    void ddlScriptCoversAllDialectsAndRunsIdempotentlyOnH2() throws Exception {
+        assertThrows(NullPointerException.class, () -> JdbcSkillSchema.ddlScript(null));
+
+        String h2Script = JdbcSkillSchema.ddlScript(JdbcSkillSchema.Dialect.H2);
+        String pgScript = JdbcSkillSchema.ddlScript(JdbcSkillSchema.Dialect.POSTGRESQL);
+        String mysqlScript = JdbcSkillSchema.ddlScript(JdbcSkillSchema.Dialect.MYSQL);
+
+        assertAll(
+                () -> assertTrue(h2Script.contains("CREATE TABLE IF NOT EXISTS ja_schema_version")),
+                () -> assertTrue(h2Script.contains("CREATE TABLE IF NOT EXISTS ja_skill")),
+                () -> assertTrue(h2Script.contains("MERGE INTO ja_schema_version")),
+                () -> assertTrue(h2Script.contains("agent-skills")),
+                () -> assertTrue(pgScript.contains("ON CONFLICT (component) DO UPDATE")),
+                () -> assertFalse(pgScript.contains("utf8mb4_0900_bin")),
+                () -> assertTrue(mysqlScript.contains("ON DUPLICATE KEY UPDATE")),
+                () -> assertTrue(mysqlScript.contains("utf8mb4_0900_bin")),
+                () -> assertTrue(mysqlScript.contains("LONGTEXT")));
+
+        DataSource dataSource = newDataSource();
+        executeScript(dataSource, h2Script);
+        executeScript(dataSource, h2Script);
+        assertTrue(JdbcSkillSchema.verify(dataSource));
+    }
+
+    /** Executes semicolon-delimited SQL statements from a generated DDL script on H2. */
+    private static void executeScript(DataSource dataSource, String script) throws Exception {
+        try (Connection connection = dataSource.getConnection();
+                Statement statement = connection.createStatement()) {
+            for (String raw : script.split(";")) {
+                String trimmed = raw.lines()
+                        .filter(line -> !line.trim().startsWith("--"))
+                        .reduce("", (left, right) -> left.isEmpty() ? right : left + "\n" + right)
+                        .trim();
+                if (!trimmed.isEmpty()) {
+                    statement.execute(trimmed);
+                }
+            }
+        }
     }
 
     /** Verifies MySQL collation predicate accepts only {@code utf8mb4_0900_bin} with {@code NO PAD}. */

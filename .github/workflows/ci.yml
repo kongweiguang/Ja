@@ -65,29 +65,47 @@ jobs:
           ./mvnw --batch-mode --no-transfer-progress
           -pl extensions/ja-agent-store-jdbc,extensions/ja-agent-skills-jdbc -am verify
           -DskipUTs=true -Dcheckstyle.skip=true -Dspotbugs.skip=true -Dmaven.javadoc.skip=true
+          -DfailIfNoTests=false -Dfailsafe.failIfNoSpecifiedTests=false
+          '-Dit.test=ExternalJdbcDatabaseIT,ExternalJdbcSkillIT'
           -Dja.jdbc.it.allowReset=true
           -Dja.jdbc.it.url=jdbc:postgresql://127.0.0.1:5432/ja_test
           -Dja.jdbc.it.username=ja
           -Dja.jdbc.it.password=ja_password
           -Dja.jdbc.it.dialect=POSTGRESQL
       - name: Assert Failsafe reports
+        env:
+          JA_IT_DIALECT: POSTGRESQL
         run: |
           python3 - <<'PY'
           from pathlib import Path
+          import os
           import xml.etree.ElementTree as ET
 
+          dialect = os.environ["JA_IT_DIALECT"]
           checks = [
               (
                   Path("extensions/ja-agent-store-jdbc/target/failsafe-reports/TEST-io.github.kongweiguang.ja.agent.store.jdbc.ExternalJdbcDatabaseIT.xml"),
                   "io.github.kongweiguang.ja.agent.store.jdbc.ExternalJdbcDatabaseIT",
-                  5,
+                  8,
               ),
               (
                   Path("extensions/ja-agent-skills-jdbc/target/failsafe-reports/TEST-io.github.kongweiguang.ja.agent.skills.jdbc.ExternalJdbcSkillIT.xml"),
                   "io.github.kongweiguang.ja.agent.skills.jdbc.ExternalJdbcSkillIT",
-                  1,
+                  3,
               ),
           ]
+          mysql_only = (
+              Path("extensions/ja-agent-skills-jdbc/target/failsafe-reports/TEST-io.github.kongweiguang.ja.agent.skills.jdbc.ExternalMysqlSkillCollationIT.xml"),
+              "io.github.kongweiguang.ja.agent.skills.jdbc.ExternalMysqlSkillCollationIT",
+              1,
+          )
+          if dialect == "MYSQL":
+              checks.append(mysql_only)
+          elif dialect == "POSTGRESQL":
+              assert not mysql_only[0].exists(), f"MySQL-only report must not exist on PostgreSQL: {mysql_only[0]}"
+          else:
+              raise AssertionError(f"Unsupported JA_IT_DIALECT: {dialect}")
+
           for report, expected_name, min_tests in checks:
               assert report.is_file(), f"Failsafe report not found: {report}"
               root = ET.parse(report).getroot()
@@ -102,7 +120,7 @@ jobs:
                   and actual["failures"] == 0
                   and actual["errors"] == 0
               ), f"{expected_name}: expected >={min_tests} tests with 0 skipped/failures/errors, got {actual}"
-              print(expected_name, actual)
+              print(f"[{dialect}] {expected_name} {actual}")
           PY
 
   mysql-it:
@@ -137,29 +155,47 @@ jobs:
           ./mvnw --batch-mode --no-transfer-progress
           -pl extensions/ja-agent-store-jdbc,extensions/ja-agent-skills-jdbc -am verify
           -DskipUTs=true -Dcheckstyle.skip=true -Dspotbugs.skip=true -Dmaven.javadoc.skip=true
+          -DfailIfNoTests=false -Dfailsafe.failIfNoSpecifiedTests=false
+          '-Dit.test=ExternalJdbcDatabaseIT,ExternalJdbcSkillIT,ExternalMysqlSkillCollationIT'
           -Dja.jdbc.it.allowReset=true
           '-Dja.jdbc.it.url=jdbc:mysql://127.0.0.1:3306/ja_test?useSSL=false&allowPublicKeyRetrieval=true'
           -Dja.jdbc.it.username=ja
           -Dja.jdbc.it.password=ja_password
           -Dja.jdbc.it.dialect=MYSQL
       - name: Assert Failsafe reports
+        env:
+          JA_IT_DIALECT: MYSQL
         run: |
           python3 - <<'PY'
           from pathlib import Path
+          import os
           import xml.etree.ElementTree as ET
 
+          dialect = os.environ["JA_IT_DIALECT"]
           checks = [
               (
                   Path("extensions/ja-agent-store-jdbc/target/failsafe-reports/TEST-io.github.kongweiguang.ja.agent.store.jdbc.ExternalJdbcDatabaseIT.xml"),
                   "io.github.kongweiguang.ja.agent.store.jdbc.ExternalJdbcDatabaseIT",
-                  5,
+                  8,
               ),
               (
                   Path("extensions/ja-agent-skills-jdbc/target/failsafe-reports/TEST-io.github.kongweiguang.ja.agent.skills.jdbc.ExternalJdbcSkillIT.xml"),
                   "io.github.kongweiguang.ja.agent.skills.jdbc.ExternalJdbcSkillIT",
-                  1,
+                  3,
               ),
           ]
+          mysql_only = (
+              Path("extensions/ja-agent-skills-jdbc/target/failsafe-reports/TEST-io.github.kongweiguang.ja.agent.skills.jdbc.ExternalMysqlSkillCollationIT.xml"),
+              "io.github.kongweiguang.ja.agent.skills.jdbc.ExternalMysqlSkillCollationIT",
+              1,
+          )
+          if dialect == "MYSQL":
+              checks.append(mysql_only)
+          elif dialect == "POSTGRESQL":
+              assert not mysql_only[0].exists(), f"MySQL-only report must not exist on PostgreSQL: {mysql_only[0]}"
+          else:
+              raise AssertionError(f"Unsupported JA_IT_DIALECT: {dialect}")
+
           for report, expected_name, min_tests in checks:
               assert report.is_file(), f"Failsafe report not found: {report}"
               root = ET.parse(report).getroot()
@@ -174,5 +210,5 @@ jobs:
                   and actual["failures"] == 0
                   and actual["errors"] == 0
               ), f"{expected_name}: expected >={min_tests} tests with 0 skipped/failures/errors, got {actual}"
-              print(expected_name, actual)
+              print(f"[{dialect}] {expected_name} {actual}")
           PY

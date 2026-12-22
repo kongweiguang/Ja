@@ -30,15 +30,16 @@ import io.github.kongweiguang.ja.agent.mcp.McpServerConfig;
 import io.github.kongweiguang.ja.agent.mcp.McpServerStatus;
 import io.github.kongweiguang.ja.agent.mcp.McpToolDescriptor;
 import io.github.kongweiguang.ja.agent.mcp.McpTransport;
-import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -77,6 +78,10 @@ public final class StreamableHttpMcpClient
         implements McpClient, McpResourceClient, McpPromptClient {
     /** Protocol revision implemented by this client. */
     public static final String PROTOCOL_VERSION = "2025-03-26";
+    /** Default upper bound on cached remote MCP sessions before idle LRU eviction triggers. */
+    public static final int DEFAULT_MAX_SESSIONS = 512;
+    /** Default idle lifetime for cached remote MCP sessions. */
+    public static final Duration DEFAULT_SESSION_TTL = Duration.ofMinutes(30L);
 
     private static final Logger LOGGER = LoggerFactory.getLogger(StreamableHttpMcpClient.class);
     private static final String JSON_MEDIA_TYPE = "application/json";
@@ -103,16 +108,22 @@ public final class StreamableHttpMcpClient
     private final McpResponseDecoder decoder;
     private final McpCredentialResolver credentialResolver;
     private final ExecutionTraceBridge traceBridge;
+    private final McpEndpointPolicy endpointPolicy;
+    private final int maxSessions;
+    private final Duration sessionTtl;
+    private final Clock clock;
     private final ExecutorService executor;
     private final boolean ownsTransport;
     private final boolean streamingTransportNotifies;
     private final AtomicLong requestIds = new AtomicLong(1L);
+    private final AtomicLong sessionGenerations = new AtomicLong(0L);
     private final AtomicBoolean closed = new AtomicBoolean();
     private final Object activeLock = new Object();
+    private final Object sessionsLock = new Object();
     private final Map<CancellationTokenSource, CompletableFuture<HttpResponseSpec>> activeRequests =
             new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<SessionScopeKey, ScopeSession> sessions =
-            new ConcurrentHashMap<>();
+    private final LinkedHashMap<SessionScopeKey, ScopeSession> sessions =
+            new LinkedHashMap<>(16, 0.75f, true);
     private final List<Runnable> listChangedListeners = new CopyOnWriteArrayList<>();
     private final AutoCloseable transportListChangedRegistration;
 
@@ -127,7 +138,7 @@ public final class StreamableHttpMcpClient
     public StreamableHttpMcpClient(McpServerConfig config, JsonCodec codec) {
         this(
                 config,
-                defaultTransport(config, codec),
+                defaultTransport(config, codec, McpEndpointPolicy.allowAbsoluteHttp()),
                 codec,
                 true,
                 McpCredentialResolver.empty(),
@@ -157,7 +168,7 @@ public final class StreamableHttpMcpClient
             ExecutionTraceBridge traceBridge) {
         this(
                 config,
-                defaultTransport(config, codec),
+                defaultTransport(config, codec, McpEndpointPolicy.allowAbsoluteHttp()),
                 codec,
                 true,
                 credentialResolver,
@@ -202,10 +213,83 @@ public final class StreamableHttpMcpClient
             JsonCodec codec,
             McpCredentialResolver credentialResolver,
             ExecutionTraceBridge traceBridge) {
-        this(config, transport, codec, false, credentialResolver, traceBridge);
+        this(
+                config,
+                transport,
+                codec,
+                false,
+                credentialResolver,
+                traceBridge,
+                McpEndpointPolicy.allowAbsoluteHttp(),
+                DEFAULT_MAX_SESSIONS,
+                DEFAULT_SESSION_TTL,
+                Clock.systemUTC());
     }
 
-    /** Freezes client ports and bridges server push notifications from streaming transports. */
+    /**
+     * Creates a client with explicit session cache bounds and TTL policy.
+     *
+     * @param config server connection and session-isolation policy
+     * @param transport shared HTTP transport port
+     * @param codec shared JSON codec port
+     * @param credentialResolver dynamic per-request header resolver
+     * @param traceBridge framework-neutral W3C trace propagation bridge
+     * @param maxSessions maximum idle-eligible cached sessions (must be positive)
+     * @param sessionTtl idle TTL before cached sessions are evicted (must be positive)
+     */
+    public StreamableHttpMcpClient(
+            McpServerConfig config,
+            HttpTransport transport,
+            JsonCodec codec,
+            McpCredentialResolver credentialResolver,
+            ExecutionTraceBridge traceBridge,
+            int maxSessions,
+            Duration sessionTtl) {
+        this(
+                config,
+                transport,
+                codec,
+                false,
+                credentialResolver,
+                traceBridge,
+                McpEndpointPolicy.allowAbsoluteHttp(),
+                maxSessions,
+                sessionTtl,
+                Clock.systemUTC());
+    }
+
+    /**
+     * Creates a client with an owned OkHttp transport enforcing the supplied endpoint policy and
+     * session cache bounds.
+     *
+     * @param config server connection and session-isolation policy
+     * @param credentialResolver dynamic per-request header resolver
+     * @param traceBridge framework-neutral W3C trace propagation bridge
+     * @param endpointPolicy outbound endpoint SSRF validation policy
+     * @param maxSessions maximum idle-eligible cached sessions (must be positive)
+     * @param sessionTtl idle TTL before cached sessions are evicted (must be positive)
+     */
+    public StreamableHttpMcpClient(
+            McpServerConfig config,
+            McpCredentialResolver credentialResolver,
+            ExecutionTraceBridge traceBridge,
+            McpEndpointPolicy endpointPolicy,
+            int maxSessions,
+            Duration sessionTtl) {
+        this(
+                config,
+                defaultTransport(config, new JacksonJsonCodec(), endpointPolicy),
+                new JacksonJsonCodec(),
+                true,
+                credentialResolver,
+                traceBridge,
+                endpointPolicy,
+                maxSessions,
+                sessionTtl,
+                Clock.systemUTC());
+    }
+
+    /** Creates a client with explicit ports and defaults; injected transport stays caller-owned. */
     private StreamableHttpMcpClient(
             McpServerConfig config,
             HttpTransport transport,
@@ -213,6 +297,31 @@ public final class StreamableHttpMcpClient
             boolean ownsTransport,
             McpCredentialResolver credentialResolver,
             ExecutionTraceBridge traceBridge) {
+        this(
+                config,
+                transport,
+                codec,
+                ownsTransport,
+                credentialResolver,
+                traceBridge,
+                McpEndpointPolicy.allowAbsoluteHttp(),
+                DEFAULT_MAX_SESSIONS,
+                DEFAULT_SESSION_TTL,
+                Clock.systemUTC());
+    }
+
+    /** Full constructor permitting deterministic clock injection for TTL and LRU testing. */
+    StreamableHttpMcpClient(
+            McpServerConfig config,
+            HttpTransport transport,
+            JsonCodec codec,
+            boolean ownsTransport,
+            McpCredentialResolver credentialResolver,
+            ExecutionTraceBridge traceBridge,
+            McpEndpointPolicy endpointPolicy,
+            int maxSessions,
+            Duration sessionTtl,
+            Clock clock) {
         this.config = Objects.requireNonNull(config, "config");
         this.transport = Objects.requireNonNull(transport, "transport");
         this.codec = Objects.requireNonNull(codec, "codec");
@@ -222,7 +331,20 @@ public final class StreamableHttpMcpClient
                 ? McpCredentialResolver.empty()
                 : credentialResolver;
         this.traceBridge = traceBridge == null ? ExecutionTraceBridge.noop() : traceBridge;
-        validateEndpoint(config.endpoint());
+        this.endpointPolicy = endpointPolicy == null
+                ? McpEndpointPolicy.allowAbsoluteHttp()
+                : endpointPolicy;
+        if (maxSessions <= 0) {
+            throw JaException.invalidArgument("MCP maxSessions must be positive");
+        }
+        Objects.requireNonNull(sessionTtl, "sessionTtl");
+        if (sessionTtl.isNegative() || sessionTtl.isZero()) {
+            throw JaException.invalidArgument("MCP sessionTtl must be positive");
+        }
+        this.maxSessions = maxSessions;
+        this.sessionTtl = sessionTtl;
+        this.clock = Objects.requireNonNull(clock, "clock");
+        this.endpointPolicy.validate(config.endpoint());
         this.executor = Executors.newVirtualThreadPerTaskExecutor();
         this.streamingTransportNotifies = transport instanceof OkHttpStreamableTransport;
         if (transport instanceof McpTransport mcpTransport) {
@@ -244,14 +366,14 @@ public final class StreamableHttpMcpClient
         if (key == null) {
             return null;
         }
-        ScopeSession session = sessions.get(key);
+        ScopeSession session = peekActiveSession(key);
         return session == null ? null : session.sessionId;
     }
 
     /** Returns the isolated remote session identifier associated with {@code context}, if any. */
     public String sessionId(McpRequestContext context) {
-        ResolvedScope scope = resolveScope(context);
-        return scope.session().sessionId;
+        ScopeSession session = peekSession(context);
+        return session == null ? null : session.sessionId;
     }
 
     /** Returns whether the default-scope initialize handshake has completed. */
@@ -260,14 +382,14 @@ public final class StreamableHttpMcpClient
         if (key == null) {
             return false;
         }
-        ScopeSession session = sessions.get(key);
+        ScopeSession session = peekActiveSession(key);
         return session != null && session.initialized;
     }
 
     /** Returns whether the isolated session associated with {@code context} is initialized. */
     public boolean isInitialized(McpRequestContext context) {
-        ResolvedScope scope = resolveScope(context);
-        return scope.session().initialized;
+        ScopeSession session = peekSession(context);
+        return session != null && session.initialized;
     }
 
     /** Performs an idempotent initialize handshake under the default scope. */
@@ -281,8 +403,12 @@ public final class StreamableHttpMcpClient
         Objects.requireNonNull(cancellation, "cancellation");
         ensureOpen();
         cancellation.throwIfCancelled();
-        ResolvedScope scope = resolveScope(context);
-        initializeScope(scope, cancellation);
+        ResolvedScope scope = acquireScope(context);
+        try {
+            initializeScope(scope, cancellation);
+        } finally {
+            releaseSession(scope.session());
+        }
     }
 
     /** Discovers tools under the default scope, following {@code nextCursor} pagination safely. */
@@ -295,13 +421,20 @@ public final class StreamableHttpMcpClient
     public List<McpToolDescriptor> listTools(
             McpRequestContext context, CancellationToken cancellation) {
         Objects.requireNonNull(cancellation, "cancellation");
-        ResolvedScope scope = ensureInitialized(context, cancellation);
-        return paginateList(
-                scope,
-                "tools/list",
-                "tools",
-                decoder::toolDescriptor,
-                cancellation);
+        ensureOpen();
+        cancellation.throwIfCancelled();
+        ResolvedScope scope = acquireScope(context);
+        try {
+            ensureInitialized(scope, cancellation);
+            return paginateList(
+                    scope,
+                    "tools/list",
+                    "tools",
+                    decoder::toolDescriptor,
+                    cancellation);
+        } finally {
+            releaseSession(scope.session());
+        }
     }
 
     /** Calls a remote tool under the default scope and preserves tool-level {@code isError}. */
@@ -322,16 +455,39 @@ public final class StreamableHttpMcpClient
         Objects.requireNonNull(arguments, "arguments");
         Objects.requireNonNull(cancellation, "cancellation");
         if (toolName.isBlank()) {
-            throw JaException.invalidArgument("MCP tool name cannot be blank");
+            throw McpTransportException.notSent(
+                    JaException.invalidArgument("MCP tool name cannot be blank"));
         }
-        ResolvedScope scope = ensureInitialized(context, cancellation);
-        JsonObject params = JsonObject.builder()
-                .put("name", toolName)
-                .put("arguments", arguments)
-                .build();
-        JsonObject response = requestEnvelope(scope, "tools/call", params, cancellation, true);
-        return decoder.callResult(
-                decoder.resultObject(response, "tools/call"), config.id(), toolName);
+        try {
+            ensureOpen();
+            cancellation.throwIfCancelled();
+        } catch (JaException error) {
+            throw McpTransportException.notSent(error);
+        }
+        ResolvedScope scope = acquireScope(context);
+        try {
+            try {
+                // Any handshake/auth failure before tools/call leaves the tool definitively unsent.
+                ensureInitialized(scope, cancellation);
+            } catch (JaException error) {
+                throw McpTransportException.notSent(error);
+            }
+            JsonObject params = JsonObject.builder()
+                    .put("name", toolName)
+                    .put("arguments", arguments)
+                    .build();
+            JsonObject response = requestEnvelope(scope, "tools/call", params, cancellation, true);
+            try {
+                return decoder.callResult(
+                        decoder.resultObject(response, "tools/call"), config.id(), toolName);
+            } catch (McpTransportException error) {
+                throw error;
+            } catch (JaException error) {
+                throw McpTransportException.maybeSent(error);
+            }
+        } finally {
+            releaseSession(scope.session());
+        }
     }
 
     /** Lists resources advertised by the server under the default scope. */
@@ -345,13 +501,20 @@ public final class StreamableHttpMcpClient
     public List<McpResourceDescriptor> listResources(
             McpRequestContext context, CancellationToken cancellation) {
         Objects.requireNonNull(cancellation, "cancellation");
-        ResolvedScope scope = ensureInitialized(context, cancellation);
-        return paginateList(
-                scope,
-                "resources/list",
-                "resources",
-                decoder::resourceDescriptor,
-                cancellation);
+        ensureOpen();
+        cancellation.throwIfCancelled();
+        ResolvedScope scope = acquireScope(context);
+        try {
+            ensureInitialized(scope, cancellation);
+            return paginateList(
+                    scope,
+                    "resources/list",
+                    "resources",
+                    decoder::resourceDescriptor,
+                    cancellation);
+        } finally {
+            releaseSession(scope.session());
+        }
     }
 
     /** Reads one resource by URI under the default scope. */
@@ -369,10 +532,17 @@ public final class StreamableHttpMcpClient
         if (uri.isBlank()) {
             throw JaException.invalidArgument("MCP resource uri cannot be blank");
         }
-        ResolvedScope scope = ensureInitialized(context, cancellation);
-        JsonObject params = JsonObject.builder().put("uri", uri).build();
-        JsonObject response = requestEnvelope(scope, "resources/read", params, cancellation, true);
-        return decoder.resourceContent(decoder.resultObject(response, "resources/read"), uri);
+        ensureOpen();
+        cancellation.throwIfCancelled();
+        ResolvedScope scope = acquireScope(context);
+        try {
+            ensureInitialized(scope, cancellation);
+            JsonObject params = JsonObject.builder().put("uri", uri).build();
+            JsonObject response = requestEnvelope(scope, "resources/read", params, cancellation, true);
+            return decoder.resourceContent(decoder.resultObject(response, "resources/read"), uri);
+        } finally {
+            releaseSession(scope.session());
+        }
     }
 
     /** Lists prompts advertised by the server under the default scope. */
@@ -386,13 +556,20 @@ public final class StreamableHttpMcpClient
     public List<McpPromptDescriptor> listPrompts(
             McpRequestContext context, CancellationToken cancellation) {
         Objects.requireNonNull(cancellation, "cancellation");
-        ResolvedScope scope = ensureInitialized(context, cancellation);
-        return paginateList(
-                scope,
-                "prompts/list",
-                "prompts",
-                decoder::promptDescriptor,
-                cancellation);
+        ensureOpen();
+        cancellation.throwIfCancelled();
+        ResolvedScope scope = acquireScope(context);
+        try {
+            ensureInitialized(scope, cancellation);
+            return paginateList(
+                    scope,
+                    "prompts/list",
+                    "prompts",
+                    decoder::promptDescriptor,
+                    cancellation);
+        } finally {
+            releaseSession(scope.session());
+        }
     }
 
     /** Resolves one prompt template under the default scope. */
@@ -419,13 +596,20 @@ public final class StreamableHttpMcpClient
         safeArgs.forEach((key, value) -> argBuilder.put(
                 Objects.requireNonNull(key, "prompt argument name"),
                 Objects.requireNonNull(value, "prompt argument value")));
-        ResolvedScope scope = ensureInitialized(context, cancellation);
-        JsonObject.Builder params = JsonObject.builder().put("name", name);
-        if (!safeArgs.isEmpty()) {
-            params.put("arguments", argBuilder.build());
+        ensureOpen();
+        cancellation.throwIfCancelled();
+        ResolvedScope scope = acquireScope(context);
+        try {
+            ensureInitialized(scope, cancellation);
+            JsonObject.Builder params = JsonObject.builder().put("name", name);
+            if (!safeArgs.isEmpty()) {
+                params.put("arguments", argBuilder.build());
+            }
+            JsonObject response = requestEnvelope(scope, "prompts/get", params.build(), cancellation, true);
+            return decoder.promptResult(decoder.resultObject(response, "prompts/get"));
+        } finally {
+            releaseSession(scope.session());
         }
-        JsonObject response = requestEnvelope(scope, "prompts/get", params.build(), cancellation, true);
-        return decoder.promptResult(decoder.resultObject(response, "prompts/get"));
     }
 
     /** Registers a callback triggered when {@code notifications/tools/list_changed} is received. */
@@ -471,7 +655,12 @@ public final class StreamableHttpMcpClient
         }
         closeRegistration(transportListChangedRegistration);
         listChangedListeners.clear();
-        sessions.clear();
+        synchronized (sessionsLock) {
+            for (ScopeSession session : sessions.values()) {
+                session.evicted = true;
+            }
+            sessions.clear();
+        }
         defaultScopeKey = null;
         Map<CancellationTokenSource, CompletableFuture<HttpResponseSpec>> requests;
         synchronized (activeLock) {
@@ -520,29 +709,165 @@ public final class StreamableHttpMcpClient
                 }
                 notify(scope, "notifications/initialized", null, cancellation);
                 ensureOpen();
-                session.initialized = true;
+                if (isCurrentGeneration(session)) {
+                    session.initialized = true;
+                }
             } catch (RuntimeException error) {
-                session.initialized = false;
-                session.sessionId = null;
-                session.protocolVersion = PROTOCOL_VERSION;
+                if (isCurrentGeneration(session)) {
+                    session.initialized = false;
+                    session.sessionId = null;
+                    session.protocolVersion = PROTOCOL_VERSION;
+                }
                 throw error;
             }
         }
     }
 
-    /** Resolves the isolated session scope and ensures its handshake has completed. */
-    private ResolvedScope ensureInitialized(McpRequestContext context, CancellationToken cancellation) {
-        ensureOpen();
-        ResolvedScope scope = resolveScope(context);
+    /** Ensures the borrowed session scope has completed its initialize handshake. */
+    private void ensureInitialized(ResolvedScope scope, CancellationToken cancellation) {
         if (!scope.session().initialized) {
             initializeScope(scope, cancellation);
         }
-        return scope;
     }
 
-    /** Computes the isolated session key, dynamic credentials, and W3C trace context for one call. */
-    private ResolvedScope resolveScope(McpRequestContext context) {
+    /** Computes the isolated session key, borrows a ref-counted session, and resolves headers/trace. */
+    private ResolvedScope acquireScope(McpRequestContext context) {
         McpRequestContext effective = context == null ? McpRequestContext.of(config.id()) : context;
+        Map<String, String> mergedHeaders = resolveMergedHeaders(effective);
+        SessionScopeKey key = computeScopeKey(effective, mergedHeaders);
+        ScopeSession session = borrowSession(key);
+        if (effective.sessionKey() == null) {
+            defaultScopeKey = key;
+        }
+        TraceContext captured = effective.traceContext();
+        TraceContext trace = captured == null || captured.isEmpty() ? traceBridge.capture() : captured;
+        return new ResolvedScope(session, mergedHeaders, trace);
+    }
+
+    /** Peeks an existing unexpired session without allocating a cache entry or incrementing borrows. */
+    private ScopeSession peekSession(McpRequestContext context) {
+        McpRequestContext effective = context == null ? McpRequestContext.of(config.id()) : context;
+        Map<String, String> mergedHeaders = resolveMergedHeaders(effective);
+        SessionScopeKey key = computeScopeKey(effective, mergedHeaders);
+        return peekActiveSession(key);
+    }
+
+    /** Returns an active unexpired session for {@code key}, or {@code null} when absent or expired. */
+    private ScopeSession peekActiveSession(SessionScopeKey key) {
+        synchronized (sessionsLock) {
+            ScopeSession session = sessions.get(key);
+            if (session == null || session.evicted) {
+                return null;
+            }
+            if (isExpired(session, clock.instant()) && session.activeBorrows == 0) {
+                session.evicted = true;
+                sessions.remove(key, session);
+                return null;
+            }
+            return session;
+        }
+    }
+
+    /**
+     * Borrows a live session entry from the bounded LRU+TTL cache so active requests are never
+     * evicted mid-flight and stale generations cannot mutate newer sessions.
+     */
+    private ScopeSession borrowSession(SessionScopeKey key) {
+        synchronized (sessionsLock) {
+            Instant now = clock.instant();
+            evictExpiredIdleLocked(now);
+            ScopeSession session = sessions.get(key);
+            if (session != null && (session.evicted || (isExpired(session, now) && session.activeBorrows == 0))) {
+                session.evicted = true;
+                sessions.remove(key, session);
+                session = null;
+            }
+            if (session == null) {
+                session = new ScopeSession(key, sessionGenerations.incrementAndGet(), now);
+                sessions.put(key, session);
+            }
+            session.activeBorrows++;
+            session.lastAccessedAt = now;
+            evictOverflowIdleLocked();
+            return session;
+        }
+    }
+
+    /** Releases one borrow and evicts the session immediately if expired, or trims idle LRU overflow. */
+    private void releaseSession(ScopeSession session) {
+        synchronized (sessionsLock) {
+            if (session.activeBorrows > 0) {
+                session.activeBorrows--;
+            }
+            Instant now = clock.instant();
+            session.lastAccessedAt = now;
+            if (session.activeBorrows == 0) {
+                if (!session.evicted && isExpired(session, now)) {
+                    session.evicted = true;
+                    sessions.remove(session.key, session);
+                }
+                evictExpiredIdleLocked(now);
+                evictOverflowIdleLocked();
+            }
+        }
+    }
+
+    /** Removes all idle sessions whose TTL has elapsed. Caller holds {@code sessionsLock}. */
+    private void evictExpiredIdleLocked(Instant now) {
+        Iterator<Map.Entry<SessionScopeKey, ScopeSession>> iterator = sessions.entrySet().iterator();
+        while (iterator.hasNext()) {
+            ScopeSession entry = iterator.next().getValue();
+            if (entry.activeBorrows == 0 && isExpired(entry, now)) {
+                entry.evicted = true;
+                iterator.remove();
+            }
+        }
+    }
+
+    /** Evicts oldest idle sessions until cache size is within {@code maxSessions}. Caller holds {@code sessionsLock}. */
+    private void evictOverflowIdleLocked() {
+        if (sessions.size() <= maxSessions) {
+            return;
+        }
+        Iterator<Map.Entry<SessionScopeKey, ScopeSession>> iterator = sessions.entrySet().iterator();
+        while (sessions.size() > maxSessions && iterator.hasNext()) {
+            ScopeSession entry = iterator.next().getValue();
+            if (entry.activeBorrows == 0) {
+                entry.evicted = true;
+                iterator.remove();
+            }
+        }
+    }
+
+    /** Checks whether {@code session} is still the active generation mapped for its key. */
+    private boolean isCurrentGeneration(ScopeSession session) {
+        synchronized (sessionsLock) {
+            return !session.evicted && sessions.get(session.key) == session;
+        }
+    }
+
+    /** Checks whether {@code session} has been idle for at least {@code sessionTtl}. */
+    private boolean isExpired(ScopeSession session, Instant now) {
+        return !Duration.between(session.lastAccessedAt, now).minus(sessionTtl).isNegative();
+    }
+
+    /** Returns current cached session count for deterministic cache tests. */
+    int cachedSessionCount() {
+        synchronized (sessionsLock) {
+            return sessions.size();
+        }
+    }
+
+    /** Runs an explicit idle TTL + overflow eviction sweep for deterministic cache tests. */
+    void evictIdleSessions() {
+        synchronized (sessionsLock) {
+            evictExpiredIdleLocked(clock.instant());
+            evictOverflowIdleLocked();
+        }
+    }
+
+    /** Merges static and dynamically resolved outbound headers for the request scope. */
+    private Map<String, String> resolveMergedHeaders(McpRequestContext effective) {
         Map<String, String> mergedHeaders = new LinkedHashMap<>(config.headers());
         Map<String, String> resolvedDynamic = credentialResolver.resolveHeaders(effective);
         if (resolvedDynamic != null && !resolvedDynamic.isEmpty()) {
@@ -552,6 +877,12 @@ public final class StreamableHttpMcpClient
                 setHeader(mergedHeaders, name, value);
             });
         }
+        return mergedHeaders;
+    }
+
+    /** Computes the isolated session cache key from server, tenant, optional user, and credential hash. */
+    private SessionScopeKey computeScopeKey(
+            McpRequestContext effective, Map<String, String> mergedHeaders) {
         String tenantScope = effective.sessionKey() == null
                 ? SYSTEM_SCOPE
                 : effective.sessionKey().tenantId();
@@ -559,14 +890,7 @@ public final class StreamableHttpMcpClient
                 ? (effective.sessionKey() == null ? SYSTEM_SCOPE : effective.sessionKey().userId())
                 : SYSTEM_SCOPE;
         String credentialHash = hashCredentialHeaders(mergedHeaders);
-        SessionScopeKey key = new SessionScopeKey(config.id(), tenantScope, userScope, credentialHash);
-        ScopeSession session = sessions.computeIfAbsent(key, ignored -> new ScopeSession());
-        if (effective.sessionKey() == null) {
-            defaultScopeKey = key;
-        }
-        TraceContext captured = effective.traceContext();
-        TraceContext trace = captured == null || captured.isEmpty() ? traceBridge.capture() : captured;
-        return new ResolvedScope(session, mergedHeaders, trace);
+        return new SessionScopeKey(config.id(), tenantScope, userScope, credentialHash);
     }
 
     /** Shared cursor-based pagination loop guarding against repeated cursors and runaway streams. */
@@ -670,20 +994,28 @@ public final class StreamableHttpMcpClient
             JsonObject payload,
             CancellationToken cancellation,
             boolean includeProtocol) {
-        HttpRequestSpec request = new HttpRequestSpec(
-                config.endpoint(),
-                "POST",
-                requestHeaders(scope, includeProtocol),
-                codec.toJson(payload));
+        final HttpRequestSpec request;
+        try {
+            endpointPolicy.validate(config.endpoint());
+            request = new HttpRequestSpec(
+                    config.endpoint(),
+                    "POST",
+                    requestHeaders(scope, includeProtocol),
+                    codec.toJson(payload));
+        } catch (JaException error) {
+            throw McpTransportException.notSent(error);
+        }
         CancellationTokenSource requestCancellation = new CancellationTokenSource();
         CompletableFuture<HttpResponseSpec> outcome = new CompletableFuture<>();
         AutoCloseable parentRegistration = cancellation.onCancel(() -> {
             requestCancellation.cancel(cancellation.reason());
             outcome.cancel(true);
         });
+        boolean submitted = false;
         try {
             registerActiveRequest(requestCancellation, outcome);
             cancellation.throwIfCancelled();
+            submitted = true;
             executor.execute(() -> {
                 try {
                     outcome.complete(transport.execute(request, requestCancellation));
@@ -698,36 +1030,64 @@ public final class StreamableHttpMcpClient
         } catch (TimeoutException error) {
             requestCancellation.cancel("MCP request timed out");
             outcome.cancel(true);
-            throw JaException.networkTimeout(
-                    "MCP request timed out after " + config.timeout(), error);
+            throw McpTransportException.maybeSent(JaException.networkTimeout(
+                    "MCP request timed out after " + config.timeout(), error));
         } catch (InterruptedException error) {
             requestCancellation.cancel("MCP request interrupted");
             outcome.cancel(true);
             Thread.currentThread().interrupt();
-            throw JaException.cancelled("MCP request was interrupted", error);
+            JaException cancelled = JaException.cancelled("MCP request was interrupted", error);
+            throw submitted
+                    ? McpTransportException.maybeSent(cancelled)
+                    : McpTransportException.notSent(cancelled);
         } catch (CancellationException error) {
             requestCancellation.cancel(cancellation.reason());
             String reason = cancellation.reason();
-            throw JaException.cancelled(reason == null ? "MCP request was cancelled" : reason, error);
+            JaException cancelled = JaException.cancelled(
+                    reason == null ? "MCP request was cancelled" : reason, error);
+            throw submitted
+                    ? McpTransportException.maybeSent(cancelled)
+                    : McpTransportException.notSent(cancelled);
         } catch (ExecutionException error) {
             Throwable cause = unwrap(error);
+            if (cause instanceof McpTransportException transportError) {
+                throw transportError;
+            }
             if (cause instanceof JaException jaException) {
-                throw jaException;
+                throw OkHttpStreamableTransport.isPreSendFailure(cause)
+                        ? McpTransportException.notSent(jaException)
+                        : McpTransportException.maybeSent(jaException);
             }
             if (cancellation.isCancelled()) {
-                throw JaException.cancelled(cancellation.reason(), cause);
+                JaException cancelled = JaException.cancelled(cancellation.reason(), cause);
+                throw OkHttpStreamableTransport.isPreSendFailure(cause)
+                        ? McpTransportException.notSent(cancelled)
+                        : McpTransportException.maybeSent(cancelled);
             }
-            throw JaException.providerError(
+            JaException providerError = JaException.providerError(
                     "MCP HTTP transport failed: " + safeMessage(cause), true, null, cause);
+            throw OkHttpStreamableTransport.isPreSendFailure(cause)
+                    ? McpTransportException.notSent(providerError)
+                    : McpTransportException.maybeSent(providerError);
+        } catch (McpTransportException error) {
+            throw error;
         } catch (RuntimeException error) {
             if (error instanceof JaException jaException) {
-                throw jaException;
+                throw submitted
+                        ? McpTransportException.maybeSent(jaException)
+                        : McpTransportException.notSent(jaException);
             }
             if (cancellation.isCancelled()) {
-                throw JaException.cancelled(cancellation.reason(), error);
+                JaException cancelled = JaException.cancelled(cancellation.reason(), error);
+                throw submitted
+                        ? McpTransportException.maybeSent(cancelled)
+                        : McpTransportException.notSent(cancelled);
             }
-            throw JaException.providerError(
+            JaException providerError = JaException.providerError(
                     "MCP HTTP transport failed: " + safeMessage(error), true, null, error);
+            throw submitted
+                    ? McpTransportException.maybeSent(providerError)
+                    : McpTransportException.notSent(providerError);
         } finally {
             activeRequests.remove(requestCancellation);
             closeRegistration(parentRegistration);
@@ -847,7 +1207,8 @@ public final class StreamableHttpMcpClient
     /** Rejects non-2xx responses even when an injected transport returns them instead of throwing. */
     private void ensureSuccessful(HttpResponseSpec response, ScopeSession session) {
         if (response == null) {
-            throw JaException.protocolError("MCP HTTP transport returned a null response");
+            throw McpTransportException.maybeSent(
+                    JaException.protocolError("MCP HTTP transport returned a null response"));
         }
         if (response.isSuccessful()) {
             return;
@@ -856,17 +1217,7 @@ public final class StreamableHttpMcpClient
         if (status == 404 && session.sessionId != null) {
             throw sessionExpired(session, null);
         }
-        String message = httpErrorMessage(response);
-        if (status == 401 || status == 403) {
-            throw JaException.unauthorized(message, status, null);
-        }
-        if (status == 429) {
-            throw JaException.rateLimited(message, status, null);
-        }
-        if (status == 408 || status >= 500 && status <= 599) {
-            throw JaException.providerError(message, true, status, null);
-        }
-        throw JaException.clientError(message, status);
+        throw OkHttpStreamableTransport.classifyHttpError(status, httpErrorMessage(response));
     }
 
     /** Converts a transport-thrown 404 into an isolated scope session expiry boundary. */
@@ -877,24 +1228,32 @@ public final class StreamableHttpMcpClient
         return error;
     }
 
-    /** Invalidates only the expired scope session so other tenants' sessions remain intact. */
-    private JaException sessionExpired(ScopeSession session, Throwable cause) {
-        session.initialized = false;
-        session.sessionId = null;
-        session.protocolVersion = PROTOCOL_VERSION;
-        return JaException.of(
-                JaErrorCode.CLIENT_ERROR,
-                false,
-                404,
-                null,
-                "MCP session expired; call initialize() or retry the operation to re-handshake",
-                cause);
+    /** Invalidates only the matching generation so stale 404s cannot corrupt a newer session. */
+    private McpTransportException sessionExpired(ScopeSession session, Throwable cause) {
+        synchronized (sessionsLock) {
+            if (!session.evicted && sessions.get(session.key) == session) {
+                session.evicted = true;
+                sessions.remove(session.key, session);
+                session.initialized = false;
+                session.sessionId = null;
+                session.protocolVersion = PROTOCOL_VERSION;
+            }
+        }
+        return McpTransportException.responseReceived(
+                JaException.of(
+                        JaErrorCode.CLIENT_ERROR,
+                        false,
+                        404,
+                        null,
+                        "MCP session expired; call initialize() or retry the operation to re-handshake",
+                        cause),
+                true);
     }
 
-    /** Captures a newly assigned session id into the isolated scope session. */
-    private static void captureSession(HttpResponseSpec response, ScopeSession session) {
+    /** Captures a newly assigned session id only while this session remains the active generation. */
+    private void captureSession(HttpResponseSpec response, ScopeSession session) {
         String captured = response.header(SESSION_HEADER);
-        if (captured != null && !captured.isBlank()) {
+        if (captured != null && !captured.isBlank() && isCurrentGeneration(session)) {
             session.sessionId = captured;
         }
     }
@@ -928,23 +1287,16 @@ public final class StreamableHttpMcpClient
                 + SensitiveDataSanitizer.sanitizeDiagnostic(body, MAX_ERROR_BODY_CHARS);
     }
 
-    /** Creates the owned streaming transport only after the endpoint has passed validation. */
-    private static HttpTransport defaultTransport(McpServerConfig config, JsonCodec codec) {
+    /** Creates the owned streaming transport only after the endpoint passes {@code endpointPolicy}. */
+    private static HttpTransport defaultTransport(
+            McpServerConfig config, JsonCodec codec, McpEndpointPolicy endpointPolicy) {
         Objects.requireNonNull(config, "config");
         Objects.requireNonNull(codec, "codec");
-        validateEndpoint(config.endpoint());
-        return new OkHttpStreamableTransport(config, codec);
-    }
-
-    /** Validates the endpoint early enough to fail before any network operation is attempted. */
-    private static void validateEndpoint(URI endpoint) {
-        String scheme = endpoint.getScheme();
-        if (!endpoint.isAbsolute()
-                || scheme == null
-                || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))) {
-            throw JaException.invalidArgument(
-                    "MCP Streamable HTTP endpoint must be an absolute HTTP(S) URI");
-        }
+        McpEndpointPolicy policy = endpointPolicy == null
+                ? McpEndpointPolicy.allowAbsoluteHttp()
+                : endpointPolicy;
+        policy.validate(config.endpoint());
+        return new OkHttpStreamableTransport(config, codec, policy);
     }
 
     /** Converts a duration to nanoseconds while saturating unusually large valid configurations. */
@@ -976,10 +1328,10 @@ public final class StreamableHttpMcpClient
         return SensitiveDataSanitizer.sanitizeDiagnostic(message, MAX_ERROR_BODY_CHARS);
     }
 
-    /** Rejects operations after close with the shared client-error category. */
+    /** Rejects operations after close as definitively not sent. */
     private void ensureOpen() {
         if (closed.get()) {
-            throw JaException.invalidArgument("MCP client is closed");
+            throw McpTransportException.notSent(JaException.invalidArgument("MCP client is closed"));
         }
     }
 
@@ -1003,12 +1355,24 @@ public final class StreamableHttpMcpClient
             String credentialScopeHash) {
     }
 
-    /** Mutable session handshake state confined strictly to one {@link SessionScopeKey}. */
+    /** Mutable generation-stamped session state confined strictly to one {@link SessionScopeKey}. */
     private static final class ScopeSession {
+        private final SessionScopeKey key;
+        private final long generation;
         private final Object lock = new Object();
         private volatile boolean initialized;
         private volatile String sessionId;
         private volatile String protocolVersion = PROTOCOL_VERSION;
+        private volatile boolean evicted;
+        private int activeBorrows;
+        private Instant lastAccessedAt;
+
+        /** Creates a new generation entry stamped with its initial access instant. */
+        private ScopeSession(SessionScopeKey key, long generation, Instant now) {
+            this.key = key;
+            this.generation = generation;
+            this.lastAccessedAt = now;
+        }
     }
 
     /** Per-request resolved scope pairing isolated session state with dynamic headers and trace carrier. */

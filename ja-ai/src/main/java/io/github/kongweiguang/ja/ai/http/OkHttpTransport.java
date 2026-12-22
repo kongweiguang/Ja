@@ -20,6 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import okhttp3.Call;
 import okhttp3.ConnectionPool;
+import okhttp3.Dispatcher;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -45,9 +46,18 @@ public final class OkHttpTransport implements HttpTransport, AutoCloseable {
     private final EventSource.Factory eventSourceFactory;
     private final boolean ownsClient;
 
-    /** Creates a transport owning a client with 10s/120s/30s connect/read/write timeouts. */
+    /** Creates a transport owning a client configured with {@link OkHttpTransportOptions#defaults()}. */
     public OkHttpTransport() {
-        this(defaultClient(), true);
+        this(OkHttpTransportOptions.defaults());
+    }
+
+    /**
+     * Creates a transport owning a client built from explicit timeout, dispatcher, and pool options.
+     *
+     * @param options validated OkHttp transport tuning options
+     */
+    public OkHttpTransport(OkHttpTransportOptions options) {
+        this(buildClient(Objects.requireNonNull(options, "options")), true);
     }
 
     /**
@@ -212,20 +222,32 @@ public final class OkHttpTransport implements HttpTransport, AutoCloseable {
     @Override
     public void close() {
         if (ownsClient) {
+            client.dispatcher().cancelAll();
             client.dispatcher().executorService().shutdown();
             client.connectionPool().evictAll();
         }
     }
 
-    /** Builds the default client with bounded timeouts and a bounded idle connection pool. */
-    private static OkHttpClient defaultClient() {
-        return new OkHttpClient.Builder()
-                .connectTimeout(10, TimeUnit.SECONDS)
-                .readTimeout(120, TimeUnit.SECONDS)
-                .writeTimeout(30, TimeUnit.SECONDS)
-                .connectionPool(new ConnectionPool(5, 5, TimeUnit.MINUTES))
-                .retryOnConnectionFailure(false)
-                .build();
+    /** Builds an owned client with explicit timeouts, dispatcher bounds, and idle pool limits. */
+    private static OkHttpClient buildClient(OkHttpTransportOptions options) {
+        Dispatcher dispatcher = new Dispatcher();
+        dispatcher.setMaxRequests(options.maxRequests());
+        dispatcher.setMaxRequestsPerHost(options.maxRequestsPerHost());
+        ConnectionPool connectionPool = new ConnectionPool(
+                options.maxIdleConnections(),
+                options.keepAliveDuration().toMillis(),
+                TimeUnit.MILLISECONDS);
+        OkHttpClient.Builder builder = new OkHttpClient.Builder()
+                .dispatcher(dispatcher)
+                .connectionPool(connectionPool)
+                .connectTimeout(options.connectTimeout())
+                .readTimeout(options.readTimeout())
+                .writeTimeout(options.writeTimeout())
+                .retryOnConnectionFailure(false);
+        if (options.callTimeout() != null) {
+            builder.callTimeout(options.callTimeout());
+        }
+        return builder.build();
     }
 
     /** Converts the neutral request to OkHttp without exposing that type across the SPI. */

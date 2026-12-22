@@ -103,7 +103,7 @@ public final class DefaultEventStream<E, R> implements EventStream<E, R> {
             }
             SequencedEvent<E> sequenced = appendHistory(event);
             for (Subscription subscription : new ArrayList<>(subscribers.values())) {
-                offerOrIsolate(subscription, new Delivery<>(sequenced, Terminal.NONE, null));
+                offerOrIsolate(subscription, sequenced);
             }
             return true;
         }
@@ -128,9 +128,11 @@ public final class DefaultEventStream<E, R> implements EventStream<E, R> {
             terminated = true;
             terminalComplete = true;
             result.complete(value);
-            Delivery<E> terminal = new Delivery<>(sequenced, Terminal.COMPLETE, null);
             for (Subscription subscription : new ArrayList<>(subscribers.values())) {
-                offerOrIsolate(subscription, terminal);
+                if (sequenced != null && !offerOrIsolate(subscription, sequenced)) {
+                    continue;
+                }
+                subscription.signalTerminal(Terminal.COMPLETE, null);
             }
             return true;
         }
@@ -157,9 +159,11 @@ public final class DefaultEventStream<E, R> implements EventStream<E, R> {
             terminalComplete = false;
             terminalError = error;
             result.completeExceptionally(error);
-            Delivery<E> terminal = new Delivery<>(sequenced, Terminal.ERROR, error);
             for (Subscription subscription : new ArrayList<>(subscribers.values())) {
-                offerOrIsolate(subscription, terminal);
+                if (sequenced != null && !offerOrIsolate(subscription, sequenced)) {
+                    continue;
+                }
+                subscription.signalTerminal(Terminal.ERROR, error);
             }
             return true;
         }
@@ -167,6 +171,9 @@ public final class DefaultEventStream<E, R> implements EventStream<E, R> {
 
     /**
      * Subscribes with retained-history replay followed by live delivery or one terminal notification.
+     *
+     * <p>The terminal signal is stored outside the bounded event queue so a late subscriber whose
+     * queue fills exactly with retained history still receives its completion or error callback.
      *
      * @return idempotent unsubscribe handle
      */
@@ -179,15 +186,13 @@ public final class DefaultEventStream<E, R> implements EventStream<E, R> {
             subscription = new Subscription(id, subscriber, subscriberCapacity);
             subscribers.put(id, subscription);
             for (SequencedEvent<E> event : history) {
-                if (!offerOrIsolate(subscription, new Delivery<>(event, Terminal.NONE, null))) {
+                if (!offerOrIsolate(subscription, event)) {
                     break;
                 }
             }
             if (terminated && subscription.active) {
                 Terminal terminal = terminalComplete ? Terminal.COMPLETE : Terminal.ERROR;
-                offerOrIsolate(
-                        subscription,
-                        new Delivery<>(null, terminal, terminalError));
+                subscription.signalTerminal(terminal, terminalError);
             }
         }
         return () -> unsubscribe(subscription);
@@ -273,11 +278,11 @@ public final class DefaultEventStream<E, R> implements EventStream<E, R> {
     }
 
     /** Offers without blocking and isolates only the subscriber whose own bound was exhausted. */
-    private boolean offerOrIsolate(Subscription subscription, Delivery<E> delivery) {
+    private boolean offerOrIsolate(Subscription subscription, SequencedEvent<E> event) {
         if (!subscription.active) {
             return false;
         }
-        if (subscription.queue.offer(delivery)) {
+        if (subscription.queue.offer(event)) {
             subscription.scheduleDrain();
             return true;
         }
@@ -305,25 +310,23 @@ public final class DefaultEventStream<E, R> implements EventStream<E, R> {
         }
     }
 
-    /** Terminal delivery marker kept separate from the event payload. */
+    /** Terminal delivery marker stored independently from the bounded event queue. */
     private enum Terminal {
         NONE,
         COMPLETE,
         ERROR
     }
 
-    /** One queued event and optional terminal notification. */
-    private record Delivery<E>(SequencedEvent<E> event, Terminal terminal, Throwable error) {
-    }
-
-    /** Per-subscriber queue, on-demand drain ownership, and one-shot terminal notification state. */
+    /** Per-subscriber queue, out-of-band terminal marker, and on-demand drain ownership. */
     private final class Subscription {
         private final long id;
         private final EventSubscriber<E> subscriber;
-        private final ArrayBlockingQueue<Delivery<E>> queue;
+        private final ArrayBlockingQueue<SequencedEvent<E>> queue;
         private final AtomicBoolean terminalNotified = new AtomicBoolean();
         private final AtomicBoolean draining = new AtomicBoolean();
         private volatile boolean active = true;
+        private volatile Terminal pendingTerminal = Terminal.NONE;
+        private volatile Throwable pendingError;
         private volatile Thread worker;
 
         /** Creates an independent bounded queue for one observer. */
@@ -331,6 +334,21 @@ public final class DefaultEventStream<E, R> implements EventStream<E, R> {
             this.id = id;
             this.subscriber = subscriber;
             this.queue = new ArrayBlockingQueue<>(capacity);
+        }
+
+        /**
+         * Stores the terminal signal outside {@link #queue} so a full replay buffer never turns a
+         * normal completion or error into a {@link SlowSubscriberException}.
+         */
+        private void signalTerminal(Terminal terminal, Throwable error) {
+            if (!active) {
+                return;
+            }
+            if (terminal == Terminal.ERROR) {
+                pendingError = error;
+            }
+            pendingTerminal = terminal;
+            scheduleDrain();
         }
 
         /**
@@ -346,8 +364,9 @@ public final class DefaultEventStream<E, R> implements EventStream<E, R> {
 
         /**
          * Drains queued deliveries in FIFO order until the queue is empty, the subscription closes,
-         * or a terminal notification completes. Releasing ownership performs a last-moment recheck so
-         * an item offered concurrently with the empty poll is never stranded.
+         * or a terminal notification completes. Reading {@link #pendingTerminal} before polling
+         * ensures any event offered prior to termination is observed before the terminal callback;
+         * releasing ownership rechecks both queue and terminal state so no signal is stranded.
          */
         private void drain() {
             Thread current = Thread.currentThread();
@@ -355,23 +374,11 @@ public final class DefaultEventStream<E, R> implements EventStream<E, R> {
             boolean ownsDrain = true;
             try {
                 while (active) {
-                    Delivery<E> delivery = queue.poll();
-                    if (delivery == null) {
-                        if (worker == current) {
-                            worker = null;
-                        }
-                        draining.set(false);
-                        ownsDrain = false;
-                        if (active && !queue.isEmpty() && draining.compareAndSet(false, true)) {
-                            ownsDrain = true;
-                            worker = current;
-                            continue;
-                        }
-                        return;
-                    }
-                    if (delivery.event() != null) {
+                    Terminal terminal = pendingTerminal;
+                    SequencedEvent<E> event = queue.poll();
+                    if (event != null) {
                         try {
-                            subscriber.onEvent(delivery.event());
+                            subscriber.onEvent(event);
                         } catch (Throwable error) {
                             removeFailedSubscription(this);
                             active = false;
@@ -379,20 +386,33 @@ public final class DefaultEventStream<E, R> implements EventStream<E, R> {
                             notifyError(error);
                             return;
                         }
+                        continue;
                     }
-                    if (!active) {
-                        return;
-                    }
-                    if (delivery.terminal() == Terminal.COMPLETE) {
-                        notifyComplete();
+                    if (terminal != Terminal.NONE) {
+                        if (!active) {
+                            return;
+                        }
+                        if (terminal == Terminal.COMPLETE) {
+                            notifyComplete();
+                        } else {
+                            notifyError(pendingError);
+                        }
                         active = false;
                         return;
                     }
-                    if (delivery.terminal() == Terminal.ERROR) {
-                        notifyError(delivery.error());
-                        active = false;
-                        return;
+                    if (worker == current) {
+                        worker = null;
                     }
+                    draining.set(false);
+                    ownsDrain = false;
+                    if (active
+                            && (!queue.isEmpty() || pendingTerminal != Terminal.NONE)
+                            && draining.compareAndSet(false, true)) {
+                        ownsDrain = true;
+                        worker = current;
+                        continue;
+                    }
+                    return;
                 }
             } finally {
                 if (worker == current) {

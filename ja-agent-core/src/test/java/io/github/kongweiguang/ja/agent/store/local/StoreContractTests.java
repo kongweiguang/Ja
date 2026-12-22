@@ -31,8 +31,17 @@ import io.github.kongweiguang.ja.agent.store.command.CommitResult;
 import io.github.kongweiguang.ja.agent.context.CompactionPayload;
 import io.github.kongweiguang.ja.agent.session.EntryBatch;
 import io.github.kongweiguang.ja.agent.session.EntryType;
+import io.github.kongweiguang.ja.agent.store.CancelRequest;
+import io.github.kongweiguang.ja.agent.store.CancelResult;
+import io.github.kongweiguang.ja.agent.store.CancellationIntent;
+import io.github.kongweiguang.ja.agent.store.DueSuspensionCursor;
 import io.github.kongweiguang.ja.agent.store.JournalEvent;
 import io.github.kongweiguang.ja.agent.store.JournalEventDraft;
+import io.github.kongweiguang.ja.agent.store.LeaseStatus;
+import io.github.kongweiguang.ja.agent.store.RecoveryCursor;
+import io.github.kongweiguang.ja.agent.store.RenewResult;
+import io.github.kongweiguang.ja.agent.store.RetentionBatchResult;
+import io.github.kongweiguang.ja.agent.store.RunStatus;
 import io.github.kongweiguang.ja.agent.store.codec.MessageCodec;
 import io.github.kongweiguang.ja.agent.store.command.RunCommit;
 import io.github.kongweiguang.ja.agent.session.SessionBusyException;
@@ -63,6 +72,7 @@ import io.github.kongweiguang.ja.agent.suspension.SuspensionItem;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionState;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionSubmission;
 import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
+import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
@@ -409,6 +419,7 @@ public abstract class StoreContractTests {
         // Same operationKey + same fingerprint replays even when session version already moved.
         CommitResult replay = startRun(run2, 0L, null, List.of(), f, "op-1", "fp-1");
         assertTrue(replay.idempotentReplay());
+        assertTrue(replay.appendedEvents().isEmpty());
         assertEquals("run-1", replay.run().runId());
 
         // Same operationKey + different fingerprint fails with conflict.
@@ -437,9 +448,16 @@ public abstract class StoreContractTests {
         assertTrue(store.claim(runKey, "owner-2", now.minusSeconds(5), now.plusSeconds(60)).isEmpty());
 
         // Renew succeeds only for matching owner and generation.
-        assertFalse(store.renew(runKey, fence("owner-2", 1L, now.plusSeconds(60)), now.plusSeconds(90)));
-        assertFalse(store.renew(runKey, fence("owner-1", 99L, now.plusSeconds(60)), now.plusSeconds(90)));
-        assertTrue(store.renew(runKey, initialFence, now.plusSeconds(90)));
+        assertEquals(
+                LeaseStatus.FENCE_LOST,
+                store.renew(runKey, fence("owner-2", 1L, now.plusSeconds(60)), now.plusSeconds(90)).status());
+        assertEquals(
+                LeaseStatus.FENCE_LOST,
+                store.renew(runKey, fence("owner-1", 99L, now.plusSeconds(60)), now.plusSeconds(90)).status());
+        RenewResult renewed = store.renew(runKey, initialFence, now.plusSeconds(90));
+        assertEquals(LeaseStatus.RENEWED, renewed.status());
+        assertTrue(renewed.isOwned());
+        assertFalse(renewed.isCancelRequested());
 
         // Still live at now+60s because lease was extended to now+90s.
         assertTrue(store.claim(runKey, "owner-2", now.plusSeconds(60), now.plusSeconds(120)).isEmpty());
@@ -908,9 +926,9 @@ public abstract class StoreContractTests {
         Instant now = T0.plusSeconds(20);
         List<StoredRun> page1 = store.findRecoverable(now, 2, null);
         assertEquals(List.of("run-rec-1", "run-rec-2"), page1.stream().map(StoredRun::runId).toList());
-        List<StoredRun> page2 = store.findRecoverable(now, 2, page1.getLast().runId());
+        List<StoredRun> page2 = store.findRecoverable(now, 2, RecoveryCursor.of(page1.getLast()));
         assertEquals(List.of("run-rec-3", "run-rec-4"), page2.stream().map(StoredRun::runId).toList());
-        assertTrue(store.findRecoverable(now, 2, page2.getLast().runId()).isEmpty());
+        assertTrue(store.findRecoverable(now, 2, RecoveryCursor.of(page2.getLast())).isEmpty());
         assertTrue(store.findRecoverable(now, 0, null).isEmpty());
         assertThrows(JaException.class, () -> store.findRecoverable(now, -1, null));
     }
@@ -1047,7 +1065,8 @@ public abstract class StoreContractTests {
 
         List<DueSuspension> dueAt35Page1 = store.findDue(T0.plusSeconds(35), 2, null);
         assertEquals(List.of("item-a", "item-b"), dueAt35Page1.stream().map(DueSuspension::itemId).toList());
-        List<DueSuspension> dueAt35Page2 = store.findDue(T0.plusSeconds(35), 2, dueAt35Page1.getLast().itemId());
+        List<DueSuspension> dueAt35Page2 = store.findDue(
+                T0.plusSeconds(35), 2, DueSuspensionCursor.of(dueAt35Page1.getLast()));
         assertEquals(List.of("item-c"), dueAt35Page2.stream().map(DueSuspension::itemId).toList());
 
         // Regular actor cannot submit after expiry.
@@ -1134,6 +1153,8 @@ public abstract class StoreContractTests {
         CommitResult s = startRun(runKey, 0L, null, List.of(), f, "op-j", "fp-j");
         assertEquals(1L, s.journalHighWatermark());
         assertEquals(1L, store.highWatermark(runKey));
+        assertEquals(List.of(1L), s.appendedEvents().stream().map(JournalEvent::cursor).toList());
+        assertEquals(List.of("run_started"), s.appendedEvents().stream().map(JournalEvent::eventType).toList());
 
         CommitResult c1 = store.commit(new RunCommit.AdvancePhase(
                 runKey,
@@ -1146,6 +1167,8 @@ public abstract class StoreContractTests {
                 List.of(milestone("m1", null), milestone("m2", null))));
         assertEquals(3L, c1.journalHighWatermark());
         assertEquals(3L, store.highWatermark(runKey));
+        assertEquals(List.of(2L, 3L), c1.appendedEvents().stream().map(JournalEvent::cursor).toList());
+        assertEquals(List.of("m1", "m2"), c1.appendedEvents().stream().map(JournalEvent::eventType).toList());
 
         List<JournalEvent> firstTwo = store.readAfter(runKey, 0L, 2);
         assertEquals(List.of(1L, 2L), firstTwo.stream().map(JournalEvent::cursor).toList());
@@ -1452,7 +1475,9 @@ public abstract class StoreContractTests {
         ExecutionFence expired = fence("owner-1", 1L, Instant.now().minusSeconds(10));
         CommitResult started = startRun(runKey, 0L, null, List.of(), expired, "op-exp", "fp-exp");
 
-        assertFalse(store.renew(runKey, expired, Instant.now().plusSeconds(60)));
+        assertEquals(
+                LeaseStatus.FENCE_LOST,
+                store.renew(runKey, expired, Instant.now().plusSeconds(60)).status());
         assertThrows(
                 SessionConflictException.class,
                 () -> store.commit(new RunCommit.AdvancePhase(
@@ -1526,6 +1551,384 @@ public abstract class StoreContractTests {
         assertTrue(found.isPresent());
         assertEquals(RunTransitionRules.resolutionFingerprint(okReq), found.get().requestFingerprint());
         assertEquals("run-rp", found.get().runId());
+    }
+
+    /** Verifies composite cursor pagination does not skip colliding local runId/itemId across tenants. */
+    @Test
+    void compositeCursorPaginationHandlesCollidingLocalIdsAcrossTenants() {
+        List<SessionKey> keys = List.of(
+                new SessionKey("tenant-a", "user-1", "s1"),
+                new SessionKey("tenant-a", "user-1", "s2"),
+                new SessionKey("tenant-a", "user-2", "s1"),
+                new SessionKey("tenant-b", "user-1", "s1"));
+        Instant now = T0.plusSeconds(60);
+        for (int index = 0; index < keys.size(); index++) {
+            SessionKey key = keys.get(index);
+            RunKey rk = RunKey.of(key, "shared-run-id");
+            store.create(key, "c-" + index, Map.of());
+            ExecutionFence expired = fence("dead", 1L, T0.plusSeconds(10));
+            startRun(rk, 0L, null, List.of(), expired, "op-col-" + index, "fp-col-" + index);
+        }
+
+        List<RunKey> collectedRuns = new ArrayList<>();
+        RecoveryCursor recCursor = null;
+        while (true) {
+            List<StoredRun> page = store.findRecoverable(now, 1, recCursor);
+            if (page.isEmpty()) {
+                break;
+            }
+            collectedRuns.add(page.getFirst().key());
+            recCursor = RecoveryCursor.of(page.getFirst());
+        }
+        assertEquals(keys.stream().map(k -> RunKey.of(k, "shared-run-id")).toList(), collectedRuns);
+
+        // Colliding local itemId across tenants/users/sessions
+        for (int index = 0; index < keys.size(); index++) {
+            SessionKey key = keys.get(index);
+            SessionKey dueSession = new SessionKey(key.tenantId(), key.userId(), key.sessionId() + "-due");
+            RunKey dueRun = RunKey.of(dueSession, "due-shared");
+            store.create(dueSession, "d-" + index, Map.of());
+            ExecutionFence f = liveFence("owner", 1L, 300);
+            CommitResult s0 = startRun(dueRun, 0L, null, List.of(), f, "op-d-" + index, "fp-d-" + index);
+            CommitResult s1 = store.commit(new RunCommit.AdvancePhase(
+                    dueRun, s0.run().revision(), null, f,
+                    ExecutionPhase.CALL_MODEL, RunState.RUNNING,
+                    checkpoint(dueRun, 1L, ExecutionPhase.CALL_MODEL, null, null), List.of()));
+            CommitResult s2 = store.commit(new RunCommit.AdvancePhase(
+                    dueRun, s1.run().revision(), null, f,
+                    ExecutionPhase.PREPARE_TOOLS, RunState.RUNNING,
+                    checkpoint(dueRun, 2L, ExecutionPhase.PREPARE_TOOLS, null, null), List.of()));
+            store.commit(new RunCommit.PrepareToolBatch(
+                    dueRun, s2.run().revision(), null, f, EntryBatch.of(List.of()),
+                    List.of(preparedIntent(dueRun, "b-due", 0, "tc-due", "approve", "ek-d-" + index)),
+                    openApprovalBatch(dueRun, "b-due", "shared-item-id", "tc-due", "approve", T0.plusSeconds(10)),
+                    RunState.SUSPENDED, ExecutionPhase.PREPARE_TOOLS,
+                    checkpoint(dueRun, 3L, ExecutionPhase.PREPARE_TOOLS, null, "b-due"),
+                    List.of()));
+        }
+
+        List<RunKey> collectedDueRuns = new ArrayList<>();
+        DueSuspensionCursor dueCursor = null;
+        while (true) {
+            List<DueSuspension> page = store.findDue(now, 1, dueCursor);
+            if (page.isEmpty()) {
+                break;
+            }
+            collectedDueRuns.add(page.getFirst().runKey());
+            dueCursor = DueSuspensionCursor.of(page.getFirst());
+        }
+        assertEquals(keys.size(), collectedDueRuns.size());
+        assertEquals(
+                keys.stream()
+                        .map(k -> RunKey.of(new SessionKey(k.tenantId(), k.userId(), k.sessionId() + "-due"), "due-shared"))
+                        .toList(),
+                collectedDueRuns);
+    }
+
+    /** Verifies requestCancel monotonicity, lease renewal under cancel, tool start blocking, and running commit allowance. */
+    @Test
+    void requestCancelMonotonicRenewAndToolIntentGuards() {
+        SessionKey key = new SessionKey("tenant-a", "user-1", "cancel-flow");
+        RunKey runKey = RunKey.of(key, "run-cf");
+        store.create(key, "cf", Map.of());
+        ExecutionFence f = liveFence("worker-a", 1L, 300);
+        CommitResult s0 = startRun(runKey, 0L, null, List.of(), f, "op-cf", "fp-cf");
+        CommitResult s1 = store.commit(new RunCommit.AdvancePhase(
+                runKey, s0.run().revision(), null, f,
+                ExecutionPhase.CALL_MODEL, RunState.RUNNING,
+                checkpoint(runKey, 1L, ExecutionPhase.CALL_MODEL, null, null), List.of()));
+        CommitResult s2 = store.commit(new RunCommit.AdvancePhase(
+                runKey, s1.run().revision(), null, f,
+                ExecutionPhase.PREPARE_TOOLS, RunState.RUNNING,
+                checkpoint(runKey, 2L, ExecutionPhase.PREPARE_TOOLS, null, null), List.of()));
+
+        ToolOrigin mcpOrigin = ToolOrigin.mcp("billing-srv", "refund_payment");
+        ToolIntent runningNonSafe = new ToolIntent(
+                runKey, "b-cf", 0, "tc-0", "billing_refund", JsonObject.empty(), "fp-0",
+                ReplayPolicy.NEVER, "ek-cf-0", ToolIntentState.PREPARED, 0, 1L,
+                null, null, null, T0, mcpOrigin);
+        ToolIntent preparedSecond = new ToolIntent(
+                runKey, "b-cf", 1, "tc-1", "billing_notify", JsonObject.empty(), "fp-1",
+                ReplayPolicy.NEVER, "ek-cf-1", ToolIntentState.PREPARED, 0, 1L,
+                null, null, null, T0, ToolOrigin.extension("notify-ext"));
+        CommitResult prep = store.commit(new RunCommit.PrepareToolBatch(
+                runKey, s2.run().revision(), null, f, EntryBatch.of(List.of()),
+                List.of(runningNonSafe, preparedSecond), null, RunState.RUNNING, ExecutionPhase.EXECUTE_TOOLS,
+                checkpoint(runKey, 3L, ExecutionPhase.EXECUTE_TOOLS, null, "b-cf"), List.of()));
+        // Start intent 0 before cancellation arrives.
+        CommitResult started0 = store.commit(new RunCommit.RecordToolIntentRunning(
+                runKey, prep.run().revision(), null, f, "b-cf", 0, 1, List.of()));
+        assertEquals(mcpOrigin, store.findIntents(runKey, "b-cf").get(0).origin());
+
+        // First requestCancel records monotonic intent without mutating owner, generation, or revision.
+        long revBeforeCancel = started0.run().revision();
+        CancelResult firstCancel = store.requestCancel(
+                new CancelRequest(runKey, "cancel-op-1", "alice", "user stop"));
+        assertTrue(firstCancel.newlyRequested());
+        assertFalse(firstCancel.terminal());
+        assertEquals(RunState.RUNNING, firstCancel.state());
+        StoredRun afterCancel = store.findRun(runKey).orElseThrow();
+        assertEquals(revBeforeCancel, afterCancel.revision());
+        assertEquals(f.ownerId(), afterCancel.fence().ownerId());
+        assertEquals(f.generation(), afterCancel.fence().generation());
+        CancellationIntent originalIntent = afterCancel.cancellation();
+        assertNotNull(originalIntent);
+        assertEquals("cancel-op-1", originalIntent.operationKey());
+
+        // Duplicate requestCancel is monotonic and never overwrites original intent.
+        CancelResult secondCancel = store.requestCancel(
+                new CancelRequest(runKey, "cancel-op-2", "bob", "second stop"));
+        assertFalse(secondCancel.newlyRequested());
+        assertFalse(secondCancel.terminal());
+        assertEquals(originalIntent, store.findRun(runKey).orElseThrow().cancellation());
+
+        // Renew still extends lease and reports CANCEL_REQUESTED.
+        Instant extendedUntil = Instant.now().plusSeconds(600).truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        RenewResult renewCancel = store.renew(runKey, f, extendedUntil);
+        assertEquals(LeaseStatus.CANCEL_REQUESTED, renewCancel.status());
+        assertTrue(renewCancel.isOwned());
+        assertTrue(renewCancel.isCancelRequested());
+        assertEquals(originalIntent, renewCancel.cancellation());
+        assertEquals(extendedUntil, renewCancel.fence().leaseUntil());
+
+        // PREPARED -> RUNNING is blocked once cancellation intent is recorded.
+        assertThrows(
+                JaException.class,
+                () -> store.commit(new RunCommit.RecordToolIntentRunning(
+                        runKey, revBeforeCancel, null, renewCancel.fence(), "b-cf", 1, 1, List.of())));
+        assertEquals(ToolIntentState.PREPARED, store.findIntents(runKey, "b-cf").get(1).state());
+
+        // Already-RUNNING non-SAFE tool MUST still be allowed to commit its confirmed outcome.
+        CommitResult committed0 = store.commit(new RunCommit.CommitToolIntentResult(
+                runKey, revBeforeCancel, null, renewCancel.fence(), "b-cf", 0,
+                ToolIntentState.SUCCEEDED, ToolResult.text("refunded"), List.of()));
+        assertEquals(ToolIntentState.SUCCEEDED, store.findIntents(runKey, "b-cf").get(0).state());
+        assertEquals(mcpOrigin, store.findIntents(runKey, "b-cf").get(0).origin());
+        assertEquals(originalIntent, committed0.run().cancellation());
+
+        // Finishing preserves cancellation intent monotonically; cancelling terminal run is idempotent.
+        CommitResult finished = store.commit(new RunCommit.FinishRun(
+                runKey, committed0.run().revision(), null, renewCancel.fence(), EntryBatch.of(List.of()),
+                terminalCopy(committed0.run(), RunState.FAILED, T0.plusSeconds(20)),
+                null, "cancelled after refund", null, List.of()));
+        assertEquals(originalIntent, finished.run().cancellation());
+        CancelResult termCancel = store.requestCancel(
+                new CancelRequest(runKey, "cancel-op-3", "carol", "late cancel"));
+        assertFalse(termCancel.newlyRequested());
+        assertTrue(termCancel.terminal());
+        assertEquals(RunState.FAILED, termCancel.state());
+    }
+
+    /** Verifies requestCancel closes open suspension when unowned and keeps OUTCOME_UNKNOWN blocked. */
+    @Test
+    void requestCancelOnSuspendedAndOutcomeUnknown() {
+        // SUSPENDED without live lease -> closes suspension and converges to CANCELLED.
+        SessionKey suspKey = new SessionKey("tenant-a", "user-1", "cancel-susp");
+        RunKey suspRun = RunKey.of(suspKey, "run-cs");
+        store.create(suspKey, "cs", Map.of());
+        ExecutionFence sf = liveFence("o1", 1L, 300);
+        CommitResult s0 = startRun(suspRun, 0L, null, List.of(), sf, "op-cs", "fp-cs");
+        CommitResult s1 = store.commit(new RunCommit.AdvancePhase(
+                suspRun, s0.run().revision(), null, sf, ExecutionPhase.CALL_MODEL, RunState.RUNNING,
+                checkpoint(suspRun, 1L, ExecutionPhase.CALL_MODEL, null, null), List.of()));
+        CommitResult s2 = store.commit(new RunCommit.AdvancePhase(
+                suspRun, s1.run().revision(), null, sf, ExecutionPhase.PREPARE_TOOLS, RunState.RUNNING,
+                checkpoint(suspRun, 2L, ExecutionPhase.PREPARE_TOOLS, null, null), List.of()));
+        store.commit(new RunCommit.PrepareToolBatch(
+                suspRun, s2.run().revision(), null, sf, EntryBatch.of(List.of()),
+                List.of(preparedIntent(suspRun, "b-cs", 0, "tc-cs", "refund", "ek-cs-0")),
+                openApprovalBatch(suspRun, "b-cs", "item-cs", "tc-cs", "refund", T0.plusSeconds(600)),
+                RunState.SUSPENDED, ExecutionPhase.PREPARE_TOOLS,
+                checkpoint(suspRun, 3L, ExecutionPhase.PREPARE_TOOLS, null, "b-cs"), List.of()));
+
+        CancelResult cancelSusp = store.requestCancel(new CancelRequest(suspRun, "op-c-susp", "alice", "stop wait"));
+        assertTrue(cancelSusp.newlyRequested());
+        assertEquals(RunState.CANCELLED, cancelSusp.state());
+        assertEquals(SuspensionState.CANCELLED, store.findBatch(suspRun, "b-cs").orElseThrow().state());
+        assertTrue(store.findOpen(suspRun).isEmpty());
+        assertNull(store.find(suspKey).orElseThrow().activeRunId());
+
+        // Parallel batch with two OUTCOME_UNKNOWN intents + cancellation blocks AUTHORIZE_RETRY & premature resume.
+        SessionKey unkKey = new SessionKey("tenant-a", "user-1", "cancel-unk-par");
+        RunKey unkRun = RunKey.of(unkKey, "run-cup");
+        store.create(unkKey, "cup", Map.of());
+        ExecutionFence uf = liveFence("o2", 1L, 300);
+        CommitResult u0 = startRun(unkRun, 0L, null, List.of(), uf, "op-cup", "fp-cup");
+        CommitResult u1 = store.commit(new RunCommit.AdvancePhase(
+                unkRun, u0.run().revision(), null, uf, ExecutionPhase.CALL_MODEL, RunState.RUNNING,
+                checkpoint(unkRun, 1L, ExecutionPhase.CALL_MODEL, null, null), List.of()));
+        CommitResult u2 = store.commit(new RunCommit.AdvancePhase(
+                unkRun, u1.run().revision(), null, uf, ExecutionPhase.PREPARE_TOOLS, RunState.RUNNING,
+                checkpoint(unkRun, 2L, ExecutionPhase.PREPARE_TOOLS, null, null), List.of()));
+        ToolIntent ui0 = preparedIntent(unkRun, "b-cup", 0, "tc-0", "pay0", "ek-cup-0");
+        ToolIntent ui1 = preparedIntent(unkRun, "b-cup", 1, "tc-1", "pay1", "ek-cup-1");
+        CommitResult uprep = store.commit(new RunCommit.PrepareToolBatch(
+                unkRun, u2.run().revision(), null, uf, EntryBatch.of(List.of()),
+                List.of(ui0, ui1), null, RunState.RUNNING, ExecutionPhase.EXECUTE_TOOLS,
+                checkpoint(unkRun, 3L, ExecutionPhase.EXECUTE_TOOLS, null, "b-cup"), List.of()));
+        CommitResult ur0 = store.commit(new RunCommit.RecordToolIntentRunning(
+                unkRun, uprep.run().revision(), null, uf, "b-cup", 0, 1, List.of()));
+        CommitResult ur1 = store.commit(new RunCommit.RecordToolIntentRunning(
+                unkRun, ur0.run().revision(), null, uf, "b-cup", 1, 1, List.of()));
+        CommitResult uu0 = store.commit(new RunCommit.CommitToolIntentResult(
+                unkRun, ur1.run().revision(), null, uf, "b-cup", 0, ToolIntentState.OUTCOME_UNKNOWN, null, List.of()));
+        CommitResult uu1 = store.commit(new RunCommit.CommitToolIntentResult(
+                unkRun, uu0.run().revision(), null, uf, "b-cup", 1, ToolIntentState.OUTCOME_UNKNOWN, null, List.of()));
+        CommitResult uRunUnk = store.commit(new RunCommit.AdvancePhase(
+                unkRun, uu1.run().revision(), null, uf, ExecutionPhase.EXECUTE_TOOLS, RunState.OUTCOME_UNKNOWN,
+                checkpoint(unkRun, 8L, ExecutionPhase.EXECUTE_TOOLS, null, "b-cup"), List.of()));
+
+        CancelResult cancelUnk = store.requestCancel(new CancelRequest(unkRun, "op-c-unk", "alice", "stop unk"));
+        assertTrue(cancelUnk.newlyRequested());
+        assertEquals(RunState.OUTCOME_UNKNOWN, cancelUnk.state());
+
+        ToolIntent resolved0 = new ToolIntent(
+                unkRun, "b-cup", 0, "tc-0", "pay0", JsonObject.empty(), "fp-pay0",
+                ReplayPolicy.NEVER, "ek-cup-0", ToolIntentState.SUCCEEDED, 1, uf.generation(),
+                ToolResult.text("ok0"), "ops", "confirmed", T0.plusSeconds(10), ToolOrigin.local());
+        // Trying to leave OUTCOME_UNKNOWN while intent 1 is still OUTCOME_UNKNOWN must fail.
+        assertThrows(
+                JaException.class,
+                () -> store.commit(new RunCommit.ResolveUnknownOutcome(
+                        unkRun, uRunUnk.run().revision(), null, fence("ops", 0L, T0.plusSeconds(120)),
+                        new OutcomeResolutionRequest(
+                                unkRun, "b-cup", 0, uRunUnk.run().revision(),
+                                OutcomeDisposition.CONFIRM_SUCCEEDED, "ops", "confirmed", "res-cup-0",
+                                ToolResult.text("ok0")),
+                        resolved0, RunState.RUNNING, ExecutionPhase.EXECUTE_TOOLS,
+                        checkpoint(unkRun, 9L, ExecutionPhase.EXECUTE_TOOLS, null, "b-cup"), List.of())));
+        // AUTHORIZE_RETRY under cancellation intent must also fail.
+        ToolIntent retry0 = new ToolIntent(
+                unkRun, "b-cup", 0, "tc-0", "pay0", JsonObject.empty(), "fp-pay0",
+                ReplayPolicy.NEVER, "ek-cup-0", ToolIntentState.PREPARED, 1, uf.generation(),
+                null, "ops", "retry", T0.plusSeconds(10), ToolOrigin.local());
+        assertThrows(
+                JaException.class,
+                () -> store.commit(new RunCommit.ResolveUnknownOutcome(
+                        unkRun, uRunUnk.run().revision(), null, fence("ops", 0L, T0.plusSeconds(120)),
+                        new OutcomeResolutionRequest(
+                                unkRun, "b-cup", 0, uRunUnk.run().revision(),
+                                OutcomeDisposition.AUTHORIZE_RETRY, "ops", "retry", "res-cup-retry", null),
+                        retry0, RunState.OUTCOME_UNKNOWN, ExecutionPhase.EXECUTE_TOOLS,
+                        checkpoint(unkRun, 9L, ExecutionPhase.EXECUTE_TOOLS, null, "b-cup"), List.of())));
+
+        // Resolving intent 0 while staying in OUTCOME_UNKNOWN succeeds, then resolving intent 1 allows exit.
+        CommitResult resFirst = store.commit(new RunCommit.ResolveUnknownOutcome(
+                unkRun, uRunUnk.run().revision(), null, fence("ops", 0L, T0.plusSeconds(120)),
+                new OutcomeResolutionRequest(
+                        unkRun, "b-cup", 0, uRunUnk.run().revision(),
+                        OutcomeDisposition.CONFIRM_SUCCEEDED, "ops", "confirmed", "res-cup-0",
+                        ToolResult.text("ok0")),
+                resolved0, RunState.OUTCOME_UNKNOWN, ExecutionPhase.EXECUTE_TOOLS,
+                checkpoint(unkRun, 9L, ExecutionPhase.EXECUTE_TOOLS, null, "b-cup"), List.of()));
+        assertEquals(RunState.OUTCOME_UNKNOWN, resFirst.run().state());
+
+        ToolIntent resolved1 = new ToolIntent(
+                unkRun, "b-cup", 1, "tc-1", "pay1", JsonObject.empty(), "fp-pay1",
+                ReplayPolicy.NEVER, "ek-cup-1", ToolIntentState.FAILED, 1, uf.generation(),
+                ToolResult.error("failed1"), "ops", "confirmed fail", T0.plusSeconds(11), ToolOrigin.local());
+        CommitResult resSecond = store.commit(new RunCommit.ResolveUnknownOutcome(
+                unkRun, resFirst.run().revision(), null, fence("ops", 0L, T0.plusSeconds(120)),
+                new OutcomeResolutionRequest(
+                        unkRun, "b-cup", 1, resFirst.run().revision(),
+                        OutcomeDisposition.TERMINATE_RUN, "ops", "confirmed fail", "res-cup-1", null),
+                resolved1, RunState.FAILED, ExecutionPhase.FINALIZE_RUN,
+                checkpoint(unkRun, 10L, ExecutionPhase.FINALIZE_RUN, null, "b-cup"), List.of()));
+        assertEquals(RunState.FAILED, resSecond.run().state());
+    }
+
+    /** Verifies batch findRunStatuses omits missing keys and projects live/cancelled/terminal runs. */
+    @Test
+    void findRunStatusesBatchesAndOmitsUnknownKeys() {
+        assertTrue(store.findRunStatuses(List.of()).isEmpty());
+
+        SessionKey k1 = new SessionKey("tenant-a", "user-1", "st-1");
+        SessionKey k2 = new SessionKey("tenant-b", "user-1", "st-2");
+        RunKey r1 = RunKey.of(k1, "run-1");
+        RunKey r2 = RunKey.of(k2, "run-2");
+        RunKey missing = RunKey.of(k1, "run-missing");
+        store.create(k1, "s1", Map.of());
+        store.create(k2, "s2", Map.of());
+        startRun(r1, 0L, null, List.of(), liveFence("o1", 1L, 300), "op-st-1", "fp-st-1");
+        CommitResult s2 = startRun(r2, 0L, null, List.of(), liveFence("o2", 1L, 300), "op-st-2", "fp-st-2");
+        store.requestCancel(new CancelRequest(r1, "c-st-1", "alice", "stop"));
+        store.commit(new RunCommit.FinishRun(
+                r2, s2.run().revision(), null, s2.run().fence(), EntryBatch.of(List.of()),
+                terminalCopy(s2.run(), RunState.COMPLETED, T0.plusSeconds(30)),
+                null, null, null, List.of()));
+
+        Map<RunKey, RunStatus> statuses = store.findRunStatuses(List.of(r1, r2, missing));
+        assertEquals(2, statuses.size());
+        assertTrue(statuses.get(r1).isCancelRequested());
+        assertFalse(statuses.get(r1).isTerminal());
+        assertTrue(statuses.get(r2).isTerminal());
+        assertEquals(RunState.COMPLETED, statuses.get(r2).state());
+        assertNull(statuses.get(missing));
+    }
+
+    /** Verifies purgeArchivedSessionsBefore enforces cutoff, batchSize, active/unknown, and parent guards. */
+    @Test
+    void purgeArchivedSessionsBeforeEnforcesSafetyGuards() {
+        Instant cutoff = T0.plusSeconds(100);
+
+        // 1. Eligible archived session (before cutoff, idle)
+        SessionKey oldIdle = new SessionKey("tenant-a", "user-1", "old-idle");
+        store.create(oldIdle, "old-idle", Map.of());
+        store.archive(oldIdle, T0.plusSeconds(10));
+
+        // 2. Second eligible archived session (before cutoff, completed run)
+        SessionKey oldCompleted = new SessionKey("tenant-a", "user-1", "old-completed");
+        RunKey oldRun = RunKey.of(oldCompleted, "r-done");
+        store.create(oldCompleted, "old-completed", Map.of());
+        CommitResult sDone = startRun(oldRun, 0L, null, List.of(), liveFence("o", 1L, 300), "op-oc", "fp-oc");
+        store.commit(new RunCommit.FinishRun(
+                oldRun, sDone.run().revision(), null, sDone.run().fence(), EntryBatch.of(List.of()),
+                terminalCopy(sDone.run(), RunState.COMPLETED, T0.plusSeconds(15)),
+                null, null, null, List.of()));
+        store.archive(oldCompleted, T0.plusSeconds(20));
+
+        // 3. Archived exactly at cutoff (must NOT be purged; strictly before)
+        SessionKey atCutoff = new SessionKey("tenant-a", "user-1", "at-cutoff");
+        store.create(atCutoff, "at-cutoff", Map.of());
+        store.archive(atCutoff, cutoff);
+
+        // 4. Unarchived session (must NOT be purged)
+        SessionKey unarchived = new SessionKey("tenant-a", "user-1", "unarchived");
+        store.create(unarchived, "unarchived", Map.of());
+
+        // 5. Archived parent whose child run is still unarchived/running (must be skipped!)
+        SessionKey oldParent = new SessionKey("tenant-a", "user-1", "old-parent");
+        RunKey parentRun = RunKey.of(oldParent, "r-parent");
+        store.create(oldParent, "old-parent", Map.of());
+        CommitResult sParent = startRun(parentRun, 0L, null, List.of(), liveFence("op", 1L, 300), "op-p", "fp-p");
+        store.admitChildRun(prepareChild(parentRun, 2, "live-child", "r-child", "op-ch", "fp-ch"));
+        store.commit(new RunCommit.FinishRun(
+                parentRun, sParent.run().revision(), null, sParent.run().fence(), EntryBatch.of(List.of()),
+                terminalCopy(sParent.run(), RunState.COMPLETED, T0.plusSeconds(5)),
+                null, null, null, List.of()));
+        store.archive(oldParent, T0.plusSeconds(5));
+
+        assertEquals(RetentionBatchResult.EMPTY, store.purgeArchivedSessionsBefore(cutoff, 0));
+        assertThrows(JaException.class, () -> store.purgeArchivedSessionsBefore(cutoff, -1));
+
+        // First batch size 2 inspects oldest two: oldParent (skipped) and oldIdle (purged).
+        RetentionBatchResult batch1 = store.purgeArchivedSessionsBefore(cutoff, 2);
+        assertEquals(2, batch1.inspected());
+        assertEquals(1, batch1.purged());
+        assertEquals(1, batch1.skipped());
+        assertTrue(store.find(oldParent).isPresent());
+        assertTrue(store.find(oldIdle).isEmpty());
+        assertTrue(store.find(oldCompleted).isPresent());
+
+        // Second batch inspects oldParent (still skipped) and oldCompleted (purged).
+        RetentionBatchResult batch2 = store.purgeArchivedSessionsBefore(cutoff, 10);
+        assertEquals(2, batch2.inspected());
+        assertEquals(1, batch2.purged());
+        assertEquals(1, batch2.skipped());
+        assertTrue(store.find(oldParent).isPresent());
+        assertTrue(store.find(oldCompleted).isEmpty());
+        assertTrue(store.find(atCutoff).isPresent());
+        assertTrue(store.find(unarchived).isPresent());
     }
 
     /** Creates a live execution fence anchored to the current UTC wall clock. */

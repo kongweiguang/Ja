@@ -21,54 +21,77 @@ import java.util.TimeZone;
 import javax.sql.DataSource;
 
 /**
- * Idempotent installer and shared JDBC helpers for the single {@code ja_skill} table.
+ * Idempotent installer, verifier, DDL generator, and shared JDBC helpers for the independent
+ * {@code ja_skill} schema and its {@code ja_schema_version} row.
  *
- * <p>Standard ANSI SQL is used for H2 and PostgreSQL while MySQL/MariaDB explicitly declares
+ * <p>Declarative {@link TableSpec} metadata drives both live installation and
+ * {@link #ddlScript(Dialect)} from a single source of truth so no hand-duplicated DDL can drift.
+ * Standard ANSI SQL is used for H2 and PostgreSQL while MySQL/MariaDB explicitly declares
  * {@code LONGTEXT} and {@code utf8mb4_0900_bin} {@code NO PAD} collation so distinct tenant,
- * namespace, and skill identifiers never collapse under case-insensitive or {@code PAD SPACE}
- * comparisons, matching {@code JdbcAgentSchema}.
+ * namespace, skill, and component identifiers never collapse under case-insensitive or
+ * {@code PAD SPACE} comparisons, keeping this module completely independent of
+ * {@code ja-agent-store-jdbc}.
  *
  * @author kongweiguang
  */
 public final class JdbcSkillSchema {
+    /** Shared component schema version tracking table. */
+    public static final String SCHEMA_VERSION_TABLE = "ja_schema_version";
+    /** Component identifier recorded in {@code ja_schema_version} for JDBC skills. */
+    public static final String COMPONENT = "agent-skills";
+    /** Current schema version expected and installed by this release. */
+    public static final int CURRENT_SCHEMA_VERSION = 1;
     /** Table name storing tenant- and namespace-partitioned skills. */
     public static final String TABLE_NAME = "ja_skill";
 
-    private static final List<String> REQUIRED_COLUMNS = List.of(
-            "tenant_id",
-            "namespace",
-            "name",
-            "description",
-            "body",
-            "disable_model_invocation",
-            "updated_at");
-    private static final List<String> IDENTITY_COLUMNS = List.of("tenant_id", "namespace", "name");
+    /**
+     * Supported relational dialects for generated {@code ja_skill} and {@code ja_schema_version}
+     * DDL scripts.
+     *
+     * @author kongweiguang
+     */
+    public enum Dialect {
+        /** H2 embedded database. */
+        H2,
+        /** PostgreSQL server. */
+        POSTGRESQL,
+        /** MySQL or MariaDB server. */
+        MYSQL
+    }
 
-    private static final String CREATE_TABLE_STANDARD = """
-            CREATE TABLE IF NOT EXISTS ja_skill (
-                tenant_id VARCHAR(128) NOT NULL,
-                namespace VARCHAR(128) NOT NULL,
-                name VARCHAR(64) NOT NULL,
-                description VARCHAR(1024) NOT NULL,
-                body TEXT NOT NULL,
-                disable_model_invocation BOOLEAN NOT NULL DEFAULT FALSE,
-                updated_at TIMESTAMP NOT NULL,
-                PRIMARY KEY (tenant_id, namespace, name)
-            )
-            """;
+    private static final int COMPONENT_WIDTH = 64;
+    private static final int TENANT_ID_WIDTH = 128;
+    private static final int NAMESPACE_WIDTH = 128;
+    private static final int NAME_WIDTH = 64;
+    private static final int DESCRIPTION_WIDTH = 1024;
 
-    private static final String CREATE_TABLE_MYSQL = """
-            CREATE TABLE IF NOT EXISTS ja_skill (
-                tenant_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
-                namespace VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
-                name VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
-                description VARCHAR(1024) NOT NULL,
-                body LONGTEXT NOT NULL,
-                disable_model_invocation BOOLEAN NOT NULL DEFAULT FALSE,
-                updated_at TIMESTAMP NOT NULL,
-                PRIMARY KEY (tenant_id, namespace, name)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin
-            """;
+    private static final TableSpec SCHEMA_VERSION_SPEC = new TableSpec(
+            SCHEMA_VERSION_TABLE,
+            List.of(
+                    new ColumnSpec("component", ColumnKind.VARCHAR, COMPONENT_WIDTH, false, false),
+                    new ColumnSpec("schema_version", ColumnKind.INTEGER, 0, false, false),
+                    new ColumnSpec("installed_at_ms", ColumnKind.BIGINT, 0, false, false)),
+            List.of("component"),
+            List.of("component"),
+            "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin");
+
+    private static final TableSpec SKILL_SPEC = new TableSpec(
+            TABLE_NAME,
+            List.of(
+                    new ColumnSpec("tenant_id", ColumnKind.VARCHAR, TENANT_ID_WIDTH, false, true),
+                    new ColumnSpec("namespace", ColumnKind.VARCHAR, NAMESPACE_WIDTH, false, true),
+                    new ColumnSpec("name", ColumnKind.VARCHAR, NAME_WIDTH, false, true),
+                    new ColumnSpec("description", ColumnKind.VARCHAR, DESCRIPTION_WIDTH, false, false),
+                    new ColumnSpec("body", ColumnKind.LONG_TEXT, 0, false, false),
+                    new ColumnSpec(
+                            "disable_model_invocation", ColumnKind.BOOLEAN_DEFAULT_FALSE, 0, false, false),
+                    new ColumnSpec("updated_at", ColumnKind.TIMESTAMP, 0, false, false)),
+            List.of("tenant_id", "namespace", "name"),
+            List.of("tenant_id", "namespace", "name"),
+            "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin");
+
+    private static final List<TableSpec> TABLES = List.of(SCHEMA_VERSION_SPEC, SKILL_SPEC);
+    private static final Map<String, TableSpec> TABLES_BY_NAME = indexTables(TABLES);
 
     private static final String MYSQL_COLLATION_QUERY =
             "SELECT c.COLUMN_NAME, c.COLLATION_NAME, p.PAD_ATTRIBUTE "
@@ -84,12 +107,15 @@ public final class JdbcSkillSchema {
     }
 
     /**
-     * Installs the {@code ja_skill} table if it does not already exist and verifies its columns,
-     * primary key, and MySQL {@code utf8mb4_0900_bin} {@code NO PAD} identity collations inside
-     * an explicit transaction boundary.
+     * Installs {@code ja_schema_version} and {@code ja_skill} idempotently, verifies columns,
+     * primary keys, and MySQL {@code utf8mb4_0900_bin} {@code NO PAD} identity collations, and
+     * records {@code component='agent-skills'} at version {@value #CURRENT_SCHEMA_VERSION}.
+     *
+     * <p>Validation executes before recording the version row so on databases like MySQL where DDL
+     * commits implicitly, an incompatible table can never be stamped as installed.
      *
      * @param dataSource target JDBC data source
-     * @throws SkillSourceException if schema installation or metadata verification fails
+     * @throws SkillSourceException if schema installation, version check, or verification fails
      */
     public static void install(DataSource dataSource) {
         Objects.requireNonNull(dataSource, "dataSource");
@@ -97,11 +123,16 @@ public final class JdbcSkillSchema {
             boolean originalAutoCommit = connection.getAutoCommit();
             connection.setAutoCommit(false);
             try {
-                String product = connection.getMetaData().getDatabaseProductName();
+                Dialect dialect = dialectFromProductName(
+                        connection.getMetaData().getDatabaseProductName());
+                rejectMismatchedSchemaVersion(connection, dialect);
                 try (Statement statement = connection.createStatement()) {
-                    statement.execute(createTableSql(product));
+                    for (TableSpec table : TABLES) {
+                        statement.execute(createTableSql(dialect, table.name()));
+                    }
                 }
-                verifySchema(connection, product);
+                verifySchema(connection, dialect, false);
+                upsertSchemaVersion(connection, System.currentTimeMillis());
                 connection.commit();
             } catch (SQLException | RuntimeException error) {
                 rollbackQuietly(connection, error);
@@ -115,13 +146,94 @@ public final class JdbcSkillSchema {
     }
 
     /**
+     * Verifies that {@code ja_schema_version} and {@code ja_skill} match the expected layout,
+     * MySQL {@code utf8mb4_0900_bin} {@code NO PAD} identity collations, and exact
+     * {@code component='agent-skills'} schema version {@value #CURRENT_SCHEMA_VERSION}.
+     *
+     * @param dataSource target JDBC data source
+     * @return {@code true} when both tables and the version row match this release
+     * @throws SkillSourceException when any table, constraint, collation, or version row fails
+     */
+    public static boolean verify(DataSource dataSource) {
+        Objects.requireNonNull(dataSource, "dataSource");
+        try (Connection connection = dataSource.getConnection()) {
+            Dialect dialect = dialectFromProductName(
+                    connection.getMetaData().getDatabaseProductName());
+            verifySchema(connection, dialect, true);
+            return true;
+        } catch (SQLException error) {
+            throw new SkillSourceException(safeSqlMessage("verify ja_skill schema", error), error);
+        }
+    }
+
+    /**
+     * Renders a complete, deterministic DDL script for {@code dialect} directly from the same
+     * declarative {@link TableSpec} metadata used by {@link #install(DataSource)}.
+     *
+     * <p>Emits {@code CREATE TABLE IF NOT EXISTS} statements for {@code ja_schema_version} and
+     * {@code ja_skill} followed by an idempotent version seed statement for
+     * {@code component='agent-skills'}.
+     *
+     * @param dialect target relational dialect
+     * @return complete SQL script with LF newlines
+     */
+    public static String ddlScript(Dialect dialect) {
+        Objects.requireNonNull(dialect, "dialect");
+        StringBuilder script = new StringBuilder(1024);
+        script.append("-- Ja 1.0 Agent Skills DDL (").append(dialect.name()).append(")\n");
+        script.append("-- Component: ").append(COMPONENT)
+                .append(", schema_version: ").append(CURRENT_SCHEMA_VERSION).append("\n\n");
+        for (TableSpec table : TABLES) {
+            String createSql = createTableSql(dialect, table.name());
+            script.append(stripTrailingNewline(createSql)).append(";\n\n");
+        }
+        script.append("-- Replace installed_at_ms (0) with deployment epoch millis if desired.\n");
+        script.append(schemaVersionSeedSql(dialect)).append('\n');
+        return script.toString();
+    }
+
+    /**
      * Selects the {@code CREATE TABLE IF NOT EXISTS ja_skill} DDL for the given database product.
      *
      * <p>MySQL and MariaDB require {@code LONGTEXT} and explicit {@code utf8mb4_0900_bin} binary
      * collation on all identity columns as well as the table default charset.
      */
     static String createTableSql(String productName) {
-        return isMysqlFamily(productName) ? CREATE_TABLE_MYSQL : CREATE_TABLE_STANDARD;
+        return createTableSql(dialectFromProductName(productName), TABLE_NAME);
+    }
+
+    /** Generates one {@code CREATE TABLE IF NOT EXISTS} statement from declarative specs. */
+    static String createTableSql(Dialect dialect, String tableName) {
+        Objects.requireNonNull(dialect, "dialect");
+        TableSpec spec = TABLES_BY_NAME.get(tableName);
+        if (spec == null) {
+            throw new IllegalArgumentException("Unknown skill schema table: " + tableName);
+        }
+        StringBuilder sql = new StringBuilder(384);
+        sql.append("CREATE TABLE IF NOT EXISTS ").append(spec.name()).append(" (\n");
+        List<String> items = new ArrayList<>(spec.columns().size() + 1);
+        for (ColumnSpec column : spec.columns()) {
+            items.add("    " + column.ddl(dialect));
+        }
+        items.add("    PRIMARY KEY (" + String.join(", ", spec.primaryKey()) + ")");
+        sql.append(String.join(",\n", items)).append("\n)");
+        if (dialect == Dialect.MYSQL) {
+            sql.append(' ').append(spec.mysqlTableOptions());
+        }
+        sql.append('\n');
+        return sql.toString();
+    }
+
+    /** Maps a JDBC database product name to a {@link Dialect} without external dependencies. */
+    static Dialect dialectFromProductName(String productName) {
+        if (isMysqlFamily(productName)) {
+            return Dialect.MYSQL;
+        }
+        String normalized = productName == null ? "" : productName.toLowerCase(Locale.ROOT);
+        if (normalized.contains("postgres")) {
+            return Dialect.POSTGRESQL;
+        }
+        return Dialect.H2;
     }
 
     /** Returns whether the JDBC database product name identifies MySQL or MariaDB. */
@@ -141,23 +253,137 @@ public final class JdbcSkillSchema {
                 && "NO PAD".equalsIgnoreCase(padAttribute.trim());
     }
 
-    /** Verifies required columns, NOT NULL constraints, primary key order, and MySQL collation. */
-    private static void verifySchema(Connection connection, String productName) throws SQLException {
-        boolean mysql = isMysqlFamily(productName);
-        TableRef tableRef = resolveTable(connection, mysql);
-        verifyColumns(connection, tableRef);
-        verifyPrimaryKey(connection, tableRef);
-        if (mysql) {
-            verifyMysqlExactIdentityCollation(connection, tableRef);
+    /** Produces the dialect-specific idempotent seed upsert for {@code ja_schema_version}. */
+    private static String schemaVersionSeedSql(Dialect dialect) {
+        return switch (dialect) {
+            case H2 -> "MERGE INTO " + SCHEMA_VERSION_TABLE
+                    + " (component, schema_version, installed_at_ms) KEY (component) VALUES ('"
+                    + COMPONENT + "', " + CURRENT_SCHEMA_VERSION + ", 0);";
+            case POSTGRESQL -> "INSERT INTO " + SCHEMA_VERSION_TABLE
+                    + " (component, schema_version, installed_at_ms) VALUES ('"
+                    + COMPONENT + "', " + CURRENT_SCHEMA_VERSION + ", 0)"
+                    + " ON CONFLICT (component) DO UPDATE SET"
+                    + " schema_version = EXCLUDED.schema_version,"
+                    + " installed_at_ms = EXCLUDED.installed_at_ms;";
+            case MYSQL -> "INSERT INTO " + SCHEMA_VERSION_TABLE
+                    + " (component, schema_version, installed_at_ms) VALUES ('"
+                    + COMPONENT + "', " + CURRENT_SCHEMA_VERSION + ", 0)"
+                    + " ON DUPLICATE KEY UPDATE"
+                    + " schema_version = VALUES(schema_version),"
+                    + " installed_at_ms = VALUES(installed_at_ms);";
+            default -> throw new IllegalStateException("Unexpected skill schema dialect: " + dialect);
+        };
+    }
+
+    /** Verifies every declared table, required NOT NULL columns, PK order, collation, and version. */
+    private static void verifySchema(
+            Connection connection, Dialect dialect, boolean requireVersionRow)
+            throws SQLException {
+        boolean mysql = dialect == Dialect.MYSQL;
+        for (TableSpec spec : TABLES) {
+            TableRef tableRef = resolveTable(connection, spec.name(), mysql);
+            verifyColumns(connection, tableRef, spec);
+            verifyPrimaryKey(connection, tableRef, spec);
+            if (mysql) {
+                verifyMysqlExactIdentityCollation(connection, tableRef, spec);
+            }
+        }
+        verifySchemaVersionRow(connection, requireVersionRow);
+    }
+
+    /** Fails fast before DDL if an already-installed {@code ja_schema_version} row diverges. */
+    private static void rejectMismatchedSchemaVersion(Connection connection, Dialect dialect)
+            throws SQLException {
+        TableRef existing = findTable(connection, SCHEMA_VERSION_TABLE, dialect == Dialect.MYSQL);
+        if (existing == null) {
+            return;
+        }
+        verifyColumns(connection, existing, SCHEMA_VERSION_SPEC);
+        verifyPrimaryKey(connection, existing, SCHEMA_VERSION_SPEC);
+        if (dialect == Dialect.MYSQL) {
+            verifyMysqlExactIdentityCollation(connection, existing, SCHEMA_VERSION_SPEC);
+        }
+        verifySchemaVersionRow(connection, false);
+    }
+
+    /** Checks {@code component='agent-skills'} against {@link #CURRENT_SCHEMA_VERSION}. */
+    private static void verifySchemaVersionRow(Connection connection, boolean requireVersionRow)
+            throws SQLException {
+        String sql = "SELECT schema_version FROM " + SCHEMA_VERSION_TABLE
+                + " WHERE component = ?";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, COMPONENT);
+            try (ResultSet rows = statement.executeQuery()) {
+                if (!rows.next()) {
+                    if (requireVersionRow) {
+                        throw new SkillSourceException(
+                                "Missing schema version row in " + SCHEMA_VERSION_TABLE
+                                        + " for component '" + COMPONENT + "'");
+                    }
+                    return;
+                }
+                int version = rows.getInt("schema_version");
+                if (version != CURRENT_SCHEMA_VERSION) {
+                    throw new SkillSourceException(
+                            "Schema version mismatch for component '" + COMPONENT
+                                    + "': expected " + CURRENT_SCHEMA_VERSION
+                                    + " but found " + version);
+                }
+            }
         }
     }
 
-    /** Resolves the physical {@code ja_skill} table within the connection's active namespace. */
-    private static TableRef resolveTable(Connection connection, boolean mysql) throws SQLException {
+    /**
+     * Portably upserts {@code ('agent-skills', CURRENT_SCHEMA_VERSION, installedAtMs)} using
+     * update-then-insert so H2, PostgreSQL, MySQL, and other JDBC databases behave identically.
+     */
+    private static void upsertSchemaVersion(Connection connection, long installedAtMs)
+            throws SQLException {
+        String updateSql = "UPDATE " + SCHEMA_VERSION_TABLE
+                + " SET schema_version = ?, installed_at_ms = ? WHERE component = ?";
+        try (PreparedStatement update = connection.prepareStatement(updateSql)) {
+            update.setInt(1, CURRENT_SCHEMA_VERSION);
+            update.setLong(2, installedAtMs);
+            update.setString(3, COMPONENT);
+            if (update.executeUpdate() == 1) {
+                return;
+            }
+        }
+        String insertSql = "INSERT INTO " + SCHEMA_VERSION_TABLE
+                + " (component, schema_version, installed_at_ms) VALUES (?, ?, ?)";
+        try (PreparedStatement insert = connection.prepareStatement(insertSql)) {
+            insert.setString(1, COMPONENT);
+            insert.setInt(2, CURRENT_SCHEMA_VERSION);
+            insert.setLong(3, installedAtMs);
+            insert.executeUpdate();
+        } catch (SQLException error) {
+            if (JdbcSkillWriter.isUniqueViolation(error)) {
+                verifySchemaVersionRow(connection, true);
+                return;
+            }
+            throw error;
+        }
+    }
+
+    /** Resolves a required physical table within the connection's active namespace. */
+    private static TableRef resolveTable(Connection connection, String tableName, boolean mysql)
+            throws SQLException {
+        TableRef ref = findTable(connection, tableName, mysql);
+        if (ref == null) {
+            String expectedName = storedIdentifier(connection.getMetaData(), tableName);
+            throw new SkillSourceException(
+                    "Missing required table " + expectedName + " in active schema");
+        }
+        return ref;
+    }
+
+    /** Probes for a physical table within the connection's active namespace, returning {@code null} if absent. */
+    private static TableRef findTable(Connection connection, String tableName, boolean mysql)
+            throws SQLException {
         DatabaseMetaData metadata = connection.getMetaData();
         String currentCatalog = connection.getCatalog();
         String currentSchema = connection.getSchema();
-        String expectedName = storedIdentifier(metadata, TABLE_NAME);
+        String expectedName = storedIdentifier(metadata, tableName);
         Map<TableRef, TableRef> matches = new LinkedHashMap<>();
         try (ResultSet rows = metadata.getTables(null, null, null, null)) {
             while (rows.next()) {
@@ -173,17 +399,18 @@ public final class JdbcSkillSchema {
             }
         }
         if (matches.isEmpty()) {
-            throw new SkillSourceException("Missing required table " + expectedName + " in active schema");
+            return null;
         }
         if (matches.size() > 1) {
             throw new SkillSourceException(
-                    "Ambiguous table in current schema: " + TABLE_NAME + " matches " + matches.keySet());
+                    "Ambiguous table in current schema: " + tableName + " matches " + matches.keySet());
         }
         return matches.values().iterator().next();
     }
 
-    /** Ensures every required column exists on {@code ja_skill} and enforces {@code NOT NULL}. */
-    private static void verifyColumns(Connection connection, TableRef tableRef) throws SQLException {
+    /** Ensures every required column exists on {@code spec.name()} and enforces {@code NOT NULL}. */
+    private static void verifyColumns(
+            Connection connection, TableRef tableRef, TableSpec spec) throws SQLException {
         DatabaseMetaData metadata = connection.getMetaData();
         String pattern = escapePattern(tableRef.table(), metadata);
         Map<String, Boolean> nullableByColumn = new LinkedHashMap<>();
@@ -201,20 +428,23 @@ public final class JdbcSkillSchema {
                 }
             }
         }
-        for (String required : REQUIRED_COLUMNS) {
-            Boolean nullable = nullableByColumn.get(required);
+        for (ColumnSpec required : spec.columns()) {
+            Boolean nullable = nullableByColumn.get(required.name());
             if (nullable == null) {
-                throw new SkillSourceException("Missing required column on " + TABLE_NAME + ": " + required);
-            }
-            if (nullable) {
                 throw new SkillSourceException(
-                        "Invalid nullable column on " + TABLE_NAME + ": " + required + " must be NOT NULL");
+                        "Missing required column on " + spec.name() + ": " + required.name());
+            }
+            if (!required.nullable() && nullable) {
+                throw new SkillSourceException(
+                        "Invalid nullable column on " + spec.name() + ": "
+                                + required.name() + " must be NOT NULL");
             }
         }
     }
 
-    /** Requires the composite primary key to match {@code (tenant_id, namespace, name)} in order. */
-    private static void verifyPrimaryKey(Connection connection, TableRef tableRef) throws SQLException {
+    /** Requires the table's primary key columns to match {@code spec.primaryKey()} in order. */
+    private static void verifyPrimaryKey(
+            Connection connection, TableRef tableRef, TableSpec spec) throws SQLException {
         DatabaseMetaData metadata = connection.getMetaData();
         List<PrimaryKeyColumn> columns = new ArrayList<>();
         try (ResultSet rows = metadata.getPrimaryKeys(
@@ -231,24 +461,24 @@ public final class JdbcSkillSchema {
         }
         if (columns.isEmpty()) {
             throw new SkillSourceException(
-                    "Missing primary key on " + TABLE_NAME + ": expected ("
-                            + String.join(",", IDENTITY_COLUMNS) + ")");
+                    "Missing primary key on " + spec.name() + ": expected ("
+                            + String.join(",", spec.primaryKey()) + ")");
         }
         List<String> actual = columns.stream()
                 .sorted(Comparator.comparingInt(PrimaryKeyColumn::position))
                 .map(PrimaryKeyColumn::column)
                 .toList();
-        if (!actual.equals(IDENTITY_COLUMNS)) {
+        if (!actual.equals(spec.primaryKey())) {
             throw new SkillSourceException(
-                    "Invalid primary key on " + TABLE_NAME + ": expected ("
-                            + String.join(",", IDENTITY_COLUMNS) + ") but found ("
+                    "Invalid primary key on " + spec.name() + ": expected ("
+                            + String.join(",", spec.primaryKey()) + ") but found ("
                             + String.join(",", actual) + ")");
         }
     }
 
-    /** Verifies {@code tenant_id}, {@code namespace}, and {@code name} use {@code utf8mb4_0900_bin} NO PAD. */
-    private static void verifyMysqlExactIdentityCollation(Connection connection, TableRef tableRef)
-            throws SQLException {
+    /** Verifies every identity column on {@code spec.name()} uses {@code utf8mb4_0900_bin} NO PAD. */
+    private static void verifyMysqlExactIdentityCollation(
+            Connection connection, TableRef tableRef, TableSpec spec) throws SQLException {
         String schema = hasText(tableRef.schema())
                 ? tableRef.schema()
                 : hasText(tableRef.catalog())
@@ -273,19 +503,33 @@ public final class JdbcSkillSchema {
         }
         if (collations.isEmpty()) {
             throw new SkillSourceException(
-                    "Cannot verify MySQL identity collation for table: " + TABLE_NAME);
+                    "Cannot verify MySQL identity collation for table: " + spec.name());
         }
-        for (String column : IDENTITY_COLUMNS) {
+        for (String column : spec.identityColumns()) {
             CollationRecord info = collations.get(column);
             if (info == null || !isNoPadIdentityCollation(info.collationName(), info.padAttribute())) {
                 throw new SkillSourceException(
-                        "Invalid MySQL identity column collation on " + TABLE_NAME + "." + column
+                        "Invalid MySQL identity column collation on " + spec.name() + "." + column
                                 + ": expected no-pad binary collation utf8mb4_0900_bin but found "
                                 + (info == null ? null : info.collationName())
                                 + " (PAD_ATTRIBUTE="
                                 + (info == null ? null : info.padAttribute()) + ")");
             }
         }
+    }
+
+    /** Indexes table specifications by logical lowercase table name preserving declaration order. */
+    private static Map<String, TableSpec> indexTables(List<TableSpec> tables) {
+        Map<String, TableSpec> map = new LinkedHashMap<>(tables.size());
+        for (TableSpec table : tables) {
+            map.put(table.name(), table);
+        }
+        return Map.copyOf(map);
+    }
+
+    /** Removes a single trailing LF newline so generated scripts append semicolons cleanly. */
+    private static String stripTrailingNewline(String sql) {
+        return sql.endsWith("\n") ? sql.substring(0, sql.length() - 1) : sql;
     }
 
     /** Converts a logical lowercase identifier into the driver's stored identifier casing. */
@@ -404,6 +648,58 @@ public final class JdbcSkillSchema {
         } catch (SQLException ignored) {
             // Connection may already be broken; avoid masking the primary outcome.
         }
+    }
+
+    /** Physical column kind used to derive dialect-specific DDL from a single declaration. */
+    private enum ColumnKind {
+        VARCHAR,
+        INTEGER,
+        BIGINT,
+        LONG_TEXT,
+        BOOLEAN_DEFAULT_FALSE,
+        TIMESTAMP
+    }
+
+    /** Declarative column specification shared between DDL rendering and metadata verification. */
+    private record ColumnSpec(
+            String name,
+            ColumnKind kind,
+            int width,
+            boolean nullable,
+            boolean mysqlExplicitIdentityCollation) {
+        private String ddl(Dialect dialect) {
+            StringBuilder builder = new StringBuilder(name).append(' ');
+            switch (kind) {
+                case VARCHAR -> {
+                    builder.append("VARCHAR(").append(width).append(')');
+                    if (dialect == Dialect.MYSQL && mysqlExplicitIdentityCollation) {
+                        builder.append(" CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin");
+                    }
+                }
+                case INTEGER -> builder.append("INTEGER");
+                case BIGINT -> builder.append("BIGINT");
+                case LONG_TEXT -> builder.append(dialect == Dialect.MYSQL ? "LONGTEXT" : "TEXT");
+                case BOOLEAN_DEFAULT_FALSE -> {
+                    builder.append("BOOLEAN NOT NULL DEFAULT FALSE");
+                    return builder.toString();
+                }
+                case TIMESTAMP -> builder.append("TIMESTAMP");
+                default -> throw new IllegalStateException("Unexpected column kind: " + kind);
+            }
+            if (!nullable) {
+                builder.append(" NOT NULL");
+            }
+            return builder.toString();
+        }
+    }
+
+    /** Declarative table specification driving DDL generation, installation, and verification. */
+    private record TableSpec(
+            String name,
+            List<ColumnSpec> columns,
+            List<String> primaryKey,
+            List<String> identityColumns,
+            String mysqlTableOptions) {
     }
 
     /** One primary key column and its one-based ordinal position. */

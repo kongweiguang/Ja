@@ -4,10 +4,12 @@ package io.github.kongweiguang.ja.agent.store.jdbc.execution;
 import io.github.kongweiguang.ja.agent.execution.intent.ToolIntent;
 import io.github.kongweiguang.ja.agent.execution.intent.ToolIntentState;
 import io.github.kongweiguang.ja.agent.run.RunKey;
-import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
-import io.github.kongweiguang.ja.agent.tool.ToolResult;
+import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.store.jdbc.JdbcCodec;
 import io.github.kongweiguang.ja.agent.store.jdbc.JdbcValues;
+import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
+import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
+import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -32,7 +34,7 @@ public final class JdbcToolIntentDao {
             "tenant_id, user_id, session_id, run_id, batch_id, call_index, tool_call_id, "
                     + "tool_name, execution_key, intent_state, attempt, generation, arguments_json, "
                     + "tool_fingerprint, replay_policy, result_json, resolution_actor, "
-                    + "resolution_reason, updated_at_ms";
+                    + "resolution_reason, tool_origin_json, updated_at_ms";
 
     private static final String SELECT_ONE =
             "SELECT " + SELECT_COLUMNS + " FROM ja_tool_intent "
@@ -55,11 +57,17 @@ public final class JdbcToolIntentDao {
                     + "FROM ja_tool_intent "
                     + "WHERE tenant_id = ? AND user_id = ? AND session_id = ? AND execution_key = ?";
 
+    private static final String EXISTS_OUTCOME_UNKNOWN_FOR_SESSION =
+            "SELECT 1 FROM ja_tool_intent "
+                    + "WHERE tenant_id = ? AND user_id = ? AND session_id = ? "
+                    + "AND intent_state = 'OUTCOME_UNKNOWN' LIMIT 1";
+
     private static final String UPDATE_INTENT =
             "UPDATE ja_tool_intent SET tool_call_id = ?, tool_name = ?, execution_key = ?, "
                     + "intent_state = ?, attempt = ?, generation = ?, arguments_json = ?, "
                     + "tool_fingerprint = ?, replay_policy = ?, result_json = ?, "
-                    + "resolution_actor = ?, resolution_reason = ?, updated_at_ms = ? "
+                    + "resolution_actor = ?, resolution_reason = ?, tool_origin_json = ?, "
+                    + "updated_at_ms = ? "
                     + "WHERE tenant_id = ? AND user_id = ? AND session_id = ? "
                     + "AND run_id = ? AND batch_id = ? AND call_index = ?";
 
@@ -68,8 +76,8 @@ public final class JdbcToolIntentDao {
                     + "tenant_id, user_id, session_id, run_id, batch_id, call_index, tool_call_id, "
                     + "tool_name, execution_key, intent_state, attempt, generation, arguments_json, "
                     + "tool_fingerprint, replay_policy, result_json, resolution_actor, "
-                    + "resolution_reason, created_at_ms, updated_at_ms"
-                    + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                    + "resolution_reason, tool_origin_json, created_at_ms, updated_at_ms"
+                    + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
     private final JdbcCodec codec;
 
@@ -102,6 +110,19 @@ public final class JdbcToolIntentDao {
         }
     }
 
+    /** Returns {@code true} when any intent in {@code sessionKey} remains {@code OUTCOME_UNKNOWN}. */
+    public boolean hasOutcomeUnknownForSession(Connection connection, SessionKey sessionKey)
+            throws SQLException {
+        Objects.requireNonNull(sessionKey, "sessionKey");
+        try (PreparedStatement statement = connection.prepareStatement(
+                EXISTS_OUTCOME_UNKNOWN_FOR_SESSION)) {
+            JdbcValues.bindSessionKey(statement, 1, sessionKey);
+            try (ResultSet rows = statement.executeQuery()) {
+                return rows.next();
+            }
+        }
+    }
+
     /** Inserts or updates one intent row while preserving its original {@code created_at_ms}. */
     public void upsert(Connection connection, ToolIntent intent, Instant now) throws SQLException {
         Objects.requireNonNull(intent, "intent");
@@ -110,6 +131,7 @@ public final class JdbcToolIntentDao {
         String resultJson = intent.result() == null
                 ? null
                 : codec.encodeToolResult(intent.result());
+        String originJson = codec.encodeToolOrigin(intent.origin());
         try (PreparedStatement update = connection.prepareStatement(UPDATE_INTENT)) {
             update.setString(1, intent.toolCallId());
             update.setString(2, intent.toolName());
@@ -123,10 +145,11 @@ public final class JdbcToolIntentDao {
             JdbcValues.setNullableString(update, 10, resultJson);
             JdbcValues.setNullableString(update, 11, intent.resolutionActor());
             JdbcValues.setNullableString(update, 12, intent.resolutionReason());
-            update.setLong(13, intent.updatedAt().toEpochMilli());
-            JdbcValues.bindRunKey(update, 14, intent.run());
-            update.setString(18, intent.batchId());
-            update.setInt(19, intent.callIndex());
+            update.setString(13, originJson);
+            update.setLong(14, intent.updatedAt().toEpochMilli());
+            JdbcValues.bindRunKey(update, 15, intent.run());
+            update.setString(19, intent.batchId());
+            update.setInt(20, intent.callIndex());
             if (update.executeUpdate() > 0) {
                 return;
             }
@@ -147,8 +170,9 @@ public final class JdbcToolIntentDao {
             JdbcValues.setNullableString(insert, 16, resultJson);
             JdbcValues.setNullableString(insert, 17, intent.resolutionActor());
             JdbcValues.setNullableString(insert, 18, intent.resolutionReason());
-            insert.setLong(19, now.toEpochMilli());
-            insert.setLong(20, intent.updatedAt().toEpochMilli());
+            insert.setString(19, originJson);
+            insert.setLong(20, now.toEpochMilli());
+            insert.setLong(21, intent.updatedAt().toEpochMilli());
             insert.executeUpdate();
         }
     }
@@ -206,6 +230,10 @@ public final class JdbcToolIntentDao {
     private ToolIntent mapRow(ResultSet row) throws SQLException {
         String resultJson = JdbcValues.readLargeText(row, "result_json");
         ToolResult result = resultJson == null ? null : codec.decodeToolResult(resultJson);
+        String originJson = JdbcValues.readLargeText(row, "tool_origin_json");
+        ToolOrigin origin = originJson == null
+                ? ToolOrigin.local()
+                : codec.decodeToolOrigin(originJson);
         return new ToolIntent(
                 JdbcValues.readRunKey(row),
                 row.getString("batch_id"),
@@ -222,6 +250,7 @@ public final class JdbcToolIntentDao {
                 result,
                 row.getString("resolution_actor"),
                 JdbcValues.readLargeText(row, "resolution_reason"),
-                JdbcValues.getInstantMs(row, "updated_at_ms"));
+                JdbcValues.getInstantMs(row, "updated_at_ms"),
+                origin);
     }
 }

@@ -5,7 +5,10 @@ import io.github.kongweiguang.ja.agent.governance.LoopGuardPolicy;
 import io.github.kongweiguang.ja.agent.governance.RunBudget;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.subrun.SubRunPolicy;
+import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
+import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
+import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.model.PromptCachePolicy;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
@@ -36,6 +39,8 @@ import java.util.Set;
  * @param thinkingLevel frozen default reasoning effort
  * @param subRunPolicy frozen child-run policy
  * @param outputContractId optional effective output contract id; blank normalizes to null
+ * @param maxTokens optional effective maximum output token override; must be positive when set
+ * @param temperature optional effective sampling temperature override; must be finite and non-negative when set
  */
 public record RunProfileSnapshot(
         String profileId,
@@ -52,10 +57,12 @@ public record RunProfileSnapshot(
         PromptCachePolicy cachePolicy,
         ThinkingLevel thinkingLevel,
         SubRunPolicy subRunPolicy,
-        String outputContractId) {
+        String outputContractId,
+        Integer maxTokens,
+        Double temperature) {
     /**
-     * Validates frozen identity and policy references, enforces defensive immutability, and keeps
-     * {@code defaultModel} inside {@code candidateModels}.
+     * Validates frozen identity, sampling bounds, and policy references, enforces defensive
+     * immutability, and keeps {@code defaultModel} inside {@code candidateModels}.
      */
     public RunProfileSnapshot {
         profileId = RunProfile.requireNonBlank(profileId, "profileId");
@@ -73,11 +80,68 @@ public record RunProfileSnapshot(
         Objects.requireNonNull(thinkingLevel, "thinkingLevel");
         Objects.requireNonNull(subRunPolicy, "subRunPolicy");
         outputContractId = RunProfile.normalizeOptional(outputContractId);
+        if (maxTokens != null && maxTokens <= 0) {
+            throw JaException.invalidArgument("maxTokens must be positive");
+        }
+        if (temperature != null && (!Double.isFinite(temperature) || temperature < 0.0)) {
+            throw JaException.invalidArgument("temperature must be finite and non-negative");
+        }
     }
 
-    /** Freezes a {@link RunProfile} directly for admission without per-run overrides. */
+    /**
+     * Backward-compatible constructor delegating {@code maxTokens} and {@code temperature} as
+     * {@code null} for callers that do not capture per-run sampling overrides yet.
+     */
+    public RunProfileSnapshot(
+            String profileId,
+            String version,
+            String fingerprint,
+            SessionKey sessionKey,
+            ModelRef defaultModel,
+            List<ModelRef> candidateModels,
+            Set<String> allowedTools,
+            Set<String> mcpServerIds,
+            RunBudget budget,
+            ToolExecutionPolicy toolExecutionPolicy,
+            LoopGuardPolicy loopGuardPolicy,
+            PromptCachePolicy cachePolicy,
+            ThinkingLevel thinkingLevel,
+            SubRunPolicy subRunPolicy,
+            String outputContractId) {
+        this(
+                profileId,
+                version,
+                fingerprint,
+                sessionKey,
+                defaultModel,
+                candidateModels,
+                allowedTools,
+                mcpServerIds,
+                budget,
+                toolExecutionPolicy,
+                loopGuardPolicy,
+                cachePolicy,
+                thinkingLevel,
+                subRunPolicy,
+                outputContractId,
+                null,
+                null);
+    }
+
+    /** Freezes a {@link RunProfile} directly for admission without per-run sampling overrides. */
     public static RunProfileSnapshot fromProfile(
             RunProfile profile, String version, String fingerprint, SessionKey sessionKey) {
+        return fromProfile(profile, version, fingerprint, sessionKey, null, null);
+    }
+
+    /** Freezes a {@link RunProfile} along with effective per-run sampling overrides. */
+    public static RunProfileSnapshot fromProfile(
+            RunProfile profile,
+            String version,
+            String fingerprint,
+            SessionKey sessionKey,
+            Integer maxTokens,
+            Double temperature) {
         Objects.requireNonNull(profile, "profile");
         return new RunProfileSnapshot(
                 profile.id(),
@@ -94,7 +158,9 @@ public record RunProfileSnapshot(
                 profile.cachePolicy(),
                 profile.thinkingLevel(),
                 profile.subRunPolicy(),
-                profile.defaultOutputContractId());
+                profile.defaultOutputContractId(),
+                maxTokens,
+                temperature);
     }
 
     /** Returns whether the given model reference is allowed by this frozen snapshot. */
@@ -114,12 +180,47 @@ public record RunProfileSnapshot(
     }
 
     /**
+     * Returns whether a tool with the given name and authoritative origin is permitted by this
+     * snapshot's {@link #allowedTools()} and {@link #mcpServerIds()} ceilings.
+     *
+     * <p>Non-MCP origins are governed strictly by {@link #allowedTools()} and are never blocked by
+     * {@link #mcpServerIds()}; MCP origins must match an allowed server id when non-empty.
+     */
+    public boolean permits(String toolName, ToolOrigin origin) {
+        Objects.requireNonNull(toolName, "toolName");
+        Objects.requireNonNull(origin, "origin");
+        return isToolAllowed(toolName) && isOriginAllowed(mcpServerIds, origin);
+    }
+
+    /** Returns whether the given tool is permitted using its declared name and authoritative origin. */
+    public boolean permits(AgentTool tool) {
+        Objects.requireNonNull(tool, "tool");
+        return permits(tool.definition().name(), tool.origin());
+    }
+
+    /** Shared origin-based MCP server enforcement reused by both {@link RunProfile} and snapshots. */
+    static boolean isOriginAllowed(Set<String> mcpServerIds, ToolOrigin origin) {
+        if (mcpServerIds.isEmpty()) {
+            return true;
+        }
+        return switch (origin) {
+            case ToolOrigin.Mcp mcp -> mcpServerIds.contains(mcp.serverId());
+            case ToolOrigin.Local ignored -> true;
+            case ToolOrigin.Extension ignored -> true;
+        };
+    }
+
+    /**
      * Returns whether a tool following standard MCP naming conventions ({@code mcp_<serverId>_*}
      * or {@code mcp.<serverId>.*}) is permitted by {@link #mcpServerIds()}.
      *
      * <p>An empty {@code mcpServerIds} set imposes no server-level restriction. Non-MCP tools
      * return {@code true} and remain governed by {@link #isToolAllowed(String)}.
+     *
+     * @deprecated Authoritative authorization must use {@link #permits(String, ToolOrigin)} or
+     *     {@link #permits(AgentTool)} so custom MCP tool names cannot bypass server ceilings.
      */
+    @Deprecated(forRemoval = false)
     public boolean isMcpToolAllowed(String toolName) {
         return isMcpToolAllowed(mcpServerIds, toolName);
     }

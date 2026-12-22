@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.internal;
 
+import io.github.kongweiguang.ja.agent.governance.PendingQueuePolicy;
 import io.github.kongweiguang.ja.ai.model.UserMessage;
 import java.util.List;
 import java.util.Optional;
@@ -11,7 +12,17 @@ import java.util.Optional;
  * @author kongweiguang
  */
 public final class FollowUpQueue {
-    private final PendingMessageQueue delegate = new PendingMessageQueue();
+    private final PendingMessageQueue delegate;
+
+    /** Creates a follow-up queue using {@link PendingQueuePolicy#defaults()}. */
+    public FollowUpQueue() {
+        this(PendingQueuePolicy.defaults());
+    }
+
+    /** Creates a follow-up queue bounded by the supplied policy. */
+    public FollowUpQueue(PendingQueuePolicy policy) {
+        this.delegate = new PendingMessageQueue(policy);
+    }
 
     /** Appends one follow-up message. */
     public void enqueue(UserMessage message) {
@@ -41,6 +52,11 @@ public final class FollowUpQueue {
     /** Returns the pending follow-up count. */
     public int size() {
         return delegate.size();
+    }
+
+    /** Returns the cumulative estimated bytes currently queued. */
+    public long totalBytes() {
+        return delegate.totalBytes();
     }
 
     /** Returns whether no follow-up is pending. */

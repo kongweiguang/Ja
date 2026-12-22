@@ -5,6 +5,7 @@ import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.tool.ToolFlags;
+import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
 import io.github.kongweiguang.ja.agent.workspace.WorkspaceProvider;
@@ -57,6 +58,12 @@ public final class ReadFileTool implements AgentTool {
     @Override
     public ToolFlags flags() {
         return flags;
+    }
+
+    /** Identifies this tool as contributed by {@code ja.workspace} for policy and drift checks. */
+    @Override
+    public ToolOrigin origin() {
+        return WorkspaceToolSupport.WORKSPACE_ORIGIN;
     }
 
     /** Binds static tool preflight fingerprints to the provider's mode and policy digest. */

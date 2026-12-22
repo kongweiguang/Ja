@@ -349,9 +349,12 @@ public final class GoogleGeminiProvider extends AbstractStreamingProvider {
                 if (!call.id().isBlank()) {
                     functionCall.put("id", call.id());
                 }
-                parts.add(JsonObject.builder()
-                        .put("functionCall", functionCall.build())
-                        .build());
+                JsonObject.Builder part = JsonObject.builder()
+                        .put("functionCall", functionCall.build());
+                if (call.thoughtSignature() != null && !call.thoughtSignature().isBlank()) {
+                    part.put("thoughtSignature", call.thoughtSignature());
+                }
+                parts.add(part.build());
             } else {
                 throw JaException.invalidArgument("Unsupported Gemini assistant content block");
             }
@@ -697,9 +700,11 @@ public final class GoogleGeminiProvider extends AbstractStreamingProvider {
     private final class GeminiParser implements StreamParser {
         private final AssistantMessageAccumulator accumulator;
         private OpenBlockKind openKind = OpenBlockKind.NONE;
+        private final List<Integer> toolCallIndices = new ArrayList<>();
         private int openIndex = -1;
         private int callIndex;
         private boolean hasToolCalls;
+        private boolean terminalReasonReceived;
         private StopReason stopReason = StopReason.STOP;
         private String responseId;
         private long inputTokens;
@@ -754,14 +759,24 @@ public final class GoogleGeminiProvider extends AbstractStreamingProvider {
                 StopReason mapped = mapFinishReason(finishReason);
                 if (mapped != null) {
                     stopReason = mapped;
+                    terminalReasonReceived = true;
                 }
             }
         }
 
-        /** Closes any open block and finalizes accumulated Gemini usage and stop reason. */
+        /**
+         * Closes any open block, requires an explicit terminal finishReason, and finalizes
+         * accumulated Gemini usage and stop reason.
+         *
+         * <p>Treating premature EOF without a finishReason as {@code C0200} prevents truncated
+         * responses or tool calls from being committed and executed as complete turns.
+         */
         @Override
         public AssistantMessage complete() {
             closeOpenBlock();
+            if (!terminalReasonReceived) {
+                throw JaException.protocolError("Gemini SSE stream ended without a finishReason");
+            }
             long total = totalTokens != 0L ? totalTokens : Math.addExact(inputTokens, outputTokens);
             Usage usage = new Usage(
                     inputTokens,
@@ -774,6 +789,18 @@ public final class GoogleGeminiProvider extends AbstractStreamingProvider {
                     ? StopReason.TOOL_USE
                     : stopReason;
             return accumulator.complete(finalReason, usage, responseId);
+        }
+
+        /** Invalidates previously emitted tool calls when the stream ends without a finishReason. */
+        @Override
+        public void onError(JaException error) {
+            if (terminalReasonReceived) {
+                return;
+            }
+            String reason = "Incomplete Gemini response without finishReason (" + error.code() + ")";
+            for (int index : toolCallIndices) {
+                accumulator.invalidateToolCall(index, reason);
+            }
         }
 
         /** Routes each Gemini content part to thinking, text, or tool-call events. */
@@ -798,7 +825,7 @@ public final class GoogleGeminiProvider extends AbstractStreamingProvider {
                     }
                 } else if (functionCall != null) {
                     closeOpenBlock();
-                    emitFunctionCall(functionCall);
+                    emitFunctionCall(functionCall, thoughtSignature);
                 } else if (text != null) {
                     ensureOpenBlock(OpenBlockKind.TEXT);
                     accumulator.appendText(openIndex, text);
@@ -806,8 +833,11 @@ public final class GoogleGeminiProvider extends AbstractStreamingProvider {
             }
         }
 
-        /** Emits one complete tool call, assigning a deterministic synthetic id when omitted. */
-        private void emitFunctionCall(JsonObject functionCall) {
+        /**
+         * Emits one complete tool call, assigning a deterministic synthetic id when omitted and
+         * preserving any opaque Gemini {@code thoughtSignature} for subsequent turn replay.
+         */
+        private void emitFunctionCall(JsonObject functionCall, String thoughtSignature) {
             String name = string(functionCall, "name");
             if (name == null || name.isBlank()) {
                 throw JaException.protocolError("Gemini functionCall is missing a non-blank name");
@@ -819,12 +849,23 @@ public final class GoogleGeminiProvider extends AbstractStreamingProvider {
                     : "gemini-call-" + currentCallIndex;
             JsonObject args = object(functionCall, "args");
             JsonObject safeArgs = args == null ? JsonObject.empty() : args;
+            String normalizedSignature = (thoughtSignature != null && !thoughtSignature.isBlank())
+                    ? thoughtSignature
+                    : null;
             int contentIndex = accumulator.beginToolCall(callId, name);
+            toolCallIndices.add(contentIndex);
+            if (normalizedSignature != null) {
+                accumulator.updateToolCallThoughtSignature(contentIndex, normalizedSignature);
+            }
             String serializedArgs = codec().toJson(safeArgs);
             if (!serializedArgs.isEmpty()) {
                 accumulator.appendToolCall(contentIndex, serializedArgs);
             }
-            accumulator.endToolCall(contentIndex, ToolCall.of(callId, name, safeArgs));
+            ToolCall finalized = ToolCall.of(callId, name, safeArgs);
+            if (normalizedSignature != null) {
+                finalized = finalized.withThoughtSignature(normalizedSignature);
+            }
+            accumulator.endToolCall(contentIndex, finalized);
             hasToolCalls = true;
         }
 

@@ -359,6 +359,82 @@ class DockerCommandExecutorTest {
                         Duration.ZERO)));
     }
 
+    @Test
+    void clampsRequestedTimeoutToPolicyCeiling() {
+        List<Duration> observedTimeouts = new ArrayList<>();
+        DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20")
+                .policy(io.github.kongweiguang.ja.agent.workspace.WorkspacePolicy.builder()
+                        .allowCommands(true)
+                        .commandTimeout(Duration.ofSeconds(5L))
+                        .build())
+                .build();
+        DockerCommandExecutor executor = new DockerCommandExecutor(
+                "cid-1",
+                options,
+                (argv, stdin, timeout, maxBytes, cancel) -> {
+                    observedTimeouts.add(timeout);
+                    return new DockerCliRunner.DockerCliResult(
+                            0, new byte[0], new byte[0], false, false, Duration.ofMillis(1L));
+                });
+
+        executor.execute(new CommandRequest(List.of("echo", "1"), "", Duration.ofSeconds(60L), "k1"),
+                CancellationToken.none()).toCompletableFuture().join();
+        executor.execute(new CommandRequest(List.of("echo", "2"), "", Duration.ofSeconds(2L), "k2"),
+                CancellationToken.none()).toCompletableFuture().join();
+        executor.execute(new CommandRequest(List.of("echo", "3"), "", null, "k3"),
+                CancellationToken.none()).toCompletableFuture().join();
+
+        assertEquals(
+                List.of(Duration.ofSeconds(5L), Duration.ofSeconds(2L), Duration.ofSeconds(5L)),
+                observedTimeouts);
+    }
+
+    @Test
+    void taintsContainerOnlyWhenKillConfirmationFails() {
+        AtomicBoolean taintedOnConfirmedKill = new AtomicBoolean(false);
+        DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20").build();
+        DockerCommandExecutor confirmed = new DockerCommandExecutor(
+                "cid-1",
+                options,
+                (argv, stdin, timeout, maxBytes, cancel) -> {
+                    if (argv.contains(DockerCommandExecutor.KILL_EXECUTION_SCRIPT)) {
+                        return new DockerCliRunner.DockerCliResult(
+                                0, new byte[0], new byte[0], false, false, Duration.ZERO);
+                    }
+                    return new DockerCliRunner.DockerCliResult(
+                            -1, new byte[0], new byte[0], true, false, Duration.ofSeconds(2L));
+                },
+                () -> taintedOnConfirmedKill.set(true));
+        assertThrows(
+                CompletionException.class,
+                () -> confirmed.execute(new CommandRequest(List.of("sleep", "60"), "", null, "ek-ok"),
+                                CancellationToken.none())
+                        .toCompletableFuture()
+                        .join());
+        assertFalse(taintedOnConfirmedKill.get());
+
+        AtomicBoolean taintedOnFailedKill = new AtomicBoolean(false);
+        DockerCommandExecutor failed = new DockerCommandExecutor(
+                "cid-1",
+                options,
+                (argv, stdin, timeout, maxBytes, cancel) -> {
+                    if (argv.contains(DockerCommandExecutor.KILL_EXECUTION_SCRIPT)) {
+                        return new DockerCliRunner.DockerCliResult(
+                                1, new byte[0], new byte[0], false, false, Duration.ZERO);
+                    }
+                    return new DockerCliRunner.DockerCliResult(
+                            -1, new byte[0], new byte[0], true, false, Duration.ofSeconds(2L));
+                },
+                () -> taintedOnFailedKill.set(true));
+        assertThrows(
+                CompletionException.class,
+                () -> failed.execute(new CommandRequest(List.of("sleep", "60"), "", null, "ek-fail"),
+                                CancellationToken.none())
+                        .toCompletableFuture()
+                        .join());
+        assertTrue(taintedOnFailedKill.get());
+    }
+
     private static DockerCommandExecutor createExecutor(DockerCliRunner runner) {
         DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20").build();
         return new DockerCommandExecutor("cid-1", options, runner);

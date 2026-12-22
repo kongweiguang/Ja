@@ -33,21 +33,44 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 public class AgentSseBridge implements AutoCloseable {
     /** Default keep-alive heartbeat interval matching {@code RuntimeSettings} defaults. */
     public static final Duration DEFAULT_HEARTBEAT_INTERVAL = Duration.ofSeconds(15L);
+    /** Default maximum SSE subscription lifetime matching {@code RuntimeSettings} defaults. */
+    public static final Duration DEFAULT_MAX_TIMEOUT = Duration.ofMinutes(10L);
 
     private final EventDelivery eventDelivery;
     private final Duration heartbeatInterval;
+    private final Duration maxTimeout;
     private final Set<SseSinkAdapter> activeSinks = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean closed = new AtomicBoolean();
 
-    /** Creates a bridge using the shared delivery engine and default heartbeat interval. */
+    /** Creates a bridge using the shared delivery engine and default heartbeat and max timeout. */
     public AgentSseBridge(EventDelivery eventDelivery) {
-        this(eventDelivery, DEFAULT_HEARTBEAT_INTERVAL);
+        this(eventDelivery, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_MAX_TIMEOUT);
     }
 
     /** Creates a bridge using the shared delivery engine and an explicit heartbeat interval. */
     public AgentSseBridge(EventDelivery eventDelivery, Duration heartbeatInterval) {
+        this(eventDelivery, heartbeatInterval, DEFAULT_MAX_TIMEOUT);
+    }
+
+    /**
+     * Creates a bridge enforcing both heartbeat cadence and an upper bound clamping every
+     * caller-supplied subscription timeout.
+     */
+    public AgentSseBridge(
+            EventDelivery eventDelivery, Duration heartbeatInterval, Duration maxTimeout) {
         this.eventDelivery = Objects.requireNonNull(eventDelivery, "eventDelivery");
         this.heartbeatInterval = requirePositive(heartbeatInterval, "heartbeatInterval");
+        this.maxTimeout = requirePositive(maxTimeout, "maxTimeout");
+    }
+
+    /** Returns the configured heartbeat interval passed to every subscription. */
+    public Duration heartbeatInterval() {
+        return heartbeatInterval;
+    }
+
+    /** Returns the upper bound applied to every caller-requested stream timeout. */
+    public Duration maxTimeout() {
+        return maxTimeout;
     }
 
     /**
@@ -82,7 +105,8 @@ public class AgentSseBridge implements AutoCloseable {
             throw new IllegalStateException("AgentSseBridge is closed");
         }
 
-        SseEmitter emitter = createEmitter(timeout);
+        Duration effectiveTimeout = clampTimeout(timeout);
+        SseEmitter emitter = createEmitter(effectiveTimeout);
         DeliveryCursor effectiveCursor = cursor == null ? DeliveryCursor.START : cursor;
         SseSinkAdapter sink = new SseSinkAdapter(emitter);
         activeSinks.add(sink);
@@ -99,13 +123,18 @@ public class AgentSseBridge implements AutoCloseable {
 
         try {
             DeliverySubscription subscription = eventDelivery.open(
-                    runKey, effectiveCursor, sink, timeout, heartbeatInterval);
+                    runKey, effectiveCursor, sink, effectiveTimeout, heartbeatInterval);
             sink.attach(subscription);
         } catch (RuntimeException | Error error) {
             sink.detach();
             throw error;
         }
         return emitter;
+    }
+
+    /** Clamps caller-requested SSE lifetimes down to {@link #maxTimeout}. */
+    private Duration clampTimeout(Duration requested) {
+        return requested.compareTo(maxTimeout) > 0 ? maxTimeout : requested;
     }
 
     /** Creates the underlying emitter; subclasses may substitute a recording emitter in tests. */

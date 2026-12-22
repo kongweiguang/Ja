@@ -8,6 +8,13 @@ import io.github.kongweiguang.ja.agent.execution.intent.ToolIntent;
 import io.github.kongweiguang.ja.agent.run.ExecutionFence;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.store.AgentStore;
+import io.github.kongweiguang.ja.agent.store.CancelRequest;
+import io.github.kongweiguang.ja.agent.store.CancelResult;
+import io.github.kongweiguang.ja.agent.store.DueSuspensionCursor;
+import io.github.kongweiguang.ja.agent.store.RecoveryCursor;
+import io.github.kongweiguang.ja.agent.store.RenewResult;
+import io.github.kongweiguang.ja.agent.store.RetentionBatchResult;
+import io.github.kongweiguang.ja.agent.store.RunStatus;
 import io.github.kongweiguang.ja.agent.session.attachment.AttachmentRef;
 import io.github.kongweiguang.ja.agent.store.command.ChildRunAdmission;
 import io.github.kongweiguang.ja.agent.store.command.CommitResult;
@@ -52,12 +59,16 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
@@ -88,6 +99,11 @@ public final class JsonlAgentStore implements AgentStore {
     private static final Comparator<SessionSnapshot> SESSION_ORDER = Comparator
             .comparing(SessionSnapshot::updatedAt)
             .reversed()
+            .thenComparing(snapshot -> snapshot.key().tenantId())
+            .thenComparing(snapshot -> snapshot.key().userId())
+            .thenComparing(SessionSnapshot::sessionId);
+    private static final Comparator<SessionSnapshot> ARCHIVED_ORDER = Comparator
+            .comparing(SessionSnapshot::archivedAt)
             .thenComparing(snapshot -> snapshot.key().tenantId())
             .thenComparing(snapshot -> snapshot.key().userId())
             .thenComparing(SessionSnapshot::sessionId);
@@ -398,24 +414,86 @@ public final class JsonlAgentStore implements AgentStore {
         });
     }
 
-    /** Renews an active execution lease strictly matching owner and generation. */
+    /**
+     * Renews an active execution lease strictly matching owner and generation, returning
+     * {@link RenewResult#cancelRequested} while extending {@code leaseUntil} under cancellation.
+     */
     @Override
-    public boolean renew(RunKey runKey, ExecutionFence fence, Instant newLeaseUntil) {
+    public RenewResult renew(RunKey runKey, ExecutionFence fence, Instant newLeaseUntil) {
         Objects.requireNonNull(runKey, "runKey");
         Path path = fileFor(runKey.sessionKey());
         return withLock(path, () -> {
             Log log = readLog(path);
             if (log.state() == null) {
-                return false;
+                return RenewResult.fenceLost();
             }
             verifyHeaderKey(log.state(), runKey.sessionKey(), path);
-            Optional<StoredRun> renewed = log.state().renew(runKey, fence, newLeaseUntil);
-            if (renewed.isEmpty()) {
-                return false;
+            SessionState.RenewOutcome outcome = log.state().renew(runKey, fence, newLeaseUntil);
+            if (!outcome.result().isOwned()) {
+                return RenewResult.fenceLost();
             }
-            writeLog(path, append(log.lines(), SessionStoreJson.runLeaseLine("run-renew", renewed.get())));
-            return true;
+            writeLog(path, append(log.lines(), SessionStoreJson.runLeaseLine("run-renew", outcome.updatedRun())));
+            return outcome.result();
         });
+    }
+
+    /**
+     * Durably records a monotonic cancellation intent in one atomic {@code run-cancel} JSONL line
+     * without mutating ownership or revision for live non-terminal leases.
+     */
+    @Override
+    public CancelResult requestCancel(CancelRequest request) {
+        Objects.requireNonNull(request, "request");
+        Path path = fileFor(request.runKey().sessionKey());
+        return withLock(path, () -> {
+            Log log = readRequiredLog(path, request.runKey().sessionKey());
+            SessionState.CancelDelta delta = log.state().requestCancel(request);
+            if (delta.persisted()) {
+                String line = SessionStoreJson.runCancelLine(
+                        delta.snapshot(),
+                        delta.run(),
+                        delta.clearCheckpoint(),
+                        delta.suspensions(),
+                        delta.journalEvents());
+                writeLog(path, append(log.lines(), line));
+            }
+            return delta.result();
+        });
+    }
+
+    /**
+     * Batch-loads lightweight run status projections, grouping lookups by session so each JSONL
+     * file is locked and replayed at most once.
+     */
+    @Override
+    public Map<RunKey, RunStatus> findRunStatuses(Collection<RunKey> keys) {
+        Objects.requireNonNull(keys, "keys");
+        if (keys.isEmpty()) {
+            return Map.of();
+        }
+        Map<SessionKey, List<RunKey>> bySession = new LinkedHashMap<>();
+        for (RunKey key : keys) {
+            Objects.requireNonNull(key, "runKey");
+            bySession.computeIfAbsent(key.sessionKey(), ignored -> new ArrayList<>()).add(key);
+        }
+        Map<RunKey, RunStatus> statuses = new LinkedHashMap<>();
+        for (Map.Entry<SessionKey, List<RunKey>> entry : bySession.entrySet()) {
+            SessionKey sessionKey = entry.getKey();
+            Path path = fileFor(sessionKey);
+            withLock(path, () -> {
+                SessionState state = readLog(path).state();
+                if (state == null) {
+                    return null;
+                }
+                verifyHeaderKey(state, sessionKey, path);
+                for (RunKey runKey : entry.getValue()) {
+                    state.findRun(runKey.runId())
+                            .ifPresent(run -> statuses.put(runKey, RunStatus.of(run)));
+                }
+                return null;
+            });
+        }
+        return Map.copyOf(statuses);
     }
 
     /** Executes and durably appends one atomic {@link RunCommit} transaction line. */
@@ -577,9 +655,9 @@ public final class JsonlAgentStore implements AgentStore {
         });
     }
 
-    /** Scans recoverable runs ordered deterministically by {@code runId} with keyset pagination. */
+    /** Scans recoverable runs ordered deterministically by composite {@link RecoveryCursor}. */
     @Override
-    public List<StoredRun> findRecoverable(Instant now, int limit, String afterRunId) {
+    public List<StoredRun> findRecoverable(Instant now, int limit, RecoveryCursor after) {
         Objects.requireNonNull(now, "now");
         if (limit < 0) {
             throw JaException.invalidArgument("limit cannot be negative");
@@ -592,12 +670,12 @@ public final class JsonlAgentStore implements AgentStore {
             withLock(path, () -> {
                 SessionState state = readVerifiedState(path);
                 if (state != null) {
-                    candidates.addAll(state.findRecoverable(now, afterRunId));
+                    candidates.addAll(state.findRecoverable(now, after));
                 }
                 return null;
             });
         }
-        candidates.sort(Comparator.comparing(StoredRun::runId));
+        candidates.sort(Comparator.comparing(RecoveryCursor::of));
         if (candidates.size() > limit) {
             return List.copyOf(candidates.subList(0, limit));
         }
@@ -670,6 +748,7 @@ public final class JsonlAgentStore implements AgentStore {
                         admission.initialRun(),
                         admission.initialCheckpoint(),
                         built.state().highWatermark(admission.initialRun().runId()),
+                        built.journalEvents(),
                         false));
             });
         });
@@ -743,9 +822,9 @@ public final class JsonlAgentStore implements AgentStore {
         });
     }
 
-    /** Scans expired pending suspension items ordered deterministically by {@code itemId}. */
+    /** Scans expired pending suspension items ordered deterministically by {@link DueSuspensionCursor}. */
     @Override
-    public List<DueSuspension> findDue(Instant now, int limit, String afterItemId) {
+    public List<DueSuspension> findDue(Instant now, int limit, DueSuspensionCursor after) {
         Objects.requireNonNull(now, "now");
         if (limit < 0) {
             throw JaException.invalidArgument("limit cannot be negative");
@@ -758,12 +837,12 @@ public final class JsonlAgentStore implements AgentStore {
             withLock(path, () -> {
                 SessionState state = readVerifiedState(path);
                 if (state != null) {
-                    due.addAll(state.findDue(now, afterItemId));
+                    due.addAll(state.findDue(now, after));
                 }
                 return null;
             });
         }
-        due.sort(Comparator.comparing(DueSuspension::itemId));
+        due.sort(Comparator.comparing(DueSuspensionCursor::of));
         if (due.size() > limit) {
             return List.copyOf(due.subList(0, limit));
         }
@@ -889,6 +968,112 @@ public final class JsonlAgentStore implements AgentStore {
     }
 
     /**
+     * Safely purges up to {@code batchSize} sessions archived strictly before {@code cutoff},
+     * skipping sessions with non-terminal runs, open suspensions, {@code OUTCOME_UNKNOWN} intents,
+     * or non-terminal/unarchived child references.
+     *
+     * <p>Re-verifies eligibility under {@code .child-admission -> sessionFile} lock order so
+     * concurrent child admissions can never race against parent deletion.
+     */
+    @Override
+    public RetentionBatchResult purgeArchivedSessionsBefore(Instant cutoff, int batchSize) {
+        Objects.requireNonNull(cutoff, "cutoff");
+        if (batchSize < 0) {
+            throw JaException.invalidArgument("batchSize cannot be negative");
+        }
+        if (batchSize == 0) {
+            return RetentionBatchResult.EMPTY;
+        }
+        List<SessionSnapshot> candidates = new ArrayList<>();
+        Set<SessionKey> protectedParents = new HashSet<>();
+        for (Path path : sessionFiles()) {
+            withLock(path, () -> {
+                SessionState state = readVerifiedState(path);
+                if (state == null) {
+                    return null;
+                }
+                SessionSnapshot snap = state.snapshot();
+                if (snap.archivedAt() != null && snap.archivedAt().isBefore(cutoff)) {
+                    candidates.add(snap);
+                }
+                state.collectProtectedParentKeys(protectedParents);
+                return null;
+            });
+        }
+        if (candidates.isEmpty()) {
+            return RetentionBatchResult.EMPTY;
+        }
+        candidates.sort(ARCHIVED_ORDER);
+        int limit = Math.min(batchSize, candidates.size());
+        Path lockPath = directory.resolve(CHILD_ADMISSION_LOCK_NAME);
+        int purged = 0;
+        int skipped = 0;
+        for (int index = 0; index < limit; index++) {
+            SessionKey candidateKey = candidates.get(index).key();
+            if (protectedParents.contains(candidateKey)) {
+                skipped++;
+                continue;
+            }
+            boolean removed = withLock(lockPath, () -> {
+                if (hasProtectedChild(candidateKey)) {
+                    return false;
+                }
+                Path path = fileFor(candidateKey);
+                return withLock(path, () -> {
+                    try {
+                        if (!Files.exists(path)) {
+                            return false;
+                        }
+                        SessionState state = readLog(path).state();
+                        if (state == null) {
+                            return false;
+                        }
+                        verifyHeaderKey(state, candidateKey, path);
+                        if (!state.isEligibleForRetentionPurge(cutoff)) {
+                            return false;
+                        }
+                        Files.deleteIfExists(path);
+                        deleteDirectoryRecursively(attachmentDirectory(path));
+                        cleanupOrphanedLogTemps(path);
+                        return true;
+                    } catch (IOException error) {
+                        throw new SessionStorageException("Cannot purge session file: " + path, error);
+                    }
+                });
+            });
+            if (removed) {
+                purged++;
+            } else {
+                skipped++;
+            }
+        }
+        return new RetentionBatchResult(limit, purged, skipped);
+    }
+
+    private boolean hasProtectedChild(SessionKey parentKey) {
+        Set<SessionKey> protectedParents = new HashSet<>();
+        for (Path path : sessionFiles()) {
+            boolean found = withLock(path, () -> {
+                SessionState state = readVerifiedState(path);
+                if (state == null) {
+                    return false;
+                }
+                SessionSnapshot snap = state.snapshot();
+                if (!snap.key().tenantId().equals(parentKey.tenantId())
+                        || !snap.key().userId().equals(parentKey.userId())) {
+                    return false;
+                }
+                state.collectProtectedParentKeys(protectedParents);
+                return protectedParents.contains(parentKey);
+            });
+            if (found) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Replays all non-blank log lines into a fresh {@link SessionState}.
      *
      * <p>If only the final non-blank line fails JSON syntax parsing after a valid header has been
@@ -1006,6 +1191,16 @@ public final class JsonlAgentStore implements AgentStore {
                 SessionState current = requireReplayState(state, path);
                 current.replaySuspensionSubmit(
                         StoreRecordCodec.suspensionBatchFromJson(object.get("suspension")));
+                yield current;
+            }
+            case "run-cancel" -> {
+                SessionState current = requireReplayState(state, path);
+                current.replayRunCancel(
+                        StoreRecordCodec.sessionSnapshotFromJson(object.get("snapshot")),
+                        StoreRecordCodec.runFromJson(object.get("run")),
+                        SessionStoreJson.optionalBoolean(object, "clearCheckpoint"),
+                        SessionStoreJson.optionalSuspensions(object),
+                        SessionStoreJson.optionalJournalEvents(object));
                 yield current;
             }
             default -> throw JaException.protocolError("Unknown JSONL record kind: " + kind);

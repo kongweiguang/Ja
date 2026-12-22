@@ -146,6 +146,23 @@ final class SessionStoreJson {
                 .build());
     }
 
+    /** Builds an atomic {@code run-cancel} line persisting cancellation intent, state, and closed suspensions. */
+    static String runCancelLine(
+            SessionSnapshot snapshot,
+            StoredRun run,
+            boolean clearCheckpoint,
+            List<SuspensionBatch> suspensions,
+            List<JournalEvent> journalEvents) {
+        JsonObject.Builder builder = JsonObject.builder()
+                .put("kind", "run-cancel")
+                .put("snapshot", StoreRecordCodec.sessionSnapshotToJson(snapshot))
+                .put("run", StoreRecordCodec.runToJson(run))
+                .put("clearCheckpoint", clearCheckpoint);
+        putSuspensions(builder, suspensions);
+        putJournalEvents(builder, journalEvents);
+        return toJson(builder.build());
+    }
+
     /** Reads a required string field from a parsed JSONL object. */
     static String requiredString(JsonObject object, String name) {
         JsonValue value = object.get(name);

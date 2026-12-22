@@ -41,6 +41,7 @@ import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.DefaultEventStream;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
+import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import java.time.Clock;
 import java.time.Duration;
@@ -347,39 +348,67 @@ public final class Phase9TestFixtures {
             return capabilities;
         }
 
+        private static final ThreadLocal<ModelEventSink> ACTIVE_SINK =
+                ThreadLocal.withInitial(ModelEventSink::noop);
+
         @Override
         public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-                CompletionRequest request, CancellationToken cancellation) {
+                CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
             recordedRequests.add(request);
             ScriptStep step = steps.poll();
-            if (step == null) {
-                return emitAssistant(
-                        assistantMessage(List.of(), StopReason.STOP, Usage.ZERO, request.model()),
-                        List.of(),
-                        null);
+            ModelEventSink safeSink = sink == null ? ModelEventSink.noop() : sink;
+            ModelEventSink previous = ACTIVE_SINK.get();
+            ACTIVE_SINK.set(safeSink);
+            try {
+                if (step == null) {
+                    return emitAssistant(
+                            assistantMessage(List.of(), StopReason.STOP, Usage.ZERO, request.model()),
+                            List.of(),
+                            null,
+                            safeSink);
+                }
+                return step.execute(request, cancellation);
+            } finally {
+                ACTIVE_SINK.set(previous);
             }
-            return step.execute(request, cancellation);
         }
 
         /** Builds a virtual-thread stream emitting optional text chunks followed by completion or error. */
         public static EventStream<AssistantMessageEvent, AssistantMessage> emitAssistant(
                 AssistantMessage finalMessage, List<String> textDeltas, JaException failure) {
+            return emitAssistant(finalMessage, textDeltas, failure, ACTIVE_SINK.get());
+        }
+
+        /** Builds a virtual-thread stream delivering every event synchronously to {@code sink}. */
+        public static EventStream<AssistantMessageEvent, AssistantMessage> emitAssistant(
+                AssistantMessage finalMessage,
+                List<String> textDeltas,
+                JaException failure,
+                ModelEventSink sink) {
+            ModelEventSink safeSink = sink == null ? ModelEventSink.noop() : sink;
             DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream =
                     new DefaultEventStream<>();
             Thread.startVirtualThread(() -> {
                 if (!textDeltas.isEmpty()) {
-                    stream.emit(new AssistantMessageEvent.Start(finalMessage));
+                    AssistantMessageEvent.Start start = new AssistantMessageEvent.Start(finalMessage);
+                    safeSink.accept(start);
+                    stream.emit(start);
                     for (String chunk : textDeltas) {
-                        stream.emit(new AssistantMessageEvent.TextDelta(0, chunk, finalMessage));
+                        AssistantMessageEvent.TextDelta delta =
+                                new AssistantMessageEvent.TextDelta(0, chunk, finalMessage);
+                        safeSink.accept(delta);
+                        stream.emit(delta);
                     }
                 }
                 if (failure != null) {
+                    safeSink.accept(new AssistantMessageEvent.Error(StopReason.ERROR, finalMessage, failure));
                     stream.fail(failure);
                     return;
                 }
-                stream.complete(
-                        new AssistantMessageEvent.Done(finalMessage.stopReason(), finalMessage),
-                        finalMessage);
+                AssistantMessageEvent.Done done =
+                        new AssistantMessageEvent.Done(finalMessage.stopReason(), finalMessage);
+                safeSink.accept(done);
+                stream.complete(done, finalMessage);
             });
             return stream;
         }
@@ -429,13 +458,13 @@ public final class Phase9TestFixtures {
 
         @Override
         public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-                CompletionRequest request, CancellationToken cancellation) {
+                CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
             Object sessionId = request.metadata().get("sessionId");
             ScriptedProvider provider = sessionId == null ? null : routes.get(sessionId.toString());
             if (provider == null) {
                 throw JaException.invalidArgument("No mock script for session: " + sessionId);
             }
-            return provider.stream(request, cancellation);
+            return provider.stream(request, cancellation, sink);
         }
     }
 }

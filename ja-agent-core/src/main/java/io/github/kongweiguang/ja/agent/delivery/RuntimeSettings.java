@@ -8,6 +8,7 @@ import io.github.kongweiguang.ja.agent.governance.LoopGuardPolicy;
 import io.github.kongweiguang.ja.agent.governance.RunBudget;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
 import io.github.kongweiguang.ja.ai.error.JaException;
+import io.github.kongweiguang.ja.ai.http.OkHttpTransportOptions;
 import io.github.kongweiguang.ja.ai.model.ModelApi;
 import io.github.kongweiguang.ja.ai.model.PromptCachePolicy;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
@@ -41,6 +42,8 @@ import java.util.Objects;
  * @param sseBufferSize positive per-subscriber live event buffer capacity
  * @param sseHeartbeatInterval positive SSE heartbeat interval
  * @param sseMaxTimeout positive maximum SSE subscription lifetime
+ * @param temperature optional default sampling temperature (finite and {@code >= 0.0} when set)
+ * @param httpOptions non-null OkHttp transport tuning and timeout configuration
  */
 public record RuntimeSettings(
         String model,
@@ -62,7 +65,59 @@ public record RuntimeSettings(
         Duration executingClaimLease,
         int sseBufferSize,
         Duration sseHeartbeatInterval,
-        Duration sseMaxTimeout) {
+        Duration sseMaxTimeout,
+        Double temperature,
+        OkHttpTransportOptions httpOptions) {
+    /**
+     * Backward-compatible constructor defaulting {@code temperature} to {@code null} and
+     * {@code httpOptions} to {@link OkHttpTransportOptions#defaults()}.
+     */
+    public RuntimeSettings(
+            String model,
+            String baseUrl,
+            String apiKey,
+            String apiProtocol,
+            String systemPrompt,
+            ThinkingLevel thinkingLevel,
+            int maxTokens,
+            int maxTurns,
+            ContextBudget contextBudget,
+            ContextPolicy contextPolicy,
+            RunBudget runBudget,
+            ToolExecutionPolicy toolExecutionPolicy,
+            LoopGuardPolicy loopGuardPolicy,
+            PromptCachePolicy promptCachePolicy,
+            ExecutionAdmissionPolicy admissionPolicy,
+            Duration shutdownTimeout,
+            Duration executingClaimLease,
+            int sseBufferSize,
+            Duration sseHeartbeatInterval,
+            Duration sseMaxTimeout) {
+        this(
+                model,
+                baseUrl,
+                apiKey,
+                apiProtocol,
+                systemPrompt,
+                thinkingLevel,
+                maxTokens,
+                maxTurns,
+                contextBudget,
+                contextPolicy,
+                runBudget,
+                toolExecutionPolicy,
+                loopGuardPolicy,
+                promptCachePolicy,
+                admissionPolicy,
+                shutdownTimeout,
+                executingClaimLease,
+                sseBufferSize,
+                sseHeartbeatInterval,
+                sseMaxTimeout,
+                null,
+                OkHttpTransportOptions.defaults());
+    }
+
     /** Validates bounds, rejects missing required policies, and normalizes optional strings. */
     public RuntimeSettings {
         model = normalizeOptional(model);
@@ -91,6 +146,10 @@ public record RuntimeSettings(
         requirePositive(sseBufferSize, "sseBufferSize");
         requirePositiveDuration(sseHeartbeatInterval, "sseHeartbeatInterval");
         requirePositiveDuration(sseMaxTimeout, "sseMaxTimeout");
+        if (temperature != null && (!Double.isFinite(temperature) || temperature < 0.0)) {
+            throw JaException.invalidArgument("temperature must be finite and >= 0.0");
+        }
+        Objects.requireNonNull(httpOptions, "httpOptions");
     }
 
     /** Returns validated defaults suitable for local tests and thin starter fallbacks. */
@@ -125,7 +184,9 @@ public record RuntimeSettings(
                 .executingClaimLease(executingClaimLease)
                 .sseBufferSize(sseBufferSize)
                 .sseHeartbeatInterval(sseHeartbeatInterval)
-                .sseMaxTimeout(sseMaxTimeout);
+                .sseMaxTimeout(sseMaxTimeout)
+                .temperature(temperature)
+                .httpOptions(httpOptions);
     }
 
     /** Redacts {@link #apiKey()} so diagnostic logs never expose credentials. */
@@ -139,11 +200,13 @@ public record RuntimeSettings(
                 + ", thinkingLevel=" + thinkingLevel
                 + ", maxTokens=" + maxTokens
                 + ", maxTurns=" + maxTurns
+                + ", temperature=" + temperature
                 + ", shutdownTimeout=" + shutdownTimeout
                 + ", executingClaimLease=" + executingClaimLease
                 + ", sseBufferSize=" + sseBufferSize
                 + ", sseHeartbeatInterval=" + sseHeartbeatInterval
                 + ", sseMaxTimeout=" + sseMaxTimeout
+                + ", httpOptions=" + httpOptions
                 + "]";
     }
 
@@ -197,6 +260,8 @@ public record RuntimeSettings(
         private int sseBufferSize = 256;
         private Duration sseHeartbeatInterval = Duration.ofSeconds(15);
         private Duration sseMaxTimeout = Duration.ofMinutes(10);
+        private Double temperature;
+        private OkHttpTransportOptions httpOptions = OkHttpTransportOptions.defaults();
 
         /** Sets the optional default model identifier. */
         public Builder model(String value) {
@@ -318,6 +383,18 @@ public record RuntimeSettings(
             return this;
         }
 
+        /** Sets the optional default sampling temperature ({@code null} leaves provider default). */
+        public Builder temperature(Double value) {
+            temperature = value;
+            return this;
+        }
+
+        /** Sets the OkHttp transport tuning and timeout options. */
+        public Builder httpOptions(OkHttpTransportOptions value) {
+            httpOptions = value;
+            return this;
+        }
+
         /** Builds an immutable validated {@link RuntimeSettings} snapshot. */
         public RuntimeSettings build() {
             ContextPolicy resolvedPolicy = contextPolicy != null
@@ -343,7 +420,9 @@ public record RuntimeSettings(
                     executingClaimLease,
                     sseBufferSize,
                     sseHeartbeatInterval,
-                    sseMaxTimeout);
+                    sseMaxTimeout,
+                    temperature,
+                    httpOptions);
         }
     }
 }

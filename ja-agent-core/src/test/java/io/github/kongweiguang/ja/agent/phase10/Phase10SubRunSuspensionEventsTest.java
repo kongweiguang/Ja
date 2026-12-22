@@ -69,6 +69,7 @@ import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
 import io.github.kongweiguang.ja.ai.stream.EventSubscriber;
+import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 import io.github.kongweiguang.ja.ai.stream.SequencedEvent;
 import java.time.Instant;
 import java.util.List;
@@ -125,10 +126,11 @@ class Phase10SubRunSuspensionEventsTest {
 
             @Override
             public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-                    CompletionRequest request, CancellationToken cancellation) {
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                ModelEventSink safeSink = sink == null ? ModelEventSink.noop() : sink;
                 if (isChildSessionRequest(request)) {
                     // Brief pause ensures parent parks in durable CHILD_WAIT before child completes.
-                    return delayedChildAssistant(request.model(), "reviewer-ok", 25L, cancellation);
+                    return delayedChildAssistant(request.model(), "reviewer-ok", 25L, cancellation, safeSink);
                 }
                 String childRunId = extractFieldFromLatestToolResult(request, "childRunId");
                 if (childRunId == null) {
@@ -139,7 +141,7 @@ class Phase10SubRunSuspensionEventsTest {
                             .put("inheritContext", false)
                             .build();
                     return assistantToolCall(
-                            request.model(), "del-" + iter, DelegateSubtaskTool.TOOL_NAME, delegateArgs);
+                            request.model(), "del-" + iter, DelegateSubtaskTool.TOOL_NAME, delegateArgs, safeSink);
                 }
                 String outcomes = extractFieldFromLatestToolResult(request, "outcomes");
                 if (outcomes == null) {
@@ -149,13 +151,14 @@ class Phase10SubRunSuspensionEventsTest {
                             .put("timeoutSeconds", 10)
                             .build();
                     return assistantToolCall(
-                            request.model(), "wait-" + childRunId, WaitSubtasksTool.TOOL_NAME, waitArgs);
+                            request.model(), "wait-" + childRunId, WaitSubtasksTool.TOOL_NAME, waitArgs, safeSink);
                 }
                 assertTrue(outcomes.contains("COMPLETED"), "Expected COMPLETED child outcome: " + outcomes);
                 return Phase9TestFixtures.ScriptedProvider.emitAssistant(
                         assistantMessage(List.of(TextContent.of("done:" + childRunId)), StopReason.STOP, request.model()),
                         List.of("done:" + childRunId),
-                        null);
+                        null,
+                        safeSink);
             }
         };
 
@@ -223,7 +226,8 @@ class Phase10SubRunSuspensionEventsTest {
 
             @Override
             public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-                    CompletionRequest request, CancellationToken cancellation) {
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                ModelEventSink safeSink = sink == null ? ModelEventSink.noop() : sink;
                 if (isChildSessionRequest(request)) {
                     childStarted.countDown();
                     cancellation.onCancel(() -> childSawCancel.set(true));
@@ -237,7 +241,7 @@ class Phase10SubRunSuspensionEventsTest {
                             .put("inheritContext", false)
                             .build();
                     return assistantToolCall(
-                            request.model(), "del-cancel", DelegateSubtaskTool.TOOL_NAME, delegateArgs);
+                            request.model(), "del-cancel", DelegateSubtaskTool.TOOL_NAME, delegateArgs, safeSink);
                 }
                 JsonObject waitArgs = JsonObject.builder()
                         .put("childRunIds", JsonArray.of(JsonString.of(childRunId)))
@@ -245,7 +249,7 @@ class Phase10SubRunSuspensionEventsTest {
                         .put("timeoutSeconds", 60)
                         .build();
                 return assistantToolCall(
-                        request.model(), "wait-cancel", WaitSubtasksTool.TOOL_NAME, waitArgs);
+                        request.model(), "wait-cancel", WaitSubtasksTool.TOOL_NAME, waitArgs, safeSink);
             }
         };
 
@@ -412,13 +416,15 @@ class Phase10SubRunSuspensionEventsTest {
 
             @Override
             public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-                    CompletionRequest request, CancellationToken cancellation) {
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                ModelEventSink safeSink = sink == null ? ModelEventSink.noop() : sink;
                 if (isChildSessionRequest(request)) {
                     // Completes instantaneously with zero delay.
                     return Phase9TestFixtures.ScriptedProvider.emitAssistant(
                             assistantMessage(List.of(TextContent.of("fast-ok")), StopReason.STOP, request.model()),
                             List.of("fast-ok"),
-                            null);
+                            null,
+                            safeSink);
                 }
                 String childRunId = extractFieldFromLatestToolResult(request, "childRunId");
                 if (childRunId == null) {
@@ -430,7 +436,8 @@ class Phase10SubRunSuspensionEventsTest {
                                     .put("profileId", "fast")
                                     .put("task", "instant")
                                     .put("inheritContext", false)
-                                    .build());
+                                    .build(),
+                            safeSink);
                 }
                 if (extractFieldFromLatestToolResult(request, "outcomes") == null) {
                     return assistantToolCall(
@@ -441,12 +448,14 @@ class Phase10SubRunSuspensionEventsTest {
                                     .put("childRunIds", JsonArray.of(JsonString.of(childRunId)))
                                     .put("requireAll", true)
                                     .put("timeoutSeconds", 10)
-                                    .build());
+                                    .build(),
+                            safeSink);
                 }
                 return Phase9TestFixtures.ScriptedProvider.emitAssistant(
                         assistantMessage(List.of(TextContent.of("parent-finished")), StopReason.STOP, request.model()),
                         List.of("parent-finished"),
-                        null);
+                        null,
+                        safeSink);
             }
         };
 
@@ -576,7 +585,7 @@ class Phase10SubRunSuspensionEventsTest {
 
             @Override
             public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-                    CompletionRequest request, CancellationToken cancellation) {
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
                 inModelCall.countDown();
                 return blockingChildAssistant(request.model(), cancellation);
             }
@@ -742,16 +751,21 @@ class Phase10SubRunSuspensionEventsTest {
 
     /** Emits a single tool-call assistant message. */
     private static EventStream<AssistantMessageEvent, AssistantMessage> assistantToolCall(
-            ModelRef model, String id, String name, JsonObject arguments) {
+            ModelRef model, String id, String name, JsonObject arguments, ModelEventSink sink) {
         return Phase9TestFixtures.ScriptedProvider.emitAssistant(
                 assistantMessage(List.of(ToolCall.of(id, name, arguments)), StopReason.TOOL_USE, model),
                 List.of(),
-                null);
+                null,
+                sink);
     }
 
     /** Emits a child assistant response after a short non-cancelling delay. */
     private static EventStream<AssistantMessageEvent, AssistantMessage> delayedChildAssistant(
-            ModelRef model, String text, long delayMillis, CancellationToken cancellation) {
+            ModelRef model,
+            String text,
+            long delayMillis,
+            CancellationToken cancellation,
+            ModelEventSink sink) {
         io.github.kongweiguang.ja.ai.stream.DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream =
                 new io.github.kongweiguang.ja.ai.stream.DefaultEventStream<>();
         Thread.ofVirtual().start(() -> {
@@ -764,7 +778,10 @@ class Phase10SubRunSuspensionEventsTest {
                 }
                 AssistantMessage finalMsg = assistantMessage(
                         List.of(TextContent.of(text)), StopReason.STOP, model);
-                stream.complete(new AssistantMessageEvent.Done(StopReason.STOP, finalMsg), finalMsg);
+                AssistantMessageEvent.Done done =
+                        new AssistantMessageEvent.Done(StopReason.STOP, finalMsg);
+                sink.accept(done);
+                stream.complete(done, finalMsg);
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 stream.fail(io.github.kongweiguang.ja.ai.error.JaException.cancelled("Interrupted"));

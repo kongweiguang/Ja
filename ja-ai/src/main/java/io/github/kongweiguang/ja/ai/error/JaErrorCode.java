@@ -33,7 +33,8 @@ public enum JaErrorCode {
     SUSPENSION_CONFLICT("A0409"),
     SUSPENSION_EXPIRED("A0410"),
     RUN_OUTCOME_UNKNOWN("B0400"),
-    LOOP_DETECTED("B0401");
+    LOOP_DETECTED("B0401"),
+    RUN_ADMISSION_OUTCOME_UNKNOWN("C0409");
 
     private final String code;
 

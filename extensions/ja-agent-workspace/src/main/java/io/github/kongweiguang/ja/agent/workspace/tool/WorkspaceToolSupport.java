@@ -2,10 +2,12 @@
 package io.github.kongweiguang.ja.agent.workspace.tool;
 
 import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
+import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
 import io.github.kongweiguang.ja.agent.tool.ToolOutcomeUnknownException;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.workspace.Workspace;
 import io.github.kongweiguang.ja.agent.workspace.WorkspaceException;
+import io.github.kongweiguang.ja.agent.workspace.WorkspaceExtension;
 import io.github.kongweiguang.ja.agent.workspace.WorkspaceProvider;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
@@ -29,6 +31,9 @@ import java.util.function.Function;
  * @author kongweiguang
  */
 final class WorkspaceToolSupport {
+    /** Authoritative origin shared by every tool exposed through {@link WorkspaceExtension}. */
+    static final ToolOrigin WORKSPACE_ORIGIN = ToolOrigin.extension(WorkspaceExtension.EXTENSION_NAME);
+
     private WorkspaceToolSupport() {
     }
 

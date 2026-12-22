@@ -6,6 +6,7 @@ import io.github.kongweiguang.ja.agent.execution.OutputProgress;
 import io.github.kongweiguang.ja.agent.execution.PendingQueues;
 import io.github.kongweiguang.ja.agent.execution.RunCheckpoint;
 import io.github.kongweiguang.ja.agent.execution.TurnSnapshot;
+import io.github.kongweiguang.ja.agent.governance.CostPolicy;
 import io.github.kongweiguang.ja.agent.governance.LoopGuardPolicy;
 import io.github.kongweiguang.ja.agent.governance.MoneyAmount;
 import io.github.kongweiguang.ja.agent.governance.RunAccounting;
@@ -22,6 +23,7 @@ import io.github.kongweiguang.ja.agent.session.attachment.AttachmentRef;
 import io.github.kongweiguang.ja.agent.session.attachment.AttachmentResolver;
 import io.github.kongweiguang.ja.agent.session.attachment.AttachmentWriter;
 import io.github.kongweiguang.ja.agent.session.EntryType;
+import io.github.kongweiguang.ja.agent.store.CancellationIntent;
 import io.github.kongweiguang.ja.agent.store.JournalEvent;
 import io.github.kongweiguang.ja.agent.store.JournalEventDraft;
 import io.github.kongweiguang.ja.agent.session.SessionEntry;
@@ -46,6 +48,7 @@ import io.github.kongweiguang.ja.agent.suspension.SuspensionState;
 import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
+import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.json.JsonArray;
@@ -293,7 +296,73 @@ public final class StoreRecordCodec {
         }
     }
 
-    /** Encodes a run budget with explicit nulls for uncapped dimensions. */
+    /** Encodes a durable monotonic cancellation intent. */
+    public static JsonObject cancellationIntentToJson(CancellationIntent intent) {
+        Objects.requireNonNull(intent, "intent");
+        return JsonObject.builder()
+                .put("operationKey", intent.operationKey())
+                .put("actor", intent.actor())
+                .put("reason", intent.reason())
+                .put("requestedAt", intent.requestedAt().toString())
+                .build();
+    }
+
+    /** Decodes and validates a durable monotonic cancellation intent. */
+    public static CancellationIntent cancellationIntentFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "cancellationIntent");
+        try {
+            return new CancellationIntent(
+                    requiredString(object, "operationKey"),
+                    requiredString(object, "actor"),
+                    requiredString(object, "reason"),
+                    Instant.parse(requiredString(object, "requestedAt")));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid cancellation intent", error);
+        }
+    }
+
+    /** Encodes an authoritative {@link ToolOrigin} with an explicit {@code kind} discriminator. */
+    public static JsonObject toolOriginToJson(ToolOrigin origin) {
+        Objects.requireNonNull(origin, "origin");
+        return switch (origin) {
+            case ToolOrigin.Local ignored -> JsonObject.builder()
+                    .put("kind", "LOCAL")
+                    .build();
+            case ToolOrigin.Extension extension -> JsonObject.builder()
+                    .put("kind", "EXTENSION")
+                    .put("extensionId", extension.extensionId())
+                    .build();
+            case ToolOrigin.Mcp mcp -> JsonObject.builder()
+                    .put("kind", "MCP")
+                    .put("serverId", mcp.serverId())
+                    .put("remoteToolName", mcp.remoteToolName())
+                    .build();
+        };
+    }
+
+    /** Decodes and validates an authoritative {@link ToolOrigin}. */
+    public static ToolOrigin toolOriginFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "toolOrigin");
+        try {
+            String kind = requiredString(object, "kind");
+            return switch (kind) {
+                case "LOCAL" -> ToolOrigin.local();
+                case "EXTENSION" -> ToolOrigin.extension(requiredString(object, "extensionId"));
+                case "MCP" -> ToolOrigin.mcp(
+                        requiredString(object, "serverId"),
+                        requiredString(object, "remoteToolName"));
+                default -> throw JaException.protocolError("Unknown tool origin kind: " + kind);
+            };
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid tool origin", error);
+        }
+    }
+
+    /** Encodes a run budget with explicit nulls for uncapped dimensions and explicit cost policy. */
     public static JsonObject runBudgetToJson(RunBudget budget) {
         Objects.requireNonNull(budget, "budget");
         return JsonObject.builder()
@@ -305,14 +374,19 @@ public final class StoreRecordCodec {
                 .put("maxActiveDuration", nullableDuration(budget.maxActiveDuration()))
                 .put("deadline", nullableInstant(budget.deadline()))
                 .put("maxCost", budget.maxCost() == null ? JsonNull.INSTANCE : moneyAmountToJson(budget.maxCost()))
+                .put("costPolicy", budget.costPolicy().name())
                 .build();
     }
 
-    /** Decodes and validates a run budget. */
+    /** Decodes and validates a run budget, defaulting absent {@code costPolicy} to {@code TRACK_IF_AVAILABLE}. */
     public static RunBudget runBudgetFromJson(JsonValue value) {
         JsonObject object = requireObject(value, "runBudget");
         try {
             JsonValue maxCost = object.get("maxCost");
+            String costPolicyName = nullableString(object, "costPolicy");
+            CostPolicy costPolicy = costPolicyName == null
+                    ? CostPolicy.TRACK_IF_AVAILABLE
+                    : parseEnum(CostPolicy.class, costPolicyName, "cost policy");
             return new RunBudget(
                     nullableInt(object, "maxModelCalls"),
                     nullableInt(object, "maxToolCalls"),
@@ -321,7 +395,8 @@ public final class StoreRecordCodec {
                     nullableLong(object, "maxTotalTokens"),
                     nullableDuration(object, "maxActiveDuration"),
                     nullableInstant(object, "deadline"),
-                    isAbsent(maxCost) ? null : moneyAmountFromJson(maxCost));
+                    isAbsent(maxCost) ? null : moneyAmountFromJson(maxCost),
+                    costPolicy);
         } catch (JaException error) {
             throw error;
         } catch (RuntimeException error) {
@@ -537,10 +612,12 @@ public final class StoreRecordCodec {
                 .put("thinkingLevel", profile.thinkingLevel().name())
                 .put("subRunPolicy", subRunPolicyToJson(profile.subRunPolicy()))
                 .put("outputContractId", nullable(profile.outputContractId()))
+                .put("maxTokens", nullableInt(profile.maxTokens()))
+                .put("temperature", nullableDouble(profile.temperature()))
                 .build();
     }
 
-    /** Decodes and validates a frozen run profile snapshot. */
+    /** Decodes and validates a frozen run profile snapshot, tolerating absent sampling overrides. */
     public static RunProfileSnapshot runProfileSnapshotFromJson(JsonValue value) {
         JsonObject object = requireObject(value, "runProfileSnapshot");
         try {
@@ -563,7 +640,9 @@ public final class StoreRecordCodec {
                     promptCachePolicyFromJson(object.get("cachePolicy")),
                     parseEnum(ThinkingLevel.class, requiredString(object, "thinkingLevel"), "thinking level"),
                     subRunPolicyFromJson(object.get("subRunPolicy")),
-                    nullableString(object, "outputContractId"));
+                    nullableString(object, "outputContractId"),
+                    nullableInt(object, "maxTokens"),
+                    nullableDouble(object, "temperature"));
         } catch (JaException error) {
             throw error;
         } catch (RuntimeException error) {
@@ -758,6 +837,9 @@ public final class StoreRecordCodec {
                 .put("createdAt", run.createdAt().toString())
                 .put("updatedAt", run.updatedAt().toString())
                 .put("completedAt", nullableInstant(run.completedAt()))
+                .put("cancellation", run.cancellation() == null
+                        ? JsonNull.INSTANCE
+                        : cancellationIntentToJson(run.cancellation()))
                 .build();
     }
 
@@ -767,6 +849,7 @@ public final class StoreRecordCodec {
         try {
             JsonValue fence = object.get("fence");
             JsonValue terminalResult = object.get("terminalResultJson");
+            JsonValue cancellation = object.get("cancellation");
             return new StoredRun(
                     runKeyFromJson(object.get("key")),
                     parseEnum(RunState.class, requiredString(object, "state"), "run state"),
@@ -787,7 +870,8 @@ public final class StoreRecordCodec {
                     isAbsent(terminalResult) ? null : requireObject(terminalResult, "terminalResultJson"),
                     Instant.parse(requiredString(object, "createdAt")),
                     Instant.parse(requiredString(object, "updatedAt")),
-                    nullableInstant(object, "completedAt"));
+                    nullableInstant(object, "completedAt"),
+                    isAbsent(cancellation) ? null : cancellationIntentFromJson(cancellation));
         } catch (JaException error) {
             throw error;
         } catch (RuntimeException error) {
@@ -853,14 +937,17 @@ public final class StoreRecordCodec {
                 .put("resolutionActor", nullable(intent.resolutionActor()))
                 .put("resolutionReason", nullable(intent.resolutionReason()))
                 .put("updatedAt", intent.updatedAt().toString())
+                .put("origin", toolOriginToJson(intent.origin()))
                 .build();
     }
 
-    /** Decodes and validates a durable tool intent ledger row. */
+    /** Decodes and validates a durable tool intent ledger row, defaulting absent {@code origin} to local. */
     public static ToolIntent toolIntentFromJson(JsonValue value) {
         JsonObject object = requireObject(value, "toolIntent");
         try {
             JsonValue result = object.get("result");
+            JsonValue originValue = object.get("origin");
+            ToolOrigin origin = isAbsent(originValue) ? ToolOrigin.local() : toolOriginFromJson(originValue);
             return new ToolIntent(
                     runKeyFromJson(object.get("run")),
                     requiredString(object, "batchId"),
@@ -877,7 +964,8 @@ public final class StoreRecordCodec {
                     isAbsent(result) ? null : toolResultFromJson(result),
                     nullableString(object, "resolutionActor"),
                     nullableString(object, "resolutionReason"),
-                    Instant.parse(requiredString(object, "updatedAt")));
+                    Instant.parse(requiredString(object, "updatedAt")),
+                    origin);
         } catch (JaException error) {
             throw error;
         } catch (RuntimeException error) {
@@ -1349,13 +1437,16 @@ public final class StoreRecordCodec {
                     .build();
         }
         if (block instanceof ToolCall call) {
-            return JsonObject.builder()
+            JsonObject.Builder callObject = JsonObject.builder()
                     .put("type", "tool-call")
                     .put("id", call.id())
                     .put("name", call.name())
                     .put("arguments", call.arguments())
-                    .put("argumentsError", nullable(call.argumentsError()))
-                    .build();
+                    .put("argumentsError", nullable(call.argumentsError()));
+            if (call.thoughtSignature() != null) {
+                callObject.put("thoughtSignature", call.thoughtSignature());
+            }
+            return callObject.build();
         }
         throw JaException.protocolError(
                 "Unsupported stored content block: " + block.getClass().getName());
@@ -1382,7 +1473,8 @@ public final class StoreRecordCodec {
                     requiredString(object, "id"),
                     requiredString(object, "name"),
                     requireObject(object.get("arguments"), "arguments"),
-                    nullableString(object, "argumentsError"));
+                    nullableString(object, "argumentsError"),
+                    nullableString(object, "thoughtSignature"));
             default -> throw JaException.protocolError("Unknown stored content block type: " + type);
         };
     }
@@ -1511,6 +1603,11 @@ public final class StoreRecordCodec {
         return value == null ? JsonNull.INSTANCE : new JsonNumber(value.longValue());
     }
 
+    /** Converts a nullable finite double to JSON number or explicit JSON null. */
+    private static JsonValue nullableDouble(Double value) {
+        return value == null ? JsonNull.INSTANCE : new JsonNumber(BigDecimal.valueOf(value));
+    }
+
     /** Converts a nullable long to JSON number or explicit JSON null. */
     private static JsonValue nullableLong(Long value) {
         return value == null ? JsonNull.INSTANCE : new JsonNumber(value);
@@ -1592,6 +1689,22 @@ public final class StoreRecordCodec {
     private static Integer nullableInt(JsonObject object, String name) {
         JsonValue value = object.get(name);
         return isAbsent(value) ? null : requiredInt(object, name);
+    }
+
+    /** Reads a nullable finite double field rejecting unexpected JSON types or non-finite values. */
+    private static Double nullableDouble(JsonObject object, String name) {
+        JsonValue value = object.get(name);
+        if (isAbsent(value)) {
+            return null;
+        }
+        if (!(value instanceof JsonNumber number)) {
+            throw JaException.protocolError("Expected numeric field: " + name);
+        }
+        double parsed = number.value().doubleValue();
+        if (!Double.isFinite(parsed)) {
+            throw JaException.protocolError("Numeric field must be finite: " + name);
+        }
+        return parsed;
     }
 
     /** Reads a required boolean field. */

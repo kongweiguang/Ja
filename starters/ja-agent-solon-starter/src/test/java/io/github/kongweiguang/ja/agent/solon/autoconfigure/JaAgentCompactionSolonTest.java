@@ -23,6 +23,7 @@ import io.github.kongweiguang.ja.ai.spi.ModelProvider;
 import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
+import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 import io.github.kongweiguang.ja.ai.provider.MockModelProvider;
 import io.github.kongweiguang.ja.agent.solon.JaAgentSolonPlugin;
 import io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties;
@@ -183,11 +184,11 @@ class JaAgentCompactionSolonTest {
 
             @Override
             public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-                    CompletionRequest request, CancellationToken cancellationToken) {
+                    CompletionRequest request, CancellationToken cancellationToken, ModelEventSink sink) {
                 if ("summary-model".equals(request.model().model())) {
                     sawSummaryModel.set(true);
                 }
-                return mockProvider.stream(request, cancellationToken);
+                return mockProvider.stream(request, cancellationToken, sink);
             }
         };
 

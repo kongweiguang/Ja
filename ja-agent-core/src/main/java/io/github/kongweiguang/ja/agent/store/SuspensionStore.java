@@ -42,7 +42,9 @@ public interface SuspensionStore {
 
     /**
      * Scans pending suspension items whose expiration deadline is at or before {@code now} paired
-     * with their owning run and batch keys, using a stable {@code afterItemId} keyset cursor.
+     * with their owning run and batch keys, using a deterministic composite
+     * {@link DueSuspensionCursor} ordered by
+     * {@code (itemId, tenantId, userId, sessionId, runId, batchId)}.
      */
-    List<DueSuspension> findDue(Instant now, int limit, String afterItemId);
+    List<DueSuspension> findDue(Instant now, int limit, DueSuspensionCursor after);
 }

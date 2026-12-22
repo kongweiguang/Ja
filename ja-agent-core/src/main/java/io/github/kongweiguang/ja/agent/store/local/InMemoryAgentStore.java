@@ -6,6 +6,13 @@ import io.github.kongweiguang.ja.agent.execution.intent.ToolIntent;
 import io.github.kongweiguang.ja.agent.run.ExecutionFence;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.store.AgentStore;
+import io.github.kongweiguang.ja.agent.store.CancelRequest;
+import io.github.kongweiguang.ja.agent.store.CancelResult;
+import io.github.kongweiguang.ja.agent.store.DueSuspensionCursor;
+import io.github.kongweiguang.ja.agent.store.RecoveryCursor;
+import io.github.kongweiguang.ja.agent.store.RenewResult;
+import io.github.kongweiguang.ja.agent.store.RetentionBatchResult;
+import io.github.kongweiguang.ja.agent.store.RunStatus;
 import io.github.kongweiguang.ja.agent.store.command.ChildRunAdmission;
 import io.github.kongweiguang.ja.agent.store.command.CommitResult;
 import io.github.kongweiguang.ja.agent.store.JournalEvent;
@@ -29,11 +36,15 @@ import io.github.kongweiguang.ja.ai.error.JaException;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -53,6 +64,11 @@ public final class InMemoryAgentStore implements AgentStore {
     private static final Comparator<SessionSnapshot> SESSION_ORDER = Comparator
             .comparing(SessionSnapshot::updatedAt)
             .reversed()
+            .thenComparing(snapshot -> snapshot.key().tenantId())
+            .thenComparing(snapshot -> snapshot.key().userId())
+            .thenComparing(SessionSnapshot::sessionId);
+    private static final Comparator<SessionSnapshot> ARCHIVED_ORDER = Comparator
+            .comparing(SessionSnapshot::archivedAt)
             .thenComparing(snapshot -> snapshot.key().tenantId())
             .thenComparing(snapshot -> snapshot.key().userId())
             .thenComparing(SessionSnapshot::sessionId);
@@ -195,12 +211,42 @@ public final class InMemoryAgentStore implements AgentStore {
         return state.claim(runKey, ownerId, now, leaseUntil).map(StoredRun::fence);
     }
 
-    /** Renews an active execution lease only when {@code fence} matches owner and generation. */
+    /**
+     * Renews an active execution lease only when {@code fence} matches owner and generation,
+     * returning {@link RenewResult#cancelRequested} while keeping the lease alive under cancellation.
+     */
     @Override
-    public boolean renew(RunKey runKey, ExecutionFence fence, Instant newLeaseUntil) {
+    public RenewResult renew(RunKey runKey, ExecutionFence fence, Instant newLeaseUntil) {
         Objects.requireNonNull(runKey, "runKey");
         SessionState state = sessions.get(runKey.sessionKey());
-        return state != null && state.renew(runKey, fence, newLeaseUntil).isPresent();
+        return state == null
+                ? RenewResult.fenceLost()
+                : state.renew(runKey, fence, newLeaseUntil).result();
+    }
+
+    /** Durably records a monotonic cancellation intent without stealing a live execution lease. */
+    @Override
+    public CancelResult requestCancel(CancelRequest request) {
+        Objects.requireNonNull(request, "request");
+        return mutate(request.runKey().sessionKey(), state -> state.requestCancel(request).result());
+    }
+
+    /** Batch-loads lightweight run status projections, omitting unknown run keys. */
+    @Override
+    public Map<RunKey, RunStatus> findRunStatuses(Collection<RunKey> keys) {
+        Objects.requireNonNull(keys, "keys");
+        if (keys.isEmpty()) {
+            return Map.of();
+        }
+        Map<RunKey, RunStatus> statuses = new LinkedHashMap<>();
+        for (RunKey key : keys) {
+            Objects.requireNonNull(key, "runKey");
+            SessionState state = sessions.get(key.sessionKey());
+            if (state != null) {
+                state.findRun(key.runId()).ifPresent(run -> statuses.put(key, RunStatus.of(run)));
+            }
+        }
+        return Map.copyOf(statuses);
     }
 
     /** Executes one atomic {@link RunCommit} transaction under its execution fence. */
@@ -287,9 +333,9 @@ public final class InMemoryAgentStore implements AgentStore {
         return state == null ? List.of() : state.findAllIntents(runKey.runId());
     }
 
-    /** Scans recoverable runs ordered deterministically by {@code runId} with keyset pagination. */
+    /** Scans recoverable runs ordered deterministically by composite {@link RecoveryCursor}. */
     @Override
-    public List<StoredRun> findRecoverable(Instant now, int limit, String afterRunId) {
+    public List<StoredRun> findRecoverable(Instant now, int limit, RecoveryCursor after) {
         Objects.requireNonNull(now, "now");
         if (limit < 0) {
             throw JaException.invalidArgument("limit cannot be negative");
@@ -299,9 +345,9 @@ public final class InMemoryAgentStore implements AgentStore {
         }
         List<StoredRun> candidates = new ArrayList<>();
         for (SessionState state : sessions.values()) {
-            candidates.addAll(state.findRecoverable(now, afterRunId));
+            candidates.addAll(state.findRecoverable(now, after));
         }
-        candidates.sort(Comparator.comparing(StoredRun::runId));
+        candidates.sort(Comparator.comparing(RecoveryCursor::of));
         if (candidates.size() > limit) {
             return List.copyOf(candidates.subList(0, limit));
         }
@@ -343,6 +389,7 @@ public final class InMemoryAgentStore implements AgentStore {
                     admission.initialRun(),
                     admission.initialCheckpoint(),
                     built.state().highWatermark(admission.initialRun().runId()),
+                    built.journalEvents(),
                     false));
         });
     }
@@ -384,9 +431,9 @@ public final class InMemoryAgentStore implements AgentStore {
         return state == null ? Optional.empty() : state.cancelOpen(runKey, actor, reason, now);
     }
 
-    /** Scans expired pending suspension items ordered deterministically by {@code itemId}. */
+    /** Scans expired pending suspension items ordered deterministically by {@link DueSuspensionCursor}. */
     @Override
-    public List<DueSuspension> findDue(Instant now, int limit, String afterItemId) {
+    public List<DueSuspension> findDue(Instant now, int limit, DueSuspensionCursor after) {
         Objects.requireNonNull(now, "now");
         if (limit < 0) {
             throw JaException.invalidArgument("limit cannot be negative");
@@ -396,9 +443,9 @@ public final class InMemoryAgentStore implements AgentStore {
         }
         List<DueSuspension> due = new ArrayList<>();
         for (SessionState state : sessions.values()) {
-            due.addAll(state.findDue(now, afterItemId));
+            due.addAll(state.findDue(now, after));
         }
-        due.sort(Comparator.comparing(DueSuspension::itemId));
+        due.sort(Comparator.comparing(DueSuspensionCursor::of));
         if (due.size() > limit) {
             return List.copyOf(due.subList(0, limit));
         }
@@ -481,6 +528,83 @@ public final class InMemoryAgentStore implements AgentStore {
     @Override
     public void purge(SessionKey key) {
         delete(key);
+    }
+
+    /**
+     * Safely purges up to {@code batchSize} sessions archived strictly before {@code cutoff},
+     * skipping sessions with non-terminal runs, open suspensions, {@code OUTCOME_UNKNOWN} intents,
+     * or non-terminal/unarchived child references.
+     */
+    @Override
+    public RetentionBatchResult purgeArchivedSessionsBefore(Instant cutoff, int batchSize) {
+        Objects.requireNonNull(cutoff, "cutoff");
+        if (batchSize < 0) {
+            throw JaException.invalidArgument("batchSize cannot be negative");
+        }
+        if (batchSize == 0) {
+            return RetentionBatchResult.EMPTY;
+        }
+        List<SessionSnapshot> candidates = new ArrayList<>();
+        Set<SessionKey> protectedParents = new HashSet<>();
+        for (SessionState state : sessions.values()) {
+            SessionSnapshot snap = state.snapshot();
+            if (snap.archivedAt() != null && snap.archivedAt().isBefore(cutoff)) {
+                candidates.add(snap);
+            }
+            state.collectProtectedParentKeys(protectedParents);
+        }
+        if (candidates.isEmpty()) {
+            return RetentionBatchResult.EMPTY;
+        }
+        candidates.sort(ARCHIVED_ORDER);
+        int limit = Math.min(batchSize, candidates.size());
+        int purged = 0;
+        int skipped = 0;
+        for (int index = 0; index < limit; index++) {
+            SessionKey candidateKey = candidates.get(index).key();
+            if (protectedParents.contains(candidateKey)) {
+                skipped++;
+                continue;
+            }
+            boolean removed;
+            synchronized (admissionLocks[stripeFor(candidateKey)]) {
+                if (hasProtectedChild(candidateKey)) {
+                    removed = false;
+                } else {
+                    boolean[] deleted = {false};
+                    sessions.compute(candidateKey, (ignored, state) -> {
+                        if (state != null && state.isEligibleForRetentionPurge(cutoff)) {
+                            deleted[0] = true;
+                            return null;
+                        }
+                        return state;
+                    });
+                    removed = deleted[0];
+                }
+            }
+            if (removed) {
+                purged++;
+            } else {
+                skipped++;
+            }
+        }
+        return new RetentionBatchResult(limit, purged, skipped);
+    }
+
+    private boolean hasProtectedChild(SessionKey parentKey) {
+        Set<SessionKey> protectedParents = new HashSet<>();
+        for (SessionState state : sessions.values()) {
+            SessionSnapshot snap = state.snapshot();
+            if (!snap.key().tenantId().equals(parentKey.tenantId())
+                    || !snap.key().userId().equals(parentKey.userId())) {
+                continue;
+            }
+            state.collectProtectedParentKeys(protectedParents);
+            if (protectedParents.contains(parentKey)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private int countActiveChildren(SessionKey parentKey, String parentRunId) {

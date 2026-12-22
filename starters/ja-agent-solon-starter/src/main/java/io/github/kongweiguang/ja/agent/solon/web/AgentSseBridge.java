@@ -31,21 +31,33 @@ import org.noear.solon.web.sse.SseEvent;
 public class AgentSseBridge implements AutoCloseable {
     /** Default keep-alive interval between SSE heartbeat frames. */
     public static final Duration DEFAULT_HEARTBEAT_INTERVAL = Duration.ofSeconds(15L);
+    /** Default maximum SSE subscription lifetime matching {@code RuntimeSettings} defaults. */
+    public static final Duration DEFAULT_MAX_TIMEOUT = Duration.ofMinutes(10L);
 
     private final EventDelivery delivery;
     private final Duration heartbeatInterval;
+    private final Duration maxTimeout;
     private final Set<DeliverySubscription> subscriptions = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean closed = new AtomicBoolean();
 
-    /** Creates a bridge using the shared delivery engine and default fifteen-second heartbeat. */
+    /** Creates a bridge using the shared delivery engine, default heartbeat, and default max timeout. */
     public AgentSseBridge(EventDelivery delivery) {
-        this(delivery, DEFAULT_HEARTBEAT_INTERVAL);
+        this(delivery, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_MAX_TIMEOUT);
     }
 
     /** Creates a bridge with an explicit positive heartbeat interval. */
     public AgentSseBridge(EventDelivery delivery, Duration heartbeatInterval) {
+        this(delivery, heartbeatInterval, DEFAULT_MAX_TIMEOUT);
+    }
+
+    /**
+     * Creates a bridge enforcing both heartbeat cadence and an upper bound clamping every
+     * caller-supplied subscription timeout.
+     */
+    public AgentSseBridge(EventDelivery delivery, Duration heartbeatInterval, Duration maxTimeout) {
         this.delivery = Objects.requireNonNull(delivery, "delivery");
         this.heartbeatInterval = requirePositive(heartbeatInterval, "heartbeatInterval");
+        this.maxTimeout = requirePositive(maxTimeout, "maxTimeout");
     }
 
     /** Returns the core delivery engine backing every connection created by this bridge. */
@@ -56,6 +68,11 @@ public class AgentSseBridge implements AutoCloseable {
     /** Returns the heartbeat interval passed to each opened delivery subscription. */
     public Duration heartbeatInterval() {
         return heartbeatInterval;
+    }
+
+    /** Returns the upper bound applied to every caller-requested stream timeout. */
+    public Duration maxTimeout() {
+        return maxTimeout;
     }
 
     /** Returns the live-channel stream epoch stamped by the underlying delivery engine. */
@@ -86,7 +103,8 @@ public class AgentSseBridge implements AutoCloseable {
         if (closed.get()) {
             throw new IllegalStateException("AgentSseBridge is closed");
         }
-        SseEmitter emitter = createEmitter(timeout);
+        Duration effectiveTimeout = clampTimeout(timeout);
+        SseEmitter emitter = createEmitter(effectiveTimeout);
         SseEmitterEventSink sink = new SseEmitterEventSink(emitter, subscriptions);
         emitter.onCompletion(sink::detach);
         emitter.onTimeout(sink::detach);
@@ -96,7 +114,7 @@ public class AgentSseBridge implements AutoCloseable {
                 runKey,
                 cursor != null ? cursor : DeliveryCursor.START,
                 sink,
-                timeout,
+                effectiveTimeout,
                 heartbeatInterval);
         sink.attach(subscription);
         if (closed.get()) {
@@ -104,6 +122,11 @@ public class AgentSseBridge implements AutoCloseable {
             throw new IllegalStateException("AgentSseBridge is closed");
         }
         return emitter;
+    }
+
+    /** Clamps caller-requested SSE lifetimes down to {@link #maxTimeout}. */
+    private Duration clampTimeout(Duration requested) {
+        return requested.compareTo(maxTimeout) > 0 ? maxTimeout : requested;
     }
 
     /** Creates the Solon emitter; subclasses may substitute a recording emitter in tests. */

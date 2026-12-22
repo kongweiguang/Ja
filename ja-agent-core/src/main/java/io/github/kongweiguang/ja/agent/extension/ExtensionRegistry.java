@@ -45,6 +45,7 @@ public final class ExtensionRegistry {
 
     private final Object lock = new Object();
     private final Map<String, RegisteredExtension> extensions = new LinkedHashMap<>();
+    private final Map<String, AutoCloseable> snapshotRegistrations = new LinkedHashMap<>();
     private final ConcurrentHashMap<String, ExtensionSnapshot> latestSnapshots =
             new ConcurrentHashMap<>();
     private final AtomicReference<CatalogView> catalogView =
@@ -75,7 +76,12 @@ public final class ExtensionRegistry {
             Map<String, RegisteredExtension> candidate = new LinkedHashMap<>(extensions);
             candidate.put(extensionId, entry);
             CatalogView nextView = buildCatalogView(candidate);
+            AutoCloseable registration = extension.onSnapshotChanged(
+                    () -> onExtensionSnapshotChanged(extensionId));
             extensions.put(extensionId, entry);
+            if (registration != null) {
+                snapshotRegistrations.put(extensionId, registration);
+            }
             latestSnapshots.put(extensionId, snapshot);
             catalogView.set(nextView);
         }
@@ -98,13 +104,43 @@ public final class ExtensionRegistry {
             if (entry == null) {
                 throw JaException.invalidArgument("Unknown extension: " + extensionId);
             }
-            ExtensionSnapshot refreshed = requireValidSnapshot(entry.extension(), extensionId);
-            Map<String, RegisteredExtension> candidate = new LinkedHashMap<>(extensions);
-            candidate.put(extensionId, new RegisteredExtension(entry.extension(), refreshed));
-            CatalogView nextView = buildCatalogView(candidate);
-            extensions.put(extensionId, new RegisteredExtension(entry.extension(), refreshed));
-            latestSnapshots.put(extensionId, refreshed);
-            catalogView.set(nextView);
+            refreshLocked(extensionId, entry);
+        }
+    }
+
+    /** Replaces one extension's snapshot atomically under {@code lock}. */
+    private void refreshLocked(String extensionId, RegisteredExtension entry) {
+        ExtensionSnapshot refreshed = requireValidSnapshot(entry.extension(), extensionId);
+        Map<String, RegisteredExtension> candidate = new LinkedHashMap<>(extensions);
+        RegisteredExtension updated = new RegisteredExtension(entry.extension(), refreshed);
+        candidate.put(extensionId, updated);
+        CatalogView nextView = buildCatalogView(candidate);
+        extensions.put(extensionId, updated);
+        latestSnapshots.put(extensionId, refreshed);
+        catalogView.set(nextView);
+    }
+
+    /**
+     * Handles push notifications from dynamic extensions so subsequent turns observe refreshed
+     * catalogs while in-flight turns keep their frozen {@link CatalogView}.
+     */
+    private void onExtensionSnapshotChanged(String extensionId) {
+        synchronized (lock) {
+            if (closed.get()) {
+                return;
+            }
+            RegisteredExtension entry = extensions.get(extensionId);
+            if (entry == null) {
+                return;
+            }
+            try {
+                refreshLocked(extensionId, entry);
+            } catch (RuntimeException error) {
+                LOGGER.warn(
+                        "Failed to refresh extension {} after snapshot change: {}",
+                        extensionId,
+                        safeMessage(error));
+            }
         }
     }
 
@@ -270,8 +306,18 @@ public final class ExtensionRegistry {
             return;
         }
         List<RegisteredExtension> toClose;
+        List<AutoCloseable> registrationsToClose;
         synchronized (lock) {
             toClose = List.copyOf(extensions.values());
+            registrationsToClose = List.copyOf(snapshotRegistrations.values());
+            snapshotRegistrations.clear();
+        }
+        for (AutoCloseable registration : registrationsToClose) {
+            try {
+                registration.close();
+            } catch (Exception error) {
+                LOGGER.warn("Failed to close extension snapshot listener: {}", safeMessage(error));
+            }
         }
         for (RegisteredExtension entry : toClose) {
             AgentExtension extension = entry.extension();

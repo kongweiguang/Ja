@@ -26,11 +26,17 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import okhttp3.OkHttpClient;
+import okhttp3.mockwebserver.Dispatcher;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
+import okhttp3.mockwebserver.RecordedRequest;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -256,5 +262,105 @@ class OkHttpTransportTest {
         assertEquals("C0200", error.code());
         assertEquals(1, invocations.get());
         assertTrue(error.getMessage().contains("bad event"));
+    }
+
+    /** Verifies production default transport options and validation invariants. */
+    @Test
+    void validatesOkHttpTransportOptionsAndDefaults() {
+        OkHttpTransportOptions defaults = OkHttpTransportOptions.defaults();
+        assertEquals(Duration.ofSeconds(10), defaults.connectTimeout());
+        assertEquals(Duration.ofSeconds(120), defaults.readTimeout());
+        assertEquals(Duration.ofSeconds(30), defaults.writeTimeout());
+        assertNull(defaults.callTimeout());
+        assertEquals(128, defaults.maxRequests());
+        assertEquals(64, defaults.maxRequestsPerHost());
+        assertEquals(16, defaults.maxIdleConnections());
+        assertEquals(Duration.ofMinutes(5), defaults.keepAliveDuration());
+
+        assertThrows(JaException.class, () -> OkHttpTransportOptions.builder()
+                .connectTimeout(Duration.ZERO).build());
+        assertThrows(JaException.class, () -> OkHttpTransportOptions.builder()
+                .readTimeout(Duration.ofSeconds(-1)).build());
+        assertThrows(JaException.class, () -> OkHttpTransportOptions.builder()
+                .writeTimeout(Duration.ZERO).build());
+        assertThrows(JaException.class, () -> OkHttpTransportOptions.builder()
+                .callTimeout(Duration.ZERO).build());
+        assertThrows(JaException.class, () -> OkHttpTransportOptions.builder()
+                .maxRequests(0).build());
+        assertThrows(JaException.class, () -> OkHttpTransportOptions.builder()
+                .maxRequestsPerHost(0).build());
+        assertThrows(JaException.class, () -> OkHttpTransportOptions.builder()
+                .maxRequests(8).maxRequestsPerHost(9).build());
+        assertThrows(JaException.class, () -> OkHttpTransportOptions.builder()
+                .maxIdleConnections(-1).build());
+        assertThrows(JaException.class, () -> OkHttpTransportOptions.builder()
+                .keepAliveDuration(Duration.ZERO).build());
+    }
+
+    /** Verifies more than 5 concurrent SSE streams reach the same host simultaneously without blocking. */
+    @Test
+    void allowsMoreThanFiveConcurrentSseStreamsToSameHost() throws Exception {
+        int concurrent = 16;
+        CountDownLatch allArrived = new CountDownLatch(concurrent);
+        AtomicInteger active = new AtomicInteger();
+        AtomicInteger peak = new AtomicInteger();
+        server.setDispatcher(new Dispatcher() {
+            @Override
+            public MockResponse dispatch(RecordedRequest request) throws InterruptedException {
+                int current = active.incrementAndGet();
+                peak.accumulateAndGet(current, Math::max);
+                allArrived.countDown();
+                try {
+                    if (!allArrived.await(5, TimeUnit.SECONDS)) {
+                        return new MockResponse().setResponseCode(504).setBody("barrier timeout");
+                    }
+                    return new MockResponse()
+                            .setResponseCode(200)
+                            .setHeader("Content-Type", "text/event-stream")
+                            .setBody("data: ok-" + request.getPath() + "\n\n");
+                } finally {
+                    active.decrementAndGet();
+                }
+            }
+        });
+
+        OkHttpTransportOptions options = OkHttpTransportOptions.builder()
+                .maxRequests(32)
+                .maxRequestsPerHost(16)
+                .build();
+        try (OkHttpTransport tuned = new OkHttpTransport(options);
+             ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            List<Future<List<String>>> futures = new ArrayList<>();
+            for (int index = 0; index < concurrent; index++) {
+                String path = "/sse/" + index;
+                futures.add(pool.submit(() -> {
+                    List<String> events = new ArrayList<>();
+                    tuned.streamSse(
+                            new HttpRequestSpec(URI.create(server.url(path).toString()), "GET", Map.of(), null),
+                            event -> events.add(event.data()),
+                            CancellationToken.none());
+                    return events;
+                }));
+            }
+
+            for (int index = 0; index < concurrent; index++) {
+                assertEquals(List.of("ok-/sse/" + index), futures.get(index).get(10, TimeUnit.SECONDS));
+            }
+            assertEquals(concurrent, peak.get());
+        }
+    }
+
+    /** Verifies closing a wrapper transport leaves a caller-owned OkHttpClient usable. */
+    @Test
+    void closingCallerOwnedClientTransportDoesNotShutdownClient() {
+        OkHttpClient shared = new OkHttpClient();
+        try {
+            OkHttpTransport wrapper = new OkHttpTransport(shared);
+            wrapper.close();
+            assertFalse(shared.dispatcher().executorService().isShutdown());
+        } finally {
+            shared.dispatcher().executorService().shutdown();
+            shared.connectionPool().evictAll();
+        }
     }
 }

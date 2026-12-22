@@ -11,6 +11,7 @@ import io.github.kongweiguang.ja.agent.execution.TurnSnapshot;
 import io.github.kongweiguang.ja.agent.governance.RunAccounting;
 import io.github.kongweiguang.ja.agent.governance.RunBudget;
 import io.github.kongweiguang.ja.agent.output.OutputContract;
+import io.github.kongweiguang.ja.agent.profile.RunFingerprints;
 import io.github.kongweiguang.ja.agent.profile.RunProfile;
 import io.github.kongweiguang.ja.agent.profile.RunProfileSnapshot;
 import io.github.kongweiguang.ja.agent.run.ExecutionFence;
@@ -18,6 +19,8 @@ import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
 import io.github.kongweiguang.ja.agent.session.attachment.AttachmentRef;
 import io.github.kongweiguang.ja.agent.session.attachment.AttachmentResolver;
+import io.github.kongweiguang.ja.agent.store.CancelRequest;
+import io.github.kongweiguang.ja.agent.store.CancelResult;
 import io.github.kongweiguang.ja.agent.store.command.ChildRunAdmission;
 import io.github.kongweiguang.ja.agent.context.CompactionPayload;
 import io.github.kongweiguang.ja.agent.session.EntryType;
@@ -53,16 +56,11 @@ import io.github.kongweiguang.ja.ai.model.TextContent;
 import io.github.kongweiguang.ja.ai.model.UserMessage;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.CancellationTokenSource;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.Comparator;
-import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -219,6 +217,14 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
          * @param reason non-blank diagnostic reason
          */
         void abortRun(RunKey runKey, String reason);
+
+        /**
+         * Nudges only a locally resident run handle's cancellation token without issuing a second
+         * durable {@code requestCancel} store write.
+         */
+        default void cancelLocalRun(RunKey runKey, String reason) {
+            // Optional hook implemented by AgentRuntime.
+        }
     }
 
     @Override
@@ -310,8 +316,7 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
                 "parentSessionId", parentKey.sessionId(),
                 "parentRunId", parentRun.runId(),
                 "profileId", effectiveProfile.profileId());
-        String requestFingerprint = computeSpawnFingerprint(
-                parentRun, effectiveProfile, request, childDepth);
+        String requestFingerprint = RunFingerprints.child(parentRun, effectiveProfile, request);
         List<JournalEventDraft> events = List.of(new JournalEventDraft(
                 "subrun.admitted",
                 null,
@@ -444,7 +449,19 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
         Runnable abortAction = () -> {
             String reason = "Child run cancelled by parent run";
             childCancellation.cancel(reason);
-            safeAbortRun(childRunKey, reason);
+            try {
+                runStore.requestCancel(new CancelRequest(
+                        childRunKey,
+                        "subrun-handle:" + childRunId,
+                        "subrun:" + parentRun.runId(),
+                        reason));
+            } catch (RuntimeException error) {
+                LOGGER.warn(
+                        "Failed durable cancel request for child run {}: {}",
+                        childRunKey.runId(),
+                        SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(error), 256));
+            }
+            adapter.cancelLocalRun(childRunKey, reason);
         };
         return new ChildRunHandle<>(childRunKey, managedStage, abortAction);
     }
@@ -500,23 +517,24 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
     }
 
     @Override
-    public void cancelChild(RunKey parentRun, RunKey childRun, String reason) {
-        Objects.requireNonNull(parentRun, "parentRun");
-        Objects.requireNonNull(childRun, "childRun");
-        StoredRun stored = findOwnedChild(parentRun, childRun)
+    public CancelResult cancelChild(RunKey parent, CancelRequest request) {
+        Objects.requireNonNull(parent, "parent");
+        Objects.requireNonNull(request, "request");
+        RunKey childRun = request.runKey();
+        findOwnedChild(parent, childRun)
                 .orElseThrow(() -> JaException.invalidArgument(
                         "Child run not found for parent run: " + childRun.runId()));
-        if (stored.state().isTerminal()) {
-            return;
-        }
-        String normalizedReason = reason == null || reason.isBlank()
-                ? "Cancelled by parent run"
-                : SensitiveDataSanitizer.sanitizeDiagnostic(reason, MAX_ERROR_LENGTH);
+        String normalizedReason = SensitiveDataSanitizer.sanitizeDiagnostic(
+                request.reason(), MAX_ERROR_LENGTH);
+        CancelRequest sanitized = new CancelRequest(
+                childRun, request.operationKey(), request.actor(), normalizedReason);
+        CancelResult result = runStore.requestCancel(sanitized);
         ActiveChild active = activeChildren.get(childRun);
-        if (active != null && active.parentRun.equals(parentRun)) {
+        if (active != null && active.parentRun.equals(parent)) {
             active.childCancellation.cancel(normalizedReason);
         }
-        adapter.abortRun(childRun, normalizedReason);
+        adapter.cancelLocalRun(childRun, normalizedReason);
+        return result;
     }
 
     @Override
@@ -686,7 +704,9 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
                 cachePolicy,
                 thinking,
                 effectiveSubRunPolicy,
-                outputContractId);
+                outputContractId,
+                parentProfile.maxTokens(),
+                parentProfile.temperature());
     }
 
     /**
@@ -1137,70 +1157,11 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
     }
 
     /**
-     * Computes a deterministic SHA-256 fingerprint for a registered {@link RunProfile} using the
-     * unified {@code "v1"} format shared with {@code AgentRuntime.profileFingerprint}.
+     * Computes the deterministic SHA-256 fingerprint for a registered {@link RunProfile} by
+     * delegating directly to {@link RunFingerprints#profile(RunProfile)}.
      */
     static String computeRegisteredProfileFingerprint(RunProfile profile) {
-        Objects.requireNonNull(profile, "profile");
-        List<String> sortedTools = profile.allowedTools().stream()
-                .sorted(Comparator.naturalOrder())
-                .toList();
-        List<String> sortedMcp = profile.mcpServerIds().stream()
-                .sorted(Comparator.naturalOrder())
-                .toList();
-        ModelRef defaultModel = profile.defaultModel();
-        String outputContractId = profile.defaultOutputContractId();
-        String material = String.join(
-                "|",
-                profile.id(),
-                "v1",
-                defaultModel.provider() + ":" + defaultModel.api() + ":" + defaultModel.model(),
-                profile.candidateModels().stream()
-                        .map(m -> m.provider() + ":" + m.api() + ":" + m.model())
-                        .toList()
-                        .toString(),
-                sortedTools.toString(),
-                sortedMcp.toString(),
-                outputContractId == null ? "" : outputContractId);
-        return sha256Hex(material);
-    }
-
-    /** Computes a deterministic SHA-256 request fingerprint for child admission idempotency checks. */
-    private static String computeSpawnFingerprint(
-            RunKey parentRun,
-            RunProfileSnapshot effectiveProfile,
-            ChildRunRequest<?> request,
-            int childDepth) {
-        StringBuilder taskText = new StringBuilder();
-        for (ContentBlock block : request.task().content()) {
-            if (block instanceof TextContent text) {
-                taskText.append(text.text());
-            } else {
-                taskText.append('[').append(block.getClass().getSimpleName()).append(']');
-            }
-        }
-        String material = String.join(
-                "|",
-                parentRun.tenantId(),
-                parentRun.userId(),
-                parentRun.sessionId(),
-                parentRun.runId(),
-                effectiveProfile.fingerprint(),
-                Integer.toString(childDepth),
-                Boolean.toString(request.inheritContext()),
-                request.backgroundSummary() == null ? "" : request.backgroundSummary(),
-                taskText.toString());
-        return sha256Hex(material);
-    }
-
-    /** Hashes UTF-8 text into lowercase hexadecimal SHA-256. */
-    private static String sha256Hex(String material) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            return HexFormat.of().formatHex(digest.digest(material.getBytes(StandardCharsets.UTF_8)));
-        } catch (NoSuchAlgorithmException error) {
-            throw new IllegalStateException("SHA-256 is required by the Java platform", error);
-        }
+        return RunFingerprints.profile(profile);
     }
 
     /** Converts a duration to nanoseconds without overflowing {@code long}. */

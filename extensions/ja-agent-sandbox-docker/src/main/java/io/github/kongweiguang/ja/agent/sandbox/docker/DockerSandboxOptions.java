@@ -5,6 +5,7 @@ import io.github.kongweiguang.ja.agent.workspace.WorkspacePolicy;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -32,11 +33,15 @@ public final class DockerSandboxOptions {
     public static final String DEFAULT_NETWORK_MODE = "none";
     public static final String DEFAULT_CPUS = "1";
     public static final String DEFAULT_MEMORY = "512m";
-    public static final boolean DEFAULT_READ_ONLY_ROOTFS = false;
+    public static final boolean DEFAULT_READ_ONLY_ROOTFS = DockerSecurityPolicy.DEFAULT_READ_ONLY_ROOTFS;
     public static final boolean DEFAULT_REUSE_CONTAINER = true;
     public static final String DEFAULT_CONTAINER_PREFIX = "ja-sandbox-";
+    public static final String DEFAULT_NAMESPACE = "default";
+    public static final int DEFAULT_MAX_REUSABLE_CONTAINERS = 64;
+    public static final Duration DEFAULT_CONTAINER_IDLE_TTL = Duration.ofMinutes(30L);
 
     private static final Pattern CONTAINER_PREFIX_PATTERN = Pattern.compile("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,30}$");
+    private static final Pattern NAMESPACE_PATTERN = Pattern.compile("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$");
     private static final Pattern CPU_PATTERN = Pattern.compile("^[0-9]+(\\.[0-9]+)?$");
     private static final Pattern MEMORY_PATTERN = Pattern.compile("^[1-9][0-9]*[bBkKmMgG]?$");
     private static final Pattern ENV_KEY_PATTERN = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]*$");
@@ -47,10 +52,12 @@ public final class DockerSandboxOptions {
     private final String networkMode;
     private final String cpus;
     private final String memory;
-    private final boolean readOnlyRootfs;
+    private final DockerSecurityPolicy securityPolicy;
     private final boolean reuseContainer;
     private final String containerPrefix;
-    private final String containerUser;
+    private final String namespace;
+    private final int maxReusableContainers;
+    private final Duration containerIdleTtl;
     private final Map<String, String> env;
     private final WorkspacePolicy policy;
     private final String digest;
@@ -62,10 +69,19 @@ public final class DockerSandboxOptions {
         this.networkMode = requireSafeCliToken(builder.networkMode, "networkMode");
         this.cpus = validateCpus(builder.cpus);
         this.memory = validateMemory(builder.memory);
-        this.readOnlyRootfs = builder.readOnlyRootfs;
+        this.securityPolicy = Objects.requireNonNull(builder.securityPolicy, "securityPolicy");
         this.reuseContainer = builder.reuseContainer;
         this.containerPrefix = validateContainerPrefix(builder.containerPrefix);
-        this.containerUser = validateContainerUser(builder.containerUser);
+        this.namespace = validateNamespace(builder.namespace);
+        if (builder.maxReusableContainers <= 0) {
+            throw new IllegalArgumentException("maxReusableContainers must be positive");
+        }
+        this.maxReusableContainers = builder.maxReusableContainers;
+        Objects.requireNonNull(builder.containerIdleTtl, "containerIdleTtl");
+        if (builder.containerIdleTtl.isZero() || builder.containerIdleTtl.isNegative()) {
+            throw new IllegalArgumentException("containerIdleTtl must be positive");
+        }
+        this.containerIdleTtl = builder.containerIdleTtl;
         this.env = freezeEnv(builder.env);
         this.policy = Objects.requireNonNull(builder.policy, "policy");
         this.digest = computeDigest();
@@ -84,10 +100,12 @@ public final class DockerSandboxOptions {
                 .networkMode(networkMode)
                 .cpus(cpus)
                 .memory(memory)
-                .readOnlyRootfs(readOnlyRootfs)
+                .securityPolicy(securityPolicy)
                 .reuseContainer(reuseContainer)
                 .containerPrefix(containerPrefix)
-                .containerUser(containerUser)
+                .namespace(namespace)
+                .maxReusableContainers(maxReusableContainers)
+                .containerIdleTtl(containerIdleTtl)
                 .env(env)
                 .policy(policy);
     }
@@ -122,9 +140,14 @@ public final class DockerSandboxOptions {
         return memory;
     }
 
+    /** Returns the container hardening policy applied when launching containers. */
+    public DockerSecurityPolicy securityPolicy() {
+        return securityPolicy;
+    }
+
     /** Returns whether the container root filesystem is mounted {@code --read-only}. */
     public boolean readOnlyRootfs() {
-        return readOnlyRootfs;
+        return securityPolicy.readOnlyRootfs();
     }
 
     /** Returns whether session containers are reused until provider close or destroyed per handle. */
@@ -139,7 +162,22 @@ public final class DockerSandboxOptions {
 
     /** Returns the optional container {@code --user} specifier, or {@code null} for image default. */
     public String containerUser() {
-        return containerUser;
+        return securityPolicy.containerUser();
+    }
+
+    /** Returns the logical namespace written to the {@code ja.namespace} container label. */
+    public String namespace() {
+        return namespace;
+    }
+
+    /** Returns the maximum number of idle reusable containers retained in the cache. */
+    public int maxReusableContainers() {
+        return maxReusableContainers;
+    }
+
+    /** Returns the idle TTL after which unused reusable containers are eligible for eviction. */
+    public Duration containerIdleTtl() {
+        return containerIdleTtl;
     }
 
     /** Returns an immutable, sorted snapshot of environment variables injected on container creation. */
@@ -170,10 +208,16 @@ public final class DockerSandboxOptions {
         appendField(canonical, "net", networkMode);
         appendField(canonical, "cpu", cpus);
         appendField(canonical, "mem", memory);
-        appendField(canonical, "ro", Boolean.toString(readOnlyRootfs));
+        appendField(canonical, "ro", Boolean.toString(securityPolicy.readOnlyRootfs()));
         appendField(canonical, "reuse", Boolean.toString(reuseContainer));
         appendField(canonical, "pfx", containerPrefix);
-        appendField(canonical, "usr", containerUser == null ? "" : containerUser);
+        appendField(canonical, "usr", securityPolicy.containerUser() == null ? "" : securityPolicy.containerUser());
+        appendField(canonical, "pids", Integer.toString(securityPolicy.pidsLimit()));
+        appendField(canonical, "wsTmpfs", Long.toString(securityPolicy.workspaceTmpfsBytes()));
+        appendField(canonical, "tmpTmpfs", Long.toString(securityPolicy.temporaryDirectoryBytes()));
+        appendField(canonical, "ns", namespace);
+        appendField(canonical, "maxReuse", Integer.toString(maxReusableContainers));
+        appendField(canonical, "idleTtl", containerIdleTtl.toSeconds() + "." + containerIdleTtl.getNano());
         appendField(canonical, "envCount", Integer.toString(env.size()));
         for (Map.Entry<String, String> entry : env.entrySet()) {
             appendField(canonical, "ek", entry.getKey());
@@ -273,16 +317,12 @@ public final class DockerSandboxOptions {
         return checked;
     }
 
-    /** Validates optional container user specifiers while permitting {@code null} for image default. */
-    private static String validateContainerUser(String value) {
-        if (value == null) {
-            return null;
-        }
-        String checked = requireSafeCliToken(value, "containerUser");
-        for (int i = 0; i < checked.length(); i++) {
-            if (Character.isWhitespace(checked.charAt(i))) {
-                throw new IllegalArgumentException("containerUser cannot contain whitespace");
-            }
+    /** Validates namespace labels so Docker filter/label arguments remain injection-safe. */
+    static String validateNamespace(String value) {
+        String checked = requireSafeCliToken(value, "namespace");
+        if (!NAMESPACE_PATTERN.matcher(checked).matches()) {
+            throw new IllegalArgumentException(
+                    "namespace must match " + NAMESPACE_PATTERN.pattern() + ": " + checked);
         }
         return checked;
     }
@@ -317,16 +357,18 @@ public final class DockerSandboxOptions {
         if (!(other instanceof DockerSandboxOptions that)) {
             return false;
         }
-        return readOnlyRootfs == that.readOnlyRootfs
-                && reuseContainer == that.reuseContainer
+        return reuseContainer == that.reuseContainer
+                && maxReusableContainers == that.maxReusableContainers
                 && dockerBinary.equals(that.dockerBinary)
                 && image.equals(that.image)
                 && workspaceDir.equals(that.workspaceDir)
                 && networkMode.equals(that.networkMode)
                 && cpus.equals(that.cpus)
                 && memory.equals(that.memory)
+                && securityPolicy.equals(that.securityPolicy)
                 && containerPrefix.equals(that.containerPrefix)
-                && Objects.equals(containerUser, that.containerUser)
+                && namespace.equals(that.namespace)
+                && containerIdleTtl.equals(that.containerIdleTtl)
                 && env.equals(that.env)
                 && policy.equals(that.policy);
     }
@@ -341,10 +383,12 @@ public final class DockerSandboxOptions {
                 networkMode,
                 cpus,
                 memory,
-                readOnlyRootfs,
+                securityPolicy,
                 reuseContainer,
                 containerPrefix,
-                containerUser,
+                namespace,
+                maxReusableContainers,
+                containerIdleTtl,
                 env,
                 policy);
     }
@@ -357,8 +401,12 @@ public final class DockerSandboxOptions {
                 + ", networkMode=" + networkMode
                 + ", cpus=" + cpus
                 + ", memory=" + memory
-                + ", readOnlyRootfs=" + readOnlyRootfs
+                + ", readOnlyRootfs=" + securityPolicy.readOnlyRootfs()
+                + ", pidsLimit=" + securityPolicy.pidsLimit()
+                + ", namespace=" + namespace
                 + ", reuseContainer=" + reuseContainer
+                + ", maxReusableContainers=" + maxReusableContainers
+                + ", containerIdleTtl=" + containerIdleTtl
                 + ", envKeys=" + env.keySet() + "]";
     }
 
@@ -374,10 +422,12 @@ public final class DockerSandboxOptions {
         private String networkMode = DEFAULT_NETWORK_MODE;
         private String cpus = DEFAULT_CPUS;
         private String memory = DEFAULT_MEMORY;
-        private boolean readOnlyRootfs = DEFAULT_READ_ONLY_ROOTFS;
+        private DockerSecurityPolicy securityPolicy = DockerSecurityPolicy.defaults();
         private boolean reuseContainer = DEFAULT_REUSE_CONTAINER;
         private String containerPrefix = DEFAULT_CONTAINER_PREFIX;
-        private String containerUser;
+        private String namespace = DEFAULT_NAMESPACE;
+        private int maxReusableContainers = DEFAULT_MAX_REUSABLE_CONTAINERS;
+        private Duration containerIdleTtl = DEFAULT_CONTAINER_IDLE_TTL;
         private Map<String, String> env = new LinkedHashMap<>();
         private WorkspacePolicy policy = WorkspacePolicy.builder().allowCommands(true).build();
 
@@ -421,9 +471,15 @@ public final class DockerSandboxOptions {
             return this;
         }
 
+        /** Sets the container hardening policy applied when launching containers. */
+        public Builder securityPolicy(DockerSecurityPolicy value) {
+            this.securityPolicy = Objects.requireNonNull(value, "securityPolicy");
+            return this;
+        }
+
         /** Controls whether the container root filesystem is mounted read-only. */
         public Builder readOnlyRootfs(boolean value) {
-            this.readOnlyRootfs = value;
+            this.securityPolicy = this.securityPolicy.withReadOnlyRootfs(value);
             return this;
         }
 
@@ -441,7 +497,25 @@ public final class DockerSandboxOptions {
 
         /** Sets an optional {@code --user} specifier for container processes. */
         public Builder containerUser(String value) {
-            this.containerUser = value;
+            this.securityPolicy = this.securityPolicy.withContainerUser(value);
+            return this;
+        }
+
+        /** Sets the logical namespace written to the {@code ja.namespace} container label. */
+        public Builder namespace(String value) {
+            this.namespace = value;
+            return this;
+        }
+
+        /** Sets the maximum number of idle reusable containers retained in the cache. */
+        public Builder maxReusableContainers(int value) {
+            this.maxReusableContainers = value;
+            return this;
+        }
+
+        /** Sets the idle TTL after which unused reusable containers are eligible for eviction. */
+        public Builder containerIdleTtl(Duration value) {
+            this.containerIdleTtl = value;
             return this;
         }
 

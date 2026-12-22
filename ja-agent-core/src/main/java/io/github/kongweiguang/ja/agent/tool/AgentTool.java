@@ -36,6 +36,14 @@ public interface AgentTool {
         return "";
     }
 
+    /**
+     * Returns the authoritative origin of this tool for profile authorization and approval drift
+     * fingerprinting. Defaults to {@link ToolOrigin#local()} for built-in and application tools.
+     */
+    default ToolOrigin origin() {
+        return ToolOrigin.local();
+    }
+
     /** Executes with explicit identity, arguments, cancellation, and progressive-update ports. */
     CompletionStage<ToolResult> execute(
             ToolCallContext context,

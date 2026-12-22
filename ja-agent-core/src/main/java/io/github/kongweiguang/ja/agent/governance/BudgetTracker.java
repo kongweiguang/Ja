@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.governance;
 
+import io.github.kongweiguang.ja.agent.profile.BudgetReserver;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.model.Usage;
@@ -9,6 +10,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -24,7 +26,7 @@ import java.util.UUID;
  *
  * @author kongweiguang
  */
-public final class BudgetTracker {
+public final class BudgetTracker implements BudgetReserver {
     private final Object lock = new Object();
     private final RunBudget budget;
     private final CostEstimator costEstimator;
@@ -86,29 +88,24 @@ public final class BudgetTracker {
     }
 
     /**
-     * Atomically reserves capacity for an upcoming model or tool flight without mutating state on
-     * rejection.
+     * Atomically reserves capacity and worst-case monetary cost for one outbound model invocation.
      *
-     * <p>When both {@link RunBudget#maxCost()} and cumulative {@code estimatedCost} are present,
-     * currency mismatches fail fast via {@link MoneyAmount#isGreaterThan(MoneyAmount)} and an
-     * exhausted cost ceiling rejects requests that ask for additional calls or tokens.
+     * <p>Pricing strictness is governed exclusively by {@link RunBudget#effectiveCostPolicy()}:
+     * when {@link CostPolicy#REQUIRE_PRICING} is active (including any budget with {@code maxCost}),
+     * missing model pricing fails fast with {@code BUDGET_EXCEEDED} before dispatch.
      *
+     * @param model concrete routed model reference being dispatched
      * @param estimatedInputTokens worst-case input tokens to reserve
-     * @param estimatedOutputTokens worst-case output tokens to reserve
-     * @param modelCalls model invocation count to reserve
-     * @param toolCalls tool invocation count to reserve
+     * @param maxOutputTokens worst-case output tokens to reserve
      * @return immutable reservation handle tracked until settled, released, or marked unknown
-     * @throws JaException with {@code BUDGET_EXCEEDED} if any limit would be violated
+     * @throws JaException with {@code BUDGET_EXCEEDED} if pricing is missing or any limit would be violated
      */
-    public BudgetReservation reserve(
-            long estimatedInputTokens,
-            long estimatedOutputTokens,
-            int modelCalls,
-            int toolCalls) {
+    @Override
+    public BudgetReservation reserveModel(
+            ModelRef model, long estimatedInputTokens, long maxOutputTokens) {
+        Objects.requireNonNull(model, "model");
         requireNonNegative(estimatedInputTokens, "estimatedInputTokens");
-        requireNonNegative(estimatedOutputTokens, "estimatedOutputTokens");
-        requireNonNegative(modelCalls, "modelCalls");
-        requireNonNegative(toolCalls, "toolCalls");
+        requireNonNegative(maxOutputTokens, "maxOutputTokens");
 
         synchronized (lock) {
             checkDeadlineLocked(this.activeDuration);
@@ -116,20 +113,14 @@ public final class BudgetTracker {
             ReservedTotals reserved = computeReservedTotalsLocked();
             long requestedTotalTokens =
                     addTokensOrBudgetExceeded(
-                            estimatedInputTokens, estimatedOutputTokens, "totalTokens");
+                            estimatedInputTokens, maxOutputTokens, "totalTokens");
 
             checkCallLimit(
                     this.modelCalls,
                     reserved.modelCalls(),
-                    modelCalls,
+                    1,
                     budget.maxModelCalls(),
                     "maxModelCalls");
-            checkCallLimit(
-                    this.toolCalls,
-                    reserved.toolCalls(),
-                    toolCalls,
-                    budget.maxToolCalls(),
-                    "maxToolCalls");
             checkTokenLimit(
                     consumedUsage.inputTokens(),
                     reserved.inputTokens(),
@@ -139,7 +130,7 @@ public final class BudgetTracker {
             checkTokenLimit(
                     consumedUsage.outputTokens(),
                     reserved.outputTokens(),
-                    estimatedOutputTokens,
+                    maxOutputTokens,
                     budget.maxOutputTokens(),
                     "maxOutputTokens");
 
@@ -151,22 +142,152 @@ public final class BudgetTracker {
                     budget.maxTotalTokens(),
                     "maxTotalTokens");
 
-            boolean requestsWork =
-                    modelCalls > 0
-                            || toolCalls > 0
-                            || estimatedInputTokens > 0L
-                            || estimatedOutputTokens > 0L;
-            checkCostCeilingLocked(requestsWork);
+            MoneyAmount reservedDelta = validateAndEstimateCostLocked(
+                    model, estimatedInputTokens, maxOutputTokens, true, reserved.cost());
 
             BudgetReservation reservation =
                     new BudgetReservation(
                             UUID.randomUUID().toString(),
                             estimatedInputTokens,
-                            estimatedOutputTokens,
-                            modelCalls,
-                            toolCalls);
+                            maxOutputTokens,
+                            1,
+                            0,
+                            reservedDelta);
             activeReservations.put(reservation.reservationId(), reservation);
             return reservation;
+        }
+    }
+
+    /**
+     * Atomically reserves capacity for a batch of tool invocations without mutating state on
+     * rejection.
+     *
+     * @param toolCalls number of tool calls to reserve
+     * @return immutable reservation handle tracked until settled, released, or marked unknown
+     * @throws JaException with {@code BUDGET_EXCEEDED} if any limit would be violated
+     */
+    @Override
+    public BudgetReservation reserveTools(int toolCalls) {
+        requireNonNegative(toolCalls, "toolCalls");
+
+        synchronized (lock) {
+            checkDeadlineLocked(this.activeDuration);
+
+            ReservedTotals reserved = computeReservedTotalsLocked();
+            checkCallLimit(
+                    this.toolCalls,
+                    reserved.toolCalls(),
+                    toolCalls,
+                    budget.maxToolCalls(),
+                    "maxToolCalls");
+            validateAndEstimateCostLocked(null, 0L, 0L, toolCalls > 0, reserved.cost());
+
+            BudgetReservation reservation =
+                    new BudgetReservation(
+                            UUID.randomUUID().toString(),
+                            0L,
+                            0L,
+                            0,
+                            toolCalls,
+                            null);
+            activeReservations.put(reservation.reservationId(), reservation);
+            return reservation;
+        }
+    }
+
+    /**
+     * Validates deadline, token/call caps, pricing availability, and projected cost ceiling for an
+     * upcoming model invocation (such as compaction summarization) without holding an active
+     * reservation entry.
+     */
+    public void checkModelBudget(
+            ModelRef model, long estimatedInputTokens, long maxOutputTokens) {
+        Objects.requireNonNull(model, "model");
+        requireNonNegative(estimatedInputTokens, "estimatedInputTokens");
+        requireNonNegative(maxOutputTokens, "maxOutputTokens");
+
+        synchronized (lock) {
+            checkDeadlineLocked(this.activeDuration);
+            ReservedTotals reserved = computeReservedTotalsLocked();
+            long requestedTotalTokens =
+                    addTokensOrBudgetExceeded(
+                            estimatedInputTokens, maxOutputTokens, "totalTokens");
+            checkCallLimit(
+                    this.modelCalls,
+                    reserved.modelCalls(),
+                    1,
+                    budget.maxModelCalls(),
+                    "maxModelCalls");
+            checkTokenLimit(
+                    consumedUsage.inputTokens(),
+                    reserved.inputTokens(),
+                    estimatedInputTokens,
+                    budget.maxInputTokens(),
+                    "maxInputTokens");
+            checkTokenLimit(
+                    consumedUsage.outputTokens(),
+                    reserved.outputTokens(),
+                    maxOutputTokens,
+                    budget.maxOutputTokens(),
+                    "maxOutputTokens");
+            checkTokenLimit(
+                    effectiveTotalTokens(consumedUsage),
+                    reserved.totalTokens(),
+                    requestedTotalTokens,
+                    budget.maxTotalTokens(),
+                    "maxTotalTokens");
+            validateAndEstimateCostLocked(
+                    model, estimatedInputTokens, maxOutputTokens, true, reserved.cost());
+        }
+    }
+
+    /**
+     * Legacy model-agnostic reservation hook delegating to {@link BudgetReserver#reserve}.
+     *
+     * @deprecated Use {@link #reserveModel(ModelRef, long, long)} or {@link #reserveTools(int)}.
+     */
+    @Override
+    @Deprecated(forRemoval = false)
+    public BudgetReservation reserve(
+            long estimatedInputTokens,
+            long estimatedOutputTokens,
+            int modelCalls,
+            int toolCalls) {
+        return BudgetReserver.super.reserve(
+                estimatedInputTokens, estimatedOutputTokens, modelCalls, toolCalls);
+    }
+
+    /** Returns the sum of estimated worst-case monetary cost held by active reservations, or {@code null}. */
+    public MoneyAmount reservedCost() {
+        synchronized (lock) {
+            return computeReservedTotalsLocked().cost();
+        }
+    }
+
+    /**
+     * Returns the remaining duration before the stricter of {@link RunBudget#deadline()} or
+     * {@link RunBudget#maxActiveDuration()}, or {@link Optional#empty()} when neither is set.
+     *
+     * <p>Returns {@link Duration#ZERO} (or negative) when a time limit has already been reached.
+     */
+    public Optional<Duration> remainingBudgetDuration(Duration activeDuration) {
+        validateActiveDuration(activeDuration);
+        synchronized (lock) {
+            Duration effective = activeDuration == null ? this.activeDuration : activeDuration;
+            Duration remaining = null;
+            Instant deadline = budget.deadline();
+            if (deadline != null) {
+                Duration untilDeadline = Duration.between(clock.instant(), deadline);
+                remaining = untilDeadline;
+            }
+            Duration maxActive = budget.maxActiveDuration();
+            if (maxActive != null) {
+                Duration activeRemaining = maxActive.minus(effective);
+                if (remaining == null || activeRemaining.compareTo(remaining) < 0) {
+                    remaining = activeRemaining;
+                }
+            }
+            return Optional.ofNullable(remaining);
         }
     }
 
@@ -206,6 +327,8 @@ public final class BudgetTracker {
                             this.estimatedCost == null
                                     ? delta.get()
                                     : this.estimatedCost.plus(delta.get());
+                } else if (budget.effectiveCostPolicy() == CostPolicy.REQUIRE_PRICING) {
+                    throw missingPricing(model);
                 }
             }
 
@@ -364,6 +487,7 @@ public final class BudgetTracker {
         int reservedToolCalls = 0;
         long reservedInputTokens = 0L;
         long reservedOutputTokens = 0L;
+        MoneyAmount reservedCost = null;
         for (BudgetReservation entry : activeReservations.values()) {
             reservedModelCalls = Math.addExact(reservedModelCalls, entry.reservedModelCalls());
             reservedToolCalls = Math.addExact(reservedToolCalls, entry.reservedToolCalls());
@@ -371,6 +495,7 @@ public final class BudgetTracker {
                     Math.addExact(reservedInputTokens, entry.reservedInputTokens());
             reservedOutputTokens =
                     Math.addExact(reservedOutputTokens, entry.reservedOutputTokens());
+            reservedCost = addMoney(reservedCost, entry.reservedCost());
         }
         long reservedTotalTokens = Math.addExact(reservedInputTokens, reservedOutputTokens);
         return new ReservedTotals(
@@ -378,7 +503,8 @@ public final class BudgetTracker {
                 reservedToolCalls,
                 reservedInputTokens,
                 reservedOutputTokens,
-                reservedTotalTokens);
+                reservedTotalTokens,
+                reservedCost);
     }
 
     private void checkDeadlineLocked(Duration effectiveActiveDuration) {
@@ -401,23 +527,72 @@ public final class BudgetTracker {
         }
     }
 
-    private void checkCostCeilingLocked(boolean requestsWork) {
+    private MoneyAmount validateAndEstimateCostLocked(
+            ModelRef model,
+            long estimatedInputTokens,
+            long maxOutputTokens,
+            boolean requestsWork,
+            MoneyAmount existingReservedCost) {
+        MoneyAmount delta = null;
+        if (model != null) {
+            Optional<MoneyAmount> estimated =
+                    costEstimator.estimateReservation(model, estimatedInputTokens, maxOutputTokens);
+            if (estimated.isPresent()) {
+                delta = estimated.get();
+            } else if (budget.effectiveCostPolicy() == CostPolicy.REQUIRE_PRICING) {
+                throw missingPricing(model);
+            }
+        }
         MoneyAmount maxCost = budget.maxCost();
-        if (estimatedCost == null || maxCost == null) {
-            return;
+        if (maxCost != null) {
+            MoneyAmount committedPlusReserved = addMoney(this.estimatedCost, existingReservedCost);
+            MoneyAmount projected = addMoney(committedPlusReserved, delta);
+            if (projected != null) {
+                if (delta != null || existingReservedCost != null) {
+                    if (projected.isGreaterThan(maxCost)) {
+                        throw costExceeded(projected, maxCost);
+                    }
+                } else if (projected.isGreaterThan(maxCost)
+                        || (requestsWork && !maxCost.isGreaterThan(projected))) {
+                    throw costExceeded(projected, maxCost);
+                }
+            }
+        } else if (existingReservedCost != null && delta != null) {
+            // Detect currency mismatches across concurrent active reservations even when uncapped.
+            existingReservedCost.plus(delta);
         }
-        if (estimatedCost.isGreaterThan(maxCost)
-                || (requestsWork && !maxCost.isGreaterThan(estimatedCost))) {
-            throw JaException.budgetExceeded(
-                    "Run maxCost exceeded: estimated="
-                            + estimatedCost.amount()
-                            + " "
-                            + estimatedCost.currency()
-                            + ", limit="
-                            + maxCost.amount()
-                            + " "
-                            + maxCost.currency());
+        return delta;
+    }
+
+    private static MoneyAmount addMoney(MoneyAmount left, MoneyAmount right) {
+        if (left == null) {
+            return right;
         }
+        if (right == null) {
+            return left;
+        }
+        return left.plus(right);
+    }
+
+    private static JaException missingPricing(ModelRef model) {
+        return JaException.budgetExceeded(
+                "Pricing is required for model '"
+                        + model.provider()
+                        + ":"
+                        + model.model()
+                        + "' under CostPolicy.REQUIRE_PRICING");
+    }
+
+    private static JaException costExceeded(MoneyAmount projected, MoneyAmount maxCost) {
+        return JaException.budgetExceeded(
+                "Run maxCost exceeded: projected="
+                        + projected.amount()
+                        + " "
+                        + projected.currency()
+                        + ", limit="
+                        + maxCost.amount()
+                        + " "
+                        + maxCost.currency());
     }
 
     private static void checkCallLimit(
@@ -483,6 +658,7 @@ public final class BudgetTracker {
             int toolCalls,
             long inputTokens,
             long outputTokens,
-            long totalTokens) {
+            long totalTokens,
+            MoneyAmount cost) {
     }
 }

@@ -58,14 +58,16 @@ final class McpResponseDecoder {
                 || mimeType != null && mimeType.endsWith("+json")) {
             return decodeJson(response.body(), requestId);
         }
-        throw JaException.protocolError("Unsupported MCP response Content-Type: " + contentType);
+        throw McpTransportException.maybeSent(
+                JaException.protocolError("Unsupported MCP response Content-Type: " + contentType));
     }
 
     /** Extracts an object result or rejects a malformed successful JSON-RPC response. */
     JsonObject resultObject(JsonObject response, String method) {
         JsonValue result = response.get("result");
         if (!(result instanceof JsonObject object)) {
-            throw JaException.protocolError("MCP " + method + " response is missing an object result");
+            throw McpTransportException.maybeSent(
+                    JaException.protocolError("MCP " + method + " response is missing an object result"));
         }
         return object;
     }
@@ -316,12 +318,14 @@ final class McpResponseDecoder {
     /** Parses a JSON response or a top-level JSON-RPC batch response. */
     private JsonObject decodeJson(String body, long requestId) {
         if (body == null || body.isBlank()) {
-            throw JaException.protocolError("MCP server returned an empty response for request " + requestId);
+            throw McpTransportException.maybeSent(
+                    JaException.protocolError("MCP server returned an empty response for request " + requestId));
         }
-        JsonValue payload = codec.parse(body);
+        JsonValue payload = parsePayload(body);
         JsonObject response = matchingResponse(payload, requestId);
         if (response == null) {
-            throw JaException.protocolError("MCP response did not contain request id " + requestId);
+            throw McpTransportException.maybeSent(
+                    JaException.protocolError("MCP response did not contain request id " + requestId));
         }
         return response;
     }
@@ -331,15 +335,19 @@ final class McpResponseDecoder {
         McpSseParser parser = new McpSseParser();
         List<McpSseParser.Event> events = new ArrayList<>();
         String[] lines = (body == null ? "" : body).split("\\r\\n|\\r|\\n", -1);
-        for (String line : lines) {
-            McpSseParser.Event event = parser.accept(line);
-            if (event != null) {
-                events.add(event);
+        try {
+            for (String line : lines) {
+                McpSseParser.Event event = parser.accept(line);
+                if (event != null) {
+                    events.add(event);
+                }
             }
-        }
-        McpSseParser.Event tail = parser.finish();
-        if (tail != null) {
-            events.add(tail);
+            McpSseParser.Event tail = parser.finish();
+            if (tail != null) {
+                events.add(tail);
+            }
+        } catch (JaException error) {
+            throw McpTransportException.maybeSent(error);
         }
         for (McpSseParser.Event event : events) {
             if (!event.eventType().isEmpty() && !"message".equals(event.eventType())) {
@@ -348,12 +356,27 @@ final class McpResponseDecoder {
             if (event.data().isBlank()) {
                 continue;
             }
-            JsonObject response = matchingResponse(codec.parse(event.data()), requestId);
+            JsonObject response = matchingResponse(parsePayload(event.data()), requestId);
             if (response != null) {
                 return response;
             }
         }
-        throw JaException.protocolError("MCP SSE stream ended without a response for request " + requestId);
+        throw McpTransportException.maybeSent(
+                JaException.protocolError("MCP SSE stream ended without a response for request " + requestId));
+    }
+
+    /** Parses JSON while marking post-send decode failures as ambiguous transport outcomes. */
+    private JsonValue parsePayload(String body) {
+        try {
+            return codec.parse(body);
+        } catch (McpTransportException error) {
+            throw error;
+        } catch (JaException error) {
+            throw McpTransportException.maybeSent(error);
+        } catch (RuntimeException error) {
+            throw McpTransportException.maybeSent(
+                    JaException.protocolError("Malformed MCP JSON response", error));
+        }
     }
 
     /** Finds a correlated response in a single object or batch, ignoring unrelated stream messages. */
@@ -381,10 +404,12 @@ final class McpResponseDecoder {
             return null;
         }
         if (!(object.get("jsonrpc") instanceof JsonString version) || !"2.0".equals(version.value())) {
-            throw JaException.protocolError("MCP response is not a JSON-RPC 2.0 message");
+            throw McpTransportException.maybeSent(
+                    JaException.protocolError("MCP response is not a JSON-RPC 2.0 message"));
         }
         if (hasResult && hasError) {
-            throw JaException.protocolError("MCP JSON-RPC response contains both result and error");
+            throw McpTransportException.maybeSent(
+                    JaException.protocolError("MCP JSON-RPC response contains both result and error"));
         }
         JsonValue id = object.get("id");
         boolean correlated = idMatches(id, requestId);
@@ -395,7 +420,8 @@ final class McpResponseDecoder {
             throw jsonRpcError(object.get("error"));
         }
         if (!hasResult) {
-            throw JaException.protocolError("MCP JSON-RPC response contains neither result nor error");
+            throw McpTransportException.maybeSent(
+                    JaException.protocolError("MCP JSON-RPC response contains neither result nor error"));
         }
         return object;
     }
@@ -408,22 +434,30 @@ final class McpResponseDecoder {
         return id instanceof JsonString string && string.value().equals(Long.toString(requestId));
     }
 
-    /** Maps a JSON-RPC error object to the shared five-character protocol failure model. */
-    private JaException jsonRpcError(JsonValue value) {
+    /** Maps a valid JSON-RPC error object to a definitive response-received protocol failure. */
+    private McpTransportException jsonRpcError(JsonValue value) {
         if (!(value instanceof JsonObject error)) {
-            throw JaException.protocolError("MCP JSON-RPC error is not an object");
+            throw McpTransportException.maybeSent(
+                    JaException.protocolError("MCP JSON-RPC error is not an object"));
         }
         JsonValue codeValue = error.get("code");
         if (!(codeValue instanceof JsonNumber number)) {
-            throw JaException.protocolError("MCP JSON-RPC error is missing a numeric code");
+            throw McpTransportException.maybeSent(
+                    JaException.protocolError("MCP JSON-RPC error is missing a numeric code"));
         }
         final int code;
         try {
             code = number.value().intValueExact();
         } catch (ArithmeticException exception) {
-            throw JaException.protocolError("MCP JSON-RPC error code is not an exact integer", exception);
+            throw McpTransportException.maybeSent(
+                    JaException.protocolError("MCP JSON-RPC error code is not an exact integer", exception));
         }
-        String rawMessage = requiredString(error, "message");
+        final String rawMessage;
+        try {
+            rawMessage = requiredString(error, "message");
+        } catch (JaException exception) {
+            throw McpTransportException.maybeSent(exception);
+        }
         String message = SensitiveDataSanitizer.sanitizeDiagnostic(
                 rawMessage, MAX_ERROR_DIAGNOSTIC_CHARS);
         StringBuilder diagnostic = new StringBuilder("MCP JSON-RPC error ")
@@ -436,8 +470,10 @@ final class McpResponseDecoder {
                     codec.toJson(data), MAX_ERROR_DIAGNOSTIC_CHARS);
             diagnostic.append("; data=").append(rendered);
         }
-        return JaException.of(
-                JaErrorCode.PROTOCOL_ERROR, false, null, null, diagnostic.toString(), null);
+        return McpTransportException.responseReceived(
+                JaException.of(
+                        JaErrorCode.PROTOCOL_ERROR, false, null, null, diagnostic.toString(), null),
+                true);
     }
 
     /** Converts one MCP content block, using text placeholders for types the shared AI union cannot represent. */

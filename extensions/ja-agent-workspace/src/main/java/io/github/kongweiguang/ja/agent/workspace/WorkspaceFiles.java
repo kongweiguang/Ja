@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.workspace;
 
+import io.github.kongweiguang.ja.agent.workspace.file.DirectoryListing;
 import io.github.kongweiguang.ja.agent.workspace.file.FileContent;
 import io.github.kongweiguang.ja.agent.workspace.file.FileInfo;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
@@ -18,6 +19,17 @@ import java.util.Optional;
 public interface WorkspaceFiles {
     /** Lists direct entries inside {@code path} in deterministic order, capped by policy. */
     List<FileInfo> list(String path, CancellationToken cancellation);
+
+    /**
+     * Lists direct entries inside {@code path} along with explicit scan and truncation metadata.
+     *
+     * <p>Providers that cap raw directory traversal override this method to report when scanning
+     * stopped early at {@link WorkspacePolicy#maxScannedEntries()}.
+     */
+    default DirectoryListing listWithMetadata(String path, CancellationToken cancellation) {
+        List<FileInfo> entries = list(path, cancellation);
+        return new DirectoryListing(entries, entries.size(), false);
+    }
 
     /** Reads the complete payload of the regular file at {@code path}, enforcing policy limits. */
     FileContent read(String path, CancellationToken cancellation);

@@ -1,74 +1,78 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.delivery;
 
+import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
 import io.github.kongweiguang.ja.agent.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
 import io.github.kongweiguang.ja.agent.store.JournalEvent;
 import io.github.kongweiguang.ja.agent.store.RunEventJournal;
+import io.github.kongweiguang.ja.agent.store.RunExecutionStore;
+import io.github.kongweiguang.ja.agent.store.RunStatus;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
-import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
 import io.github.kongweiguang.ja.ai.error.JaException;
-import io.github.kongweiguang.ja.ai.json.JsonNumber;
-import io.github.kongweiguang.ja.ai.json.JsonObject;
-import io.github.kongweiguang.ja.ai.json.JsonString;
-import io.github.kongweiguang.ja.ai.json.JsonValue;
 import io.github.kongweiguang.ja.ai.stream.EventSubscriber;
 import io.github.kongweiguang.ja.ai.stream.SequencedEvent;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 /**
  * Framework-neutral dual-cursor streaming delivery engine shared by Spring Boot and Solon starters.
  *
  * <p>Executes the subscribe-before-replay protocol:
  * <ol>
- *   <li>Subscribes to {@link LiveEventChannel} backed by an isolated bounded queue so no event
- *       published during journal replay can be lost and slow clients never block producers.</li>
- *   <li>Reads {@link RunEventJournal#highWatermark(RunKey)} and replays durable milestones in
- *       bounded pages on the connection's dedicated virtual thread.</li>
- *   <li>Deduplicates buffered live milestones already covered by journal replay and emits explicit
- *       {@code stream.gap} frames when buffer overflow, epoch change, or cursor discontinuity
- *       prevents seamless continuation.</li>
- *   <li>Drains live frames sequentially to {@link EventSink} with heartbeats, bounded lifetime,
- *       and clean completion on terminal or suspended events.</li>
+ *   <li>Subscribes to {@link LiveEventChannel} and registers with the shared per-run
+ *       {@link JournalCatchUpCoordinator} before replaying durable history so neither local live
+ *       events nor cross-node journal commits can be missed during catch-up.</li>
+ *   <li>Replays durable milestones in bounded pages tagged with {@link DeliveryMode#REPLAY}. Wait
+ *       milestones ({@code run.suspended}, {@code tool.outcome_unknown}) close the stream only when
+ *       replay has caught up to the journal high watermark and the authoritative run state is still
+ *       matching that waiting state.</li>
+ *   <li>Deduplicates persisted live milestones in O(1) memory strictly by monotonic
+ *       {@code journalCursor}, emitting explicit {@code stream.gap} frames on buffer overflow,
+ *       epoch change, or sequence discontinuity.</li>
+ *   <li>Drains live frames sequentially to {@link EventSink} with heartbeats, bounded maximum
+ *       subscription lifetime, and coalesced cross-node journal catch-up.</li>
  * </ol>
  *
- * <p>Closing the returned {@link DeliverySubscription} only unsubscribes and interrupts the writer
- * virtual thread; it never cancels or mutates the underlying run.
+ * <p>Closing the returned {@link DeliverySubscription} only detaches this observer and interrupts
+ * its writer virtual thread; it never cancels or mutates the underlying run.
  *
  * @author kongweiguang
  */
-public final class EventDelivery {
+public final class EventDelivery implements AutoCloseable {
     /** Default bounded capacity for each subscriber's live event buffer. */
-    public static final int DEFAULT_SUBSCRIBER_BUFFER_SIZE = 256;
+    public static final int DEFAULT_SUBSCRIBER_BUFFER_SIZE =
+            EventDeliveryOptions.DEFAULT_SUBSCRIBER_BUFFER_SIZE;
     /** Default page size used when replaying milestones from {@link RunEventJournal}. */
-    public static final int DEFAULT_REPLAY_PAGE_SIZE = 100;
+    public static final int DEFAULT_REPLAY_PAGE_SIZE =
+            EventDeliveryOptions.DEFAULT_REPLAY_PAGE_SIZE;
 
     private static final Set<String> TERMINAL_EVENT_TYPES = Set.of(
             "run.completed",
-            "run.failed",
-            "run.suspended",
-            "tool.outcome_unknown");
+            "run.failed");
 
     private final RunEventJournal journal;
+    private final RunExecutionStore runStore;
     private final LiveEventChannel liveChannel;
     private final AgentEventWireCodec codec;
-    private final int subscriberBufferSize;
+    private final EventDeliveryOptions options;
     private final long streamEpoch;
-    private final int replayPageSize;
+    private final JournalCatchUpCoordinator catchUpCoordinator;
 
     /**
-     * Creates a delivery engine using {@link #DEFAULT_SUBSCRIBER_BUFFER_SIZE} and a positive
+     * Creates a delivery engine using {@link EventDeliveryOptions#defaults()} and a positive
      * wall-clock epoch so restarts naturally trigger epoch-mismatch reconciliation.
      */
     public EventDelivery(
@@ -77,14 +81,16 @@ public final class EventDelivery {
             AgentEventWireCodec codec) {
         this(
                 journal,
+                journal instanceof RunExecutionStore store ? store : null,
                 liveChannel,
                 codec,
-                DEFAULT_SUBSCRIBER_BUFFER_SIZE,
+                EventDeliveryOptions.defaults(),
                 Math.max(1L, System.currentTimeMillis()));
     }
 
     /**
-     * Creates a delivery engine with explicit buffer capacity and stream epoch.
+     * Creates a delivery engine with explicit buffer capacity and stream epoch, inheriting
+     * remaining defaults from {@link EventDeliveryOptions#defaults()}.
      *
      * @param journal durable milestone replay store
      * @param liveChannel transient live event broadcast channel
@@ -98,18 +104,50 @@ public final class EventDelivery {
             AgentEventWireCodec codec,
             int subscriberBufferSize,
             long streamEpoch) {
+        this(
+                journal,
+                journal instanceof RunExecutionStore store ? store : null,
+                liveChannel,
+                codec,
+                new EventDeliveryOptions(
+                        subscriberBufferSize,
+                        EventDeliveryOptions.DEFAULT_REPLAY_PAGE_SIZE,
+                        EventDeliveryOptions.DEFAULT_JOURNAL_POLL_INTERVAL,
+                        EventDeliveryOptions.DEFAULT_HEARTBEAT_INTERVAL,
+                        EventDeliveryOptions.DEFAULT_MAX_SUBSCRIPTION_LIFETIME),
+                streamEpoch);
+    }
+
+    /**
+     * Creates a delivery engine with full control over authoritative state lookup, delivery limits,
+     * and stream epoch.
+     *
+     * @param journal durable milestone replay store
+     * @param runStore optional authoritative execution store for lightweight status checks; when
+     *     {@code null}, status checks fall back to {@link RunEventJournal#snapshot(RunKey)}
+     * @param liveChannel transient live event broadcast channel
+     * @param codec shared redacted wire encoder
+     * @param options validated delivery buffer, polling, heartbeat, and max-lifetime limits
+     * @param streamEpoch non-negative epoch identifier for this live channel instance
+     */
+    public EventDelivery(
+            RunEventJournal journal,
+            RunExecutionStore runStore,
+            LiveEventChannel liveChannel,
+            AgentEventWireCodec codec,
+            EventDeliveryOptions options,
+            long streamEpoch) {
         this.journal = Objects.requireNonNull(journal, "journal");
+        this.runStore = runStore;
         this.liveChannel = Objects.requireNonNull(liveChannel, "liveChannel");
         this.codec = Objects.requireNonNull(codec, "codec");
-        if (subscriberBufferSize <= 0) {
-            throw JaException.invalidArgument("subscriberBufferSize must be positive");
-        }
+        this.options = Objects.requireNonNull(options, "options");
         if (streamEpoch < 0L) {
             throw JaException.invalidArgument("streamEpoch cannot be negative");
         }
-        this.subscriberBufferSize = subscriberBufferSize;
         this.streamEpoch = streamEpoch;
-        this.replayPageSize = DEFAULT_REPLAY_PAGE_SIZE;
+        this.catchUpCoordinator =
+                new JournalCatchUpCoordinator(journal, options.journalPollInterval());
     }
 
     /**
@@ -142,22 +180,28 @@ public final class EventDelivery {
         }
     }
 
-    /** Returns the epoch identifier stamped onto frames produced by this delivery instance. */
+    /** Returns the epoch identifier stamped onto replayed frames produced by this delivery instance. */
     public long streamEpoch() {
         return streamEpoch;
+    }
+
+    /** Returns the validated options governing buffers, polling, heartbeats, and max lifetime. */
+    public EventDeliveryOptions options() {
+        return options;
     }
 
     /**
      * Opens one isolated dual-cursor delivery stream for {@code runKey}.
      *
-     * <p>Subscription to {@link LiveEventChannel} completes synchronously before this method
-     * returns, while journal replay and sequential {@link EventSink} writes execute on one
-     * dedicated virtual thread so HTTP request threads are never blocked.
+     * <p>Subscription to {@link LiveEventChannel} and {@link JournalCatchUpCoordinator} completes
+     * synchronously before this method returns, while replay and sequential {@link EventSink}
+     * writes execute on a dedicated virtual thread. The caller-requested {@code timeout} is clamped
+     * to {@link EventDeliveryOptions#maxSubscriptionLifetime()}.
      *
      * @param runKey tenant-scoped run to observe
      * @param cursor caller's reconnect cursor, or {@code null} for {@link DeliveryCursor#START}
      * @param sink transport sink receiving strictly sequential wire frames
-     * @param timeout positive maximum stream lifetime
+     * @param timeout positive requested maximum stream lifetime (clamped to options max lifetime)
      * @param heartbeatInterval positive interval between keep-alive heartbeat frames
      * @return idempotent subscription handle closing only this observer
      */
@@ -173,10 +217,27 @@ public final class EventDelivery {
         requirePositiveDuration(timeout, "timeout");
         requirePositiveDuration(heartbeatInterval, "heartbeatInterval");
 
+        Duration maxLifetime = options.maxSubscriptionLifetime();
+        Duration effectiveTimeout = timeout.compareTo(maxLifetime) > 0 ? maxLifetime : timeout;
         ActiveDelivery delivery = new ActiveDelivery(
-                runKey, effectiveCursor, sink, timeout, heartbeatInterval);
+                runKey, effectiveCursor, sink, effectiveTimeout, heartbeatInterval);
         delivery.start();
         return delivery;
+    }
+
+    /** Shuts down the shared {@link JournalCatchUpCoordinator} scheduler cleanly. */
+    @Override
+    public void close() {
+        catchUpCoordinator.close();
+    }
+
+    /** Returns the wait state corresponding to a non-terminal paused journal or live event type. */
+    private static RunState waitStateForEventType(String eventType) {
+        return switch (eventType) {
+            case "run.suspended" -> RunState.SUSPENDED;
+            case "tool.outcome_unknown" -> RunState.OUTCOME_UNKNOWN;
+            default -> null;
+        };
     }
 
     /** Rejects null, zero, or negative durations. */
@@ -185,16 +246,6 @@ public final class EventDelivery {
         if (duration.isZero() || duration.isNegative()) {
             throw JaException.invalidArgument(name + " must be positive");
         }
-    }
-
-    /** Returns whether the given live event closes an active delivery stream. */
-    private static boolean isTerminalEvent(AgentEvent event) {
-        return TERMINAL_EVENT_TYPES.contains(AgentEvent.eventType(event));
-    }
-
-    /** Returns whether the given durable journal event type closes an active delivery stream. */
-    private static boolean isTerminalJournalEvent(String eventType) {
-        return TERMINAL_EVENT_TYPES.contains(eventType);
     }
 
     /** Returns whether a persisted run state requires no further live streaming. */
@@ -218,14 +269,20 @@ public final class EventDelivery {
         private final EventSink sink;
         private final Duration timeout;
         private final Duration heartbeatInterval;
-        private final ArrayBlockingQueue<SequencedEvent<AgentEvent>> queue;
+        private final ArrayBlockingQueue<LiveRunEvent> queue;
         private final AtomicBoolean active = new AtomicBoolean(true);
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private final AtomicBoolean gapPending = new AtomicBoolean(false);
         private final AtomicBoolean liveClosed = new AtomicBoolean(false);
+        private final AtomicLong pendingCatchUpWatermark = new AtomicLong(-1L);
         private final AtomicReference<String> gapReason = new AtomicReference<>("live_buffer_overflow");
         private final AtomicReference<AutoCloseable> liveHandle = new AtomicReference<>();
+        private final AtomicReference<AutoCloseable> catchUpHandle = new AtomicReference<>();
         private volatile Thread writerThread;
+
+        private long currentJournalCursor;
+        private long lastLiveSequence;
+        private boolean sequenceGapChecked;
 
         private ActiveDelivery(
                 RunKey runKey,
@@ -238,15 +295,21 @@ public final class EventDelivery {
             this.sink = sink;
             this.timeout = timeout;
             this.heartbeatInterval = heartbeatInterval;
-            this.queue = new ArrayBlockingQueue<>(subscriberBufferSize);
+            this.queue = new ArrayBlockingQueue<>(options.subscriberBufferSize());
+            this.currentJournalCursor = initialCursor.journalCursor();
+            this.lastLiveSequence =
+                    initialCursor.streamEpoch() == streamEpoch ? initialCursor.liveSequence() : 0L;
         }
 
-        /** Subscribes to live events first, then launches the serial virtual writer thread. */
+        /** Subscribes to live and catch-up channels first, then launches the serial virtual writer. */
         private void start() {
-            AutoCloseable handle = liveChannel.subscribe(runKey, new LiveBufferSubscriber());
-            liveHandle.set(handle);
+            AutoCloseable subHandle = liveChannel.subscribe(runKey, new LiveBufferSubscriber());
+            liveHandle.set(subHandle);
+            AutoCloseable pollHandle = catchUpCoordinator.register(runKey, this::onJournalWatermark);
+            catchUpHandle.set(pollHandle);
             if (closed.get()) {
-                closeQuietly(handle);
+                closeQuietly(pollHandle);
+                closeQuietly(subHandle);
                 return;
             }
             writerThread = Thread.startVirtualThread(this::runLoop);
@@ -259,6 +322,7 @@ public final class EventDelivery {
                 return;
             }
             active.set(false);
+            closeQuietly(catchUpHandle.getAndSet(null));
             closeQuietly(liveHandle.getAndSet(null));
             Thread thread = writerThread;
             if (thread != null) {
@@ -266,20 +330,23 @@ public final class EventDelivery {
             }
         }
 
-        /** Runs replay, buffered live deduplication, and sequential live frame emission. */
+        /** Records a coalesced journal watermark advancement and wakes the writer thread. */
+        private void onJournalWatermark(long watermark) {
+            if (!active.get() || closed.get()) {
+                return;
+            }
+            pendingCatchUpWatermark.accumulateAndGet(watermark, Math::max);
+            signalWakeup();
+        }
+
+        /** Runs replay, O(1) cursor-based live deduplication, and sequential frame emission. */
         private void runLoop() {
             long deadlineNanos = System.nanoTime() + toNanosSaturating(timeout);
             long heartbeatNanos = toNanosSaturating(heartbeatInterval);
             long nextHeartbeatNanos = System.nanoTime() + heartbeatNanos;
-
-            long currentJournalCursor = initialCursor.journalCursor();
-            long lastLiveSequence =
-                    initialCursor.streamEpoch() == streamEpoch ? initialCursor.liveSequence() : 0L;
             boolean epochMismatch = initialCursor.streamEpoch() != 0L
                     && initialCursor.streamEpoch() != streamEpoch
                     && initialCursor.liveSequence() > 0L;
-            boolean sequenceGapChecked = false;
-            List<JournalEvent> unmatchedReplayed = new ArrayList<>();
 
             try {
                 long highWatermark = journal.highWatermark(runKey);
@@ -288,15 +355,9 @@ public final class EventDelivery {
                             runKey, initialCursor.journalCursor(), highWatermark, "cursor_ahead_of_journal"));
                     currentJournalCursor = highWatermark;
                 } else if (currentJournalCursor < highWatermark) {
-                    boolean terminatedByReplay = replayPages(
-                            currentJournalCursor, highWatermark, unmatchedReplayed);
-                    if (terminatedByReplay) {
+                    if (replayPages(highWatermark)) {
                         completeIfActive();
                         return;
-                    }
-                    if (!unmatchedReplayed.isEmpty()) {
-                        currentJournalCursor =
-                                unmatchedReplayed.get(unmatchedReplayed.size() - 1).cursor();
                     }
                 }
 
@@ -309,57 +370,53 @@ public final class EventDelivery {
                             runKey, initialCursor.journalCursor(), highWatermark, "stream_epoch_changed"));
                 }
 
-                // Drain events buffered during replay to dedupe milestones already replayed.
-                List<SequencedEvent<AgentEvent>> buffered = new ArrayList<>();
+                // Drain events buffered during replay and dedupe persisted copies in O(1) memory.
+                List<LiveRunEvent> buffered = new ArrayList<>();
                 queue.drainTo(buffered);
-                for (SequencedEvent<AgentEvent> liveEvent : buffered) {
+                for (LiveRunEvent liveEvent : buffered) {
                     if (!isRunning()) {
                         return;
                     }
-                    if (shouldSkipLiveSequence(liveEvent)) {
-                        continue;
-                    }
-                    if (!sequenceGapChecked) {
-                        sequenceGapChecked = true;
-                        if (hasLiveSequenceGap(liveEvent, lastLiveSequence)) {
-                            sendFrame(codec.gapFrame(
-                                    runKey,
-                                    currentJournalCursor,
-                                    safeHighWatermark(),
-                                    "live_sequence_gap"));
-                        }
-                    }
-                    if (consumeReplayedMatch(unmatchedReplayed, liveEvent)) {
-                        lastLiveSequence = Math.max(lastLiveSequence, liveEvent.sequence());
-                        continue;
-                    }
-                    if (emitLiveAndCheckTerminal(liveEvent, currentJournalCursor)) {
+                    if (processLiveEvent(liveEvent)) {
                         completeIfActive();
                         return;
                     }
-                    lastLiveSequence = Math.max(lastLiveSequence, liveEvent.sequence());
                 }
 
-                if (gapPending.compareAndSet(true, false)) {
-                    sendFrame(codec.gapFrame(
-                            runKey,
-                            currentJournalCursor,
-                            safeHighWatermark(),
-                            gapReason.get()));
+                flushPendingGapIfAny();
+                if (catchUpIfAdvanced()) {
+                    completeIfActive();
+                    return;
                 }
-
-                if (queue.isEmpty() && isAlreadySettled()) {
+                if (queue.isEmpty() && isAlreadySettled() && !hasTrailingJournalEvents()) {
                     completeIfActive();
                     return;
                 }
 
                 while (isRunning()) {
-                    if (gapPending.compareAndSet(true, false)) {
-                        sendFrame(codec.gapFrame(
-                                runKey,
-                                currentJournalCursor,
-                                safeHighWatermark(),
-                                gapReason.get()));
+                    flushPendingGapIfAny();
+                    if (catchUpIfAdvanced()) {
+                        completeIfActive();
+                        return;
+                    }
+
+                    LiveRunEvent next = queue.poll();
+                    if (next != null) {
+                        if (processLiveEvent(next)) {
+                            completeIfActive();
+                            return;
+                        }
+                        continue;
+                    }
+
+                    if (liveClosed.get() && queue.isEmpty()) {
+                        long latestWatermark = safeHighWatermark(currentJournalCursor);
+                        if (latestWatermark > currentJournalCursor && replayPages(latestWatermark)) {
+                            completeIfActive();
+                            return;
+                        }
+                        completeIfActive();
+                        return;
                     }
 
                     long now = System.nanoTime();
@@ -371,58 +428,42 @@ public final class EventDelivery {
                     long remainingHeartbeat = nextHeartbeatNanos - now;
                     if (remainingHeartbeat <= 0L) {
                         sendFrame(codec.heartbeatFrame());
+                        if (isAlreadySettled() && !hasTrailingJournalEvents()) {
+                            completeIfActive();
+                            return;
+                        }
                         nextHeartbeatNanos = System.nanoTime() + heartbeatNanos;
                         continue;
                     }
 
                     long waitNanos = Math.min(remainingTimeout, remainingHeartbeat);
-                    SequencedEvent<AgentEvent> next = queue.poll(waitNanos, TimeUnit.NANOSECONDS);
-                    if (next == null) {
-                        if (liveClosed.get() && queue.isEmpty()) {
-                            completeIfActive();
-                            return;
-                        }
-                        continue;
-                    }
-                    if (shouldSkipLiveSequence(next)) {
-                        continue;
-                    }
-                    if (!sequenceGapChecked) {
-                        sequenceGapChecked = true;
-                        if (hasLiveSequenceGap(next, lastLiveSequence)) {
-                            sendFrame(codec.gapFrame(
-                                    runKey,
-                                    currentJournalCursor,
-                                    safeHighWatermark(),
-                                    "live_sequence_gap"));
-                        }
-                    }
-                    if (emitLiveAndCheckTerminal(next, currentJournalCursor)) {
-                        completeIfActive();
+                    LockSupport.parkNanos(waitNanos);
+                    if (Thread.interrupted()) {
                         return;
                     }
-                    lastLiveSequence = Math.max(lastLiveSequence, next.sequence());
                 }
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
             } catch (IOException | RuntimeException error) {
                 if (active.get() && !closed.get()) {
                     failSafely(error);
                 }
             } finally {
                 active.set(false);
+                closeQuietly(catchUpHandle.getAndSet(null));
                 closeQuietly(liveHandle.getAndSet(null));
                 queue.clear();
             }
         }
 
-        /** Replays durable milestone pages strictly after {@code afterCursor} up to {@code highWatermark}. */
-        private boolean replayPages(
-                long afterCursor, long highWatermark, List<JournalEvent> replayed)
-                throws IOException {
-            long cursor = afterCursor;
-            while (isRunning() && cursor < highWatermark) {
-                List<JournalEvent> page = journal.readAfter(runKey, cursor, replayPageSize);
+        /**
+         * Replays durable milestones strictly after {@code currentJournalCursor} up to
+         * {@code initialTargetWatermark}, stopping on wait events only when caught up and matching
+         * authoritative run state.
+         */
+        private boolean replayPages(long initialTargetWatermark) throws IOException {
+            int pageSize = options.replayPageSize();
+            long targetWatermark = initialTargetWatermark;
+            while (isRunning() && currentJournalCursor < targetWatermark) {
+                List<JournalEvent> page = journal.readAfter(runKey, currentJournalCursor, pageSize);
                 if (page.isEmpty()) {
                     break;
                 }
@@ -430,169 +471,208 @@ public final class EventDelivery {
                     if (!isRunning()) {
                         return false;
                     }
-                    sendFrame(codec.journalFrame(event, streamEpoch));
-                    replayed.add(event);
-                    cursor = event.cursor();
-                    if (isTerminalJournalEvent(event.eventType())) {
+                    sendFrame(codec.journalFrame(event, streamEpoch, DeliveryMode.REPLAY));
+                    currentJournalCursor = Math.max(currentJournalCursor, event.cursor());
+                    String eventType = event.eventType();
+                    if (TERMINAL_EVENT_TYPES.contains(eventType)) {
                         return true;
                     }
+                    RunState waitState = waitStateForEventType(eventType);
+                    if (waitState != null && event.cursor() >= targetWatermark) {
+                        long latestWatermark = safeHighWatermark(targetWatermark);
+                        if (latestWatermark > event.cursor()) {
+                            targetWatermark = latestWatermark;
+                        } else if (isAuthoritativelyInState(waitState)) {
+                            return true;
+                        }
+                    }
                 }
-                if (page.size() < replayPageSize) {
+                if (page.size() < pageSize && currentJournalCursor >= targetWatermark) {
                     break;
                 }
             }
             return false;
         }
 
-        /** Checks whether a live event was already seen by this client in the same stream epoch. */
-        private boolean shouldSkipLiveSequence(SequencedEvent<AgentEvent> liveEvent) {
-            return initialCursor.streamEpoch() == streamEpoch
-                    && initialCursor.liveSequence() > 0L
-                    && liveEvent.sequence() <= initialCursor.liveSequence();
-        }
-
-        /** Detects a gap when the first continued live event skips past {@code lastLiveSequence + 1}. */
-        private boolean hasLiveSequenceGap(
-                SequencedEvent<AgentEvent> liveEvent, long lastLiveSequence) {
-            return initialCursor.streamEpoch() == streamEpoch
-                    && initialCursor.liveSequence() > 0L
-                    && liveEvent.sequence() > lastLiveSequence + 1L;
-        }
-
         /**
-         * Removes and returns {@code true} when a buffered live milestone matches an already
-         * replayed journal entry, ensuring each replayed milestone suppresses at most one live copy.
-         *
-         * <p>Matching compares {@code eventType} and any correlation fields present in both the
-         * journal payload and live event rather than wall-clock timestamps, because durable stores
-         * commit {@code createdAt} before the runtime publishes the corresponding live event.
+         * Fills any durable journal rows strictly between {@code currentJournalCursor} and an
+         * ahead-of-cursor live event so clients never silently skip persisted milestones.
          */
-        private boolean consumeReplayedMatch(
-                List<JournalEvent> unmatchedReplayed, SequencedEvent<AgentEvent> liveEvent) {
-            if (unmatchedReplayed.isEmpty() || !liveEvent.event().isMilestone()) {
-                return false;
-            }
-            String liveType = AgentEvent.eventType(liveEvent.event());
-            for (int i = 0; i < unmatchedReplayed.size(); i++) {
-                JournalEvent candidate = unmatchedReplayed.get(i);
-                if (candidate.eventType().equals(liveType)
-                        && matchesCorrelationFields(candidate.payload(), liveEvent.event())) {
-                    unmatchedReplayed.remove(i);
-                    return true;
+        private boolean replayMissingBefore(long exclusiveUpperBound) throws IOException {
+            int pageSize = options.replayPageSize();
+            while (isRunning() && currentJournalCursor + 1L < exclusiveUpperBound) {
+                List<JournalEvent> page = journal.readAfter(runKey, currentJournalCursor, pageSize);
+                if (page.isEmpty()) {
+                    break;
+                }
+                boolean reachedBound = false;
+                for (JournalEvent event : page) {
+                    if (!isRunning()) {
+                        return false;
+                    }
+                    if (event.cursor() >= exclusiveUpperBound) {
+                        reachedBound = true;
+                        break;
+                    }
+                    sendFrame(codec.journalFrame(event, streamEpoch, DeliveryMode.REPLAY));
+                    currentJournalCursor = Math.max(currentJournalCursor, event.cursor());
+                    if (TERMINAL_EVENT_TYPES.contains(event.eventType())) {
+                        return true;
+                    }
+                }
+                if (reachedBound || page.size() < pageSize) {
+                    break;
                 }
             }
             return false;
         }
 
-        /** Verifies shared correlation fields when present in the journal payload. */
-        private boolean matchesCorrelationFields(JsonObject payload, AgentEvent event) {
-            if (payload == null) {
-                return true;
-            }
-            return switch (event) {
-                case AgentEvent.TurnStarted e ->
-                        matchesInt(payload, "turnIndex", e.turnIndex());
-                case AgentEvent.ModelCallStarted e ->
-                        matchesString(payload, "attemptId", e.attemptId())
-                                && matchesInt(payload, "turnIndex", e.turnIndex());
-                case AgentEvent.ModelCallEnded e ->
-                        matchesString(payload, "attemptId", e.attemptId())
-                                && matchesInt(payload, "turnIndex", e.turnIndex());
-                case AgentEvent.MessageStart e ->
-                        matchesString(payload, "attemptId", e.attemptId());
-                case AgentEvent.MessageEnd e ->
-                        matchesString(payload, "attemptId", e.attemptId());
-                case AgentEvent.DraftReset e ->
-                        matchesString(payload, "newAttemptId", e.newAttemptId());
-                case AgentEvent.ToolExecutionStart e ->
-                        matchesString(payload, "executionKey", e.executionKey())
-                                && matchesString(payload, "toolCallId", e.toolCallId());
-                case AgentEvent.ToolExecutionEnd e ->
-                        matchesString(payload, "executionKey", e.executionKey())
-                                && matchesString(payload, "toolCallId", e.toolCallId());
-                case AgentEvent.ToolOutcomeUnknown e ->
-                        matchesString(payload, "executionKey", e.executionKey())
-                                && matchesString(payload, "batchId", e.batchId());
-                case AgentEvent.ToolOutcomeResolved e ->
-                        matchesString(payload, "batchId", e.batchId())
-                                && matchesInt(payload, "callIndex", e.callIndex());
-                case AgentEvent.SuspensionOpened e ->
-                        matchesString(payload, "batchId", e.batch().batchId());
-                case AgentEvent.SuspensionItemResolved e ->
-                        matchesString(payload, "batchId", e.batchId())
-                                && matchesLong(payload, "batchRevision", e.batchRevision());
-                case AgentEvent.RunSuspended e ->
-                        matchesString(payload, "batchId", e.batchId())
-                                && matchesInt(payload, "turnIndex", e.turnIndex());
-                case AgentEvent.RunResumed e ->
-                        matchesInt(payload, "turnIndex", e.turnIndex());
-                case AgentEvent.LoopGuardTriggered e ->
-                        matchesInt(payload, "turnIndex", e.turnIndex());
-                case AgentEvent.OutputCorrectionRequested e ->
-                        matchesInt(payload, "turnIndex", e.turnIndex())
-                                && matchesInt(payload, "attempt", e.attempt());
-                case AgentEvent.TurnEnd e ->
-                        matchesInt(payload, "turnIndex", e.turnIndex());
-                default -> true;
-            };
-        }
-
-        /** Checks an optional string field in a journal payload against an expected value. */
-        private static boolean matchesString(JsonObject payload, String key, String expected) {
-            JsonValue value = payload.get(key);
-            if (!(value instanceof JsonString jsonString)) {
-                return true;
-            }
-            return expected.equals(jsonString.value());
-        }
-
-        /** Checks an optional integer field in a journal payload against an expected value. */
-        private static boolean matchesInt(JsonObject payload, String key, int expected) {
-            JsonValue value = payload.get(key);
-            if (!(value instanceof JsonNumber jsonNumber)) {
-                return true;
-            }
-            try {
-                return jsonNumber.value().intValueExact() == expected;
-            } catch (ArithmeticException ignored) {
+        /** Pulls any durable milestones reported by {@link JournalCatchUpCoordinator}. */
+        private boolean catchUpIfAdvanced() throws IOException {
+            long signaled = pendingCatchUpWatermark.get();
+            if (signaled <= currentJournalCursor) {
                 return false;
             }
+            long targetWatermark = Math.max(signaled, safeHighWatermark(signaled));
+            return replayPages(targetWatermark);
         }
 
-        /** Checks an optional long field in a journal payload against an expected value. */
-        private static boolean matchesLong(JsonObject payload, String key, long expected) {
-            JsonValue value = payload.get(key);
-            if (!(value instanceof JsonNumber jsonNumber)) {
-                return true;
-            }
-            try {
-                return jsonNumber.value().longValueExact() == expected;
-            } catch (ArithmeticException ignored) {
+        /** Processes one live event with exact cursor dedupe, gap checks, and authoritative closing. */
+        private boolean processLiveEvent(LiveRunEvent liveEvent) throws IOException {
+            if (shouldSkipLiveSequence(liveEvent)) {
                 return false;
             }
-        }
-
-        /** Sends one live event frame and returns whether it terminates the delivery stream. */
-        private boolean emitLiveAndCheckTerminal(
-                SequencedEvent<AgentEvent> liveEvent, long journalCursor) throws IOException {
+            Long liveJournalCursor = liveEvent.journalCursor();
+            if (liveJournalCursor != null && liveJournalCursor <= currentJournalCursor) {
+                advanceLiveSequence(liveEvent);
+                return false;
+            }
+            if (!sequenceGapChecked && liveEvent.streamEpoch() == streamEpoch && liveEvent.liveSequence() > 0L) {
+                sequenceGapChecked = true;
+                if (hasLiveSequenceGap(liveEvent)) {
+                    sendFrame(codec.gapFrame(
+                            runKey,
+                            currentJournalCursor,
+                            safeHighWatermark(currentJournalCursor),
+                            "live_sequence_gap"));
+                }
+            }
+            if (liveJournalCursor != null && liveJournalCursor > currentJournalCursor + 1L) {
+                if (replayMissingBefore(liveJournalCursor)) {
+                    return true;
+                }
+            }
+            long frameJournalCursor = liveJournalCursor != null ? liveJournalCursor : currentJournalCursor;
             WireFrame frame = codec.eventFrame(
-                    liveEvent.event(), journalCursor, streamEpoch, liveEvent.sequence());
+                    liveEvent.event(),
+                    frameJournalCursor,
+                    liveEvent.streamEpoch(),
+                    liveEvent.liveSequence(),
+                    DeliveryMode.LIVE);
             sendFrame(frame);
-            return isTerminalEvent(liveEvent.event());
+            if (liveJournalCursor != null) {
+                currentJournalCursor = Math.max(currentJournalCursor, liveJournalCursor);
+            }
+            advanceLiveSequence(liveEvent);
+            return shouldTerminateOnLiveEvent(liveEvent.event(), frameJournalCursor);
         }
 
-        /** Queries the authoritative snapshot to finish immediately when the run is already settled. */
+        /** Checks whether a live event was already seen by this client in the same stream epoch. */
+        private boolean shouldSkipLiveSequence(LiveRunEvent liveEvent) {
+            return initialCursor.streamEpoch() == streamEpoch
+                    && liveEvent.streamEpoch() == streamEpoch
+                    && initialCursor.liveSequence() > 0L
+                    && liveEvent.liveSequence() > 0L
+                    && liveEvent.liveSequence() <= initialCursor.liveSequence();
+        }
+
+        /** Detects a gap when the first continued live event skips past {@code lastLiveSequence + 1}. */
+        private boolean hasLiveSequenceGap(LiveRunEvent liveEvent) {
+            return initialCursor.streamEpoch() == streamEpoch
+                    && liveEvent.streamEpoch() == streamEpoch
+                    && initialCursor.liveSequence() > 0L
+                    && liveEvent.liveSequence() > lastLiveSequence + 1L;
+        }
+
+        /** Advances the highest observed live sequence within this instance's stream epoch. */
+        private void advanceLiveSequence(LiveRunEvent liveEvent) {
+            if (liveEvent.streamEpoch() == streamEpoch && liveEvent.liveSequence() > 0L) {
+                lastLiveSequence = Math.max(lastLiveSequence, liveEvent.liveSequence());
+            }
+        }
+
+        /** Returns whether a live event closes the stream against authoritative state. */
+        private boolean shouldTerminateOnLiveEvent(AgentEvent event, long frameJournalCursor) {
+            String eventType = AgentEvent.eventType(event);
+            if (TERMINAL_EVENT_TYPES.contains(eventType)) {
+                return true;
+            }
+            RunState waitState = waitStateForEventType(eventType);
+            if (waitState == null) {
+                return false;
+            }
+            if (safeHighWatermark(frameJournalCursor) > frameJournalCursor) {
+                return false;
+            }
+            Optional<RunState> state = findAuthoritativeState();
+            return state.isEmpty() || state.get() == waitState;
+        }
+
+        /** Returns {@code true} only when the authoritative store confirms {@code expected}. */
+        private boolean isAuthoritativelyInState(RunState expected) {
+            Optional<RunState> state = findAuthoritativeState();
+            return state.isPresent() && state.get() == expected;
+        }
+
+        /** Queries lightweight authoritative run status, falling back to journal snapshot if needed. */
+        private Optional<RunState> findAuthoritativeState() {
+            if (runStore != null) {
+                Map<RunKey, RunStatus> statuses = runStore.findRunStatuses(List.of(runKey));
+                RunStatus status = statuses != null ? statuses.get(runKey) : null;
+                if (status != null) {
+                    return Optional.of(status.state());
+                }
+                return runStore.findRun(runKey).map(StoredRun::state);
+            }
+            return journal.snapshot(runKey).map(StoredRun::state);
+        }
+
+        /** Queries authoritative state to finish immediately when the run is already settled. */
         private boolean isAlreadySettled() {
-            Optional<StoredRun> snapshot = journal.snapshot(runKey);
-            return snapshot.isPresent() && isTerminalOrWaitingState(snapshot.get().state());
+            Optional<RunState> state = findAuthoritativeState();
+            return state.isPresent() && isTerminalOrWaitingState(state.get());
         }
 
-        /** Reads the latest journal watermark safely while constructing gap frames. */
-        private long safeHighWatermark() {
+        /** Checks whether durable milestones exist strictly beyond {@code currentJournalCursor}. */
+        private boolean hasTrailingJournalEvents() {
+            return safeHighWatermark(currentJournalCursor) > currentJournalCursor;
+        }
+
+        /** Emits a pending {@code stream.gap} notification when signaled by the live subscriber. */
+        private void flushPendingGapIfAny() throws IOException {
+            if (gapPending.compareAndSet(true, false)) {
+                sendFrame(codec.gapFrame(
+                        runKey,
+                        currentJournalCursor,
+                        safeHighWatermark(currentJournalCursor),
+                        gapReason.get()));
+            }
+        }
+
+        /** Reads the latest journal watermark safely while checking catch-up or building gap frames. */
+        private long safeHighWatermark(long fallback) {
             try {
                 return journal.highWatermark(runKey);
             } catch (RuntimeException ignored) {
-                return initialCursor.journalCursor();
+                return fallback;
+            }
+        }
+
+        /** Wakes the writer thread without blocking producers or acquiring monitors. */
+        private void signalWakeup() {
+            Thread thread = writerThread;
+            if (thread != null) {
+                LockSupport.unpark(thread);
             }
         }
 
@@ -626,7 +706,7 @@ public final class EventDelivery {
             }
         }
 
-        /** Closes a live-channel handle safely during cleanup or disconnect. */
+        /** Closes a live-channel or coordinator handle safely during cleanup or disconnect. */
         private static void closeQuietly(AutoCloseable handle) {
             if (handle == null) {
                 return;
@@ -639,18 +719,17 @@ public final class EventDelivery {
         }
 
         /** Non-blocking live subscriber isolating overflow and errors inside this connection only. */
-        private final class LiveBufferSubscriber
-                implements EventSubscriber<SequencedEvent<AgentEvent>> {
+        private final class LiveBufferSubscriber implements EventSubscriber<LiveRunEvent> {
             @Override
-            public void onEvent(SequencedEvent<SequencedEvent<AgentEvent>> envelope) {
+            public void onEvent(SequencedEvent<LiveRunEvent> envelope) {
                 if (!active.get() || closed.get()) {
                     return;
                 }
-                SequencedEvent<AgentEvent> liveEvent = envelope.event();
-                if (!queue.offer(liveEvent)) {
+                if (!queue.offer(envelope.event())) {
                     gapReason.set("live_buffer_overflow");
                     gapPending.set(true);
                 }
+                signalWakeup();
             }
 
             @Override
@@ -660,11 +739,13 @@ public final class EventDelivery {
                 }
                 gapReason.set("live_channel_error");
                 gapPending.set(true);
+                signalWakeup();
             }
 
             @Override
             public void onComplete() {
                 liveClosed.set(true);
+                signalWakeup();
             }
         }
     }

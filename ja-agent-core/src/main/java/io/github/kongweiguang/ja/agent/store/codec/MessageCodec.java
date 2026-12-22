@@ -222,13 +222,16 @@ public final class MessageCodec {
                             "Unsupported attachment type: " + attachment.getClass().getName());
                 }
             } else if (block instanceof ToolCall call) {
-                values.add(JsonObject.builder()
+                JsonObject.Builder callObject = JsonObject.builder()
                         .put("type", "tool-call")
                         .put("id", call.id())
                         .put("name", call.name())
                         .put("arguments", call.arguments())
-                        .put("argumentsError", nullable(call.argumentsError()))
-                        .build());
+                        .put("argumentsError", nullable(call.argumentsError()));
+                if (call.thoughtSignature() != null) {
+                    callObject.put("thoughtSignature", call.thoughtSignature());
+                }
+                values.add(callObject.build());
             } else {
                 throw JaException.protocolError("Unsupported content type: " + block.getClass().getName());
             }
@@ -274,7 +277,8 @@ public final class MessageCodec {
                         requiredString(object, "id"),
                         requiredString(object, "name"),
                         requireObject(object.get("arguments"), "arguments"),
-                        nullableString(object, "argumentsError")));
+                        nullableString(object, "argumentsError"),
+                        nullableString(object, "thoughtSignature")));
                 default -> throw JaException.protocolError("Unknown persisted content type: " + type);
             }
         }

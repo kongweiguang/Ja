@@ -51,29 +51,47 @@ jobs:
           ./mvnw --batch-mode --no-transfer-progress
           -pl extensions/ja-agent-store-jdbc,extensions/ja-agent-skills-jdbc -am verify
           -DskipUTs=true -Dcheckstyle.skip=true -Dspotbugs.skip=true -Dmaven.javadoc.skip=true
+          -DfailIfNoTests=false -Dfailsafe.failIfNoSpecifiedTests=false
+          '-Dit.test=ExternalJdbcDatabaseIT,ExternalJdbcSkillIT'
           -Dja.jdbc.it.allowReset=true
           -Dja.jdbc.it.url=jdbc:postgresql://127.0.0.1:5432/ja_test
           -Dja.jdbc.it.username=ja
           -Dja.jdbc.it.password=ja_password
           -Dja.jdbc.it.dialect=POSTGRESQL
       - name: Assert Failsafe reports
+        env:
+          JA_IT_DIALECT: POSTGRESQL
         run: |
           python3 - <<'PY'
           from pathlib import Path
+          import os
           import xml.etree.ElementTree as ET
 
+          dialect = os.environ["JA_IT_DIALECT"]
           checks = [
               (
                   Path("extensions/ja-agent-store-jdbc/target/failsafe-reports/TEST-io.github.kongweiguang.ja.agent.store.jdbc.ExternalJdbcDatabaseIT.xml"),
                   "io.github.kongweiguang.ja.agent.store.jdbc.ExternalJdbcDatabaseIT",
-                  5,
+                  8,
               ),
               (
                   Path("extensions/ja-agent-skills-jdbc/target/failsafe-reports/TEST-io.github.kongweiguang.ja.agent.skills.jdbc.ExternalJdbcSkillIT.xml"),
                   "io.github.kongweiguang.ja.agent.skills.jdbc.ExternalJdbcSkillIT",
-                  1,
+                  3,
               ),
           ]
+          mysql_only = (
+              Path("extensions/ja-agent-skills-jdbc/target/failsafe-reports/TEST-io.github.kongweiguang.ja.agent.skills.jdbc.ExternalMysqlSkillCollationIT.xml"),
+              "io.github.kongweiguang.ja.agent.skills.jdbc.ExternalMysqlSkillCollationIT",
+              1,
+          )
+          if dialect == "MYSQL":
+              checks.append(mysql_only)
+          elif dialect == "POSTGRESQL":
+              assert not mysql_only[0].exists(), f"MySQL-only report must not exist on PostgreSQL: {mysql_only[0]}"
+          else:
+              raise AssertionError(f"Unsupported JA_IT_DIALECT: {dialect}")
+
           for report, expected_name, min_tests in checks:
               assert report.is_file(), f"Failsafe report not found: {report}"
               root = ET.parse(report).getroot()
@@ -88,7 +106,7 @@ jobs:
                   and actual["failures"] == 0
                   and actual["errors"] == 0
               ), f"{expected_name}: expected >={min_tests} tests with 0 skipped/failures/errors, got {actual}"
-              print(expected_name, actual)
+              print(f"[{dialect}] {expected_name} {actual}")
           PY
 
   mysql-it:
@@ -123,29 +141,47 @@ jobs:
           ./mvnw --batch-mode --no-transfer-progress
           -pl extensions/ja-agent-store-jdbc,extensions/ja-agent-skills-jdbc -am verify
           -DskipUTs=true -Dcheckstyle.skip=true -Dspotbugs.skip=true -Dmaven.javadoc.skip=true
+          -DfailIfNoTests=false -Dfailsafe.failIfNoSpecifiedTests=false
+          '-Dit.test=ExternalJdbcDatabaseIT,ExternalJdbcSkillIT,ExternalMysqlSkillCollationIT'
           -Dja.jdbc.it.allowReset=true
           '-Dja.jdbc.it.url=jdbc:mysql://127.0.0.1:3306/ja_test?useSSL=false&allowPublicKeyRetrieval=true'
           -Dja.jdbc.it.username=ja
           -Dja.jdbc.it.password=ja_password
           -Dja.jdbc.it.dialect=MYSQL
       - name: Assert Failsafe reports
+        env:
+          JA_IT_DIALECT: MYSQL
         run: |
           python3 - <<'PY'
           from pathlib import Path
+          import os
           import xml.etree.ElementTree as ET
 
+          dialect = os.environ["JA_IT_DIALECT"]
           checks = [
               (
                   Path("extensions/ja-agent-store-jdbc/target/failsafe-reports/TEST-io.github.kongweiguang.ja.agent.store.jdbc.ExternalJdbcDatabaseIT.xml"),
                   "io.github.kongweiguang.ja.agent.store.jdbc.ExternalJdbcDatabaseIT",
-                  5,
+                  8,
               ),
               (
                   Path("extensions/ja-agent-skills-jdbc/target/failsafe-reports/TEST-io.github.kongweiguang.ja.agent.skills.jdbc.ExternalJdbcSkillIT.xml"),
                   "io.github.kongweiguang.ja.agent.skills.jdbc.ExternalJdbcSkillIT",
-                  1,
+                  3,
               ),
           ]
+          mysql_only = (
+              Path("extensions/ja-agent-skills-jdbc/target/failsafe-reports/TEST-io.github.kongweiguang.ja.agent.skills.jdbc.ExternalMysqlSkillCollationIT.xml"),
+              "io.github.kongweiguang.ja.agent.skills.jdbc.ExternalMysqlSkillCollationIT",
+              1,
+          )
+          if dialect == "MYSQL":
+              checks.append(mysql_only)
+          elif dialect == "POSTGRESQL":
+              assert not mysql_only[0].exists(), f"MySQL-only report must not exist on PostgreSQL: {mysql_only[0]}"
+          else:
+              raise AssertionError(f"Unsupported JA_IT_DIALECT: {dialect}")
+
           for report, expected_name, min_tests in checks:
               assert report.is_file(), f"Failsafe report not found: {report}"
               root = ET.parse(report).getroot()
@@ -160,7 +196,7 @@ jobs:
                   and actual["failures"] == 0
                   and actual["errors"] == 0
               ), f"{expected_name}: expected >={min_tests} tests with 0 skipped/failures/errors, got {actual}"
-              print(expected_name, actual)
+              print(f"[{dialect}] {expected_name} {actual}")
           PY
 
   publish:
@@ -201,17 +237,42 @@ jobs:
           fi
           echo "Release version ${pom_version} validated."
       - name: Run full verification
+        shell: bash
         env:
           MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
           ./mvnw --batch-mode --no-transfer-progress clean verify -Possrh
-          asc_count="$(find . -path '*/target/*.asc' | wc -l | tr -d ' ')"
-          if [[ "${asc_count}" -ne 50 ]]; then
-            echo "Expected 50 signed artifacts, found ${asc_count}" >&2
+          mapfile -d '' -t sig_files < <(find . -type f -regextype posix-extended -regex '.*/target/[^/]+\.asc' -print0 | LC_ALL=C sort -z)
+          if [[ "${#sig_files[@]}" -ne 50 ]]; then
+            echo "Expected 50 signed artifacts, found ${#sig_files[@]}" >&2
             exit 1
           fi
-          echo "Verified ${asc_count} PGP signatures."
+          artifact_files=()
+          for sig in "${sig_files[@]}"; do
+            artifact="${sig%.asc}"
+            if [[ ! -f "${artifact}" ]]; then
+              echo "Orphaned PGP signature (missing artifact): ${sig}" >&2
+              exit 1
+            fi
+            gpg --batch --no-tty --verify "${sig}" "${artifact}"
+            artifact_files+=("${artifact}")
+          done
+          mapfile -d '' -t release_files < <(find . -type f -regextype posix-extended -regex '.*/target/[^/]+\.(jar|pom)' -print0 | LC_ALL=C sort -z)
+          if [[ "${#release_files[@]}" -ne "${#artifact_files[@]}" ]]; then
+            echo "Release artifact count mismatch: ${#release_files[@]} artifacts vs ${#artifact_files[@]} signatures" >&2
+            exit 1
+          fi
+          for artifact in "${release_files[@]}"; do
+            if [[ ! -f "${artifact}.asc" ]]; then
+              echo "Unsigned release artifact found: ${artifact}" >&2
+              exit 1
+            fi
+          done
+          echo "Verified ${#sig_files[@]} PGP signatures."
+          manifest="${RUNNER_TEMP:-/tmp}/release-artifacts.sha256"
+          LC_ALL=C sha256sum "${release_files[@]}" | tee "${manifest}"
+          echo "Recorded deterministic SHA-256 manifest (${#release_files[@]} artifacts) at ${manifest}."
       - name: Publish signed artifacts to Maven Central
         if: github.event_name == 'push' || inputs.dry_run != true
         env:

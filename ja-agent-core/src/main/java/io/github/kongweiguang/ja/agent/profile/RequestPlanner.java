@@ -15,6 +15,7 @@ import io.github.kongweiguang.ja.agent.output.StructuredOutputJson;
 import io.github.kongweiguang.ja.agent.run.TurnContext;
 import io.github.kongweiguang.ja.agent.session.attachment.AttachmentResolver;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
+import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.ai.media.AttachmentPolicy;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.model.CompletionRequest;
@@ -323,7 +324,7 @@ public final class RequestPlanner {
                 input.responseFormat(),
                 responseSchemaTokens);
 
-        BudgetReservation reservation = reserveBudget(input, usage);
+        BudgetReservation reservation = reserveBudget(input, effectiveModel, usage);
         PromptCachePolicy effectiveCachePolicy = scopeCachePolicy(turnPlan.cachePolicy(), profile);
 
         CompletionRequest request = CompletionRequest.builder()
@@ -416,16 +417,17 @@ public final class RequestPlanner {
         return selected;
     }
 
-    /** Intersects catalog tools with profile and turn limits and sorts deterministically by name. */
+    /**
+     * Intersects catalog tools with profile (authoritative name and {@code ToolOrigin}) and turn
+     * limits, projecting to {@link ToolDefinition} only after authorization succeeds.
+     */
     private static List<ToolDefinition> filterAndSortTools(
             TurnPlanningInput input, RunProfileSnapshot profile, TurnPlan turnPlan) {
         List<ToolDefinition> filtered = new ArrayList<>();
-        for (ToolDefinition definition : input.toolCatalog().definitions()) {
-            String name = definition.name();
-            if (profile.isToolAllowed(name)
-                    && profile.isMcpToolAllowed(name)
-                    && turnPlan.isToolVisible(name)) {
-                filtered.add(definition);
+        for (AgentTool tool : input.toolCatalog().tools()) {
+            String name = tool.definition().name();
+            if (profile.permits(tool) && turnPlan.isToolVisible(name)) {
+                filtered.add(tool.definition());
             }
         }
         filtered.sort(Comparator.comparing(ToolDefinition::name));
@@ -706,15 +708,17 @@ public final class RequestPlanner {
         return tokenEstimator.estimateText(StructuredOutputJson.canonical(input.responseFormat().schema()));
     }
 
-    /** Reserves budget capacity when a {@link BudgetReserver} is configured. */
-    private BudgetReservation reserveBudget(TurnPlanningInput input, ContextUsage usage) {
+    /** Reserves model budget capacity using the concrete routed model when configured. */
+    private BudgetReservation reserveBudget(
+            TurnPlanningInput input, ModelRef effectiveModel, ContextUsage usage) {
         if (budgetReserver == null) {
             return null;
         }
         long estimatedOutputTokens = input.maxTokens() != null
                 ? input.maxTokens()
                 : contextPolicy.budget().outputReserveTokens();
-        return budgetReserver.reserve(usage.effectiveInputTokens(), estimatedOutputTokens, 1, 0);
+        return budgetReserver.reserveModel(
+                effectiveModel, usage.effectiveInputTokens(), estimatedOutputTokens);
     }
 
     /** Assigns a tenant-scoped cache key when caching is enabled without an explicit key. */

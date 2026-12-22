@@ -89,6 +89,20 @@ public record McpServerConfig(
         this(id, endpoint, headers, timeout, requiresApproval, toolPrefix, false);
     }
 
+    /** Returns a redacted representation exposing header names only, never credential values. */
+    @Override
+    public String toString() {
+        return "McpServerConfig["
+                + "id=" + id
+                + ", endpoint=" + endpoint
+                + ", headerKeys=" + headers.keySet()
+                + ", timeout=" + timeout
+                + ", requiresApproval=" + requiresApproval
+                + ", toolPrefix=" + toolPrefix
+                + ", includeUserInSessionScope=" + includeUserInSessionScope
+                + "]";
+    }
+
     /** Copies headers while rejecting null names and values at the trust boundary. */
     private static Map<String, String> copyHeaders(Map<String, String> source) {
         if (source.isEmpty()) {

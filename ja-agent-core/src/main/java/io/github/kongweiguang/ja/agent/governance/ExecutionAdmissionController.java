@@ -5,10 +5,12 @@ import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Bounded fair concurrency admission controller for runs and tool invocations.
@@ -25,7 +27,7 @@ public final class ExecutionAdmissionController {
 
     private final ExecutionAdmissionPolicy policy;
     private final Semaphore globalRuns;
-    private final ConcurrentHashMap<String, Semaphore> tenantRuns = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, TenantSlot> tenantRuns = new ConcurrentHashMap<>();
     private final Semaphore globalTools;
     private final ConcurrentHashMap<RunKey, Semaphore> runTools = new ConcurrentHashMap<>();
 
@@ -61,19 +63,44 @@ public final class ExecutionAdmissionController {
         }
         CancellationToken token = cancellation == null ? CancellationToken.none() : cancellation;
         long deadlineNanos = computeDeadlineNanos();
-        Semaphore tenantSemaphore =
-                tenantRuns.computeIfAbsent(
-                        tenantId,
-                        ignored -> new Semaphore(policy.maxTenantConcurrentRuns(), true));
+        TenantSlot slot = retainTenantSlot(tenantId);
 
-        acquireSemaphore(tenantSemaphore, token, deadlineNanos, "tenant run");
+        boolean tenantAcquired = false;
         try {
+            acquireSemaphore(slot.semaphore, token, deadlineNanos, "tenant run");
+            tenantAcquired = true;
             acquireSemaphore(globalRuns, token, deadlineNanos, "global run");
         } catch (RuntimeException failure) {
-            tenantSemaphore.release();
+            releaseTenantSlot(tenantId, slot, tenantAcquired);
             throw failure;
         }
-        return combinedPermit(tenantSemaphore, globalRuns);
+        return runPermit(tenantId, slot);
+    }
+
+    /**
+     * Attempts a non-blocking acquisition of both tenant-scoped and global run execution permits.
+     *
+     * <p>Used by recovery scans, READY suspension resumes, and child-run spawns so single-permit
+     * runtimes never deadlock parent-child execution and full nodes never claim wasted leases.
+     *
+     * @param tenantId owning tenant partition identifier
+     * @return idempotent permit when both quotas are immediately available, otherwise empty
+     */
+    public Optional<AdmissionPermit> tryAcquireRun(String tenantId) {
+        Objects.requireNonNull(tenantId, "tenantId");
+        if (tenantId.isBlank()) {
+            throw JaException.invalidArgument("tenantId cannot be blank");
+        }
+        TenantSlot slot = retainTenantSlot(tenantId);
+        if (!slot.semaphore.tryAcquire()) {
+            releaseTenantSlot(tenantId, slot, false);
+            return Optional.empty();
+        }
+        if (!globalRuns.tryAcquire()) {
+            releaseTenantSlot(tenantId, slot, true);
+            return Optional.empty();
+        }
+        return Optional.of(runPermit(tenantId, slot));
     }
 
     /**
@@ -114,6 +141,11 @@ public final class ExecutionAdmissionController {
         return Math.max(0, policy.maxGlobalConcurrentTools() - globalTools.availablePermits());
     }
 
+    /** Returns the count of tenant semaphore entries currently retained by waiting or active runs. */
+    public int activeTenantSlots() {
+        return tenantRuns.size();
+    }
+
     /**
      * Releases the per-run tool semaphore entry once a run reaches a terminal state so finished
      * runs do not accumulate in memory.
@@ -123,6 +155,57 @@ public final class ExecutionAdmissionController {
     public void releaseRun(RunKey runKey) {
         if (runKey != null) {
             runTools.remove(runKey);
+        }
+    }
+
+    /** Atomically looks up or creates a tenant slot while counting this thread as a waiter/holder. */
+    private TenantSlot retainTenantSlot(String tenantId) {
+        return tenantRuns.compute(tenantId, (ignored, existing) -> {
+            TenantSlot slot = existing != null
+                    ? existing
+                    : new TenantSlot(policy.maxTenantConcurrentRuns());
+            slot.waitersAndHolders.incrementAndGet();
+            return slot;
+        });
+    }
+
+    /**
+     * Releases the tenant permit when held and removes the map entry only when zero waiting and
+     * holding threads remain, eliminating split-semaphore races under concurrent contention.
+     */
+    private void releaseTenantSlot(String tenantId, TenantSlot slot, boolean releasePermit) {
+        if (releasePermit) {
+            slot.semaphore.release();
+        }
+        tenantRuns.computeIfPresent(tenantId, (ignored, current) -> {
+            if (current == slot && current.waitersAndHolders.decrementAndGet() == 0) {
+                return null;
+            }
+            return current;
+        });
+    }
+
+    /** Creates an idempotent run permit releasing global quota before tenant slot ref-count. */
+    private AdmissionPermit runPermit(String tenantId, TenantSlot slot) {
+        AtomicBoolean released = new AtomicBoolean(false);
+        return () -> {
+            if (released.compareAndSet(false, true)) {
+                try {
+                    globalRuns.release();
+                } finally {
+                    releaseTenantSlot(tenantId, slot, true);
+                }
+            }
+        };
+    }
+
+    /** Ref-counted tenant semaphore keeping waiting and holding threads on a single instance. */
+    private static final class TenantSlot {
+        private final Semaphore semaphore;
+        private final AtomicInteger waitersAndHolders = new AtomicInteger(0);
+
+        private TenantSlot(int permits) {
+            this.semaphore = new Semaphore(permits, true);
         }
     }
 

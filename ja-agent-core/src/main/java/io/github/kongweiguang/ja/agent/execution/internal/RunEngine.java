@@ -54,7 +54,9 @@ import io.github.kongweiguang.ja.agent.run.TurnContext;
 import io.github.kongweiguang.ja.agent.store.command.CommitResult;
 import io.github.kongweiguang.ja.agent.session.EntryBatch;
 import io.github.kongweiguang.ja.agent.session.EntryType;
+import io.github.kongweiguang.ja.agent.store.JournalEvent;
 import io.github.kongweiguang.ja.agent.store.JournalEventDraft;
+import io.github.kongweiguang.ja.agent.store.transition.RunTransitionRules;
 import io.github.kongweiguang.ja.agent.store.codec.MessageCodec;
 import io.github.kongweiguang.ja.agent.internal.QueueDrainMode;
 import io.github.kongweiguang.ja.agent.store.command.RunCommit;
@@ -107,8 +109,7 @@ import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.CancellationTokenSource;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
-import io.github.kongweiguang.ja.ai.stream.EventSubscriber;
-import io.github.kongweiguang.ja.ai.stream.SequencedEvent;
+import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 import io.github.kongweiguang.ja.ai.http.ContextOverflowClassifier;
 import java.time.Clock;
 import java.time.Duration;
@@ -118,6 +119,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.Objects;
 import java.util.Optional;
@@ -126,7 +128,12 @@ import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -134,7 +141,7 @@ import org.slf4j.LoggerFactory;
  * Single authoritative six-phase execution and recovery state machine for Ja 1.0 runs.
  *
  * <p>Fresh runs, approval/input/child-wait resumptions, crash recoveries, and idempotent retries
- * all advance through {@link #advance(RunHandle, ExecutionFence)}. Every durable transition passes
+ * all advance through {@link #advance(ExecutionSegment)}. Every durable transition passes
  * through {@link RunExecutionStore#commit(RunCommit)} guarded by optimistic revision, expected tip,
  * and {@link SegmentLease} fencing so losing ownership immediately stops writes instead of
  * overwriting a newer owner.
@@ -148,10 +155,24 @@ public final class RunEngine {
     private static final Logger LOGGER = LoggerFactory.getLogger(RunEngine.class);
     private static final int MAX_DIAGNOSTIC_CHARS = 1_024;
     private static final String MODEL_PURPOSE_TURN = "turn";
+    /**
+     * Shared daemon scheduler used solely for lightweight non-blocking deadline and TTFT
+     * cancellation triggers so trickle-streaming SSE responses cannot bypass run time budgets.
+     */
+    private static final ScheduledExecutorService DEADLINE_SCHEDULER = createDeadlineScheduler();
 
     private final Dependencies deps;
+    private final Duration ttftTimeout;
     private final List<AgentMiddleware> sortedMiddlewares;
     private final StructuredOutputValidator outputValidator;
+
+    /** Creates the shared daemon timer scheduler with cancel-policy cleanup to prevent retention. */
+    private static ScheduledExecutorService createDeadlineScheduler() {
+        ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(
+                1, Thread.ofPlatform().daemon(true).name("ja-run-deadline-", 0L).factory());
+        executor.setRemoveOnCancelPolicy(true);
+        return executor;
+    }
 
     /**
      * Immutable runtime collaborator bundle wired into a {@link RunEngine}.
@@ -319,15 +340,39 @@ public final class RunEngine {
         default ContextManager contextManager() {
             return null;
         }
+
+        /**
+         * Optional hook invoked after a durable store commit appends new journal events so live
+         * delivery channels can publish exact {@code journalCursor} values without re-querying.
+         */
+        default void onCommittedEvents(List<JournalEvent> appendedEvents) {
+            // Live delivery hooks may override when attached to a journal-backed channel.
+        }
     }
 
     /**
-     * Creates a run engine wired to the supplied immutable dependency bundle.
+     * Creates a run engine wired to the supplied immutable dependency bundle without a separate
+     * time-to-first-token timeout.
      *
      * @param dependencies required stores, planners, governance controllers, and policies
      */
     public RunEngine(Dependencies dependencies) {
+        this(dependencies, null);
+    }
+
+    /**
+     * Creates a run engine with an optional time-to-first-token (TTFT) ceiling enforced on actual
+     * streamed model content/thinking/tool-call output (never reset by headers or keepalives).
+     *
+     * @param dependencies required stores, planners, governance controllers, and policies
+     * @param ttftTimeout optional positive TTFT limit, or {@code null} to disable
+     */
+    public RunEngine(Dependencies dependencies, Duration ttftTimeout) {
         this.deps = Objects.requireNonNull(dependencies, "dependencies");
+        if (ttftTimeout != null && (ttftTimeout.isZero() || ttftTimeout.isNegative())) {
+            throw JaException.invalidArgument("ttftTimeout must be positive");
+        }
+        this.ttftTimeout = ttftTimeout;
         List<AgentMiddleware> ordered = new ArrayList<>(deps.middlewares());
         ordered.sort(Comparator.comparingInt(AgentMiddleware::order));
         this.sortedMiddlewares = List.copyOf(ordered);
@@ -335,37 +380,91 @@ public final class RunEngine {
     }
 
     /**
-     * Advances a claimed run across the six orthogonal {@link ExecutionPhase}s until it reaches a
-     * terminal state ({@code COMPLETED}, {@code CANCELLED}, {@code FAILED}) or a durable blocked
-     * state ({@code SUSPENDED}, {@code OUTCOME_UNKNOWN}).
+     * Advances a dispatched {@link ExecutionSegment} across the six orthogonal
+     * {@link ExecutionPhase}s until it reaches a terminal or durable blocked state.
+     *
+     * <p>Takes ownership of {@code executionSegment} (including its pre-acquired admission permits)
+     * and activates {@link ExecutionSegment#traceContext()} immediately on entry so logs, store
+     * calls, and outbound model/tool spans inherit the caller's trace context.
+     *
+     * @param executionSegment admitted segment bundle owned and closed by this call
+     */
+    public void advance(ExecutionSegment executionSegment) {
+        Objects.requireNonNull(executionSegment, "executionSegment");
+        RunHandle handle = Objects.requireNonNull(executionSegment.handle(), "executionSegment.handle()");
+        ExecutionFence initialFence =
+                Objects.requireNonNull(executionSegment.fence(), "executionSegment.fence()");
+        TraceContext callerTrace = executionSegment.traceContext() != null
+                ? executionSegment.traceContext()
+                : deps.traceBridge().capture();
+        advanceSegment(handle, initialFence, callerTrace, executionSegment);
+    }
+
+    /**
+     * Legacy entry point retained for direct unit-test callers that have not migrated to
+     * {@link #advance(ExecutionSegment)}. Acquires run admission permits locally.
      *
      * @param handle run handle mediating events, queues, cancellation, and completion
      * @param initialFence execution fence obtained from claiming the run
+     * @deprecated Prefer {@link #advance(ExecutionSegment)}.
      */
+    @Deprecated(forRemoval = false)
     public void advance(RunHandle handle, ExecutionFence initialFence) {
         Objects.requireNonNull(handle, "handle");
         Objects.requireNonNull(initialFence, "initialFence");
         RunKey runKey = Objects.requireNonNull(handle.runKey(), "handle.runKey()");
-        long segmentStartNanos = System.nanoTime();
         TraceContext callerTrace = deps.traceBridge().capture();
-
-        try (CancellationTokenSource segmentCancel = new CancellationTokenSource();
-                AutoCloseable parentReg = linkCancellation(handle.cancellation(), segmentCancel);
+        try (CancellationTokenSource admitCancel = new CancellationTokenSource();
+                AutoCloseable parentReg = linkCancellation(handle.cancellation(), admitCancel);
                 ExecutionAdmissionController.AdmissionPermit runPermit =
-                        deps.admissionController().acquireRun(runKey.sessionKey().tenantId(), segmentCancel);
+                        deps.admissionController().acquireRun(runKey.sessionKey().tenantId(), admitCancel)) {
+            advanceSegment(handle, initialFence, callerTrace, runPermit);
+        } catch (JaException error) {
+            if (error.errorCode() == JaErrorCode.CANCELLED) {
+                LOGGER.debug("Run segment {} interrupted before start: {}", runKey.runId(), error.getMessage());
+                return;
+            }
+            throw error;
+        } catch (Exception error) {
+            if (error instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            throw JaException.internalError(
+                    "Failed while managing run segment lifecycle for " + runKey.runId(), error);
+        }
+    }
+
+    /** Executes one fenced segment while guaranteeing trace activation and resource release. */
+    private void advanceSegment(
+            RunHandle handle,
+            ExecutionFence initialFence,
+            TraceContext callerTrace,
+            AutoCloseable ownedResource) {
+        RunKey runKey = Objects.requireNonNull(handle.runKey(), "handle.runKey()");
+        long segmentStartNanos = System.nanoTime();
+        try (AutoCloseable owned = ownedResource;
+                TraceScope ignored = deps.traceBridge().activate(callerTrace);
+                CancellationTokenSource segmentCancel = new CancellationTokenSource();
+                AutoCloseable parentReg = linkCancellation(handle.cancellation(), segmentCancel);
                 SegmentLease lease = SegmentLease.startNew(
                         deps.runExecutionStore(),
                         runKey,
                         initialFence,
                         deps.leaseDuration(),
                         deps.clock(),
-                        () -> segmentCancel.cancel("Execution fence lost"));
-                TraceScope ignored = deps.traceBridge().activate(callerTrace)) {
+                        () -> segmentCancel.cancel("Execution fence lost"),
+                        intent -> segmentCancel.cancel(
+                                defaultReason(intent == null ? null : intent.reason(), "Cancellation requested")))) {
             SegmentState segment = loadSegmentState(handle, runKey, lease, segmentCancel, segmentStartNanos);
             if (segment == null) {
                 return;
             }
             driveLoop(segment);
+            if (ownedResource instanceof ExecutionSegment execSegment
+                    && (segment.run.state() == RunState.SUSPENDED
+                            || segment.run.state() == RunState.OUTCOME_UNKNOWN)) {
+                execSegment.releaseSessionPermit();
+            }
         } catch (SessionConflictException conflict) {
             LOGGER.warn(
                     "Stopping run segment {} due to store conflict/fence loss: {}",
@@ -682,12 +781,18 @@ public final class RunEngine {
                 ModelProvider provider = deps.providerRegistry().resolve(candidate);
                 ModelCapabilities candidateCaps =
                         provider.capabilities(candidate).intersect(candidate.capabilities());
+                segment.budgetTracker.checkDeadline(segment.currentActiveDuration());
                 CompletionRequest outbound = buildOutboundRequest(
                         segment, planned, candidate, candidateCaps, contract);
                 BudgetReservation reservation = acquireModelReservation(segment, planned, outbound);
 
                 long callStartNanos = System.nanoTime();
                 AtomicBoolean visibleOutputEmitted = new AtomicBoolean(false);
+                AtomicBoolean firstOutputSeen = new AtomicBoolean(false);
+                AtomicBoolean deadlineExceeded = new AtomicBoolean(false);
+                AtomicBoolean ttftExceeded = new AtomicBoolean(false);
+                AtomicReference<AssistantMessage> doneMessage = new AtomicReference<>();
+                AtomicReference<Throwable> sinkError = new AtomicReference<>();
                 if (!segment.turnStartedEmitted) {
                     segment.handle.emit(new AgentEvent.TurnStarted(
                             segment.runKey, segment.checkpoint.turnIndex(), candidate));
@@ -701,12 +806,39 @@ public final class RunEngine {
                         MODEL_PURPOSE_TURN));
 
                 AssistantMessage assistant;
-                try {
+                try (CancellationTokenSource attemptCancel = new CancellationTokenSource();
+                        AutoCloseable attemptLink = linkCancellation(segment.cancelToken, attemptCancel);
+                        AutoCloseable deadlineTimer = scheduleBudgetDeadlineTimer(
+                                segment, attemptCancel, deadlineExceeded);
+                        AutoCloseable ttftTimer = scheduleTtftTimer(
+                                attemptCancel, firstOutputSeen, ttftExceeded)) {
                     assistant = executeModelStream(
-                            segment, provider, outbound, attemptId, visibleOutputEmitted);
+                            segment,
+                            provider,
+                            outbound,
+                            attemptId,
+                            attemptCancel,
+                            visibleOutputEmitted,
+                            firstOutputSeen,
+                            doneMessage,
+                            sinkError);
                 } catch (Throwable rawError) {
                     Duration duration = elapsedSince(callStartNanos);
-                    JaException error = toJaException(rawError, segment.isCancelled());
+                    JaException error;
+                    if (deadlineExceeded.get()) {
+                        error = JaException.of(
+                                JaErrorCode.BUDGET_EXCEEDED,
+                                false,
+                                null,
+                                null,
+                                "Run budget deadline exceeded during model call",
+                                rawError);
+                    } else if (ttftExceeded.get()) {
+                        error = JaException.networkTimeout(
+                                "Model call exceeded TTFT timeout of " + ttftTimeout, rawError);
+                    } else {
+                        error = toJaException(rawError, segment.isCancelled());
+                    }
                     reconcileFailedReservation(segment, reservation, error, visibleOutputEmitted.get());
                     segment.handle.emit(new AgentEvent.ModelCallEnded(
                             segment.runKey,
@@ -718,6 +850,9 @@ public final class RunEngine {
                             duration,
                             null,
                             error));
+                    if (deadlineExceeded.get()) {
+                        throw error;
+                    }
                     if (segment.isCancelled() || error.errorCode() == JaErrorCode.CANCELLED) {
                         throw error;
                     }
@@ -749,6 +884,9 @@ public final class RunEngine {
                 RunAccounting accounting = segment.budgetTracker.settle(
                         reservation, candidate, assistant.usage(), 1, 0);
                 recordProviderAnchor(segment, planned, candidate, assistant);
+                commitSuccessfulModelResponse(segment, assistant, candidate, attemptId, accounting);
+                // Emit after durable commit so MessageEnd carries its authoritative journalCursor
+                // and observers never see a committed assistant turn whose commit rolled back.
                 segment.handle.emit(new AgentEvent.MessageEnd(segment.runKey, attemptId, assistant));
                 segment.handle.emit(new AgentEvent.ModelCallEnded(
                         segment.runKey,
@@ -762,8 +900,6 @@ public final class RunEngine {
                         null));
                 segment.handle.emit(new AgentEvent.BudgetUpdated(
                         segment.runKey, accounting, profile.budget()));
-
-                commitSuccessfulModelResponse(segment, assistant, candidate, attemptId, accounting);
                 return;
             }
         }
@@ -934,8 +1070,12 @@ public final class RunEngine {
                 segment, batchIntents, toolCatalog, suspensionOpt.orElse(null));
 
         Set<Integer> confirmedDispatchedCalls = ConcurrentHashMap.newKeySet();
+        Map<Integer, ToolIntent> intentByCallIndex = new LinkedHashMap<>();
+        for (ToolIntent intent : batchIntents) {
+            intentByCallIndex.put(intent.callIndex(), intent);
+        }
         ToolBatchExecutor.IntentLifecycleListener lifecycle =
-                durableIntentListener(segment, confirmedDispatchedCalls);
+                durableIntentListener(segment, intentByCallIndex, confirmedDispatchedCalls);
         boolean authorized = !segment.isCancelled() && !segment.lease.isFenceLost();
         ToolExecutionPolicy execPolicy = segment.checkpoint.profile().toolExecutionPolicy();
         Map<Integer, Integer> executableAttempts =
@@ -943,7 +1083,7 @@ public final class RunEngine {
         BudgetReservation toolReservation = null;
         if (!executableAttempts.isEmpty()) {
             try {
-                toolReservation = segment.budgetTracker.reserve(0L, 0L, 0, executableAttempts.size());
+                toolReservation = segment.budgetTracker.reserveTools(executableAttempts.size());
             } catch (JaException budgetError) {
                 if (budgetError.errorCode() == JaErrorCode.BUDGET_EXCEEDED) {
                     boolean parkedUnknown = closeIntentsOnBudgetExceeded(
@@ -1269,7 +1409,9 @@ public final class RunEngine {
                 terminalJson,
                 segment.run.createdAt(),
                 completedAt,
-                completedAt);
+                completedAt,
+                RunTransitionRules.preserveCancellation(
+                        segment.run.cancellation(), segment.lease.cancellationIntent()));
 
         AgentResult<Object> result = new AgentResult<>(
                 segment.runKey,
@@ -1357,9 +1499,16 @@ public final class RunEngine {
         long schemaTokens = contract == null
                 ? 0L
                 : Math.max(1L, StructuredOutputJson.canonical(contract.schema()).length() / 4L);
+        RunProfileSnapshot profile = segment.checkpoint.profile();
+        Double effectiveTemperature = profile.temperature() != null
+                ? profile.temperature()
+                : segment.handle.temperature();
+        Integer effectiveMaxTokens = profile.maxTokens() != null
+                ? profile.maxTokens()
+                : segment.handle.maxTokens();
         TurnPlanningInput input = new TurnPlanningInput(
                 turnContext,
-                segment.checkpoint.profile(),
+                profile,
                 planningView,
                 turnCatalog.toolCatalog(),
                 segment.handle.systemPrompt(),
@@ -1367,8 +1516,8 @@ public final class RunEngine {
                 segment.cachedContributions,
                 null,
                 null,
-                segment.handle.temperature(),
-                segment.handle.maxTokens(),
+                effectiveTemperature,
+                effectiveMaxTokens,
                 schemaTokens,
                 segment.cancelToken);
         return deps.requestPlanner().prepare(
@@ -1423,7 +1572,10 @@ public final class RunEngine {
         return sessionManager != null ? sessionManager : deps.contextManager();
     }
 
-    /** Executes compaction, always settles summary usage, and always emits both lifecycle events. */
+    /**
+     * Validates compaction summary model budget before invoking the strategy, bounds execution by
+     * the remaining run deadline, settles summary usage, and always emits both lifecycle events.
+     */
     private CompactionOutcome runCompaction(
             SegmentState segment,
             CompactionTrigger trigger,
@@ -1431,19 +1583,55 @@ public final class RunEngine {
             PlannedRequest planned) {
         ContextUsage usage = planned.estimatedUsage();
         long fixedTokens = usage.systemTokens() + usage.toolSchemaTokens() + usage.responseSchemaTokens();
+        segment.budgetTracker.checkModelBudget(
+                planned.request().model(),
+                usage.effectiveInputTokens(),
+                deps.contextPolicy().maxSummaryTokens());
         segment.handle.emit(new AgentEvent.ContextCompactionStarted(
                 segment.runKey, trigger, usage.effectiveInputTokens()));
         SessionTree tree = deps.sessionStore().readTree(segment.runKey.sessionKey());
-        CompactionOutcome outcome = deps.compactionStrategy().compact(
-                tree,
-                deps.contextPolicy(),
-                request,
-                fixedTokens,
-                usage.effectiveInputTokens(),
-                usage.source(),
-                segment.cancelToken);
+        AtomicBoolean deadlineExceeded = new AtomicBoolean(false);
+        CompactionOutcome outcome;
+        try (CancellationTokenSource compactionCancel = new CancellationTokenSource();
+                AutoCloseable link = linkCancellation(segment.cancelToken, compactionCancel);
+                AutoCloseable deadlineTimer = scheduleBudgetDeadlineTimer(
+                        segment, compactionCancel, deadlineExceeded)) {
+            outcome = deps.compactionStrategy().compact(
+                    tree,
+                    deps.contextPolicy(),
+                    request,
+                    fixedTokens,
+                    usage.effectiveInputTokens(),
+                    usage.source(),
+                    compactionCancel);
+        } catch (JaException error) {
+            if (deadlineExceeded.get()) {
+                throw JaException.of(
+                        JaErrorCode.BUDGET_EXCEEDED,
+                        false,
+                        null,
+                        null,
+                        "Run budget deadline exceeded during compaction",
+                        error);
+            }
+            throw error;
+        } catch (Exception error) {
+            if (deadlineExceeded.get()) {
+                throw JaException.of(
+                        JaErrorCode.BUDGET_EXCEEDED,
+                        false,
+                        null,
+                        null,
+                        "Run budget deadline exceeded during compaction",
+                        error);
+            }
+            throw JaException.internalError("Failed to manage compaction lifecycle", error);
+        }
         segment.budgetTracker.recordCompactionUsage(planned.request().model(), outcome.summaryUsage());
         segment.handle.emit(new AgentEvent.ContextCompactionEnded(segment.runKey, trigger, outcome));
+        if (deadlineExceeded.get()) {
+            throw JaException.budgetExceeded("Run budget deadline exceeded during compaction");
+        }
         return outcome;
     }
 
@@ -1601,7 +1789,7 @@ public final class RunEngine {
         return deps.structuredOutputCoordinator().prepare(base, effectiveContract, attempt, candidateCaps);
     }
 
-    /** Reserves budget capacity when the planner did not already attach a reservation handle. */
+    /** Reserves budget capacity using the concrete routed model when the planner did not attach one. */
     private BudgetReservation acquireModelReservation(
             SegmentState segment, PlannedRequest planned, CompletionRequest request) {
         if (planned.budgetReservation() != null) {
@@ -1610,47 +1798,123 @@ public final class RunEngine {
         long outputReserve = request.maxTokens() != null
                 ? request.maxTokens()
                 : deps.contextPolicy().budget().outputReserveTokens();
-        return segment.budgetTracker.reserve(
-                planned.estimatedUsage().effectiveInputTokens(), outputReserve, 1, 0);
+        return segment.budgetTracker.reserveModel(
+                request.model(),
+                planned.estimatedUsage().effectiveInputTokens(),
+                outputReserve);
     }
 
-    /** Consumes a streaming completion while emitting live deltas and tracking visible output. */
+    /**
+     * Consumes a streaming completion synchronously via {@link ModelEventSink} so every ordered
+     * delta, visible-output marker, and terminal event arrives before {@code result()} completes,
+     * with zero drops on fast streams and immediate abort when deadline or TTFT fires.
+     */
     private AssistantMessage executeModelStream(
             SegmentState segment,
             ModelProvider provider,
             CompletionRequest request,
             String attemptId,
-            AtomicBoolean visibleOutputEmitted) {
+            CancellationToken attemptCancellation,
+            AtomicBoolean visibleOutputEmitted,
+            AtomicBoolean firstOutputSeen,
+            AtomicReference<AssistantMessage> doneMessage,
+            AtomicReference<Throwable> sinkError) {
         AtomicBoolean messageStarted = new AtomicBoolean(false);
+        ModelEventSink sink = event -> {
+            if (event instanceof AssistantMessageEvent.Start start) {
+                if (messageStarted.compareAndSet(false, true)) {
+                    segment.handle.emit(new AgentEvent.MessageStart(
+                            segment.runKey, attemptId, start.partial()));
+                }
+                return;
+            }
+            if (event instanceof AssistantMessageEvent.Done done) {
+                doneMessage.set(done.message());
+            } else if (event instanceof AssistantMessageEvent.Error errorEvent) {
+                sinkError.set(errorEvent.cause());
+            }
+            if (marksVisibleOutput(event)) {
+                firstOutputSeen.set(true);
+                visibleOutputEmitted.set(true);
+            }
+            segment.handle.emit(new AgentEvent.MessageDelta(segment.runKey, attemptId, event));
+        };
         EventStream<AssistantMessageEvent, AssistantMessage> stream =
-                provider.stream(request, segment.cancelToken);
-        AutoCloseable subscription = stream.subscribe(new EventSubscriber<>() {
-            @Override
-            public void onEvent(SequencedEvent<AssistantMessageEvent> sequenced) {
-                AssistantMessageEvent event = sequenced.event();
-                if (event instanceof AssistantMessageEvent.Start start) {
-                    if (messageStarted.compareAndSet(false, true)) {
-                        segment.handle.emit(new AgentEvent.MessageStart(
-                                segment.runKey, attemptId, start.partial()));
-                    }
-                    return;
-                }
-                if (marksVisibleOutput(event)) {
-                    visibleOutputEmitted.set(true);
-                }
-                segment.handle.emit(new AgentEvent.MessageDelta(segment.runKey, attemptId, event));
-            }
-        });
+                provider.stream(request, attemptCancellation, sink);
         try {
-            AssistantMessage result = stream.result().toCompletableFuture().join();
-            if (!messageStarted.get()) {
-                segment.handle.emit(new AgentEvent.MessageStart(segment.runKey, attemptId, result));
+            CompletableFuture<AssistantMessage> resultFuture = stream.result().toCompletableFuture();
+            CompletableFuture<AssistantMessage> cancelGate = new CompletableFuture<>();
+            AutoCloseable cancelReg = attemptCancellation.onCancel(() -> cancelGate.completeExceptionally(
+                    JaException.cancelled(defaultReason(attemptCancellation.reason(), "Operation aborted"))));
+            AssistantMessage result;
+            try {
+                result = CompletableFuture.anyOf(resultFuture, cancelGate)
+                        .thenApply(AssistantMessage.class::cast)
+                        .join();
+            } finally {
+                closeQuietly(cancelReg, "model attempt cancellation registration");
+                if (attemptCancellation.isCancelled() && !resultFuture.isDone()) {
+                    resultFuture.cancel(true);
+                }
             }
-            return result;
+            Throwable streamFailure = sinkError.get();
+            if (streamFailure != null) {
+                throw toJaException(streamFailure, attemptCancellation.isCancelled());
+            }
+            AssistantMessage effective = doneMessage.get() != null ? doneMessage.get() : result;
+            if (!messageStarted.get() && effective != null) {
+                segment.handle.emit(new AgentEvent.MessageStart(segment.runKey, attemptId, effective));
+            }
+            return effective;
         } finally {
-            closeQuietly(subscription, "model stream subscription");
             stream.close();
         }
+    }
+
+    /** Schedules an active cancellation timer for the stricter of deadline or maxActiveDuration. */
+    private AutoCloseable scheduleBudgetDeadlineTimer(
+            SegmentState segment,
+            CancellationTokenSource target,
+            AtomicBoolean deadlineExceeded) {
+        Optional<Duration> remainingOpt =
+                segment.budgetTracker.remainingBudgetDuration(segment.currentActiveDuration());
+        if (remainingOpt.isEmpty()) {
+            return () -> {
+                // No active budget deadline configured.
+            };
+        }
+        Duration remaining = remainingOpt.get();
+        if (remaining.isZero() || remaining.isNegative()) {
+            deadlineExceeded.set(true);
+            target.cancel("Run budget deadline exceeded");
+            throw JaException.budgetExceeded("Run budget deadline exceeded before outbound call");
+        }
+        long delayNanos = Math.max(1L, remaining.toNanos());
+        ScheduledFuture<?> future = DEADLINE_SCHEDULER.schedule(() -> {
+            deadlineExceeded.set(true);
+            target.cancel("Run budget deadline exceeded");
+        }, delayNanos, TimeUnit.NANOSECONDS);
+        return () -> future.cancel(false);
+    }
+
+    /** Schedules an optional TTFT cancellation timer satisfied only by actual streamed output. */
+    private AutoCloseable scheduleTtftTimer(
+            CancellationTokenSource target,
+            AtomicBoolean firstOutputSeen,
+            AtomicBoolean ttftExceeded) {
+        if (ttftTimeout == null) {
+            return () -> {
+                // TTFT timeout not configured.
+            };
+        }
+        long delayNanos = Math.max(1L, ttftTimeout.toNanos());
+        ScheduledFuture<?> future = DEADLINE_SCHEDULER.schedule(() -> {
+            if (!firstOutputSeen.get()) {
+                ttftExceeded.set(true);
+                target.cancel("Model call exceeded TTFT timeout of " + ttftTimeout);
+            }
+        }, delayNanos, TimeUnit.NANOSECONDS);
+        return () -> future.cancel(false);
     }
 
     /** Returns true once any non-empty content or tool call has been streamed to observers. */
@@ -2022,7 +2286,9 @@ public final class RunEngine {
 
     /** Builds a synchronized lifecycle listener serializing parallel tool intent commits. */
     private ToolBatchExecutor.IntentLifecycleListener durableIntentListener(
-            SegmentState segment, Set<Integer> confirmedDispatchedCalls) {
+            SegmentState segment,
+            Map<Integer, ToolIntent> originalIntents,
+            Set<Integer> confirmedDispatchedCalls) {
         return new ToolBatchExecutor.IntentLifecycleListener() {
             @Override
             public void onRunning(ToolIntent runningIntent, int attempt) {
@@ -2030,8 +2296,15 @@ public final class RunEngine {
                     throw new ToolBatchExecutor.IntentFenceLostException(
                             "Execution fence lost before starting tool '" + runningIntent.toolName() + "'");
                 }
+                ToolIntent original = originalIntents.get(runningIntent.callIndex());
+                if (original != null) {
+                    RunTransitionRules.verifyToolStartAllowed(segment.run, original);
+                }
                 try {
                     synchronized (segment.commitLock) {
+                        if (original != null) {
+                            RunTransitionRules.verifyToolStartAllowed(segment.run, original);
+                        }
                         segment.commit(new RunCommit.RecordToolIntentRunning(
                                 segment.runKey,
                                 segment.run.revision(),
@@ -2047,6 +2320,13 @@ public final class RunEngine {
                     throw new ToolBatchExecutor.IntentFenceLostException(
                             "Failed to persist RUNNING intent due to fence/revision conflict for '"
                                     + runningIntent.toolName() + "'",
+                            error);
+                } catch (JaException error) {
+                    if (error.errorCode() == JaErrorCode.CANCELLED) {
+                        throw error;
+                    }
+                    throw new ToolBatchExecutor.IntentPersistenceException(
+                            "Failed to persist RUNNING intent for '" + runningIntent.toolName() + "'",
                             error);
                 } catch (RuntimeException error) {
                     throw new ToolBatchExecutor.IntentPersistenceException(
@@ -2623,7 +2903,8 @@ public final class RunEngine {
         }
         String currentFingerprint =
                 ToolBatchPreflight.computeToolFingerprint(tool, deps.approvalPolicy());
-        return intent.canSafeReplay(tool.flags().replayPolicy(), currentFingerprint, true);
+        return Objects.equals(intent.origin(), tool.origin())
+                && intent.canSafeReplay(tool.flags().replayPolicy(), currentFingerprint, true);
     }
 
     /** Resolves the current turn's assistant message from memory or durable active path. */
@@ -2803,7 +3084,7 @@ public final class RunEngine {
         if (segment.terminalState != null) {
             return segment.terminalState;
         }
-        if (segment.run.state() == RunState.CANCEL_REQUESTED || segment.isCancelled()) {
+        if (segment.run.isCancelRequested() || segment.isCancelled()) {
             return RunState.CANCELLED;
         }
         if (segment.terminalFailure != null || segment.run.errorCode() != null) {
@@ -2834,6 +3115,9 @@ public final class RunEngine {
             }
             String currentFingerprint =
                     ToolBatchPreflight.computeToolFingerprint(tool, deps.approvalPolicy());
+            if (!Objects.equals(intent.origin(), tool.origin())) {
+                continue;
+            }
             if (state == ToolIntentState.RUNNING) {
                 if (intent.attempt() <= policy.maxReplayAttempts()
                         && intent.canSafeReplay(tool.flags().replayPolicy(), currentFingerprint, authorized)) {
@@ -3032,7 +3316,8 @@ public final class RunEngine {
                 result,
                 source.resolutionActor(),
                 source.resolutionReason(),
-                updatedAt);
+                updatedAt,
+                source.origin());
     }
 
     /** Returns a copy of {@code checkpoint} reflecting the supplied accounting snapshot and revision. */
@@ -3139,7 +3424,7 @@ public final class RunEngine {
     }
 
     /**
-     * Mutable execution state strictly confined to one {@link #advance(RunHandle, ExecutionFence)}
+     * Mutable execution state strictly confined to one {@link #advance(ExecutionSegment)}
      * segment. Commit cursor updates serialize on {@link #commitLock} so concurrent tool-intent
      * lifecycle callbacks never race on {@code expectedRevision}.
      *
@@ -3216,7 +3501,8 @@ public final class RunEngine {
         private boolean isCancelled() {
             return cancelToken.isCancelled()
                     || handle.cancellation().isCancelled()
-                    || run.state() == RunState.CANCEL_REQUESTED;
+                    || run.isCancelRequested()
+                    || lease.isCancelRequested();
         }
 
         private void markCancelled(String reason) {
@@ -3232,15 +3518,19 @@ public final class RunEngine {
         }
 
         private CommitResult commit(RunCommit commit) {
+            CommitResult result;
             synchronized (commitLock) {
-                CommitResult result = deps.runExecutionStore().commit(commit);
+                result = deps.runExecutionStore().commit(commit);
                 session = result.session();
                 run = result.run();
                 if (result.checkpoint() != null) {
                     checkpoint = result.checkpoint();
                 }
-                return result;
             }
+            if (!result.appendedEvents().isEmpty()) {
+                handle.onCommittedEvents(result.appendedEvents());
+            }
+            return result;
         }
     }
 }

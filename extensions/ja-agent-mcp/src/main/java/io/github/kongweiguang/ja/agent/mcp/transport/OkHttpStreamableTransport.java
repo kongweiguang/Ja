@@ -24,7 +24,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.InterruptedIOException;
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
+import java.net.PortUnreachableException;
 import java.net.SocketTimeoutException;
+import java.net.URI;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.LinkedHashMap;
@@ -33,6 +38,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import javax.net.ssl.SSLHandshakeException;
 import okhttp3.Call;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
@@ -64,22 +70,39 @@ final class OkHttpStreamableTransport implements HttpTransport, McpTransport, Au
     private final OkHttpTransport delegate;
     private final JsonCodec codec;
     private final McpResponseDecoder decoder;
+    private final McpEndpointPolicy endpointPolicy;
     private final boolean ownsClient;
     private final List<Runnable> listChangedListeners = new CopyOnWriteArrayList<>();
 
-    /** Creates an owned client with the configured bounded timeouts and a shared-transport delegate. */
+    /** Creates an owned client with redirects disabled, default endpoint policy, and bounded timeouts. */
     OkHttpStreamableTransport(McpServerConfig config, JsonCodec codec) {
-        this(config, newClient(config.timeout()), codec, true);
+        this(config, newClient(config.timeout()), codec, McpEndpointPolicy.allowAbsoluteHttp(), true);
     }
 
-    /** Freezes the native client, shared delegate, and codec used for request/response correlation. */
+    /** Creates an owned client enforcing the supplied endpoint policy and disabling redirects. */
+    OkHttpStreamableTransport(
+            McpServerConfig config, JsonCodec codec, McpEndpointPolicy endpointPolicy) {
+        this(
+                config,
+                newClient(config.timeout()),
+                codec,
+                endpointPolicy == null ? McpEndpointPolicy.allowAbsoluteHttp() : endpointPolicy,
+                true);
+    }
+
+    /** Freezes the native client, shared delegate, endpoint policy, and codec for request correlation. */
     private OkHttpStreamableTransport(
-            McpServerConfig config, OkHttpClient client, JsonCodec codec, boolean ownsClient) {
+            McpServerConfig config,
+            OkHttpClient client,
+            JsonCodec codec,
+            McpEndpointPolicy endpointPolicy,
+            boolean ownsClient) {
         this.config = Objects.requireNonNull(config, "config");
         this.client = Objects.requireNonNull(client, "client");
         this.delegate = new OkHttpTransport(client);
         this.codec = Objects.requireNonNull(codec, "codec");
         this.decoder = new McpResponseDecoder(codec);
+        this.endpointPolicy = Objects.requireNonNull(endpointPolicy, "endpointPolicy");
         this.ownsClient = ownsClient;
     }
 
@@ -95,17 +118,21 @@ final class OkHttpStreamableTransport implements HttpTransport, McpTransport, Au
         Map<String, String> effectiveHeaders = headers == null ? Map.of() : headers;
         HttpRequestSpec spec = new HttpRequestSpec(
                 config.endpoint(), "POST", effectiveHeaders, codec.toJson(request));
-        Long requestId = requestId(spec);
+        final Long requestId;
+        try {
+            requestId = requestId(spec);
+        } catch (JaException error) {
+            throw McpTransportException.notSent(error);
+        }
         if (requestId == null) {
-            throw JaException.invalidArgument("MCP request envelope is missing a numeric id");
+            throw McpTransportException.notSent(
+                    JaException.invalidArgument("MCP request envelope is missing a numeric id"));
         }
         HttpResponseSpec response = execute(spec, cancellation);
         if (!response.isSuccessful()) {
-            throw JaException.providerError(
-                    "MCP HTTP request failed with status " + response.statusCode(),
-                    response.statusCode() == 408 || response.statusCode() >= 500,
+            throw classifyHttpError(
                     response.statusCode(),
-                    null);
+                    "MCP HTTP request failed with status " + response.statusCode());
         }
         return decoder.decode(response, requestId);
     }
@@ -124,11 +151,9 @@ final class OkHttpStreamableTransport implements HttpTransport, McpTransport, Au
                 config.endpoint(), "POST", effectiveHeaders, codec.toJson(notification));
         HttpResponseSpec response = execute(spec, cancellation);
         if (!response.isSuccessful()) {
-            throw JaException.providerError(
-                    "MCP HTTP notification failed with status " + response.statusCode(),
-                    response.statusCode() == 408 || response.statusCode() >= 500,
+            throw classifyHttpError(
                     response.statusCode(),
-                    null);
+                    "MCP HTTP notification failed with status " + response.statusCode());
         }
     }
 
@@ -145,9 +170,21 @@ final class OkHttpStreamableTransport implements HttpTransport, McpTransport, Au
     public HttpResponseSpec execute(HttpRequestSpec request, CancellationToken cancellation) {
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(cancellation, "cancellation");
-        cancellation.throwIfCancelled();
-        Long requestId = requestId(request);
-        Call call = client.newCall(toOkHttpRequest(request));
+        try {
+            cancellation.throwIfCancelled();
+            validateEndpoint(request.uri());
+        } catch (JaException error) {
+            throw McpTransportException.notSent(error);
+        }
+        final Long requestId;
+        final Request okHttpRequest;
+        try {
+            requestId = requestId(request);
+            okHttpRequest = toOkHttpRequest(request);
+        } catch (JaException error) {
+            throw McpTransportException.notSent(error);
+        }
+        Call call = client.newCall(okHttpRequest);
         AutoCloseable registration = cancellation.onCancel(call::cancel);
         try (Response response = call.execute()) {
             Map<String, String> headers = headers(response);
@@ -171,6 +208,10 @@ final class OkHttpStreamableTransport implements HttpTransport, McpTransport, Au
                         response.code(), headers, readSseResponse(response.body(), requestId));
             }
             return new HttpResponseSpec(response.code(), headers, readBody(response.body()));
+        } catch (McpTransportException error) {
+            throw error;
+        } catch (JaException error) {
+            throw McpTransportException.maybeSent(error);
         } catch (IOException error) {
             throw mapIo(error, cancellation);
         } finally {
@@ -199,7 +240,8 @@ final class OkHttpStreamableTransport implements HttpTransport, McpTransport, Au
     /** Reads one SSE response without waiting for a persistent stream to close after its matching event. */
     private String readSseResponse(ResponseBody body, long requestId) throws IOException {
         if (body == null) {
-            throw JaException.protocolError("MCP SSE response has no body");
+            throw McpTransportException.maybeSent(
+                    JaException.protocolError("MCP SSE response has no body"));
         }
         try (BufferedReader reader = new BufferedReader(
                 new InputStreamReader(new BoundedInputStream(body.byteStream()), StandardCharsets.UTF_8))) {
@@ -211,8 +253,8 @@ final class OkHttpStreamableTransport implements HttpTransport, McpTransport, Au
                     if (event != null && isMatchingEvent(event.data(), event.eventType(), requestId)) {
                         return event.raw();
                     }
-                    throw JaException.protocolError(
-                            "MCP SSE stream ended without a response for request " + requestId);
+                    throw McpTransportException.maybeSent(JaException.protocolError(
+                            "MCP SSE stream ended without a response for request " + requestId));
                 }
                 McpSseParser.Event event = parser.accept(line);
                 if (event != null) {
@@ -340,9 +382,9 @@ final class OkHttpStreamableTransport implements HttpTransport, McpTransport, Au
     }
 
     /** Fails closed once a response body exceeds the configured maximum byte budget. */
-    private static JaException responseTooLarge() {
-        return JaException.protocolError(
-                "MCP HTTP response exceeds maximum allowed size of " + MAX_RESPONSE_BYTES + " bytes");
+    private static McpTransportException responseTooLarge() {
+        return McpTransportException.maybeSent(JaException.protocolError(
+                "MCP HTTP response exceeds maximum allowed size of " + MAX_RESPONSE_BYTES + " bytes"));
     }
 
     /** Stream wrapper that counts consumed bytes and rejects oversized JSON or SSE responses early. */
@@ -396,21 +438,77 @@ final class OkHttpStreamableTransport implements HttpTransport, McpTransport, Au
                 (separator < 0 ? contentType : contentType.substring(0, separator)).trim());
     }
 
-    /** Maps native I/O failures to the same cancellation, timeout, and provider categories as the shared port. */
-    private static JaException mapIo(IOException error, CancellationToken cancellation) {
+    /** Maps HTTP statuses into definitive rejections versus ambiguous gateway/timeout errors. */
+    static McpTransportException classifyHttpError(int status, String message) {
+        if (status == 401 || status == 403) {
+            return McpTransportException.responseReceived(
+                    JaException.unauthorized(message, status, null), true);
+        }
+        if (status == 429) {
+            return McpTransportException.responseReceived(
+                    JaException.rateLimited(message, status, null), true);
+        }
+        if (status == 408 || status == 502 || status == 504) {
+            return McpTransportException.maybeSent(
+                    JaException.providerError(message, true, status, null));
+        }
+        if (status == 501) {
+            return McpTransportException.responseReceived(
+                    JaException.providerError(message, false, status, null), true);
+        }
+        if (status >= 500 && status <= 599) {
+            return McpTransportException.responseReceived(
+                    JaException.providerError(message, true, status, null), false);
+        }
+        return McpTransportException.responseReceived(
+                JaException.clientError(message, status), true);
+    }
+
+    /** Returns whether {@code error} proves the HTTP request failed before any bytes left the client. */
+    static boolean isPreSendFailure(Throwable error) {
+        Throwable current = error;
+        while (current != null) {
+            if (current instanceof UnknownHostException
+                    || current instanceof ConnectException
+                    || current instanceof NoRouteToHostException
+                    || current instanceof PortUnreachableException
+                    || current instanceof SSLHandshakeException) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
+    }
+
+    /** Validates the target URI against the configured endpoint policy before socket creation. */
+    private void validateEndpoint(URI endpoint) {
+        endpointPolicy.validate(endpoint);
+    }
+
+    /** Maps native I/O failures with dispatch-state classification for non-idempotent tool safety. */
+    private static McpTransportException mapIo(IOException error, CancellationToken cancellation) {
+        boolean preSend = isPreSendFailure(error);
         if (cancellation.isCancelled()) {
-            return JaException.cancelled(cancellation.reason(), error);
+            JaException cancelled = JaException.cancelled(cancellation.reason(), error);
+            return preSend
+                    ? McpTransportException.notSent(cancelled)
+                    : McpTransportException.maybeSent(cancelled);
         }
         String message = SensitiveDataSanitizer.sanitizeDiagnostic(
                 error.getMessage(), MAX_ERROR_BODY_CHARS);
-        if (error instanceof SocketTimeoutException || error instanceof InterruptedIOException) {
-            return JaException.networkTimeout("MCP HTTP request timed out: " + message, error);
+        if (preSend) {
+            return McpTransportException.notSent(
+                    JaException.providerError("MCP HTTP transport failed: " + message, true, null, error));
         }
-        return JaException.providerError(
-                "MCP HTTP transport failed: " + message, true, null, error);
+        if (error instanceof SocketTimeoutException || error instanceof InterruptedIOException) {
+            return McpTransportException.maybeSent(
+                    JaException.networkTimeout("MCP HTTP request timed out: " + message, error));
+        }
+        return McpTransportException.maybeSent(
+                JaException.providerError("MCP HTTP transport failed: " + message, true, null, error));
     }
 
-    /** Builds a bounded native client; the outer client still enforces the complete operation deadline. */
+    /** Builds a bounded native client with HTTP redirects disabled to prevent SSRF/credential leaks. */
     private static OkHttpClient newClient(Duration timeout) {
         long millis;
         try {
@@ -423,6 +521,8 @@ final class OkHttpStreamableTransport implements HttpTransport, McpTransport, Au
                 .connectTimeout(millis, TimeUnit.MILLISECONDS)
                 .readTimeout(millis, TimeUnit.MILLISECONDS)
                 .writeTimeout(millis, TimeUnit.MILLISECONDS)
+                .followRedirects(false)
+                .followSslRedirects(false)
                 .retryOnConnectionFailure(false)
                 .build();
     }

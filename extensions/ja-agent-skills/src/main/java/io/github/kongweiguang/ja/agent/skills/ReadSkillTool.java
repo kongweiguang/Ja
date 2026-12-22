@@ -9,6 +9,7 @@ import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.tool.ToolFlags;
+import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
 import java.util.Objects;
@@ -26,6 +27,7 @@ import org.slf4j.LoggerFactory;
  */
 final class ReadSkillTool implements AgentTool {
     private static final Logger LOGGER = LoggerFactory.getLogger(ReadSkillTool.class);
+    private static final ToolOrigin ORIGIN = ToolOrigin.extension(SkillsExtension.SECTION_NAME);
 
     private final SkillCatalog catalog;
     private final SkillCatalog.Snapshot catalogSnapshot;
@@ -81,6 +83,12 @@ final class ReadSkillTool implements AgentTool {
     @Override
     public ToolFlags flags() {
         return flags;
+    }
+
+    /** Identifies this tool as contributed by the skills extension rather than a local host tool. */
+    @Override
+    public ToolOrigin origin() {
+        return ORIGIN;
     }
 
     /**

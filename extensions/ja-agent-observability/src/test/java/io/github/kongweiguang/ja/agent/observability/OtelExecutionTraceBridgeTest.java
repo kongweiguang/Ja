@@ -12,6 +12,8 @@ import io.github.kongweiguang.ja.agent.trace.TraceContext;
 import io.github.kongweiguang.ja.agent.trace.TraceScope;
 import io.github.kongweiguang.ja.agent.observability.otel.OtelExecutionTraceBridge;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
@@ -101,6 +103,71 @@ class OtelExecutionTraceBridgeTest {
             assertEquals(TRACEPARENT_A, vtTraceparent.get());
         }
 
+        assertTrue(bridge.capture().isEmpty());
+    }
+
+    /**
+     * Verifies full caller -> virtual thread -> outbound HTTP inject -> downstream virtual thread
+     * extract/activate propagation with concurrent trace isolation and attribute preservation.
+     */
+    @Test
+    void propagatesAndIsolatesContextAcrossVirtualThreadHopsWithInjectExtract() throws Exception {
+        OtelExecutionTraceBridge bridge = OtelExecutionTraceBridge.create();
+        TraceContext contextA = new TraceContext(TRACEPARENT_A, TRACESTATE, Map.of("Baggage", "tenant=alpha"));
+        TraceContext contextB = new TraceContext(TRACEPARENT_B, null, Map.of());
+
+        CountDownLatch bothActive = new CountDownLatch(2);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicReference<String> injectedA = new AtomicReference<>();
+        AtomicReference<String> downstreamA = new AtomicReference<>();
+        AtomicReference<String> downstreamTracestateA = new AtomicReference<>();
+        AtomicReference<String> downstreamB = new AtomicReference<>();
+
+        Thread vtA = Thread.ofVirtual().start(() -> {
+            try (TraceScope scope = bridge.activate(contextA)) {
+                TraceContext captured = bridge.capture();
+                Map<String, String> headers = bridge.injectHeaders(new TraceContext(
+                        captured.traceparent(), captured.tracestate(), Map.of("Baggage", "tenant=alpha")));
+                injectedA.set(headers.get("traceparent"));
+                bothActive.countDown();
+                release.await(5, TimeUnit.SECONDS);
+                // Re-extract headers on another virtual thread to emulate downstream RPC handling.
+                Thread downstream = Thread.ofVirtual().start(() -> {
+                    TraceContext extracted = bridge.extractHeaders(headers);
+                    try (TraceScope downScope = bridge.activate(extracted)) {
+                        TraceContext seen = bridge.capture();
+                        downstreamA.set(seen.traceparent());
+                        downstreamTracestateA.set(seen.tracestate());
+                    }
+                    assertTrue(bridge.capture().isEmpty());
+                });
+                downstream.join();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            assertTrue(bridge.capture().isEmpty());
+        });
+
+        Thread vtB = Thread.ofVirtual().start(() -> {
+            try (TraceScope scope = bridge.activate(contextB)) {
+                bothActive.countDown();
+                release.await(5, TimeUnit.SECONDS);
+                downstreamB.set(bridge.capture().traceparent());
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            assertTrue(bridge.capture().isEmpty());
+        });
+
+        assertTrue(bothActive.await(5, TimeUnit.SECONDS));
+        release.countDown();
+        vtA.join();
+        vtB.join();
+
+        assertEquals(TRACEPARENT_A, injectedA.get());
+        assertEquals(TRACEPARENT_A, downstreamA.get());
+        assertEquals(TRACESTATE, downstreamTracestateA.get());
+        assertEquals(TRACEPARENT_B, downstreamB.get());
         assertTrue(bridge.capture().isEmpty());
     }
 }

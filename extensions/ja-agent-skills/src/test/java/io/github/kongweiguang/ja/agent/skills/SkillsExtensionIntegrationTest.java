@@ -24,6 +24,7 @@ import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
+import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
@@ -40,6 +41,7 @@ import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.CancellationTokenSource;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
+import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 import io.github.kongweiguang.ja.ai.provider.MockModelProvider;
 import io.github.kongweiguang.ja.agent.skills.source.InMemorySkillSource;
 import java.util.List;
@@ -48,6 +50,8 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 
@@ -95,6 +99,7 @@ class SkillsExtensionIntegrationTest {
                 () -> assertTrue(tool.flags().concurrencySafe()),
                 () -> assertFalse(tool.flags().prunable()),
                 () -> assertEquals(ToolExecutionMode.PARALLEL, tool.executionMode()),
+                () -> assertEquals(ToolOrigin.extension(SkillsExtension.SECTION_NAME), tool.origin()),
                 () -> assertFalse(success.isError()),
                 () -> assertEquals("TOP_SECRET_BODY", success.text()),
                 () -> assertTrue(unknown.isError()),
@@ -173,7 +178,8 @@ class SkillsExtensionIntegrationTest {
                 () -> assertEquals(1L, reloaded.version()),
                 () -> assertEquals(2L, reloadedTwice.version()),
                 () -> assertSame(reloaded, registryAfterRefresh),
-                () -> assertEquals(0L, registryBeforeRefresh.version()),
+                () -> assertEquals(1L, registryBeforeRefresh.version()),
+                () -> assertSame(reloaded, registryBeforeRefresh),
                 () -> assertTrue(oldSection.content().contains("<name>alpha</name>")),
                 () -> assertFalse(oldSection.content().contains("<name>beta</name>")),
                 () -> assertFalse(oldReadAlpha.isError()),
@@ -185,6 +191,63 @@ class SkillsExtensionIntegrationTest {
                 () -> assertTrue(newSection.content().contains("<name>beta</name>")),
                 () -> assertFalse(newReadBeta.isError()),
                 () -> assertEquals("BETA_BODY", newReadBeta.text()));
+    }
+
+    /** Verifies snapshot listener registration, exception isolation, duplicate-safe close, and cleanup. */
+    @Test
+    void reloadNotifiesSnapshotListenersWithIsolationAndNoLeaks() throws Exception {
+        InMemorySkillSource source = new InMemorySkillSource(
+                "memory", List.of(document("alpha", "Alpha guide", "ALPHA_BODY", false)));
+        SkillsExtension extension = new SkillsExtension(new SkillCatalog(source), ResourceOwnership.OWNED);
+        AtomicInteger sharedCount = new AtomicInteger();
+        AtomicLong observedVersion = new AtomicLong(-1L);
+        Runnable sharedListener = sharedCount::incrementAndGet;
+        Runnable throwingListener = () -> {
+            throw new IllegalStateException("listener boom");
+        };
+
+        AutoCloseable firstSharedHandle = extension.onSnapshotChanged(sharedListener);
+        AutoCloseable throwingHandle = extension.onSnapshotChanged(throwingListener);
+        AutoCloseable secondSharedHandle = extension.onSnapshotChanged(sharedListener);
+        AutoCloseable observerHandle = extension.onSnapshotChanged(
+                () -> observedVersion.set(extension.snapshot().version()));
+
+        assertThrows(NullPointerException.class, () -> extension.onSnapshotChanged(null));
+
+        // First reload invokes every listener despite throwingListener failing.
+        ExtensionSnapshot v1 = extension.reload();
+        assertAll(
+                () -> assertEquals(1L, v1.version()),
+                () -> assertEquals(2, sharedCount.get()),
+                () -> assertEquals(1L, observedVersion.get()));
+
+        // Closing one handle for a duplicate Runnable removes only that registration; double-close is a no-op.
+        firstSharedHandle.close();
+        firstSharedHandle.close();
+        throwingHandle.close();
+        extension.reload();
+        assertAll(
+                () -> assertEquals(3, sharedCount.get()),
+                () -> assertEquals(2L, observedVersion.get()));
+
+        // Closing the extension clears all remaining listener registrations.
+        extension.close();
+        extension.reload();
+        assertAll(
+                () -> assertEquals(3, sharedCount.get()),
+                () -> assertEquals(2L, observedVersion.get()));
+
+        secondSharedHandle.close();
+        observerHandle.close();
+    }
+
+    /** Verifies scoped read_skill also reports the extension ToolOrigin rather than local. */
+    @Test
+    void scopedReadSkillReportsExtensionToolOrigin() {
+        SkillCatalog catalog = new SkillCatalog(new InMemorySkillSource("memory", List.of()));
+        SkillsExtension extension = SkillsExtension.scoped(key -> catalog);
+        AgentTool tool = extension.snapshot().tools().getFirst();
+        assertEquals(ToolOrigin.extension(SkillsExtension.SECTION_NAME), tool.origin());
     }
 
     /** Verifies cancellation carried on the 1.0 ToolCallContext fails the stage instead of masking it. */
@@ -343,10 +406,10 @@ class SkillsExtensionIntegrationTest {
         /** Records the request and delegates it to the next real mock script. */
         @Override
         public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-                CompletionRequest request, CancellationToken cancellation) {
+                CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
             requests.add(request);
             MockModelProvider script = scripts.poll();
-            return (script == null ? new MockModelProvider() : script).stream(request, cancellation);
+            return (script == null ? new MockModelProvider() : script).stream(request, cancellation, sink);
         }
 
         /** Returns a point-in-time request snapshot for first- and second-turn assertions. */

@@ -4,17 +4,13 @@ package io.github.kongweiguang.ja.agent.skills.jdbc;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.kongweiguang.ja.agent.skills.SkillDescriptor;
 import io.github.kongweiguang.ja.agent.skills.SkillDocument;
 import io.github.kongweiguang.ja.agent.skills.SkillScope;
-import io.github.kongweiguang.ja.agent.skills.SkillSourceException;
-import java.io.PrintWriter;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -23,59 +19,37 @@ import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
-import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.logging.Logger;
 import javax.sql.DataSource;
-import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * Exercises {@link JdbcSkillSchema}, {@link JdbcSkillSource}, and {@link JdbcSkillWriter} against
- * real PostgreSQL and MySQL instances configured via {@code -Dja.jdbc.it.*} properties or matching
- * {@code JA_JDBC_IT_*} environment variables.
+ * Dialect-neutral integration tests exercising {@link JdbcSkillSchema}, {@link JdbcSkillSource},
+ * and {@link JdbcSkillWriter} against real PostgreSQL and MySQL instances configured via
+ * {@code -Dja.jdbc.it.*} properties or matching {@code JA_JDBC_IT_*} environment variables.
  *
- * <p>Skips cleanly offline when no external URL is configured and refuses destructive resets unless
- * {@code -Dja.jdbc.it.allowReset=true} is set for a disposable database.
+ * <p>All 3 tests are dialect-neutral so both PostgreSQL and MySQL runs execute with zero skipped
+ * tests. MySQL-only collation rejection lives in {@link ExternalMysqlSkillCollationIT}.
  *
  * @author kongweiguang
  */
 class ExternalJdbcSkillIT {
     private DataSource dataSource;
-    private boolean mysql;
 
-    /** Skips offline runs, validates reset opt-in and dialect, and installs a fresh table. */
+    /** Skips offline runs, validates reset opt-in and dialect, and installs a fresh verified schema. */
     @BeforeEach
     void prepareDatabase() throws SQLException {
-        Settings settings = Settings.read();
-        Assumptions.assumeTrue(
-                settings.isConfigured(),
-                "Skipping external JDBC skill IT: set -Dja.jdbc.it.url or JA_JDBC_IT_URL");
-        settings.requireResetAllowed();
-        dataSource = new DriverManagerDataSource(
-                settings.url(), settings.username(), settings.password());
-        try (Connection connection = dataSource.getConnection()) {
-            String product = connection.getMetaData().getDatabaseProductName();
-            mysql = JdbcSkillSchema.isMysqlFamily(product);
-            if (settings.dialect() != null) {
-                String expected = settings.dialect().trim().toUpperCase(Locale.ROOT);
-                if ("MYSQL".equals(expected)) {
-                    assertTrue(mysql, "Expected MySQL/MariaDB product but got: " + product);
-                } else if ("POSTGRESQL".equals(expected)) {
-                    assertTrue(
-                            product != null && product.toLowerCase(Locale.ROOT).contains("postgres"),
-                            "Expected PostgreSQL product but got: " + product);
-                }
-            }
-        }
-        dropSkillTable();
+        ExternalJdbcSkillSupport.OpenedDatabase opened =
+                ExternalJdbcSkillSupport.openConfiguredDatabase();
+        dataSource = opened.dataSource();
+        ExternalJdbcSkillSupport.resetSkillSchema(dataSource);
         JdbcSkillSchema.install(dataSource);
+        assertTrue(JdbcSkillSchema.verify(dataSource));
     }
 
     /** Verifies exact-case, accent, namespace, and trailing-space SQL identity isolation. */
@@ -110,6 +84,7 @@ class ExternalJdbcSkillIT {
     void installSaveAndDeleteCommitOnNonAutoCommitConnections() {
         DataSource nonAutoCommit = nonAutoCommitDataSource(dataSource);
         JdbcSkillSchema.install(nonAutoCommit);
+        assertTrue(JdbcSkillSchema.verify(nonAutoCommit));
 
         SkillScope scope = SkillScope.of("tx-tenant", "tx-ns");
         JdbcSkillWriter writer = new JdbcSkillWriter(nonAutoCommit, scope);
@@ -157,40 +132,8 @@ class ExternalJdbcSkillIT {
         assertEquals(2, source.list(new ArrayList<>()).size());
     }
 
-    /** Verifies MySQL installation fails fast if an existing {@code ja_skill} table uses a weak collation. */
-    @Test
-    void mysqlRejectsExistingCaseInsensitiveOrPadSpaceCollation() throws SQLException {
-        Assumptions.assumeTrue(mysql, "MySQL-specific collation verification");
-        dropSkillTable();
-        try (Connection connection = dataSource.getConnection();
-                Statement statement = connection.createStatement()) {
-            statement.execute("""
-                    CREATE TABLE ja_skill (
-                        tenant_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
-                        namespace VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
-                        name VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
-                        description VARCHAR(1024) NOT NULL,
-                        body LONGTEXT NOT NULL,
-                        disable_model_invocation BOOLEAN NOT NULL DEFAULT FALSE,
-                        updated_at TIMESTAMP NOT NULL,
-                        PRIMARY KEY (tenant_id, namespace, name)
-                    ) ENGINE=InnoDB
-                    """);
-        }
-        SkillSourceException error = assertThrows(
-                SkillSourceException.class, () -> JdbcSkillSchema.install(dataSource));
-        assertTrue(error.getMessage().contains("utf8mb4_0900_bin"));
-    }
-
     private String loadBody(SkillScope scope, String name) {
         return new JdbcSkillSource(dataSource, scope).load(name).orElseThrow().body();
-    }
-
-    private void dropSkillTable() throws SQLException {
-        try (Connection connection = dataSource.getConnection();
-                Statement statement = connection.createStatement()) {
-            statement.execute("DROP TABLE IF EXISTS ja_skill");
-        }
     }
 
     private void insertRaw(String tenant, String namespace, String name, String desc, String body)
@@ -239,101 +182,5 @@ class ExternalJdbcSkillIT {
                     }
                     return method.invoke(delegate, args);
                 });
-    }
-
-    /** External database settings matching {@code ExternalJdbcDatabaseSettings}. */
-    private record Settings(
-            String url, String username, String password, String dialect, boolean allowReset) {
-        private static Settings read() {
-            return new Settings(
-                    setting("ja.jdbc.it.url", "JA_JDBC_IT_URL"),
-                    setting("ja.jdbc.it.username", "JA_JDBC_IT_USERNAME"),
-                    setting("ja.jdbc.it.password", "JA_JDBC_IT_PASSWORD"),
-                    setting("ja.jdbc.it.dialect", "JA_JDBC_IT_DIALECT"),
-                    Boolean.parseBoolean(setting("ja.jdbc.it.allowReset", "JA_JDBC_IT_ALLOW_RESET")));
-        }
-
-        private static String setting(String property, String environment) {
-            String value = System.getProperty(property);
-            if (value == null || value.isBlank()) {
-                value = System.getenv(environment);
-            }
-            return value == null || value.isBlank() ? null : value;
-        }
-
-        private boolean isConfigured() {
-            return url != null && !url.isBlank();
-        }
-
-        private void requireResetAllowed() {
-            if (!allowReset) {
-                throw new IllegalStateException(
-                        "Refusing destructive schema reset without -Dja.jdbc.it.allowReset=true "
-                                + "on a disposable test database");
-            }
-        }
-    }
-
-    /** Minimal DriverManager-backed DataSource for external JDBC integration tests. */
-    private static final class DriverManagerDataSource implements DataSource {
-        private final String url;
-        private final String username;
-        private final String password;
-
-        private DriverManagerDataSource(String url, String username, String password) {
-            this.url = Objects.requireNonNull(url, "url");
-            this.username = username;
-            this.password = password;
-        }
-
-        @Override
-        public Connection getConnection() throws SQLException {
-            return username == null
-                    ? DriverManager.getConnection(url)
-                    : DriverManager.getConnection(url, username, password == null ? "" : password);
-        }
-
-        @Override
-        public Connection getConnection(String user, String secret) throws SQLException {
-            return DriverManager.getConnection(url, user, secret);
-        }
-
-        @Override
-        public PrintWriter getLogWriter() {
-            return DriverManager.getLogWriter();
-        }
-
-        @Override
-        public void setLogWriter(PrintWriter out) {
-            DriverManager.setLogWriter(out);
-        }
-
-        @Override
-        public int getLoginTimeout() {
-            return DriverManager.getLoginTimeout();
-        }
-
-        @Override
-        public void setLoginTimeout(int seconds) {
-            DriverManager.setLoginTimeout(seconds);
-        }
-
-        @Override
-        public Logger getParentLogger() {
-            return Logger.getLogger("java.sql");
-        }
-
-        @Override
-        public <T> T unwrap(Class<T> iface) throws SQLException {
-            if (iface.isInstance(this)) {
-                return iface.cast(this);
-            }
-            throw new SQLException("Not a wrapper for " + iface.getName());
-        }
-
-        @Override
-        public boolean isWrapperFor(Class<?> iface) {
-            return iface.isInstance(this);
-        }
     }
 }

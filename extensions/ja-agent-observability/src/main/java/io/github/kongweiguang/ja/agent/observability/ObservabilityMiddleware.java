@@ -109,6 +109,11 @@ public final class ObservabilityMiddleware implements AgentMiddleware {
         }
     }
 
+    /** Returns the underlying low-cardinality metrics facade for operational instrumentation. */
+    public MicrometerAgentMetrics metrics() {
+        return metrics;
+    }
+
     /** Returns the immutable options used by this middleware. */
     public JaObservabilityOptions options() {
         return options;

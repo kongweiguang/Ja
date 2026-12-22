@@ -419,6 +419,59 @@ class DefaultEventStreamTest {
         }
     }
 
+    /** Verifies a late subscriber on a terminated stream with full 256/256 history receives all events and completes cleanly. */
+    @Test
+    void lateSubscriberOnFullTerminatedStreamReceivesHistoryAndCompleteWithoutSlowError() throws Exception {
+        DefaultEventStream<String, String> stream = new DefaultEventStream<>(256, 256);
+        for (int index = 1; index <= 255; index++) {
+            assertTrue(stream.emit("e" + index));
+        }
+        assertTrue(stream.complete("terminal", "done"));
+
+        List<String> received = new CopyOnWriteArrayList<>();
+        CountDownLatch completed = new CountDownLatch(1);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        AutoCloseable handle = stream.subscribe(subscriber(received, completed, failure));
+
+        try {
+            assertTrue(completed.await(5, TimeUnit.SECONDS));
+            assertNull(failure.get());
+            assertEquals(256, received.size());
+            assertEquals("e1", received.get(0));
+            assertEquals("e255", received.get(254));
+            assertEquals("terminal", received.get(255));
+        } finally {
+            handle.close();
+            stream.close();
+        }
+    }
+
+    /** Verifies a late subscriber on a failed stream with full 256/256 history receives its real error, not SlowSubscriberException. */
+    @Test
+    void lateSubscriberOnFullFailedStreamReceivesHistoryAndOriginalError() throws Exception {
+        DefaultEventStream<String, String> stream = new DefaultEventStream<>(256, 256);
+        for (int index = 1; index <= 255; index++) {
+            assertTrue(stream.emit("e" + index));
+        }
+        JaException original = JaException.providerError("upstream failed", false, 500, null);
+        assertTrue(stream.fail("error-event", original));
+
+        List<String> received = new CopyOnWriteArrayList<>();
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        AutoCloseable handle = stream.subscribe(subscriber(received, done, failure));
+
+        try {
+            assertTrue(done.await(5, TimeUnit.SECONDS));
+            assertEquals(original, failure.get());
+            assertEquals(256, received.size());
+            assertEquals("error-event", received.get(255));
+        } finally {
+            handle.close();
+            stream.close();
+        }
+    }
+
     /** Creates a collecting subscriber with terminal latch. */
     private static EventSubscriber<String> subscriber(
             List<String> events, CountDownLatch done, AtomicReference<Throwable> failure) {

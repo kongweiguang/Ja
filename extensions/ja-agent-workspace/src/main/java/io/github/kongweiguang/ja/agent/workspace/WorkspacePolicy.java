@@ -22,6 +22,7 @@ import java.util.Objects;
  * @param allowCommands whether command execution tools and executors are enabled
  * @param commandTimeout default timeout applied when a command request omits one
  * @param maxCommandOutputBytes maximum bytes captured per output stream (stdout and stderr)
+ * @param maxScannedEntries maximum raw directory entries inspected per {@code list} call before stopping early
  */
 public record WorkspacePolicy(
         long maxReadBytes,
@@ -29,13 +30,33 @@ public record WorkspacePolicy(
         int maxListEntries,
         boolean allowCommands,
         Duration commandTimeout,
-        int maxCommandOutputBytes) {
+        int maxCommandOutputBytes,
+        int maxScannedEntries) {
     public static final long DEFAULT_MAX_READ_BYTES = 1024L * 1024L;
     public static final long DEFAULT_MAX_WRITE_BYTES = 1024L * 1024L;
     public static final int DEFAULT_MAX_LIST_ENTRIES = 500;
     public static final boolean DEFAULT_ALLOW_COMMANDS = false;
     public static final Duration DEFAULT_COMMAND_TIMEOUT = Duration.ofSeconds(30L);
     public static final int DEFAULT_MAX_COMMAND_OUTPUT_BYTES = 256 * 1024;
+    public static final int DEFAULT_MAX_SCANNED_ENTRIES = 10_000;
+
+    /** Backward-compatible constructor applying {@link #DEFAULT_MAX_SCANNED_ENTRIES}. */
+    public WorkspacePolicy(
+            long maxReadBytes,
+            long maxWriteBytes,
+            int maxListEntries,
+            boolean allowCommands,
+            Duration commandTimeout,
+            int maxCommandOutputBytes) {
+        this(
+                maxReadBytes,
+                maxWriteBytes,
+                maxListEntries,
+                allowCommands,
+                commandTimeout,
+                maxCommandOutputBytes,
+                DEFAULT_MAX_SCANNED_ENTRIES);
+    }
 
     /** Rejects zero or negative limits so runtime checks never silently disable bounds. */
     public WorkspacePolicy {
@@ -55,6 +76,9 @@ public record WorkspacePolicy(
         if (maxCommandOutputBytes <= 0) {
             throw new IllegalArgumentException("maxCommandOutputBytes must be positive");
         }
+        if (maxScannedEntries <= 0) {
+            throw new IllegalArgumentException("maxScannedEntries must be positive");
+        }
     }
 
     /** Returns conservative defaults with bounded I/O limits and command execution disabled. */
@@ -65,7 +89,8 @@ public record WorkspacePolicy(
                 DEFAULT_MAX_LIST_ENTRIES,
                 DEFAULT_ALLOW_COMMANDS,
                 DEFAULT_COMMAND_TIMEOUT,
-                DEFAULT_MAX_COMMAND_OUTPUT_BYTES);
+                DEFAULT_MAX_COMMAND_OUTPUT_BYTES,
+                DEFAULT_MAX_SCANNED_ENTRIES);
     }
 
     /** Creates a builder initialized with {@link #defaults()}. */
@@ -81,7 +106,8 @@ public record WorkspacePolicy(
                 .maxListEntries(maxListEntries)
                 .allowCommands(allowCommands)
                 .commandTimeout(commandTimeout)
-                .maxCommandOutputBytes(maxCommandOutputBytes);
+                .maxCommandOutputBytes(maxCommandOutputBytes)
+                .maxScannedEntries(maxScannedEntries);
     }
 
     /**
@@ -96,7 +122,8 @@ public record WorkspacePolicy(
                 + "|l=" + maxListEntries
                 + "|c=" + allowCommands
                 + "|t=" + commandTimeout.toSeconds() + "." + commandTimeout.getNano()
-                + "|o=" + maxCommandOutputBytes;
+                + "|o=" + maxCommandOutputBytes
+                + "|s=" + maxScannedEntries;
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             return HexFormat.of().formatHex(digest.digest(canonical.getBytes(StandardCharsets.UTF_8)));
@@ -117,6 +144,7 @@ public record WorkspacePolicy(
         private boolean allowCommands = DEFAULT_ALLOW_COMMANDS;
         private Duration commandTimeout = DEFAULT_COMMAND_TIMEOUT;
         private int maxCommandOutputBytes = DEFAULT_MAX_COMMAND_OUTPUT_BYTES;
+        private int maxScannedEntries = DEFAULT_MAX_SCANNED_ENTRIES;
 
         private Builder() {
         }
@@ -157,6 +185,12 @@ public record WorkspacePolicy(
             return this;
         }
 
+        /** Sets the maximum raw directory entries inspected per {@code list} call. */
+        public Builder maxScannedEntries(int value) {
+            maxScannedEntries = value;
+            return this;
+        }
+
         /** Builds an immutable validated policy snapshot. */
         public WorkspacePolicy build() {
             return new WorkspacePolicy(
@@ -165,7 +199,8 @@ public record WorkspacePolicy(
                     maxListEntries,
                     allowCommands,
                     commandTimeout,
-                    maxCommandOutputBytes);
+                    maxCommandOutputBytes,
+                    maxScannedEntries);
         }
     }
 }

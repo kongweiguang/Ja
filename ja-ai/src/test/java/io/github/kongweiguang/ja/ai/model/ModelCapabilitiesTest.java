@@ -398,7 +398,8 @@ class ModelCapabilitiesTest {
 
             @Override
             public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-                    CompletionRequest request, CancellationToken cancellation) {
+                    CompletionRequest request, CancellationToken cancellation,
+                    io.github.kongweiguang.ja.ai.stream.ModelEventSink sink) {
                 throw new UnsupportedOperationException("not invoked by capability test");
             }
         };

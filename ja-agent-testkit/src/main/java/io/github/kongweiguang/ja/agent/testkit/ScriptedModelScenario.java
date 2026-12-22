@@ -26,6 +26,7 @@ import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.CancellationTokenSource;
 import io.github.kongweiguang.ja.ai.stream.DefaultEventStream;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
+import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 import io.github.kongweiguang.ja.ai.provider.AssistantMessageAccumulator;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -34,6 +35,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -176,7 +178,7 @@ public final class ScriptedModelScenario implements ModelProvider {
                 (request, cancellation, accumulator, stream) -> {
                     accumulator.start();
                     AssistantMessage errorMessage = accumulator.error(error);
-                    stream.fail(
+                    accumulator.failStream(
                             new AssistantMessageEvent.Error(
                                     errorMessage.stopReason(), errorMessage, error),
                             error);
@@ -231,6 +233,10 @@ public final class ScriptedModelScenario implements ModelProvider {
 
     /**
      * Enqueues a custom streaming turn handler receiving the live request and cancellation token.
+     *
+     * <p>Custom stream handlers own their returned {@link EventStream} directly and are not
+     * synchronously mirrored into the {@link ModelEventSink} passed to
+     * {@link #stream(CompletionRequest, CancellationToken, ModelEventSink)}.
      */
     public ScriptedModelScenario respondWithStream(
             Consumer<CompletionRequest> inspector,
@@ -279,12 +285,17 @@ public final class ScriptedModelScenario implements ModelProvider {
         return scripts.size();
     }
 
-    /** Records the request and replays the next scripted turn on a virtual thread. */
+    /**
+     * Records the request and replays the next scripted turn on a virtual thread while delivering
+     * every ordered event to {@code sink} synchronously before {@link EventStream#result()}
+     * completes.
+     */
     @Override
     public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-            CompletionRequest request, CancellationToken cancellation) {
+            CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(cancellation, "cancellation");
+        Objects.requireNonNull(sink, "sink");
         if (!supports(request.model())) {
             throw JaException.invalidArgument(
                     "ScriptedModelScenario handles api '" + api + "' but received '"
@@ -303,12 +314,16 @@ public final class ScriptedModelScenario implements ModelProvider {
                     "ScriptedModelScenario has no scripted response remaining for request #"
                             + requestNumber,
                     null);
-            AssistantMessageAccumulator accumulator =
-                    new AssistantMessageAccumulator(request, exhausted);
-            accumulator.start();
-            AssistantMessage message = accumulator.error(error);
-            exhausted.fail(
-                    new AssistantMessageEvent.Error(message.stopReason(), message, error), error);
+            CancellationTokenSource exhaustedCancel = new CancellationTokenSource();
+            AtomicReference<Throwable> sinkFailure = new AtomicReference<>();
+            AssistantMessageAccumulator accumulator = new AssistantMessageAccumulator(
+                    request, exhausted, guardedSink(sink, exhaustedCancel, sinkFailure));
+            try {
+                accumulator.start();
+                failTerminal(accumulator, exhausted, error, sinkFailure);
+            } finally {
+                exhaustedCancel.close();
+            }
             return exhausted;
         }
         if (script.streamHandler != null) {
@@ -326,7 +341,9 @@ public final class ScriptedModelScenario implements ModelProvider {
                 DefaultEventStream.DEFAULT_SUBSCRIBER_CAPACITY,
                 DefaultEventStream.DEFAULT_HISTORY_CAPACITY,
                 () -> requestCancellation.cancel("Stream cancelled"));
-        AssistantMessageAccumulator accumulator = new AssistantMessageAccumulator(request, stream);
+        AtomicReference<Throwable> sinkFailure = new AtomicReference<>();
+        AssistantMessageAccumulator accumulator = new AssistantMessageAccumulator(
+                request, stream, guardedSink(sink, requestCancellation, sinkFailure));
         Thread.startVirtualThread(() -> {
             try {
                 if (script.inspector != null) {
@@ -335,22 +352,80 @@ public final class ScriptedModelScenario implements ModelProvider {
                 requestCancellation.throwIfCancelled();
                 script.emitter.emit(request, requestCancellation, accumulator, stream);
             } catch (Throwable error) {
-                JaException failure = requestCancellation.isCancelled()
-                        ? JaException.cancelled(requestCancellation.reason(), error)
-                        : error instanceof JaException jaException
+                Throwable recordedSinkFailure = sinkFailure.get();
+                JaException failure = recordedSinkFailure != null
+                        ? (recordedSinkFailure instanceof JaException jaException
                                 ? jaException
-                                : JaException.internalError("Scripted model turn failed", error);
-                accumulator.start();
-                AssistantMessage message = accumulator.error(failure);
-                stream.fail(
-                        new AssistantMessageEvent.Error(message.stopReason(), message, failure),
-                        failure);
+                                : JaException.internalError("Model event sink failed", recordedSinkFailure))
+                        : requestCancellation.isCancelled()
+                                ? JaException.cancelled(requestCancellation.reason(), error)
+                                : error instanceof JaException jaException
+                                        ? jaException
+                                        : JaException.internalError("Scripted model turn failed", error);
+                if (recordedSinkFailure == null) {
+                    try {
+                        accumulator.start();
+                    } catch (Throwable sinkError) {
+                        sinkFailure.compareAndSet(null, sinkError);
+                        failure.addSuppressed(sinkError);
+                    }
+                }
+                failTerminal(accumulator, stream, failure, sinkFailure);
             } finally {
                 closeQuietly(parentRegistration);
                 requestCancellation.close();
             }
         });
         return stream;
+    }
+
+    /**
+     * Wraps {@code delegate} so the first thrown error cancels the turn and blocks repeated calls
+     * to the broken sink, matching {@code AbstractStreamingProvider} and {@code MockModelProvider}.
+     */
+    private static ModelEventSink guardedSink(
+            ModelEventSink delegate,
+            CancellationTokenSource requestCancellation,
+            AtomicReference<Throwable> sinkFailure) {
+        return event -> {
+            Throwable existing = sinkFailure.get();
+            if (existing != null) {
+                throw existing instanceof RuntimeException runtimeError
+                        ? runtimeError
+                        : JaException.internalError("Model event sink already failed", existing);
+            }
+            try {
+                delegate.accept(event);
+            } catch (Throwable error) {
+                sinkFailure.compareAndSet(null, error);
+                requestCancellation.cancel("Model event sink failed");
+                throw error;
+            }
+        };
+    }
+
+    /** Terminates the stream on failure without re-invoking a failed {@link ModelEventSink}. */
+    private static void failTerminal(
+            AssistantMessageAccumulator accumulator,
+            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
+            JaException failure,
+            AtomicReference<Throwable> sinkFailure) {
+        AssistantMessage errorMessage = accumulator.error(failure);
+        AssistantMessageEvent.Error errorEvent = new AssistantMessageEvent.Error(
+                errorMessage.stopReason(), errorMessage, failure);
+        if (sinkFailure.get() != null) {
+            stream.fail(errorEvent, failure);
+            return;
+        }
+        try {
+            if (!accumulator.failStream(errorEvent, failure)) {
+                stream.fail(errorEvent, failure);
+            }
+        } catch (Throwable sinkError) {
+            sinkFailure.compareAndSet(null, sinkError);
+            failure.addSuppressed(sinkError);
+            stream.fail(errorEvent, failure);
+        }
     }
 
     /** Emits text blocks, tool calls, usage, and a terminal Done event through the standard accumulator. */
@@ -381,7 +456,8 @@ public final class ScriptedModelScenario implements ModelProvider {
         }
         accumulator.updateUsage(usage);
         AssistantMessage message = accumulator.complete(stopReason, usage, null);
-        stream.complete(new AssistantMessageEvent.Done(message.stopReason(), message), message);
+        accumulator.completeStream(
+                new AssistantMessageEvent.Done(message.stopReason(), message), message);
     }
 
     /** Replays an explicit {@link AssistantMessage} snapshot as standard assistant streaming events. */
@@ -421,7 +497,7 @@ public final class ScriptedModelScenario implements ModelProvider {
                     ? JaException.cancelled(message)
                     : JaException.providerError(message, false, null, null);
             AssistantMessage errorSnapshot = accumulator.error(failure);
-            stream.fail(
+            accumulator.failStream(
                     new AssistantMessageEvent.Error(
                             errorSnapshot.stopReason(), errorSnapshot, failure),
                     failure);
@@ -429,7 +505,8 @@ public final class ScriptedModelScenario implements ModelProvider {
         }
         AssistantMessage completed = accumulator.complete(
                 response.stopReason(), response.usage(), response.responseId());
-        stream.complete(new AssistantMessageEvent.Done(completed.stopReason(), completed), completed);
+        accumulator.completeStream(
+                new AssistantMessageEvent.Done(completed.stopReason(), completed), completed);
     }
 
     /** Copies chunk varargs defensively and enforces non-empty text scripts. */

@@ -12,7 +12,10 @@ import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Bridges the skill catalog into Ja 1.0 as an atomic, versioned {@link ExtensionSnapshot} pairing
@@ -26,6 +29,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * @author kongweiguang
  */
 public final class SkillsExtension implements AgentExtension {
+    private static final Logger LOGGER = LoggerFactory.getLogger(SkillsExtension.class);
     public static final String SECTION_NAME = "ja.skills";
     public static final String READ_SKILL_TOOL_NAME = "read_skill";
     public static final int PROMPT_ORDER = 100;
@@ -43,6 +47,8 @@ public final class SkillsExtension implements AgentExtension {
     private final ResourceOwnership ownership;
     private final Object reloadLock = new Object();
     private final AtomicReference<ExtensionSnapshot> snapshotRef;
+    private final CopyOnWriteArrayList<ListenerRegistration> snapshotListeners =
+            new CopyOnWriteArrayList<>();
 
     /**
      * Creates a {@link ResourceOwnership#BORROWED} extension over an externally managed catalog.
@@ -128,23 +134,64 @@ public final class SkillsExtension implements AgentExtension {
     }
 
     /**
+     * Registers a listener invoked after {@link #reload()} publishes a newer snapshot.
+     *
+     * <p>Each call wraps the callback in a distinct identity holder so registering the same
+     * {@link Runnable} twice and closing one handle removes only that registration.
+     *
+     * @param listener non-null callback triggered on snapshot changes
+     * @return close handle that unregisters this listener safely
+     */
+    @Override
+    public AutoCloseable onSnapshotChanged(Runnable listener) {
+        Objects.requireNonNull(listener, "listener");
+        ListenerRegistration registration = new ListenerRegistration(listener);
+        snapshotListeners.add(registration);
+        return () -> snapshotListeners.remove(registration);
+    }
+
+    /**
+     * Releases retained snapshot listener references so closed extensions cannot keep registries
+     * or callbacks alive after shutdown.
+     */
+    @Override
+    public void close() {
+        snapshotListeners.clear();
+    }
+
+    /**
      * Reloads the underlying catalog in single-tenant mode or monotonically advances the snapshot
      * version in scoped mode while retaining the resolver (each tenant catalog refreshes on its
      * own schedule).
      *
      * <p>Serialization via {@code reloadLock} guarantees monotonic version bumps and prevents an
-     * older concurrent reload from overwriting a newer catalog view.
+     * older concurrent reload from overwriting a newer catalog view. Registered snapshot listeners
+     * are notified outside {@code reloadLock} with per-listener exception isolation so callbacks
+     * can safely inspect {@link #snapshot()} or trigger downstream refreshes without deadlocking.
      *
      * @return the newly published immutable snapshot
      */
     public ExtensionSnapshot reload() {
+        ExtensionSnapshot next;
         synchronized (reloadLock) {
             long nextVersion = snapshotRef.get().version() + 1L;
-            ExtensionSnapshot next = resolver != null
+            next = resolver != null
                     ? buildScopedSnapshot(nextVersion)
                     : buildSnapshot(nextVersion, catalog.reloadAndSnapshot());
             snapshotRef.set(next);
-            return next;
+        }
+        notifySnapshotChanged();
+        return next;
+    }
+
+    /** Notifies all registered snapshot listeners without letting one failure block the rest. */
+    private void notifySnapshotChanged() {
+        for (ListenerRegistration registration : snapshotListeners) {
+            try {
+                registration.listener.run();
+            } catch (RuntimeException error) {
+                LOGGER.warn("Snapshot change listener failed for extension {}", SECTION_NAME, error);
+            }
         }
     }
 
@@ -266,5 +313,17 @@ public final class SkillsExtension implements AgentExtension {
                 .replace(">", "&gt;")
                 .replace("\"", "&quot;")
                 .replace("'", "&apos;");
+    }
+
+    /**
+     * Unique identity wrapper around a snapshot listener so duplicate registrations remain
+     * independently removable on close.
+     */
+    private static final class ListenerRegistration {
+        private final Runnable listener;
+
+        private ListenerRegistration(Runnable listener) {
+            this.listener = listener;
+        }
     }
 }

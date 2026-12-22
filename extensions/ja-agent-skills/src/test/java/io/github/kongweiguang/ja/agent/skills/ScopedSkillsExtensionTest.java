@@ -39,6 +39,7 @@ import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.CancellationTokenSource;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
+import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
@@ -400,10 +401,10 @@ class ScopedSkillsExtensionTest {
 
         @Override
         public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-                CompletionRequest request, CancellationToken cancellation) {
+                CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
             requests.add(request);
             MockModelProvider script = scripts.poll();
-            return (script == null ? new MockModelProvider() : script).stream(request, cancellation);
+            return (script == null ? new MockModelProvider() : script).stream(request, cancellation, sink);
         }
 
         private List<CompletionRequest> requests() {

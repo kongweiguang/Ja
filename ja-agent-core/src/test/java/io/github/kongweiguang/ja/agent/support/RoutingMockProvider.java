@@ -9,6 +9,7 @@ import io.github.kongweiguang.ja.ai.spi.ModelProvider;
 import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
+import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -40,12 +41,12 @@ public final class RoutingMockProvider implements ModelProvider {
     /** Selects scripts using request metadata assembled by RequestPlanner, never thread-local state. */
     @Override
     public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-            CompletionRequest request, CancellationToken cancellation) {
+            CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
         Object sessionId = request.metadata().get("sessionId");
         ScriptedMockProvider provider = providers.get(sessionId);
         if (provider == null) {
             throw JaException.invalidArgument("No mock script registered for session: " + sessionId);
         }
-        return provider.stream(request, cancellation);
+        return provider.stream(request, cancellation, sink);
     }
 }

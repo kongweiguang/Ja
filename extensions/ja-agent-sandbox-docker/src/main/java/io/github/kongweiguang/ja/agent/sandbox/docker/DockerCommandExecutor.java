@@ -130,13 +130,25 @@ public final class DockerCommandExecutor implements CommandExecutor {
     private final DockerSandboxOptions options;
     private final WorkspacePolicy policy;
     private final DockerCliRunner cliRunner;
+    private final Runnable onTaint;
 
     DockerCommandExecutor(
             String containerId, DockerSandboxOptions options, DockerCliRunner cliRunner) {
+        this(containerId, options, cliRunner, () -> {
+            // Unmanaged executors have no reusable container cache to taint.
+        });
+    }
+
+    DockerCommandExecutor(
+            String containerId,
+            DockerSandboxOptions options,
+            DockerCliRunner cliRunner,
+            Runnable onTaint) {
         this.containerId = DockerSandboxOptions.requireSafeCliToken(containerId, "containerId");
         this.options = Objects.requireNonNull(options, "options");
         this.policy = options.policy();
         this.cliRunner = Objects.requireNonNull(cliRunner, "cliRunner");
+        this.onTaint = Objects.requireNonNull(onTaint, "onTaint");
     }
 
     /** Dispatches {@code request.argv()} directly via {@code docker exec} on a virtual thread. */
@@ -210,9 +222,7 @@ public final class DockerCommandExecutor implements CommandExecutor {
                 verifyWorkDirConfinement(workDir, token);
                 token.throwIfCancelled();
             }
-            Duration timeout = request.timeout() != null
-                    ? request.timeout()
-                    : policy.commandTimeout();
+            Duration timeout = effectiveTimeout(request.timeout(), policy.commandTimeout());
             List<String> argv = buildExecArgv(workDir, executionKey, request.argv());
             dispatched = true;
             DockerCliRunner.DockerCliResult result = cliRunner.run(
@@ -222,14 +232,18 @@ public final class DockerCommandExecutor implements CommandExecutor {
                     policy.maxCommandOutputBytes(),
                     token);
             if (token.isCancelled()) {
-                killExecutionQuietly(executionKey);
+                if (!killExecutionQuietly(executionKey)) {
+                    markTainted();
+                }
                 String reason = token.reason();
                 future.completeExceptionally(
                         JaException.cancelled(reason == null ? "Command execution cancelled" : reason));
                 return;
             }
             if (result.timedOut()) {
-                killExecutionQuietly(executionKey);
+                if (!killExecutionQuietly(executionKey)) {
+                    markTainted();
+                }
                 future.completeExceptionally(new ToolOutcomeUnknownException(
                         "Docker command timed out after " + result.duration().toMillis()
                                 + " ms; container side effects may be incomplete"
@@ -255,8 +269,8 @@ public final class DockerCommandExecutor implements CommandExecutor {
             future.completeExceptionally(error);
         } catch (JaException error) {
             if (error.errorCode() == JaErrorCode.CANCELLED) {
-                if (dispatched) {
-                    killExecutionQuietly(executionKey);
+                if (dispatched && !killExecutionQuietly(executionKey)) {
+                    markTainted();
                 }
                 future.completeExceptionally(error);
                 return;
@@ -307,12 +321,24 @@ public final class DockerCommandExecutor implements CommandExecutor {
     }
 
     /**
-     * Best-effort termination for orphaned in-container processes after CLI timeout or cancel.
-     * Failures are logged only and never mask the caller's primary outcome-unknown or cancel error.
+     * Clamps caller-supplied command timeouts to the configured policy ceiling so direct SPI
+     * callers can shorten but never exceed {@link WorkspacePolicy#commandTimeout()}.
      */
-    private void killExecutionQuietly(String executionKey) {
+    static Duration effectiveTimeout(Duration requested, Duration policyCeiling) {
+        if (requested == null) {
+            return policyCeiling;
+        }
+        return requested.compareTo(policyCeiling) <= 0 ? requested : policyCeiling;
+    }
+
+    /**
+     * Best-effort termination for orphaned in-container processes after CLI timeout or cancel.
+     *
+     * @return {@code true} only when termination was dispatched and confirmed with exit code {@code 0}
+     */
+    private boolean killExecutionQuietly(String executionKey) {
         if (executionKey == null || executionKey.isBlank()) {
-            return;
+            return false;
         }
         List<String> argv = List.of(
                 options.dockerBinary(),
@@ -327,18 +353,38 @@ public final class DockerCommandExecutor implements CommandExecutor {
                 ? policy.commandTimeout()
                 : KILL_TIMEOUT;
         try {
-            cliRunner.run(
+            DockerCliRunner.DockerCliResult result = cliRunner.run(
                     argv,
                     new byte[0],
                     cleanupTimeout,
                     CONTROL_MAX_OUTPUT_BYTES,
                     CancellationToken.none());
+            if (result.timedOut() || result.exitCode() != 0) {
+                LOG.warn(
+                        "Termination unconfirmed for executionKey={} in container={} (exitCode={}, timedOut={})",
+                        executionKey,
+                        containerId,
+                        result.exitCode(),
+                        result.timedOut());
+                return false;
+            }
+            return true;
         } catch (RuntimeException error) {
             LOG.warn(
                     "Best-effort termination failed for executionKey={} in container={}",
                     executionKey,
                     containerId,
                     error);
+            return false;
+        }
+    }
+
+    /** Marks the backing container tainted so the provider evicts rather than reuses it. */
+    private void markTainted() {
+        try {
+            onTaint.run();
+        } catch (RuntimeException error) {
+            LOG.warn("Failed to mark Docker sandbox container {} as tainted", containerId, error);
         }
     }
 

@@ -144,17 +144,27 @@ final class AgentSseTestSupport {
     /** Bridge subclass injecting a {@link RecordingEmitter} without altering delivery logic. */
     static final class TestSseBridge extends AgentSseBridge {
         private final RecordingEmitter emitter = new RecordingEmitter();
+        private volatile Duration lastRequestedTimeout;
 
         TestSseBridge(EventDelivery eventDelivery, Duration heartbeatInterval) {
             super(eventDelivery, heartbeatInterval);
+        }
+
+        TestSseBridge(EventDelivery eventDelivery, Duration heartbeatInterval, Duration maxTimeout) {
+            super(eventDelivery, heartbeatInterval, maxTimeout);
         }
 
         RecordingEmitter emitter() {
             return emitter;
         }
 
+        Duration lastRequestedTimeout() {
+            return lastRequestedTimeout;
+        }
+
         @Override
         protected SseEmitter createEmitter(Duration timeout) {
+            lastRequestedTimeout = timeout;
             return emitter;
         }
     }

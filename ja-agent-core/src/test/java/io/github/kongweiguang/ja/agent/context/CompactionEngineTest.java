@@ -41,6 +41,7 @@ import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
 import io.github.kongweiguang.ja.ai.stream.DefaultEventStream;
+import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -342,13 +343,13 @@ class CompactionEngineTest {
 
             @Override
             public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-                    CompletionRequest request, CancellationToken cancellation) {
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
                 captured.add(request);
                 int idx = callCount.incrementAndGet();
                 return completedStream(assistantWithUsage(
                         "## Goal\nchunk-summary-" + idx,
                         StopReason.STOP,
-                        new Usage(100, 25, 0, 0, 0, 125)));
+                        new Usage(100, 25, 0, 0, 0, 125)), sink);
             }
         };
 
@@ -425,8 +426,8 @@ class CompactionEngineTest {
 
                 @Override
                 public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-                        CompletionRequest request, CancellationToken cancellation) {
-                    return completedStream(bad);
+                        CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                    return completedStream(bad, sink);
                 }
             };
             ModelSummaryGenerator generator = new ModelSummaryGenerator(
@@ -456,8 +457,8 @@ class CompactionEngineTest {
 
             @Override
             public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-                    CompletionRequest request, CancellationToken cancellation) {
-                return completedStream(assistantWithUsage("cut", StopReason.ABORTED, Usage.ZERO));
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                return completedStream(assistantWithUsage("cut", StopReason.ABORTED, Usage.ZERO), sink);
             }
         };
 
@@ -581,9 +582,13 @@ class CompactionEngineTest {
 
     /** Wraps one completed assistant message into an already-completed event stream. */
     private static EventStream<AssistantMessageEvent, AssistantMessage> completedStream(
-            AssistantMessage message) {
+            AssistantMessage message, ModelEventSink sink) {
+        ModelEventSink safeSink = sink == null ? ModelEventSink.noop() : sink;
+        AssistantMessageEvent.Done done =
+                new AssistantMessageEvent.Done(message.stopReason(), message);
+        safeSink.accept(done);
         DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream = new DefaultEventStream<>();
-        stream.complete(message);
+        stream.complete(done, message);
         return stream;
     }
 }

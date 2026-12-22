@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
+import io.github.kongweiguang.ja.agent.tool.ToolOutcomeUnknownException;
 import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
 import io.github.kongweiguang.ja.agent.workspace.Workspace;
 import io.github.kongweiguang.ja.agent.workspace.WorkspaceException;
@@ -21,7 +22,12 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
@@ -80,12 +86,21 @@ class DockerWorkspaceProviderTest {
             assertEquals("none", valueAfterFlag(createArgv, "--network"));
             assertEquals("0.5", valueAfterFlag(createArgv, "--cpus"));
             assertEquals("256m", valueAfterFlag(createArgv, "--memory"));
+            assertTrue(createArgv.contains("--cap-drop=ALL"));
+            assertTrue(createArgv.contains("--security-opt=no-new-privileges:true"));
+            assertTrue(createArgv.contains("--pids-limit=256"));
             assertEquals("/workspace", valueAfterFlag(createArgv, "--workdir"));
             assertTrue(createArgv.contains("--read-only"));
-            assertEquals("/workspace:rw,nosuid,nodev", valueAfterFlag(createArgv, "--tmpfs"));
+            List<String> tmpfsMounts = valuesAfterFlag(createArgv, "--tmpfs");
+            assertEquals(
+                    List.of(
+                            "/workspace:rw,nosuid,nodev,size=" + DockerSecurityPolicy.DEFAULT_WORKSPACE_TMPFS_BYTES,
+                            "/tmp:rw,nosuid,nodev,size=" + DockerSecurityPolicy.DEFAULT_TEMPORARY_DIRECTORY_BYTES),
+                    tmpfsMounts);
             assertEquals("1000:1000", valueAfterFlag(createArgv, "--user"));
             assertEquals("MODE=sandbox", valueAfterFlag(createArgv, "--env"));
             assertTrue(createArgv.contains("ja.managed=true"));
+            assertTrue(createArgv.contains("ja.namespace=default"));
             assertTrue(createArgv.contains("ja.owner=" + provider.providerInstanceId()));
             assertTrue(createArgv.contains(
                     "ja.session.hash=" + DockerWorkspaceProvider.sessionHash(hostile.sessionKey())));
@@ -167,6 +182,9 @@ class DockerWorkspaceProviderTest {
             Workspace w2 = provider.acquire(ctx, CancellationToken.none());
             assertEquals("cid-1", ((DockerWorkspace) w1).containerId());
             assertEquals("cid-2", ((DockerWorkspace) w2).containerId());
+            // Active handle w1 still holds a reference, so cid-1 removal is deferred until close.
+            assertFalse(calls.contains(List.of("docker", "rm", "-f", "cid-1")));
+            w1.close();
             assertTrue(calls.contains(List.of("docker", "rm", "-f", "cid-1")));
         }
     }
@@ -305,6 +323,255 @@ class DockerWorkspaceProviderTest {
         assertNotEquals(p1.policyFingerprint(), p2.policyFingerprint());
         p1.close();
         p2.close();
+    }
+
+    @Test
+    void perSessionLockingAllowsConcurrentCreationAcrossDifferentSessions() throws Exception {
+        CountDownLatch sessionAEnteredRun = new CountDownLatch(1);
+        CountDownLatch releaseSessionA = new CountDownLatch(1);
+        String hashA = DockerWorkspaceProvider.sessionHash(context("t1", "u1", "sess-a").sessionKey());
+        AtomicInteger ids = new AtomicInteger();
+
+        DockerCliRunner fake = (argv, stdin, timeout, maxBytes, cancel) -> {
+            if ("run".equals(argv.get(1))) {
+                if (argv.contains("ja.session.hash=" + hashA)) {
+                    sessionAEnteredRun.countDown();
+                    try {
+                        assertTrue(releaseSessionA.await(5L, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                String out = "cid-" + ids.incrementAndGet() + "\n";
+                return new DockerCliRunner.DockerCliResult(
+                        0, out.getBytes(StandardCharsets.UTF_8), new byte[0], false, false, Duration.ZERO);
+            }
+            return new DockerCliRunner.DockerCliResult(
+                    0, new byte[0], new byte[0], false, false, Duration.ZERO);
+        };
+
+        DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20").build();
+        try (DockerWorkspaceProvider provider = new DockerWorkspaceProvider(options, fake)) {
+            CompletableFuture<Workspace> futureA = CompletableFuture.supplyAsync(
+                    () -> provider.acquire(context("t1", "u1", "sess-a"), CancellationToken.none()));
+            assertTrue(sessionAEnteredRun.await(5L, TimeUnit.SECONDS));
+
+            // Session B must complete even while session A is blocked inside docker run.
+            Workspace wsB = CompletableFuture.supplyAsync(
+                    () -> provider.acquire(context("t1", "u1", "sess-b"), CancellationToken.none()))
+                    .get(3L, TimeUnit.SECONDS);
+            wsB.close();
+
+            releaseSessionA.countDown();
+            Workspace wsA = futureA.get(3L, TimeUnit.SECONDS);
+            wsA.close();
+            assertNotEquals(((DockerWorkspace) wsA).containerId(), ((DockerWorkspace) wsB).containerId());
+        }
+    }
+
+    @Test
+    void activeHandleRefCountPreventsEvictionAndEvictsOnceReleased() {
+        List<List<String>> calls = new CopyOnWriteArrayList<>();
+        AtomicInteger ids = new AtomicInteger();
+        AtomicLong clock = new AtomicLong(1_000_000_000L);
+        DockerCliRunner fake = (argv, stdin, timeout, maxBytes, cancel) -> {
+            calls.add(List.copyOf(argv));
+            if ("run".equals(argv.get(1))) {
+                String out = "ref-cid-" + ids.incrementAndGet() + "\n";
+                return new DockerCliRunner.DockerCliResult(
+                        0, out.getBytes(StandardCharsets.UTF_8), new byte[0], false, false, Duration.ZERO);
+            }
+            if ("inspect".equals(argv.get(1))) {
+                return new DockerCliRunner.DockerCliResult(
+                        0, "true\n".getBytes(StandardCharsets.UTF_8), new byte[0], false, false, Duration.ZERO);
+            }
+            return new DockerCliRunner.DockerCliResult(
+                    0, new byte[0], new byte[0], false, false, Duration.ZERO);
+        };
+
+        DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20")
+                .maxReusableContainers(1)
+                .containerIdleTtl(Duration.ofSeconds(10L))
+                .build();
+        try (DockerWorkspaceProvider provider = new DockerWorkspaceProvider(options, fake, clock::get)) {
+            Workspace wsA = provider.acquire(context("t1", "u1", "sA"), CancellationToken.none());
+            clock.addAndGet(Duration.ofSeconds(20L).toNanos());
+            Workspace wsB = provider.acquire(context("t1", "u1", "sB"), CancellationToken.none());
+
+            // wsA is actively held, so neither TTL nor maxReusableContainers=1 may evict it.
+            assertFalse(calls.contains(List.of("docker", "rm", "-f", "ref-cid-1")));
+            wsA.close();
+            // Once wsA is released, it is expired/over-capacity and evicted immediately.
+            assertTrue(calls.contains(List.of("docker", "rm", "-f", "ref-cid-1")));
+            wsB.close();
+        }
+    }
+
+    @Test
+    void evictsExpiredIdleContainersByTtlAndEnforcesMaxReusableContainersLru() {
+        List<List<String>> calls = new CopyOnWriteArrayList<>();
+        AtomicInteger ids = new AtomicInteger();
+        AtomicLong clock = new AtomicLong(1_000_000_000L);
+        DockerCliRunner fake = (argv, stdin, timeout, maxBytes, cancel) -> {
+            calls.add(List.copyOf(argv));
+            if ("run".equals(argv.get(1))) {
+                String out = "lru-cid-" + ids.incrementAndGet() + "\n";
+                return new DockerCliRunner.DockerCliResult(
+                        0, out.getBytes(StandardCharsets.UTF_8), new byte[0], false, false, Duration.ZERO);
+            }
+            if ("inspect".equals(argv.get(1))) {
+                return new DockerCliRunner.DockerCliResult(
+                        0, "true\n".getBytes(StandardCharsets.UTF_8), new byte[0], false, false, Duration.ZERO);
+            }
+            return new DockerCliRunner.DockerCliResult(
+                    0, new byte[0], new byte[0], false, false, Duration.ZERO);
+        };
+
+        DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20")
+                .maxReusableContainers(2)
+                .containerIdleTtl(Duration.ofSeconds(60L))
+                .build();
+        try (DockerWorkspaceProvider provider = new DockerWorkspaceProvider(options, fake, clock::get)) {
+            provider.acquire(context("t1", "u1", "s1"), CancellationToken.none()).close();
+            clock.addAndGet(Duration.ofSeconds(1L).toNanos());
+            provider.acquire(context("t1", "u1", "s2"), CancellationToken.none()).close();
+            clock.addAndGet(Duration.ofSeconds(1L).toNanos());
+            // Touch s1 so s2 becomes the least-recently-used container.
+            provider.acquire(context("t1", "u1", "s1"), CancellationToken.none()).close();
+            clock.addAndGet(Duration.ofSeconds(1L).toNanos());
+            provider.acquire(context("t1", "u1", "s3"), CancellationToken.none()).close();
+
+            assertTrue(calls.contains(List.of("docker", "rm", "-f", "lru-cid-2")));
+            assertFalse(calls.contains(List.of("docker", "rm", "-f", "lru-cid-1")));
+
+            // Advance past idle TTL; acquiring s1 must evict expired s1/s3 and recreate s1.
+            clock.addAndGet(Duration.ofSeconds(120L).toNanos());
+            try (Workspace renewed = provider.acquire(context("t1", "u1", "s1"), CancellationToken.none())) {
+                assertEquals("lru-cid-4", ((DockerWorkspace) renewed).containerId());
+            }
+            assertTrue(calls.contains(List.of("docker", "rm", "-f", "lru-cid-1")));
+            assertTrue(calls.contains(List.of("docker", "rm", "-f", "lru-cid-3")));
+        }
+    }
+
+    @Test
+    void taintedContainerIsEvictedOnHandleReleaseAndNeverReused() {
+        List<List<String>> calls = new CopyOnWriteArrayList<>();
+        AtomicInteger ids = new AtomicInteger();
+        DockerCliRunner fake = (argv, stdin, timeout, maxBytes, cancel) -> {
+            calls.add(List.copyOf(argv));
+            if ("run".equals(argv.get(1))) {
+                String out = "taint-cid-" + ids.incrementAndGet() + "\n";
+                return new DockerCliRunner.DockerCliResult(
+                        0, out.getBytes(StandardCharsets.UTF_8), new byte[0], false, false, Duration.ZERO);
+            }
+            if ("exec".equals(argv.get(1)) && argv.contains(DockerCommandExecutor.KILL_EXECUTION_SCRIPT)) {
+                // Kill confirmation fails.
+                return new DockerCliRunner.DockerCliResult(
+                        1, new byte[0], "kill failed".getBytes(StandardCharsets.UTF_8), false, false, Duration.ZERO);
+            }
+            if ("exec".equals(argv.get(1))) {
+                return new DockerCliRunner.DockerCliResult(
+                        -1, new byte[0], new byte[0], true, false, Duration.ofSeconds(2L));
+            }
+            return new DockerCliRunner.DockerCliResult(
+                    0, new byte[0], new byte[0], false, false, Duration.ZERO);
+        };
+
+        DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20").build();
+        try (DockerWorkspaceProvider provider = new DockerWorkspaceProvider(options, fake)) {
+            Workspace ws1 = provider.acquire(context("t1", "u1", "s-taint"), CancellationToken.none());
+            assertThrows(
+                    RuntimeException.class,
+                    () -> {
+                        try {
+                            ws1.commands().orElseThrow()
+                                    .execute(
+                                            new io.github.kongweiguang.ja.agent.workspace.command.CommandRequest(
+                                                    List.of("sleep", "60"), "", null, "ek-taint"),
+                                            CancellationToken.none())
+                                    .toCompletableFuture()
+                                    .join();
+                        } catch (java.util.concurrent.CompletionException ce) {
+                            assertTrue(ce.getCause() instanceof ToolOutcomeUnknownException);
+                            throw (RuntimeException) ce.getCause();
+                        }
+                    });
+            // Not evicted while ws1 handle is still open.
+            assertFalse(calls.contains(List.of("docker", "rm", "-f", "taint-cid-1")));
+            ws1.close();
+            // Evicted immediately on handle release.
+            assertTrue(calls.contains(List.of("docker", "rm", "-f", "taint-cid-1")));
+
+            try (Workspace ws2 = provider.acquire(context("t1", "u1", "s-taint"), CancellationToken.none())) {
+                assertEquals("taint-cid-2", ((DockerWorkspace) ws2).containerId());
+            }
+        }
+    }
+
+    @Test
+    void listManagedContainersAndRemoveOwnedContainersAreStrictlyScopedWithoutStartupDeletion() {
+        List<List<String>> calls = new CopyOnWriteArrayList<>();
+        DockerCliRunner fake = (argv, stdin, timeout, maxBytes, cancel) -> {
+            calls.add(List.copyOf(argv));
+            if ("ps".equals(argv.get(1)) && argv.contains("-q")) {
+                return new DockerCliRunner.DockerCliResult(
+                        0,
+                        "orphan-1\norphan-2\n".getBytes(StandardCharsets.UTF_8),
+                        new byte[0],
+                        false,
+                        false,
+                        Duration.ZERO);
+            }
+            if ("ps".equals(argv.get(1))) {
+                String line = "cid-9\tja-sandbox-abc\tns-a\towner-x\thash-1\trunning\n";
+                return new DockerCliRunner.DockerCliResult(
+                        0,
+                        line.getBytes(StandardCharsets.UTF_8),
+                        new byte[0],
+                        false,
+                        false,
+                        Duration.ZERO);
+            }
+            return new DockerCliRunner.DockerCliResult(
+                    0, new byte[0], new byte[0], false, false, Duration.ZERO);
+        };
+
+        DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20")
+                .namespace("ns-a")
+                .build();
+        try (DockerWorkspaceProvider provider = new DockerWorkspaceProvider(options, fake)) {
+            // No blind startup docker ps/rm calls on construction.
+            assertTrue(calls.isEmpty());
+
+            List<ManagedContainerInfo> listed = provider.listManagedContainers("ns-a");
+            assertEquals(1, listed.size());
+            assertEquals(
+                    new ManagedContainerInfo("cid-9", "ja-sandbox-abc", "ns-a", "owner-x", "hash-1", true),
+                    listed.getFirst());
+            List<String> listArgv = calls.getFirst();
+            assertTrue(listArgv.contains("label=ja.managed=true"));
+            assertTrue(listArgv.contains("label=ja.namespace=ns-a"));
+
+            int removed = provider.removeOwnedContainers("owner-x");
+            assertEquals(2, removed);
+            List<String> queryArgv = calls.get(1);
+            assertTrue(queryArgv.contains("label=ja.managed=true"));
+            assertTrue(queryArgv.contains("label=ja.namespace=ns-a"));
+            assertTrue(queryArgv.contains("label=ja.owner=owner-x"));
+            assertTrue(calls.contains(List.of("docker", "rm", "-f", "orphan-1")));
+            assertTrue(calls.contains(List.of("docker", "rm", "-f", "orphan-2")));
+        }
+    }
+
+    private static List<String> valuesAfterFlag(List<String> argv, String flag) {
+        List<String> values = new ArrayList<>();
+        for (int i = 0; i < argv.size() - 1; i++) {
+            if (flag.equals(argv.get(i))) {
+                values.add(argv.get(i + 1));
+            }
+        }
+        return values;
     }
 
     private static String valueAfterFlag(List<String> argv, String flag) {

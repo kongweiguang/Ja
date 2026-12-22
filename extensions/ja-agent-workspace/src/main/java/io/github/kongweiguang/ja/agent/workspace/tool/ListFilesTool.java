@@ -5,9 +5,11 @@ import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.tool.ToolFlags;
+import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
 import io.github.kongweiguang.ja.agent.workspace.WorkspaceProvider;
+import io.github.kongweiguang.ja.agent.workspace.file.DirectoryListing;
 import io.github.kongweiguang.ja.agent.workspace.file.FileInfo;
 import io.github.kongweiguang.ja.ai.json.JsonArray;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
@@ -60,6 +62,12 @@ public final class ListFilesTool implements AgentTool {
         return flags;
     }
 
+    /** Identifies this tool as contributed by {@code ja.workspace} for policy and drift checks. */
+    @Override
+    public ToolOrigin origin() {
+        return WorkspaceToolSupport.WORKSPACE_ORIGIN;
+    }
+
     /** Binds static tool preflight fingerprints to the provider's mode and policy digest. */
     @Override
     public String environmentFingerprint() {
@@ -78,12 +86,13 @@ public final class ListFilesTool implements AgentTool {
         return WorkspaceToolSupport.executeSync(TOOL_NAME, provider, context, cancellation, workspace -> {
             WorkspaceToolSupport.requireOnlyKeys(arguments, ALLOWED_KEYS);
             String path = arguments.getString("path");
-            List<FileInfo> entries = workspace.files().list(path == null ? "" : path, combined);
-            return formatEntries(entries);
+            DirectoryListing listing = workspace.files().listWithMetadata(path == null ? "" : path, combined);
+            return formatEntries(listing);
         });
     }
 
-    private static ToolResult formatEntries(List<FileInfo> entries) {
+    private static ToolResult formatEntries(DirectoryListing listing) {
+        List<FileInfo> entries = listing.entries();
         List<JsonValue> jsonEntries = new ArrayList<>(entries.size());
         StringBuilder text = new StringBuilder();
         if (entries.isEmpty()) {
@@ -107,9 +116,16 @@ public final class ListFilesTool implements AgentTool {
                         .build());
             }
         }
+        if (listing.truncated()) {
+            text.append("\n(directory listing truncated after scanning ")
+                    .append(listing.scannedEntries())
+                    .append(" entries)");
+        }
         JsonObject details = JsonObject.builder()
                 .put("entries", JsonArray.of(jsonEntries))
                 .put("count", entries.size())
+                .put("scannedEntries", listing.scannedEntries())
+                .put("truncated", listing.truncated())
                 .build();
         return ToolResult.of(List.of(TextContent.of(text.toString())), details, false);
     }

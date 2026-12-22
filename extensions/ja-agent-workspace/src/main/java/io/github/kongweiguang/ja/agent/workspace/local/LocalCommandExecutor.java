@@ -84,9 +84,7 @@ final class LocalCommandExecutor implements CommandExecutor {
                         "Working directory does not exist: " + request.workingDirectory());
             }
 
-            Duration timeout = request.timeout() != null
-                    ? request.timeout()
-                    : policy.commandTimeout();
+            Duration timeout = effectiveTimeout(request.timeout(), policy.commandTimeout());
             ProcessBuilder builder = new ProcessBuilder(request.argv());
             builder.directory(workDir.toFile());
             process = builder.start();
@@ -171,6 +169,17 @@ final class LocalCommandExecutor implements CommandExecutor {
         } finally {
             closeQuietly(cancelRegistration);
         }
+    }
+
+    /**
+     * Clamps caller-supplied command timeouts to the configured policy ceiling so direct SPI
+     * callers can shorten but never exceed {@link WorkspacePolicy#commandTimeout()}.
+     */
+    static Duration effectiveTimeout(Duration requested, Duration policyCeiling) {
+        if (requested == null) {
+            return policyCeiling;
+        }
+        return requested.compareTo(policyCeiling) <= 0 ? requested : policyCeiling;
     }
 
     /** Closes child stdin immediately so interactive commands fail fast instead of hanging. */

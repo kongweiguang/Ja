@@ -3,12 +3,14 @@ package io.github.kongweiguang.ja.agent.store.jdbc.maintenance;
 
 import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
-import io.github.kongweiguang.ja.ai.error.JaException;
+import io.github.kongweiguang.ja.agent.store.jdbc.JdbcValues;
 import io.github.kongweiguang.ja.agent.store.jdbc.session.JdbcSessionDao;
+import io.github.kongweiguang.ja.ai.error.JaException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -38,6 +40,12 @@ public final class JdbcMaintenanceDao {
             "SELECT " + SELECT_COLUMNS + " FROM ja_session "
                     + "ORDER BY updated_at_ms DESC, tenant_id ASC, user_id ASC, session_id ASC "
                     + "LIMIT ? OFFSET ?";
+
+    private static final String SELECT_ARCHIVED_BEFORE =
+            "SELECT tenant_id, user_id, session_id FROM ja_session "
+                    + "WHERE archived_at_ms IS NOT NULL AND archived_at_ms < ? "
+                    + "ORDER BY archived_at_ms ASC, tenant_id ASC, user_id ASC, session_id ASC "
+                    + "LIMIT ?";
 
     private final JdbcSessionDao sessionDao;
 
@@ -89,6 +97,32 @@ public final class JdbcMaintenanceDao {
             }
         }
         return List.copyOf(results);
+    }
+
+    /**
+     * Selects up to {@code limit} archived session keys strictly older than {@code cutoff} in
+     * oldest-first deterministic order for safe retention purging.
+     */
+    public List<SessionKey> findArchivedSessionsBefore(
+            Connection connection, Instant cutoff, int limit) throws SQLException {
+        Objects.requireNonNull(cutoff, "cutoff");
+        if (limit < 0) {
+            throw JaException.invalidArgument("limit cannot be negative");
+        }
+        if (limit == 0) {
+            return List.of();
+        }
+        List<SessionKey> keys = new ArrayList<>();
+        try (PreparedStatement statement = connection.prepareStatement(SELECT_ARCHIVED_BEFORE)) {
+            statement.setLong(1, cutoff.toEpochMilli());
+            statement.setInt(2, limit);
+            try (ResultSet rows = statement.executeQuery()) {
+                while (rows.next()) {
+                    keys.add(JdbcValues.readSessionKey(rows));
+                }
+            }
+        }
+        return List.copyOf(keys);
     }
 
     private static void validatePagination(int limit, int offset) {

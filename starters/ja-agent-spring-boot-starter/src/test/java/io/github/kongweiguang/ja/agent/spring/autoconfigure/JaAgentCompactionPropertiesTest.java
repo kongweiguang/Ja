@@ -32,6 +32,7 @@ import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.DefaultEventStream;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
+import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 import io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties;
 import java.net.URI;
 import java.time.Duration;
@@ -416,7 +417,7 @@ class JaAgentCompactionPropertiesTest {
 
         @Override
         public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-                CompletionRequest request, CancellationToken cancellation) {
+                CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
             recordedModels.add(request.model().model());
             AssistantMessage message = new AssistantMessage(
                     List.of(TextContent.of("Short model summary")),
@@ -429,8 +430,10 @@ class JaAgentCompactionPropertiesTest {
                     null,
                     NOW,
                     Duration.ZERO);
+            AssistantMessageEvent.Done done = new AssistantMessageEvent.Done(StopReason.STOP, message);
+            (sink == null ? ModelEventSink.noop() : sink).accept(done);
             DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream = new DefaultEventStream<>();
-            stream.complete(new AssistantMessageEvent.Done(StopReason.STOP, message), message);
+            stream.complete(done, message);
             return stream;
         }
     }
@@ -450,7 +453,7 @@ class JaAgentCompactionPropertiesTest {
 
         @Override
         public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-                CompletionRequest request, CancellationToken cancellation) {
+                CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
             recordedModels.add(request.model().model());
             AssistantMessage message = new AssistantMessage(
                     List.of(TextContent.of("Short model summary")),
@@ -463,8 +466,10 @@ class JaAgentCompactionPropertiesTest {
                     null,
                     NOW,
                     Duration.ZERO);
+            AssistantMessageEvent.Done done = new AssistantMessageEvent.Done(StopReason.STOP, message);
+            (sink == null ? ModelEventSink.noop() : sink).accept(done);
             DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream = new DefaultEventStream<>();
-            stream.complete(new AssistantMessageEvent.Done(StopReason.STOP, message), message);
+            stream.complete(done, message);
             return stream;
         }
     }
@@ -484,7 +489,7 @@ class JaAgentCompactionPropertiesTest {
 
         @Override
         public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-                CompletionRequest request, CancellationToken cancellation) {
+                CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
             recordedRefs.add(request.model());
             AssistantMessage message = new AssistantMessage(
                     List.of(TextContent.of("Short model summary")),
@@ -497,8 +502,10 @@ class JaAgentCompactionPropertiesTest {
                     null,
                     NOW,
                     Duration.ZERO);
+            AssistantMessageEvent.Done done = new AssistantMessageEvent.Done(StopReason.STOP, message);
+            (sink == null ? ModelEventSink.noop() : sink).accept(done);
             DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream = new DefaultEventStream<>();
-            stream.complete(new AssistantMessageEvent.Done(StopReason.STOP, message), message);
+            stream.complete(done, message);
             return stream;
         }
     }

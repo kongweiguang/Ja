@@ -7,6 +7,8 @@ import io.github.kongweiguang.ja.agent.AgentRuntime;
 import io.github.kongweiguang.ja.agent.delivery.EventDelivery;
 import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
 import io.github.kongweiguang.ja.agent.observability.JaObservability;
+import io.github.kongweiguang.ja.agent.spring.actuator.JaAgentActuatorAutoConfiguration;
+import io.github.kongweiguang.ja.agent.spring.actuator.JaAgentHealthIndicator;
 import io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties;
 import io.github.kongweiguang.ja.agent.spring.web.AgentSseBridge;
 import io.github.kongweiguang.ja.agent.spring.web.JaAgentWebAutoConfiguration;
@@ -28,14 +30,23 @@ class JaAgentOptionalDependencyTest {
             .withConfiguration(AutoConfigurations.of(
                     JaAgentAutoConfiguration.class,
                     JaAgentObservabilityAutoConfiguration.class,
-                    JaAgentWebAutoConfiguration.class));
+                    JaAgentTracingAutoConfiguration.class,
+                    JaAgentJdbcStoreAutoConfiguration.class,
+                    JaAgentWebAutoConfiguration.class,
+                    JaAgentActuatorAutoConfiguration.class));
 
-    /** Loads the runtime and shared delivery beans without observability, Micrometer, or MVC. */
+    /** Loads the runtime and shared delivery beans without observability, OTel, JDBC, MVC, or Actuator. */
     @Test
     void runtimeLoadsWithoutObservabilityMicrometerOrMvc() {
         contextRunner
                 .withClassLoader(new FilteredClassLoader(
-                        JaObservability.class, MeterRegistry.class, SseEmitter.class))
+                        "io.github.kongweiguang.ja.agent.observability.",
+                        "io.github.kongweiguang.ja.agent.store.jdbc.",
+                        "io.opentelemetry.",
+                        "org.springframework.boot.actuate.",
+                        JaObservability.class.getName(),
+                        MeterRegistry.class.getName(),
+                        SseEmitter.class.getName()))
                 .run(context -> {
                     assertThat(context).hasNotFailed();
                     assertThat(context).hasSingleBean(AgentRuntime.class);
@@ -43,8 +54,11 @@ class JaAgentOptionalDependencyTest {
                     assertThat(context).hasSingleBean(EventDelivery.class);
                     assertThat(context).hasSingleBean(AgentEventWireCodec.class);
                     assertThat(context.containsBean("jaObservabilityMiddleware")).isFalse();
+                    assertThat(context.containsBean("otelExecutionTraceBridge")).isFalse();
+                    assertThat(context.containsBean("jdbcAgentStore")).isFalse();
                     assertThat(context.containsBean("agentSseBridge")).isFalse();
                     assertThat(context).doesNotHaveBean(AgentSseBridge.class);
+                    assertThat(context).doesNotHaveBean(JaAgentHealthIndicator.class);
 
                     AgentRuntime runtime = context.getBean(AgentRuntime.class);
                     assertThat(runtime.middlewares()).isEmpty();

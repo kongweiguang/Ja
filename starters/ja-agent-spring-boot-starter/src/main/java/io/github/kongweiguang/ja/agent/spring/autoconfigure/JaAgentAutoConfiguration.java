@@ -32,7 +32,6 @@ import io.github.kongweiguang.ja.agent.store.local.JsonlAgentStore;
 import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
 import io.github.kongweiguang.ja.ai.json.JsonCodec;
 import io.github.kongweiguang.ja.ai.model.AttachmentLimits;
-import io.github.kongweiguang.ja.ai.model.CompatibilityProfile;
 import io.github.kongweiguang.ja.ai.model.ModelApi;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
@@ -44,9 +43,9 @@ import io.github.kongweiguang.ja.ai.spi.ModelRouter;
 import io.github.kongweiguang.ja.ai.spi.ProviderRegistry;
 import io.github.kongweiguang.ja.ai.spi.RetryPolicy;
 import io.github.kongweiguang.ja.ai.http.OkHttpTransport;
+import io.github.kongweiguang.ja.ai.http.OkHttpTransportOptions;
 import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties;
-import java.net.URI;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.util.Map;
@@ -74,10 +73,6 @@ import org.springframework.context.annotation.Bean;
 @EnableConfigurationProperties(JaAgentProperties.class)
 @ConditionalOnProperty(prefix = "ja.agent", name = "enabled", havingValue = "true", matchIfMissing = true)
 public class JaAgentAutoConfiguration {
-    private static final URI LOCAL_ENDPOINT = URI.create("http://localhost/ja-agent");
-    private static final URI GEMINI_DEFAULT_ENDPOINT =
-            URI.create("https://generativelanguage.googleapis.com/v1beta");
-
     /**
      * Creates the tool post-processor early enough to observe every application bean.
      *
@@ -89,7 +84,10 @@ public class JaAgentAutoConfiguration {
         return new JaToolBeanScanner();
     }
 
-    /** Creates a first-present-wins resolver with explicit local configuration before the environment. */
+    /**
+     * Creates a first-present-wins resolver binding any explicit {@code model.apiKey} strictly to
+     * its resolved credential id so it never wildcard-matches unrelated providers.
+     */
     @Bean
     @ConditionalOnMissingBean(CredentialResolver.class)
     public CredentialResolver credentialResolver(JaAgentProperties properties) {
@@ -99,11 +97,8 @@ public class JaAgentAutoConfiguration {
         if (apiKey == null || apiKey.isBlank()) {
             return environment;
         }
-        String credentialId = model.getCredentialId();
-        CredentialResolver explicit = credentialId == null || credentialId.isBlank()
-                ? Credentials.fixed(apiKey)
-                : Credentials.fixed(credentialId, apiKey);
-        return Credentials.composite(explicit, environment);
+        String credentialId = ModelRouteResolver.explicitCredentialId(model);
+        return Credentials.composite(Credentials.fixed(credentialId, apiKey), environment);
     }
 
     /** Creates the configured bounded exponential backoff policy. */
@@ -115,11 +110,11 @@ public class JaAgentAutoConfiguration {
                 retry.getMaxAttempts(), retry.getInitialDelay(), retry.getMaxDelay());
     }
 
-    /** Creates the default owned transport, while allowing an application transport to replace it. */
+    /** Creates the default owned transport tuned with {@code ja.agent.http.*}. */
     @Bean(destroyMethod = "close")
     @ConditionalOnMissingBean(HttpTransport.class)
-    public HttpTransport httpTransport() {
-        return new OkHttpTransport();
+    public HttpTransport httpTransport(JaAgentProperties properties) {
+        return new OkHttpTransport(properties.getHttp().toTransportOptions());
     }
 
     /**
@@ -142,12 +137,21 @@ public class JaAgentAutoConfiguration {
         return registry;
     }
 
-    /** Creates the configured default {@link AgentStore}; any host store bean takes precedence. */
+    /**
+     * Creates the configured default {@link AgentStore}; any host store bean takes precedence.
+     * Fails fast when {@code store.type=jdbc} is requested without {@code ja-agent-store-jdbc}
+     * wired by {@link JaAgentJdbcStoreAutoConfiguration}.
+     */
     @Bean
     @ConditionalOnMissingBean(AgentStore.class)
     public AgentStore agentStore(JaAgentProperties properties, ObjectProvider<Clock> clock) {
         Clock effectiveClock = clock.getIfAvailable(Clock::systemUTC);
         JaAgentProperties.StoreProperties store = properties.getStore();
+        if (store.getType() == JaAgentProperties.StoreType.JDBC) {
+            throw new IllegalStateException(
+                    "ja.agent.store.type=jdbc requires ja-agent-store-jdbc and a javax.sql.DataSource bean "
+                            + "(or a custom AgentStore bean)");
+        }
         if (store.getType() == JaAgentProperties.StoreType.JSONL) {
             return new JsonlAgentStore(jsonlDirectory(store.getDirectory()), effectiveClock);
         }
@@ -190,7 +194,8 @@ public class JaAgentAutoConfiguration {
             ConfigurableApplicationContext applicationContext) {
         toolScanner.scan(applicationContext);
         RuntimeSettings settings = properties.toRuntimeSettings();
-        ModelRef primaryModel = modelRef(properties.getModel());
+        ModelRef primaryModel = ModelRouteResolver.resolvePrimary(properties.getModel());
+        OkHttpTransportOptions transportOptions = properties.getHttp().toTransportOptions();
         TokenEstimator estimator = tokenEstimator.getIfAvailable(DefaultTokenEstimator::new);
         ContextPolicy policy = settings.contextPolicy();
         // Resolve the default summary provider lazily so custom strategy or generator beans avoid extra lookup.
@@ -204,18 +209,24 @@ public class JaAgentAutoConfiguration {
         AgentRuntime.Builder builder = AgentRuntime.builder()
                 .settings(settings)
                 .model(primaryModel)
+                .temperature(properties.getModel().getTemperature())
+                .transportOptions(transportOptions)
                 .credentialResolver(credentialResolver)
                 .providerRegistry(providerRegistry)
                 .store(agentStore.getIfAvailable(() -> new InMemoryAgentStore(effectiveClock)))
                 .steeringMode(properties.getSteeringMode())
                 .followUpMode(properties.getFollowUpMode())
+                .pendingQueuePolicy(properties.getPendingQueue().toPendingQueuePolicy())
+                .costPolicy(properties.getBudget().getCostPolicy())
                 .tokenEstimator(estimator)
                 .compaction(policy, strategy)
                 .approvalPolicy(approvalPolicy.getIfAvailable(() -> defaultApprovalPolicy(properties)))
                 .subRunPolicy(subRunPolicy.getIfAvailable(() -> defaultSubRunPolicy(properties)))
                 .enableSubtaskTool(properties.getSubrun().isEnableSubtaskTool())
-                .autoRecovery(properties.isAutoRecovery())
+                .autoRecovery(properties.resolveAutoRecovery())
                 .recoveryInterval(properties.getRecoveryInterval())
+                .journalPollInterval(properties.getSse().getJournalPollInterval())
+                .maxSubscriptionLifetime(properties.getSse().getMaxTimeout())
                 .maxCachedSessions(properties.getMaxCachedSessions())
                 .attachmentLimits(new AttachmentLimits(
                         attachments.getMaxFileBytes(),
@@ -281,56 +292,6 @@ public class JaAgentAutoConfiguration {
                 subrun.getAllowedTools());
     }
 
-    /** Converts external model settings to the core's immutable route, supplying known endpoints. */
-    private static ModelRef modelRef(JaAgentProperties.ModelProperties model) {
-        String api = requireText(model.getApi(), "ja.agent.model.api");
-        String provider = requireText(model.getProvider(), "ja.agent.model.provider");
-        String name = requireText(model.getName(), "ja.agent.model.name");
-        if (ModelApi.GOOGLE_GEMINI.equals(api)) {
-            ModelRef gemini = model.getEndpoint() == null
-                    ? ModelRef.gemini(name)
-                    : ModelRef.gemini(name, model.getEndpoint());
-            String credentialId = hasText(model.getCredentialId())
-                    ? model.getCredentialId()
-                    : gemini.credentialId();
-            return new ModelRef(
-                    provider,
-                    gemini.model(),
-                    gemini.api(),
-                    gemini.endpoint(),
-                    credentialId,
-                    gemini.compatibility(),
-                    gemini.capabilities());
-        }
-        URI endpoint = model.getEndpoint() == null ? defaultEndpoint(api) : model.getEndpoint();
-        CompatibilityProfile compatibility = isKnownProtocol(api)
-                ? CompatibilityProfile.standard()
-                : CompatibilityProfile.openAiCompatible();
-        return new ModelRef(
-                provider, name, api, endpoint, model.getCredentialId(), compatibility);
-    }
-
-    /** Returns the standard endpoint for built-in protocols and a harmless local route for extensions. */
-    private static URI defaultEndpoint(String api) {
-        return switch (api) {
-            case ModelApi.OPENAI_COMPLETIONS -> URI.create("https://api.openai.com/v1/chat/completions");
-            case ModelApi.OPENAI_RESPONSES -> URI.create("https://api.openai.com/v1/responses");
-            case ModelApi.ANTHROPIC_MESSAGES -> URI.create("https://api.anthropic.com/v1/messages");
-            case ModelApi.GOOGLE_GEMINI -> GEMINI_DEFAULT_ENDPOINT;
-            case ModelApi.MOCK -> URI.create("http://localhost/mock");
-            default -> LOCAL_ENDPOINT;
-        };
-    }
-
-    /** Returns whether the protocol has a built-in vendor compatibility preset. */
-    private static boolean isKnownProtocol(String api) {
-        return ModelApi.OPENAI_COMPLETIONS.equals(api)
-                || ModelApi.OPENAI_RESPONSES.equals(api)
-                || ModelApi.ANTHROPIC_MESSAGES.equals(api)
-                || ModelApi.GOOGLE_GEMINI.equals(api)
-                || ModelApi.MOCK.equals(api);
-    }
-
     /**
      * Builds the default summary generator from {@code summary.mode}, keeping mock routes offline
      * when {@link JaAgentProperties.CompactionProperties.SummaryMode#AUTO} is selected.
@@ -346,7 +307,7 @@ public class JaAgentAutoConfiguration {
         if (mode == null || mode == JaAgentProperties.CompactionProperties.SummaryMode.DETERMINISTIC) {
             return SummaryGenerator.deterministic();
         }
-        ModelRef summaryModel = summaryModelRef(summary, primaryModel);
+        ModelRef summaryModel = ModelRouteResolver.resolveSummary(summary, primaryModel);
         if (mode == JaAgentProperties.CompactionProperties.SummaryMode.AUTO
                 && ModelApi.MOCK.equals(summaryModel.api())) {
             return SummaryGenerator.deterministic();
@@ -360,46 +321,6 @@ public class JaAgentAutoConfiguration {
                 policy.maxSummaryCalls());
     }
 
-    /** Resolves an optional dedicated summary route, falling back field-by-field to the primary model. */
-    private static ModelRef summaryModelRef(
-            JaAgentProperties.CompactionProperties.SummaryProperties summary, ModelRef primaryModel) {
-        String provider = hasText(summary.getModelProvider())
-                ? summary.getModelProvider()
-                : primaryModel.provider();
-        String name = hasText(summary.getModelName())
-                ? summary.getModelName()
-                : primaryModel.model();
-        String api = hasText(summary.getModelApi())
-                ? summary.getModelApi()
-                : primaryModel.api();
-        boolean apiChanged = !api.equals(primaryModel.api());
-        URI endpoint = summary.getModelEndpoint() != null
-                ? summary.getModelEndpoint()
-                : (apiChanged ? defaultEndpoint(api) : primaryModel.endpoint());
-        String credentialId = hasText(summary.getModelCredentialId())
-                ? summary.getModelCredentialId()
-                : primaryModel.credentialId();
-        if (ModelApi.GOOGLE_GEMINI.equals(api)) {
-            ModelRef gemini = summary.getModelEndpoint() != null
-                    ? ModelRef.gemini(name, summary.getModelEndpoint())
-                    : ModelRef.gemini(name);
-            return new ModelRef(
-                    provider,
-                    gemini.model(),
-                    gemini.api(),
-                    gemini.endpoint(),
-                    credentialId,
-                    gemini.compatibility(),
-                    gemini.capabilities());
-        }
-        CompatibilityProfile compatibility = apiChanged
-                ? (isKnownProtocol(api)
-                        ? CompatibilityProfile.standard()
-                        : CompatibilityProfile.openAiCompatible())
-                : primaryModel.compatibility();
-        return new ModelRef(provider, name, api, endpoint, credentialId, compatibility);
-    }
-
     /** Returns whether an optional configuration override carries non-whitespace text. */
     private static boolean hasText(String value) {
         return value != null && !value.isBlank();
@@ -411,13 +332,5 @@ public class JaAgentAutoConfiguration {
             return Path.of(configuredDirectory);
         }
         return Path.of(System.getProperty("java.io.tmpdir"), "ja-agent-sessions");
-    }
-
-    /** Rejects missing route fields with a configuration-specific message. */
-    private static String requireText(String value, String propertyName) {
-        if (value == null || value.isBlank()) {
-            throw new IllegalArgumentException(propertyName + " must not be blank");
-        }
-        return value;
     }
 }

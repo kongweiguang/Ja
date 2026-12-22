@@ -8,6 +8,7 @@ import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
+import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 
 /**
  * Open strategy port for model protocols; new providers require no registry modification.
@@ -33,7 +34,19 @@ public interface ModelProvider {
         return model == null ? ModelCapabilities.textOnly() : model.capabilities();
     }
 
-    /** Starts one asynchronous streaming completion. */
+    /**
+     * Starts one asynchronous streaming completion with a synchronous internal event sink.
+     *
+     * <p>Providers must invoke {@code sink.accept(event)} in exact emission order (including the
+     * terminal event) before completing {@link EventStream#result()}, keeping core runtime state
+     * decoupled from bounded external subscriber queues.
+     */
     EventStream<AssistantMessageEvent, AssistantMessage> stream(
-            CompletionRequest request, CancellationToken cancellation);
+            CompletionRequest request, CancellationToken cancellation, ModelEventSink sink);
+
+    /** Starts one asynchronous streaming completion without an internal event sink. */
+    default EventStream<AssistantMessageEvent, AssistantMessage> stream(
+            CompletionRequest request, CancellationToken cancellation) {
+        return stream(request, cancellation, ModelEventSink.noop());
+    }
 }

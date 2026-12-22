@@ -21,6 +21,7 @@ import java.time.Instant;
  * @param maxActiveDuration maximum active execution duration, or {@code null} when uncapped
  * @param deadline absolute wall-clock deadline, or {@code null} when uncapped
  * @param maxCost maximum estimated cost, or {@code null} when uncapped
+ * @param costPolicy explicit pricing-strictness policy; defaults to {@link CostPolicy#TRACK_IF_AVAILABLE}
  */
 public record RunBudget(
         Integer maxModelCalls,
@@ -30,9 +31,19 @@ public record RunBudget(
         Long maxTotalTokens,
         Duration maxActiveDuration,
         Instant deadline,
-        MoneyAmount maxCost) {
+        MoneyAmount maxCost,
+        CostPolicy costPolicy) {
     private static final RunBudget UNLIMITED =
-            new RunBudget(null, null, null, null, null, null, null, null);
+            new RunBudget(
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    CostPolicy.TRACK_IF_AVAILABLE);
 
     /** Rejects non-positive limits while leaving any {@code null} cap unconstrained. */
     public RunBudget {
@@ -48,6 +59,44 @@ public record RunBudget(
         if (maxCost != null && maxCost.amount().signum() <= 0) {
             throw JaException.invalidArgument("maxCost must be positive");
         }
+        costPolicy = costPolicy == null ? CostPolicy.TRACK_IF_AVAILABLE : costPolicy;
+    }
+
+    /**
+     * Backward-compatible constructor defaulting {@code costPolicy} to
+     * {@link CostPolicy#TRACK_IF_AVAILABLE}; {@link #effectiveCostPolicy()} still requires pricing
+     * whenever {@code maxCost} is configured.
+     */
+    public RunBudget(
+            Integer maxModelCalls,
+            Integer maxToolCalls,
+            Long maxInputTokens,
+            Long maxOutputTokens,
+            Long maxTotalTokens,
+            Duration maxActiveDuration,
+            Instant deadline,
+            MoneyAmount maxCost) {
+        this(
+                maxModelCalls,
+                maxToolCalls,
+                maxInputTokens,
+                maxOutputTokens,
+                maxTotalTokens,
+                maxActiveDuration,
+                deadline,
+                maxCost,
+                CostPolicy.TRACK_IF_AVAILABLE);
+    }
+
+    /**
+     * Returns the effective pricing policy enforced at runtime.
+     *
+     * <p>Any configured {@link #maxCost()} cap automatically promotes the effective policy to
+     * {@link CostPolicy#REQUIRE_PRICING} so cost ceilings can never be bypassed silently when
+     * pricing data is missing.
+     */
+    public CostPolicy effectiveCostPolicy() {
+        return maxCost != null ? CostPolicy.REQUIRE_PRICING : costPolicy;
     }
 
     /** Returns a budget with no configured limits. */
@@ -81,7 +130,15 @@ public record RunBudget(
                 min(ceiling.maxTotalTokens(), requested.maxTotalTokens()),
                 min(ceiling.maxActiveDuration(), requested.maxActiveDuration()),
                 min(ceiling.deadline(), requested.deadline()),
-                minCost(ceiling.maxCost(), requested.maxCost()));
+                minCost(ceiling.maxCost(), requested.maxCost()),
+                stricterCostPolicy(ceiling.costPolicy(), requested.costPolicy()));
+    }
+
+    private static CostPolicy stricterCostPolicy(CostPolicy ceiling, CostPolicy requested) {
+        if (ceiling == CostPolicy.REQUIRE_PRICING || requested == CostPolicy.REQUIRE_PRICING) {
+            return CostPolicy.REQUIRE_PRICING;
+        }
+        return CostPolicy.TRACK_IF_AVAILABLE;
     }
 
     private static Integer min(Integer ceiling, Integer requested) {
@@ -165,6 +222,7 @@ public record RunBudget(
         private Duration maxActiveDuration;
         private Instant deadline;
         private MoneyAmount maxCost;
+        private CostPolicy costPolicy = CostPolicy.TRACK_IF_AVAILABLE;
 
         private Builder() {
         }
@@ -217,6 +275,12 @@ public record RunBudget(
             return this;
         }
 
+        /** Sets the explicit pricing-strictness policy. */
+        public Builder costPolicy(CostPolicy costPolicy) {
+            this.costPolicy = costPolicy == null ? CostPolicy.TRACK_IF_AVAILABLE : costPolicy;
+            return this;
+        }
+
         /** Builds and validates the immutable budget snapshot. */
         public RunBudget build() {
             return new RunBudget(
@@ -227,7 +291,8 @@ public record RunBudget(
                     maxTotalTokens,
                     maxActiveDuration,
                     deadline,
-                    maxCost);
+                    maxCost,
+                    costPolicy);
         }
     }
 }

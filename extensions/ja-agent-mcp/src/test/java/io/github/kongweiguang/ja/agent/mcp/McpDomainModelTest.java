@@ -7,9 +7,11 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.kongweiguang.ja.agent.mcp.transport.McpEndpointPolicy;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.trace.TraceContext;
 import io.github.kongweiguang.ja.ai.error.JaException;
+import java.util.Set;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.model.ContentBlock;
 import io.github.kongweiguang.ja.ai.model.TextContent;
@@ -137,5 +139,41 @@ class McpDomainModelTest {
                 null, List.of(new McpPromptResult.PromptMessage("user", List.of(TextContent.of("hi")))));
         assertEquals("", promptResult.description());
         assertEquals(1, promptResult.messages().size());
+    }
+
+    /** Verifies {@code toString()} prints header names only and never leaks credential values. */
+    @Test
+    void serverConfigToStringRedactsHeaderValues() {
+        McpServerConfig config = new McpServerConfig(
+                "billing",
+                URI.create("https://mcp.example.com/rpc"),
+                Map.of("Authorization", "Bearer sk-super-secret-value", "X-Api-Key", "top-secret-key"),
+                Duration.ofSeconds(15),
+                true,
+                "bill");
+
+        String rendered = config.toString();
+        assertTrue(rendered.contains("Authorization"));
+        assertTrue(rendered.contains("X-Api-Key"));
+        assertFalse(rendered.contains("sk-super-secret-value"));
+        assertFalse(rendered.contains("top-secret-key"));
+        assertFalse(rendered.contains("Bearer"));
+    }
+
+    /** Verifies host allowlist and private-address SSRF guards reject disallowed endpoints. */
+    @Test
+    void endpointPolicyEnforcesAllowlistAndPrivateAddressRejection() {
+        McpEndpointPolicy allowlist = McpEndpointPolicy.allowHosts(Set.of("mcp.example.com"));
+        allowlist.validate(URI.create("https://MCP.EXAMPLE.COM/api"));
+        assertThrows(JaException.class, () -> allowlist.validate(URI.create("https://evil.example.org/api")));
+        assertThrows(JaException.class, () -> allowlist.validate(URI.create("file:///etc/passwd")));
+
+        McpEndpointPolicy publicOnly = McpEndpointPolicy.rejectPrivateAddresses();
+        assertThrows(JaException.class, () -> publicOnly.validate(URI.create("http://localhost:8080/mcp")));
+        assertThrows(JaException.class, () -> publicOnly.validate(URI.create("http://127.0.0.1:8080/mcp")));
+        assertThrows(JaException.class, () -> publicOnly.validate(URI.create("http://169.254.169.254/latest")));
+        assertThrows(JaException.class, () -> publicOnly.validate(URI.create("http://10.0.0.5/mcp")));
+        assertThrows(JaException.class, () -> publicOnly.validate(URI.create("http://192.168.1.10/mcp")));
+        assertThrows(JaException.class, () -> publicOnly.validate(URI.create("http://100.64.0.1/mcp")));
     }
 }

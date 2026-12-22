@@ -52,7 +52,12 @@ import io.github.kongweiguang.ja.agent.session.EntryType;
 import io.github.kongweiguang.ja.agent.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
+import io.github.kongweiguang.ja.agent.store.CancelRequest;
+import io.github.kongweiguang.ja.agent.store.CancelResult;
+import io.github.kongweiguang.ja.agent.store.RecoveryCursor;
+import io.github.kongweiguang.ja.agent.store.RenewResult;
 import io.github.kongweiguang.ja.agent.store.RunExecutionStore;
+import io.github.kongweiguang.ja.agent.store.RunStatus;
 import io.github.kongweiguang.ja.agent.store.StoredOperation;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.store.codec.MessageCodec;
@@ -1741,8 +1746,18 @@ class Phase10FinalHardeningTest {
         }
 
         @Override
-        public boolean renew(RunKey runKey, ExecutionFence fence, Instant newLeaseUntil) {
+        public RenewResult renew(RunKey runKey, ExecutionFence fence, Instant newLeaseUntil) {
             return delegate.renew(runKey, fence, newLeaseUntil);
+        }
+
+        @Override
+        public CancelResult requestCancel(CancelRequest request) {
+            return delegate.requestCancel(request);
+        }
+
+        @Override
+        public Map<RunKey, RunStatus> findRunStatuses(java.util.Collection<RunKey> keys) {
+            return delegate.findRunStatuses(keys);
         }
 
         @Override
@@ -1790,8 +1805,8 @@ class Phase10FinalHardeningTest {
         }
 
         @Override
-        public List<StoredRun> findRecoverable(Instant now, int limit, String afterRunId) {
-            return delegate.findRecoverable(now, limit, afterRunId);
+        public List<StoredRun> findRecoverable(Instant now, int limit, RecoveryCursor after) {
+            return delegate.findRecoverable(now, limit, after);
         }
 
         @Override

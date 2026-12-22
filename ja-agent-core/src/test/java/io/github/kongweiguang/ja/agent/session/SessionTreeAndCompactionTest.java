@@ -57,6 +57,7 @@ import io.github.kongweiguang.ja.ai.spi.ModelProvider;
 import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
+import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 import io.github.kongweiguang.ja.ai.provider.MockModelProvider;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -327,12 +328,12 @@ class SessionTreeAndCompactionTest {
 
             @Override
             public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-                    CompletionRequest request, CancellationToken cancellation) {
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
                 summaryStarted.countDown();
                 return new MockModelProvider()
                         .enqueueDelay(Duration.ofSeconds(5))
                         .enqueueText("summary")
-                        .stream(request, cancellation);
+                        .stream(request, cancellation, sink);
             }
         };
         InMemoryAgentStore store = new InMemoryAgentStore();

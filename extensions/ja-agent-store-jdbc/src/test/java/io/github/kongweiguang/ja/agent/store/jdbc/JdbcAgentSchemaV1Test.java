@@ -18,16 +18,17 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
- * Verifies the clean-slate 10-table Ja 1.0 JDBC schema across H2 modes, dialect DDL, MySQL 8.4
- * index key budgets, nullable unique semantics, and strict rejection of legacy or mismatched layouts.
+ * Verifies the clean-slate 11-table Ja 1.0 JDBC schema ({@code ja_schema_version} plus 10 store
+ * tables) across H2 modes, dialect DDL scripts, MySQL 8.4 index key budgets, nullable unique
+ * semantics, and strict rejection of legacy, version-mismatched, or structurally altered layouts.
  *
  * @author kongweiguang
  */
 class JdbcAgentSchemaV1Test {
-    /** Empty install creates all 10 tables idempotently and passes full metadata verification. */
+    /** Empty install creates all 11 tables idempotently, records version 1, and passes verify. */
     @ParameterizedTest
     @ValueSource(strings = {"", ";MODE=PostgreSQL", ";MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE"})
-    void installIsIdempotentAndVerifiesAllTenTables(String mode) {
+    void installIsIdempotentAndVerifiesAllElevenTables(String mode) throws SQLException {
         JdbcDataSource dataSource = JdbcTestSupport.dataSource(mode);
 
         JdbcAgentSchema.install(dataSource);
@@ -35,6 +36,7 @@ class JdbcAgentSchemaV1Test {
 
         assertEquals(
                 List.of(
+                        JdbcAgentSchema.SCHEMA_VERSION_TABLE,
                         JdbcAgentSchema.SESSION_TABLE,
                         JdbcAgentSchema.ENTRY_TABLE,
                         JdbcAgentSchema.ATTACHMENT_TABLE,
@@ -46,6 +48,67 @@ class JdbcAgentSchemaV1Test {
                         JdbcAgentSchema.SUSPENSION_ITEM_TABLE,
                         JdbcAgentSchema.RUN_EVENT_TABLE),
                 JdbcAgentSchema.allTables());
+        assertTrue(JdbcAgentSchema.verify(dataSource));
+        try (Connection connection = dataSource.getConnection();
+                Statement statement = connection.createStatement();
+                var rows = statement.executeQuery(
+                        "SELECT component, schema_version, installed_at_ms FROM ja_schema_version")) {
+            assertTrue(rows.next());
+            assertEquals(JdbcAgentSchema.COMPONENT, rows.getString("component"));
+            assertEquals(JdbcAgentSchema.CURRENT_SCHEMA_VERSION, rows.getInt("schema_version"));
+            assertTrue(rows.getLong("installed_at_ms") > 0L);
+            assertFalse(rows.next());
+        }
+    }
+
+    /** Schema version mismatch or missing version row fails fast in both install and verify. */
+    @Test
+    void schemaVersionMismatchAndMissingRowFailFast() throws SQLException {
+        JdbcDataSource dataSource = JdbcTestSupport.dataSource("");
+        JdbcAgentSchema.install(dataSource);
+
+        execute(dataSource,
+                "UPDATE ja_schema_version SET schema_version = 99 WHERE component = 'agent-store'");
+        SessionStorageException verifyMismatch = assertThrows(
+                SessionStorageException.class, () -> JdbcAgentSchema.verify(dataSource));
+        assertTrue(verifyMismatch.getMessage().contains("99"));
+        SessionStorageException installMismatch = assertThrows(
+                SessionStorageException.class, () -> JdbcAgentSchema.install(dataSource));
+        assertTrue(installMismatch.getMessage().contains("99"));
+
+        execute(dataSource, "DELETE FROM ja_schema_version WHERE component = 'agent-store'");
+        SessionStorageException missingRow = assertThrows(
+                SessionStorageException.class, () -> JdbcAgentSchema.verify(dataSource));
+        assertTrue(missingRow.getMessage().contains("agent-store"));
+    }
+
+    /** ddlScript emits single-source DDL for H2, PostgreSQL, and MySQL and executes idempotently on H2. */
+    @Test
+    void ddlScriptCoversAllDialectsAndInstallsVerifiableH2Schema() throws SQLException {
+        String h2Script = JdbcAgentSchema.ddlScript(JdbcDialect.H2);
+        String pgScript = JdbcAgentSchema.ddlScript(JdbcDialect.POSTGRESQL);
+        String mysqlScript = JdbcAgentSchema.ddlScript(JdbcDialect.MYSQL);
+
+        for (String table : JdbcAgentSchema.allTables()) {
+            assertTrue(h2Script.contains("CREATE TABLE IF NOT EXISTS " + table));
+            assertTrue(pgScript.contains("CREATE TABLE IF NOT EXISTS " + table));
+            assertTrue(mysqlScript.contains("CREATE TABLE IF NOT EXISTS " + table));
+        }
+        assertTrue(h2Script.contains("cancellation_json CLOB"));
+        assertTrue(h2Script.contains("tool_origin_json CLOB"));
+        assertTrue(h2Script.contains("MERGE INTO ja_schema_version"));
+        assertTrue(pgScript.contains("cancellation_json TEXT"));
+        assertTrue(pgScript.contains("tool_origin_json TEXT"));
+        assertTrue(pgScript.contains("ON CONFLICT (component) DO UPDATE"));
+        assertTrue(mysqlScript.contains("cancellation_json LONGTEXT"));
+        assertTrue(mysqlScript.contains("tool_origin_json LONGTEXT"));
+        assertTrue(mysqlScript.contains("DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"));
+        assertTrue(mysqlScript.contains("ON DUPLICATE KEY UPDATE"));
+        assertFalse(mysqlScript.contains("CREATE INDEX IF NOT EXISTS"));
+
+        JdbcDataSource dataSource = JdbcTestSupport.dataSource("");
+        execute(dataSource, h2Script);
+        execute(dataSource, h2Script);
         assertTrue(JdbcAgentSchema.verify(dataSource));
     }
 
@@ -68,6 +131,7 @@ class JdbcAgentSchemaV1Test {
                     () -> entry.getKey() + " exceeds MySQL 8.4 3072-byte limit: "
                             + entry.getValue());
         }
+        assertTrue(lengths.containsKey("ja_schema_version.PK"));
         assertTrue(lengths.containsKey("ja_suspension_item.uk_ja_suspension_item_opkey"));
         assertTrue(lengths.containsKey("ja_tool_intent.PK"));
         assertTrue(lengths.containsKey("ja_operation.PK"));

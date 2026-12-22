@@ -17,9 +17,11 @@ import io.github.kongweiguang.ja.ai.model.StopReason;
 import io.github.kongweiguang.ja.ai.model.ToolCall;
 import io.github.kongweiguang.ja.ai.model.Usage;
 import io.github.kongweiguang.ja.ai.spi.ProviderRegistry;
+import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
 import io.github.kongweiguang.ja.ai.stream.SequencedEvent;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -155,5 +157,45 @@ final class ScriptedModelScenarioTest {
         Assertions.assertEquals("hello world", message.text());
         Assertions.assertEquals(expectedUsage, message.usage());
         Assertions.assertEquals(0, scenario.remainingSteps());
+    }
+
+    /**
+     * Verifies 3-arg {@code stream(request, cancellation, sink)} delivers every event
+     * synchronously before {@code result()} completes and stops cleanly if the sink throws.
+     */
+    @Test
+    void deliversEventsSynchronouslyToModelEventSinkAndHandlesSinkFailure() throws Exception {
+        ScriptedModelScenario scenario = new ScriptedModelScenario()
+                .respondText("chunk-1", " chunk-2")
+                .respondText("a", "b");
+        CompletionRequest request = CompletionRequest.of(MOCK_MODEL, "sink-check");
+
+        List<AssistantMessageEvent> delivered = new ArrayList<>();
+        AssistantMessage message = scenario.stream(request, CancellationToken.none(), delivered::add)
+                .result()
+                .toCompletableFuture()
+                .get(5L, TimeUnit.SECONDS);
+        Assertions.assertEquals("chunk-1 chunk-2", message.text());
+        Assertions.assertInstanceOf(AssistantMessageEvent.Start.class, delivered.getFirst());
+        Assertions.assertInstanceOf(AssistantMessageEvent.Done.class, delivered.getLast());
+        long deltas = delivered.stream()
+                .filter(AssistantMessageEvent.TextDelta.class::isInstance)
+                .count();
+        Assertions.assertEquals(2L, deltas);
+
+        AtomicInteger sinkCalls = new AtomicInteger();
+        EventStream<AssistantMessageEvent, AssistantMessage> failed = scenario.stream(
+                request,
+                CancellationToken.none(),
+                event -> {
+                    if (sinkCalls.incrementAndGet() == 2) {
+                        throw new IllegalStateException("sink boom");
+                    }
+                });
+        ExecutionException failure = Assertions.assertThrows(
+                ExecutionException.class,
+                () -> failed.result().toCompletableFuture().get(5L, TimeUnit.SECONDS));
+        Assertions.assertInstanceOf(JaException.class, failure.getCause());
+        Assertions.assertEquals(2, sinkCalls.get());
     }
 }

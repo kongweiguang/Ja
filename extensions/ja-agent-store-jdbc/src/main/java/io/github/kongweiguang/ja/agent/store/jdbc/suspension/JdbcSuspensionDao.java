@@ -3,6 +3,9 @@ package io.github.kongweiguang.ja.agent.store.jdbc.suspension;
 
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
+import io.github.kongweiguang.ja.agent.store.DueSuspensionCursor;
+import io.github.kongweiguang.ja.agent.store.jdbc.JdbcCodec;
+import io.github.kongweiguang.ja.agent.store.jdbc.JdbcValues;
 import io.github.kongweiguang.ja.agent.suspension.DueSuspension;
 import io.github.kongweiguang.ja.agent.suspension.ItemState;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionAnswer;
@@ -10,8 +13,6 @@ import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionItem;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionState;
 import io.github.kongweiguang.ja.ai.error.JaException;
-import io.github.kongweiguang.ja.agent.store.jdbc.JdbcCodec;
-import io.github.kongweiguang.ja.agent.store.jdbc.JdbcValues;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -117,7 +118,7 @@ public final class JdbcSuspensionDao {
                     + "WHERE tenant_id = ? AND user_id = ? AND session_id = ? "
                     + "AND suspension_state IN ('OPEN', 'READY') LIMIT 1";
 
-    private static final String SELECT_DUE =
+    private static final String DUE_SELECT_BASE =
             "SELECT i.tenant_id, i.user_id, i.session_id, i.run_id, i.batch_id, "
                     + "i.item_id, i.ordinal, i.intent_id, i.request_json, "
                     + "i.expires_at_ms, i.item_state, i.answer_json, i.actor, "
@@ -130,25 +131,27 @@ public final class JdbcSuspensionDao {
                     + "WHERE s.suspension_state = 'OPEN' "
                     + "AND i.item_state = 'PENDING' "
                     + "AND i.expires_at_ms IS NOT NULL "
-                    + "AND i.expires_at_ms <= ? "
-                    + "ORDER BY i.item_id ASC LIMIT ?";
+                    + "AND i.expires_at_ms <= ? ";
+
+    private static final String DUE_ORDER =
+            "ORDER BY i.item_id ASC, i.tenant_id ASC, i.user_id ASC, i.session_id ASC, "
+                    + "i.run_id ASC, i.batch_id ASC LIMIT ?";
+
+    private static final String SELECT_DUE =
+            DUE_SELECT_BASE + DUE_ORDER;
 
     private static final String SELECT_DUE_AFTER =
-            "SELECT i.tenant_id, i.user_id, i.session_id, i.run_id, i.batch_id, "
-                    + "i.item_id, i.ordinal, i.intent_id, i.request_json, "
-                    + "i.expires_at_ms, i.item_state, i.answer_json, i.actor, "
-                    + "i.operation_key, i.decided_at_ms "
-                    + "FROM ja_suspension_item i "
-                    + "INNER JOIN ja_suspension s "
-                    + "ON s.tenant_id = i.tenant_id AND s.user_id = i.user_id "
-                    + "AND s.session_id = i.session_id AND s.run_id = i.run_id "
-                    + "AND s.batch_id = i.batch_id "
-                    + "WHERE s.suspension_state = 'OPEN' "
-                    + "AND i.item_state = 'PENDING' "
-                    + "AND i.expires_at_ms IS NOT NULL "
-                    + "AND i.expires_at_ms <= ? "
-                    + "AND i.item_id > ? "
-                    + "ORDER BY i.item_id ASC LIMIT ?";
+            DUE_SELECT_BASE
+                    + "AND (i.item_id > ? "
+                    + "OR (i.item_id = ? AND i.tenant_id > ?) "
+                    + "OR (i.item_id = ? AND i.tenant_id = ? AND i.user_id > ?) "
+                    + "OR (i.item_id = ? AND i.tenant_id = ? AND i.user_id = ? "
+                    + "AND i.session_id > ?) "
+                    + "OR (i.item_id = ? AND i.tenant_id = ? AND i.user_id = ? "
+                    + "AND i.session_id = ? AND i.run_id > ?) "
+                    + "OR (i.item_id = ? AND i.tenant_id = ? AND i.user_id = ? "
+                    + "AND i.session_id = ? AND i.run_id = ? AND i.batch_id > ?)) "
+                    + DUE_ORDER;
 
     private final JdbcCodec codec;
 
@@ -335,10 +338,12 @@ public final class JdbcSuspensionDao {
 
     /**
      * Scans overdue pending items inside {@code OPEN} batches ordered deterministically by
-     * {@code item_id} with keyset pagination.
+     * {@code (item_id, tenant_id, user_id, session_id, run_id, batch_id)} with composite keyset
+     * pagination so colliding local item IDs across partitions never skip rows.
      */
     public List<DueSuspension> findDue(
-            Connection connection, Instant now, int limit, String afterItemId) throws SQLException {
+            Connection connection, Instant now, int limit, DueSuspensionCursor after)
+            throws SQLException {
         Objects.requireNonNull(now, "now");
         if (limit < 0) {
             throw JaException.invalidArgument("limit cannot be negative");
@@ -346,15 +351,35 @@ public final class JdbcSuspensionDao {
         if (limit == 0) {
             return List.of();
         }
-        String sql = afterItemId == null ? SELECT_DUE : SELECT_DUE_AFTER;
+        String sql = after == null ? SELECT_DUE : SELECT_DUE_AFTER;
         List<DueSuspension> due = new ArrayList<>();
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, now.toEpochMilli());
-            if (afterItemId == null) {
+            if (after == null) {
                 statement.setInt(2, limit);
             } else {
-                statement.setString(2, afterItemId);
-                statement.setInt(3, limit);
+                statement.setString(2, after.itemId());
+                statement.setString(3, after.itemId());
+                statement.setString(4, after.tenantId());
+                statement.setString(5, after.itemId());
+                statement.setString(6, after.tenantId());
+                statement.setString(7, after.userId());
+                statement.setString(8, after.itemId());
+                statement.setString(9, after.tenantId());
+                statement.setString(10, after.userId());
+                statement.setString(11, after.sessionId());
+                statement.setString(12, after.itemId());
+                statement.setString(13, after.tenantId());
+                statement.setString(14, after.userId());
+                statement.setString(15, after.sessionId());
+                statement.setString(16, after.runId());
+                statement.setString(17, after.itemId());
+                statement.setString(18, after.tenantId());
+                statement.setString(19, after.userId());
+                statement.setString(20, after.sessionId());
+                statement.setString(21, after.runId());
+                statement.setString(22, after.batchId());
+                statement.setInt(23, limit);
             }
             try (ResultSet rows = statement.executeQuery()) {
                 while (rows.next()) {

@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.agent.suspension;
 
 import io.github.kongweiguang.ja.agent.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.run.RunKey;
+import io.github.kongweiguang.ja.agent.store.DueSuspensionCursor;
 import io.github.kongweiguang.ja.agent.store.SuspensionStore;
 import io.github.kongweiguang.ja.agent.store.command.SuspensionSubmitResult;
 import io.github.kongweiguang.ja.agent.tool.JsonSchemaValidator;
@@ -188,8 +189,9 @@ public final class SuspensionService {
     }
 
     /**
-     * Paginates overdue pending items across {@link SuspensionStore#findDue(Instant, int, String)}
-     * and closes each item with a deterministic synthetic expiry answer.
+     * Paginates overdue pending items across
+     * {@link SuspensionStore#findDue(Instant, int, DueSuspensionCursor)} and closes each item with
+     * a deterministic synthetic expiry answer.
      *
      * @param now evaluation instant from the authoritative clock
      * @param batchSize positive page size per keyset scan
@@ -201,7 +203,7 @@ public final class SuspensionService {
             throw JaException.invalidArgument("batchSize must be positive");
         }
         int expired = 0;
-        String cursor = null;
+        DueSuspensionCursor cursor = null;
         while (true) {
             List<DueSuspension> dueItems = suspensionStore.findDue(now, batchSize, cursor);
             if (dueItems.isEmpty()) {
@@ -219,7 +221,7 @@ public final class SuspensionService {
                             safeMessage(error));
                 }
             }
-            String nextCursor = dueItems.getLast().itemId();
+            DueSuspensionCursor nextCursor = DueSuspensionCursor.of(dueItems.getLast());
             if (nextCursor.equals(cursor) || dueItems.size() < batchSize) {
                 break;
             }

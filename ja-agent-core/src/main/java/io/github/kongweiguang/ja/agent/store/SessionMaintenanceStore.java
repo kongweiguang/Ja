@@ -27,4 +27,15 @@ public interface SessionMaintenanceStore {
 
     /** Permanently deletes an idle or archived session and all dependent records. */
     void purge(SessionKey key);
+
+    /**
+     * Safely purges up to {@code batchSize} archived sessions whose archive timestamp is strictly
+     * before {@code cutoff}, skipping any session with active, suspended, or
+     * {@code OUTCOME_UNKNOWN} runs.
+     *
+     * <p>Dependent operation bindings and run journal events are deleted strictly alongside their
+     * owning archived session so idempotency guarantees and replay histories remain intact for live
+     * sessions.
+     */
+    RetentionBatchResult purgeArchivedSessionsBefore(Instant cutoff, int batchSize);
 }

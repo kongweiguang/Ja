@@ -15,14 +15,21 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.HashSet;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -35,6 +42,11 @@ import org.slf4j.LoggerFactory;
  * {@code (tenantId, userId, sessionId)} so raw tenant or session identifiers never enter Docker CLI
  * arguments and hostile inputs such as {@code ../} cannot collide across tenants.
  *
+ * <p>Lifecycle coordination uses per-session locks for blocking Docker CLI calls paired with a tiny
+ * in-memory state lock protecting cache membership, active handle reference counts, idle TTL, LRU
+ * eviction, and taint tracking. Co-located instances are isolated by {@code ja.namespace} and
+ * {@code ja.owner} labels; startup never deletes containers blindly across instances.
+ *
  * <p><strong>Isolation boundary:</strong> Only workspace file operations and commands submitted via
  * {@link Workspace} run inside containers. Host JVM {@code @JaTool} Java methods are never moved
  * into containers.
@@ -44,6 +56,8 @@ import org.slf4j.LoggerFactory;
 public final class DockerWorkspaceProvider implements WorkspaceProvider {
     private static final Logger LOG = LoggerFactory.getLogger(DockerWorkspaceProvider.class);
     private static final String KEEP_ALIVE_SCRIPT = "trap 'exit 0' TERM INT; while :; do sleep 3600; done";
+    private static final String LIST_FORMAT =
+            "{{.ID}}\t{{.Names}}\t{{.Label \"ja.namespace\"}}\t{{.Label \"ja.owner\"}}\t{{.Label \"ja.session.hash\"}}\t{{.State}}";
     private static final int NAME_HASH_HEX_LENGTH = 32;
     private static final int INSTANCE_ID_LENGTH = 8;
     private static final int CONTAINER_ID_MAX_OUTPUT_BYTES = 4096;
@@ -51,10 +65,13 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
 
     private final DockerSandboxOptions options;
     private final DockerCliRunner cliRunner;
+    private final LongSupplier nanoClock;
+    private final long idleTtlNanos;
     private final String providerInstanceId;
     private final String policyFingerprint;
-    private final Object lifecycleLock = new Object();
-    private final Map<String, String> reusableContainers = new ConcurrentHashMap<>();
+    private final Object stateLock = new Object();
+    private final Map<String, SessionLockSlot> sessionLocks = new HashMap<>();
+    private final Map<String, ManagedEntry> reusableContainers = new LinkedHashMap<>();
     private final AtomicLong ephemeralCounter = new AtomicLong();
     private volatile boolean closed;
 
@@ -65,8 +82,16 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
 
     /** Creates a provider backed by a caller-supplied {@link DockerCliRunner} (useful for tests). */
     public DockerWorkspaceProvider(DockerSandboxOptions options, DockerCliRunner cliRunner) {
+        this(options, cliRunner, System::nanoTime);
+    }
+
+    /** Creates a provider with an injectable monotonic clock for deterministic TTL testing. */
+    DockerWorkspaceProvider(
+            DockerSandboxOptions options, DockerCliRunner cliRunner, LongSupplier nanoClock) {
         this.options = Objects.requireNonNull(options, "options");
         this.cliRunner = Objects.requireNonNull(cliRunner, "cliRunner");
+        this.nanoClock = Objects.requireNonNull(nanoClock, "nanoClock");
+        this.idleTtlNanos = safeToNanos(options.containerIdleTtl());
         this.providerInstanceId = newInstanceId();
         this.policyFingerprint = sha256Hex("v1|" + options.digest() + "|" + options.policy().fingerprint());
     }
@@ -99,11 +124,12 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
         String workspaceId = "docker-sandbox-" + sessionHash;
         String containerId;
         Runnable onClose;
+        Runnable onTaint;
         if (options.reuseContainer()) {
-            containerId = acquireReusableContainer(sessionHash, paramToken);
-            onClose = () -> {
-                // Reusable containers remain active until DockerWorkspaceProvider.close().
-            };
+            ManagedEntry entry = acquireReusableContainer(sessionHash, paramToken);
+            containerId = entry.containerId;
+            onClose = () -> releaseReusableHandle(entry);
+            onTaint = () -> markContainerTainted(entry);
         } else {
             ensureOpen();
             String containerName = ephemeralContainerName(sessionHash);
@@ -114,13 +140,117 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
             }
             String ownedContainer = containerId;
             onClose = () -> removeContainerQuietly(ownedContainer);
+            onTaint = () -> {
+                // Ephemeral containers are always removed on handle close.
+            };
         }
 
         DockerWorkspaceFiles files = new DockerWorkspaceFiles(containerId, options, cliRunner);
         DockerCommandExecutor commands = options.policy().allowCommands()
-                ? new DockerCommandExecutor(containerId, options, cliRunner)
+                ? new DockerCommandExecutor(containerId, options, cliRunner, onTaint)
                 : null;
         return new DockerWorkspace(workspaceId, containerId, files, commands, onClose);
+    }
+
+    /**
+     * Lists managed containers matching {@code ja.managed=true} and, when provided,
+     * {@code ja.namespace=<namespaceFilter>}.
+     *
+     * <p>Provided as an explicit maintenance query so operators can inspect orphan containers
+     * without blind startup deletion across co-located instances.
+     */
+    public List<ManagedContainerInfo> listManagedContainers(String namespaceFilter) {
+        List<String> argv = new ArrayList<>();
+        argv.add(options.dockerBinary());
+        argv.add("ps");
+        argv.add("-a");
+        argv.add("--filter");
+        argv.add("label=ja.managed=true");
+        if (namespaceFilter != null) {
+            String validatedNamespace = DockerSandboxOptions.validateNamespace(namespaceFilter);
+            argv.add("--filter");
+            argv.add("label=ja.namespace=" + validatedNamespace);
+        }
+        argv.add("--format");
+        argv.add(LIST_FORMAT);
+
+        DockerCliRunner.DockerCliResult result = cliRunner.run(
+                argv,
+                new byte[0],
+                options.policy().commandTimeout(),
+                options.policy().maxCommandOutputBytes(),
+                CancellationToken.none());
+        if (result.timedOut()) {
+            throw WorkspaceException.commandTimeout("Timed out listing managed Docker sandbox containers", null);
+        }
+        if (result.exitCode() != 0) {
+            throw WorkspaceException.ioFailure(
+                    "Failed to list managed Docker sandbox containers (exitCode="
+                            + result.exitCode() + "): " + summarizeError(result.stderrUtf8()),
+                    null);
+        }
+        return parseManagedContainers(result.stdoutUtf8());
+    }
+
+    /**
+     * Force-removes containers owned by {@code ownerId} strictly within this provider's configured
+     * {@code namespace}.
+     *
+     * @return number of containers removed successfully
+     */
+    public int removeOwnedContainers(String ownerId) {
+        String validatedOwner = DockerSandboxOptions.requireSafeCliToken(ownerId, "ownerId");
+        List<String> argv = List.of(
+                options.dockerBinary(),
+                "ps",
+                "-a",
+                "-q",
+                "--filter",
+                "label=ja.managed=true",
+                "--filter",
+                "label=ja.namespace=" + options.namespace(),
+                "--filter",
+                "label=ja.owner=" + validatedOwner);
+
+        DockerCliRunner.DockerCliResult result = cliRunner.run(
+                argv,
+                new byte[0],
+                options.policy().commandTimeout(),
+                options.policy().maxCommandOutputBytes(),
+                CancellationToken.none());
+        if (result.timedOut()) {
+            throw WorkspaceException.commandTimeout(
+                    "Timed out querying owned Docker sandbox containers for owner '" + validatedOwner + "'",
+                    null);
+        }
+        if (result.exitCode() != 0) {
+            throw WorkspaceException.ioFailure(
+                    "Failed to query owned Docker sandbox containers for owner '" + validatedOwner
+                            + "' (exitCode=" + result.exitCode() + "): " + summarizeError(result.stderrUtf8()),
+                    null);
+        }
+
+        List<String> containerIds = parseContainerIds(result.stdoutUtf8());
+        Set<String> removedIds = new HashSet<>();
+        for (String containerId : containerIds) {
+            if (removeContainerQuietly(containerId)) {
+                removedIds.add(containerId);
+            }
+        }
+        if (!removedIds.isEmpty() && validatedOwner.equals(providerInstanceId)) {
+            synchronized (stateLock) {
+                Iterator<ManagedEntry> iterator = reusableContainers.values().iterator();
+                while (iterator.hasNext()) {
+                    ManagedEntry entry = iterator.next();
+                    if (removedIds.contains(entry.containerId)) {
+                        entry.tainted = true;
+                        entry.removed = true;
+                        iterator.remove();
+                    }
+                }
+            }
+        }
+        return removedIds.size();
     }
 
     /** Returns a per-session fingerprint combining policy digest and hashed session partition. */
@@ -139,35 +269,217 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
     /** Destroys all cached reusable containers; best-effort cleanup never throws checked errors. */
     @Override
     public void close() {
-        List<String> toRemove;
-        synchronized (lifecycleLock) {
+        List<String> toRemove = new ArrayList<>();
+        synchronized (stateLock) {
             if (closed) {
                 return;
             }
             closed = true;
-            toRemove = new ArrayList<>(reusableContainers.values());
+            for (ManagedEntry entry : reusableContainers.values()) {
+                entry.tainted = true;
+                if (!entry.removed) {
+                    entry.removed = true;
+                    toRemove.add(entry.containerId);
+                }
+            }
             reusableContainers.clear();
         }
-        for (String containerId : toRemove) {
-            removeContainerQuietly(containerId);
+        removeAllQuietly(toRemove);
+    }
+
+    /**
+     * Acquires or creates a reusable container serialized strictly on {@code sessionHash} so slow
+     * Docker calls for one session never block unrelated sessions.
+     */
+    private ManagedEntry acquireReusableContainer(String sessionHash, CancellationToken cancellation) {
+        SessionLockSlot slot = lockSession(sessionHash);
+        try {
+            ManagedEntry candidate = null;
+            List<String> pendingRemovals = new ArrayList<>();
+            long now = nanoClock.getAsLong();
+
+            synchronized (stateLock) {
+                ensureOpen();
+                ManagedEntry existing = reusableContainers.get(sessionHash);
+                if (existing != null) {
+                    if (existing.tainted) {
+                        reusableContainers.remove(sessionHash, existing);
+                        if (existing.activeHandles == 0 && !existing.removed) {
+                            existing.removed = true;
+                            pendingRemovals.add(existing.containerId);
+                        }
+                    } else if (existing.activeHandles == 0 && isExpired(existing, now)) {
+                        reusableContainers.remove(sessionHash, existing);
+                        if (!existing.removed) {
+                            existing.removed = true;
+                            pendingRemovals.add(existing.containerId);
+                        }
+                    } else {
+                        // Reserve the handle before releasing stateLock so concurrent eviction skips it.
+                        existing.activeHandles++;
+                        existing.lastUsedNanos = now;
+                        candidate = existing;
+                    }
+                }
+            }
+
+            removeAllQuietly(pendingRemovals);
+
+            if (candidate != null) {
+                boolean running = isContainerRunning(candidate.containerId);
+                List<String> staleRemovals = new ArrayList<>();
+                boolean providerClosed = false;
+                boolean reuse = false;
+                synchronized (stateLock) {
+                    if (closed) {
+                        candidate.activeHandles--;
+                        if (candidate.activeHandles == 0 && !candidate.removed) {
+                            candidate.removed = true;
+                            staleRemovals.add(candidate.containerId);
+                        }
+                        providerClosed = true;
+                    } else if (running && !candidate.tainted) {
+                        candidate.lastUsedNanos = nanoClock.getAsLong();
+                        reuse = true;
+                    } else {
+                        candidate.activeHandles--;
+                        candidate.tainted = true;
+                        reusableContainers.remove(sessionHash, candidate);
+                        if (candidate.activeHandles == 0 && !candidate.removed) {
+                            candidate.removed = true;
+                            staleRemovals.add(candidate.containerId);
+                        }
+                    }
+                }
+                removeAllQuietly(staleRemovals);
+                if (providerClosed) {
+                    throw new IllegalStateException("DockerWorkspaceProvider is closed");
+                }
+                if (reuse) {
+                    return candidate;
+                }
+            }
+
+            List<String> evicted = new ArrayList<>();
+            synchronized (stateLock) {
+                ensureOpen();
+                collectIdleAndOverflowLocked(
+                        nanoClock.getAsLong(), evicted, Math.max(0, options.maxReusableContainers() - 1));
+            }
+            removeAllQuietly(evicted);
+
+            String containerName = reusableContainerName(sessionHash);
+            String createdId = createContainer(containerName, sessionHash, cancellation);
+
+            boolean removeCreated = false;
+            ManagedEntry createdEntry;
+            synchronized (stateLock) {
+                if (closed) {
+                    removeCreated = true;
+                    createdEntry = null;
+                } else {
+                    createdEntry = new ManagedEntry(sessionHash, createdId, nanoClock.getAsLong());
+                    createdEntry.activeHandles = 1;
+                    reusableContainers.put(sessionHash, createdEntry);
+                }
+            }
+            if (removeCreated) {
+                removeContainerQuietly(createdId);
+                throw new IllegalStateException("DockerWorkspaceProvider is closed");
+            }
+            return createdEntry;
+        } finally {
+            unlockSession(sessionHash, slot);
         }
     }
 
-    private String acquireReusableContainer(String sessionHash, CancellationToken cancellation) {
-        synchronized (lifecycleLock) {
-            ensureOpen();
-            String existing = reusableContainers.get(sessionHash);
-            if (existing != null) {
-                if (isContainerRunning(existing)) {
-                    return existing;
+    /** Marks a reusable container tainted and detaches it so no subsequent acquire reuses it. */
+    private void markContainerTainted(ManagedEntry entry) {
+        synchronized (stateLock) {
+            entry.tainted = true;
+            reusableContainers.remove(entry.sessionHash, entry);
+        }
+    }
+
+    /** Releases one active handle reference and removes tainted, expired, or overflow idle containers. */
+    private void releaseReusableHandle(ManagedEntry entry) {
+        List<String> toRemove = new ArrayList<>();
+        synchronized (stateLock) {
+            long now = nanoClock.getAsLong();
+            entry.activeHandles = Math.max(0, entry.activeHandles - 1);
+            entry.lastUsedNanos = now;
+            if (entry.activeHandles == 0) {
+                boolean detached = reusableContainers.get(entry.sessionHash) != entry;
+                if (entry.tainted || closed || detached || isExpired(entry, now)) {
+                    reusableContainers.remove(entry.sessionHash, entry);
+                    if (!entry.removed) {
+                        entry.removed = true;
+                        toRemove.add(entry.containerId);
+                    }
                 }
-                reusableContainers.remove(sessionHash, existing);
-                removeContainerQuietly(existing);
             }
-            String containerName = reusableContainerName(sessionHash);
-            String createdId = createContainer(containerName, sessionHash, cancellation);
-            reusableContainers.put(sessionHash, createdId);
-            return createdId;
+            collectIdleAndOverflowLocked(now, toRemove, options.maxReusableContainers());
+        }
+        removeAllQuietly(toRemove);
+    }
+
+    /**
+     * Collects expired, tainted, and least-recently-used idle containers while leaving every
+     * actively referenced container untouched.
+     */
+    private void collectIdleAndOverflowLocked(long nowNanos, List<String> toRemove, int targetSize) {
+        Iterator<ManagedEntry> iterator = reusableContainers.values().iterator();
+        while (iterator.hasNext()) {
+            ManagedEntry entry = iterator.next();
+            if (entry.activeHandles == 0 && (entry.tainted || isExpired(entry, nowNanos))) {
+                iterator.remove();
+                if (!entry.removed) {
+                    entry.removed = true;
+                    toRemove.add(entry.containerId);
+                }
+            }
+        }
+        while (reusableContainers.size() > targetSize) {
+            ManagedEntry lru = null;
+            for (ManagedEntry entry : reusableContainers.values()) {
+                if (entry.activeHandles == 0
+                        && (lru == null || (entry.lastUsedNanos - lru.lastUsedNanos) < 0L)) {
+                    lru = entry;
+                }
+            }
+            if (lru == null) {
+                // Every remaining container has active handles; never evict a container in use.
+                break;
+            }
+            reusableContainers.remove(lru.sessionHash, lru);
+            if (!lru.removed) {
+                lru.removed = true;
+                toRemove.add(lru.containerId);
+            }
+        }
+    }
+
+    private boolean isExpired(ManagedEntry entry, long nowNanos) {
+        return (nowNanos - entry.lastUsedNanos) >= idleTtlNanos;
+    }
+
+    private SessionLockSlot lockSession(String sessionHash) {
+        SessionLockSlot slot;
+        synchronized (stateLock) {
+            slot = sessionLocks.computeIfAbsent(sessionHash, ignored -> new SessionLockSlot());
+            slot.waiters++;
+        }
+        slot.lock.lock();
+        return slot;
+    }
+
+    private void unlockSession(String sessionHash, SessionLockSlot slot) {
+        slot.lock.unlock();
+        synchronized (stateLock) {
+            slot.waiters--;
+            if (slot.waiters == 0) {
+                sessionLocks.remove(sessionHash, slot);
+            }
         }
     }
 
@@ -199,13 +511,15 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
     }
 
     /**
-     * Launches a detached container with configured resource caps and hashed session label.
+     * Launches a detached container with hardening flags, bounded tmpfs mounts in read-only mode,
+     * resource caps, and namespace/owner/session labels.
      *
      * <p>The keep-alive script is a fixed POSIX literal with zero interpolated input so container
      * startup stays immune to shell injection across Alpine, Debian, and Ubuntu images.
      */
     private String createContainer(
             String containerName, String sessionHash, CancellationToken cancellation) {
+        DockerSecurityPolicy security = options.securityPolicy();
         List<String> argv = new ArrayList<>();
         argv.add(options.dockerBinary());
         argv.add("run");
@@ -218,16 +532,21 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
         argv.add(options.cpus());
         argv.add("--memory");
         argv.add(options.memory());
+        argv.add("--cap-drop=ALL");
+        argv.add("--security-opt=no-new-privileges:true");
+        argv.add("--pids-limit=" + security.pidsLimit());
         argv.add("--workdir");
         argv.add(options.workspaceDir());
-        if (options.readOnlyRootfs()) {
+        if (security.readOnlyRootfs()) {
             argv.add("--read-only");
             argv.add("--tmpfs");
-            argv.add(options.workspaceDir() + ":rw,nosuid,nodev");
+            argv.add(options.workspaceDir() + ":rw,nosuid,nodev,size=" + security.workspaceTmpfsBytes());
+            argv.add("--tmpfs");
+            argv.add("/tmp:rw,nosuid,nodev,size=" + security.temporaryDirectoryBytes());
         }
-        if (options.containerUser() != null) {
+        if (security.containerUser() != null) {
             argv.add("--user");
-            argv.add(options.containerUser());
+            argv.add(security.containerUser());
         }
         for (Map.Entry<String, String> entry : options.env().entrySet()) {
             argv.add("--env");
@@ -235,6 +554,8 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
         }
         argv.add("--label");
         argv.add("ja.managed=true");
+        argv.add("--label");
+        argv.add("ja.namespace=" + options.namespace());
         argv.add("--label");
         argv.add("ja.owner=" + providerInstanceId);
         argv.add("--label");
@@ -288,10 +609,16 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
         return returnedId;
     }
 
+    private void removeAllQuietly(List<String> containerIds) {
+        for (String containerId : containerIds) {
+            removeContainerQuietly(containerId);
+        }
+    }
+
     /** Removes a container forcefully; failures are logged without blocking other cleanups. */
-    private void removeContainerQuietly(String containerId) {
+    private boolean removeContainerQuietly(String containerId) {
         if (containerId == null || containerId.isBlank() || containerId.startsWith("-")) {
-            return;
+            return false;
         }
         try {
             List<String> argv = List.of(options.dockerBinary(), "rm", "-f", containerId);
@@ -308,10 +635,58 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
                         result.exitCode(),
                         result.timedOut(),
                         summarizeError(result.stderrUtf8()));
+                return false;
             }
+            return true;
         } catch (RuntimeException error) {
             LOG.warn("Error removing Docker sandbox container {}", containerId, error);
+            return false;
         }
+    }
+
+    private static List<ManagedContainerInfo> parseManagedContainers(String output) {
+        List<ManagedContainerInfo> containers = new ArrayList<>();
+        if (output == null || output.isBlank()) {
+            return List.of();
+        }
+        for (String rawLine : output.split("\\R")) {
+            if (rawLine.isBlank()) {
+                continue;
+            }
+            String[] fields = rawLine.split("\t", -1);
+            if (fields.length != 6) {
+                throw WorkspaceException.ioFailure(
+                        "Malformed docker ps output line for managed container listing", null);
+            }
+            String id = fields[0].trim();
+            String name = fields[1].trim();
+            String namespace = fields[2].trim();
+            String owner = fields[3].trim();
+            String hash = fields[4].trim();
+            boolean running = "running".equalsIgnoreCase(fields[5].trim());
+            containers.add(new ManagedContainerInfo(id, name, namespace, owner, hash, running));
+        }
+        return List.copyOf(containers);
+    }
+
+    private static List<String> parseContainerIds(String output) {
+        List<String> ids = new ArrayList<>();
+        if (output == null || output.isBlank()) {
+            return List.of();
+        }
+        for (String rawLine : output.split("\\R")) {
+            String trimmed = rawLine.trim();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            if (!SAFE_CONTAINER_ID.matcher(trimmed).matches()) {
+                throw WorkspaceException.ioFailure(
+                        "Docker returned an invalid container identifier while querying owned containers",
+                        null);
+            }
+            ids.add(trimmed);
+        }
+        return List.copyOf(ids);
     }
 
     private String reusableContainerName(String sessionHash) {
@@ -333,6 +708,14 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
 
     private static String newInstanceId() {
         return UUID.randomUUID().toString().replace("-", "").substring(0, INSTANCE_ID_LENGTH);
+    }
+
+    private static long safeToNanos(Duration duration) {
+        try {
+            return duration.toNanos();
+        } catch (ArithmeticException overflow) {
+            return Long.MAX_VALUE;
+        }
     }
 
     /**
@@ -371,5 +754,25 @@ public final class DockerWorkspaceProvider implements WorkspaceProvider {
         }
         String trimmed = stderr.trim();
         return trimmed.length() > 512 ? trimmed.substring(0, 512) + "..." : trimmed;
+    }
+
+    private static final class SessionLockSlot {
+        private final ReentrantLock lock = new ReentrantLock();
+        private int waiters;
+    }
+
+    private static final class ManagedEntry {
+        private final String sessionHash;
+        private final String containerId;
+        private int activeHandles;
+        private long lastUsedNanos;
+        private boolean tainted;
+        private boolean removed;
+
+        private ManagedEntry(String sessionHash, String containerId, long nowNanos) {
+            this.sessionHash = sessionHash;
+            this.containerId = containerId;
+            this.lastUsedNanos = nowNanos;
+        }
     }
 }

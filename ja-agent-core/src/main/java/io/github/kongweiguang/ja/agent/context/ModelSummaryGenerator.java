@@ -12,12 +12,17 @@ import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.model.Usage;
 import io.github.kongweiguang.ja.ai.model.UserMessage;
 import io.github.kongweiguang.ja.ai.spi.ModelProvider;
+import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
+import io.github.kongweiguang.ja.ai.stream.EventStream;
+import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Model-backed structured rolling summary generator with strict validation and deterministic fallback.
@@ -184,10 +189,7 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
 
             AssistantMessage response;
             try {
-                response = provider.stream(request, cancellation)
-                        .result()
-                        .toCompletableFuture()
-                        .join();
+                response = invokeModel(request, cancellation);
             } catch (CompletionException error) {
                 Throwable cause = error.getCause() == null ? error : error.getCause();
                 if (isCancellation(cancellation, cause)) {
@@ -195,6 +197,11 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
                 }
                 return fallbackOutput(input, cancellation, totalUsage);
             } catch (JaException error) {
+                if (isCancellation(cancellation, error)) {
+                    throw asCancellation(cancellation, error);
+                }
+                return fallbackOutput(input, cancellation, totalUsage);
+            } catch (RuntimeException error) {
                 if (isCancellation(cancellation, error)) {
                     throw asCancellation(cancellation, error);
                 }
@@ -318,6 +325,63 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
         SummaryOutput output = fallback.summarize(input, cancellation);
         Usage combined = accumulatedUsage.plus(output.usage());
         return new SummaryOutput(output.summary(), "deterministic-fallback", combined);
+    }
+
+    /**
+     * Consumes a summary completion via the synchronous {@link ModelEventSink} while racing
+     * completion against cooperative cancellation so deadline expirations abort immediately even
+     * if an upstream provider stalls.
+     */
+    private AssistantMessage invokeModel(CompletionRequest request, CancellationToken cancellation) {
+        AtomicReference<AssistantMessage> doneMessage = new AtomicReference<>();
+        AtomicReference<Throwable> sinkError = new AtomicReference<>();
+        ModelEventSink sink = event -> {
+            if (event instanceof AssistantMessageEvent.Done done) {
+                doneMessage.set(done.message());
+            } else if (event instanceof AssistantMessageEvent.Error errorEvent) {
+                sinkError.set(errorEvent.cause());
+            }
+        };
+        EventStream<AssistantMessageEvent, AssistantMessage> stream =
+                provider.stream(request, cancellation, sink);
+        CompletableFuture<AssistantMessage> resultFuture = stream.result().toCompletableFuture();
+        CompletableFuture<AssistantMessage> cancelGate = new CompletableFuture<>();
+        AutoCloseable cancelReg = cancellation.onCancel(
+                () -> cancelGate.completeExceptionally(asCancellation(cancellation, null)));
+        try {
+            AssistantMessage streamResult = CompletableFuture.anyOf(resultFuture, cancelGate)
+                    .thenApply(AssistantMessage.class::cast)
+                    .join();
+            Throwable error = sinkError.get();
+            if (error != null) {
+                if (isCancellation(cancellation, error)) {
+                    throw asCancellation(cancellation, error);
+                }
+                if (error instanceof RuntimeException runtime) {
+                    throw runtime;
+                }
+                throw JaException.internalError("Model summary stream failed", error);
+            }
+            return doneMessage.get() != null ? doneMessage.get() : streamResult;
+        } finally {
+            closeQuietly(cancelReg);
+            if (cancellation.isCancelled() && !resultFuture.isDone()) {
+                resultFuture.cancel(true);
+            }
+            closeQuietly(stream);
+        }
+    }
+
+    /** Closes cancellation registrations and streams without masking the summary outcome. */
+    private static void closeQuietly(AutoCloseable closeable) {
+        if (closeable == null) {
+            return;
+        }
+        try {
+            closeable.close();
+        } catch (Exception ignored) {
+            // Cleanup failure must not mask the summary result or cancellation.
+        }
     }
 
     /** Checks whether a failure represents cooperative cancellation rather than a provider error. */

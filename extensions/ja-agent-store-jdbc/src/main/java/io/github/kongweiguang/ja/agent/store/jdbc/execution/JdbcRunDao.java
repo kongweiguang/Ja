@@ -6,18 +6,26 @@ import io.github.kongweiguang.ja.agent.run.ExecutionFence;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
+import io.github.kongweiguang.ja.agent.store.CancellationIntent;
+import io.github.kongweiguang.ja.agent.store.RecoveryCursor;
+import io.github.kongweiguang.ja.agent.store.RunStatus;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
-import io.github.kongweiguang.ja.ai.error.JaException;
-import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.agent.store.jdbc.JdbcCodec;
 import io.github.kongweiguang.ja.agent.store.jdbc.JdbcValues;
+import io.github.kongweiguang.ja.ai.error.JaException;
+import io.github.kongweiguang.ja.ai.json.JsonObject;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -32,13 +40,20 @@ import java.util.Optional;
  * @author kongweiguang
  */
 public final class JdbcRunDao {
+    private static final int STATUS_QUERY_CHUNK_SIZE = 256;
+
     private static final String SELECT_RUN_COLUMNS =
             "tenant_id, user_id, session_id, run_id, run_state, execution_phase, run_revision, "
                     + "owner_id, generation, lease_until_ms, first_entry_id, final_entry_id, "
                     + "parent_session_id, parent_run_id, subrun_depth, output_contract_id, "
                     + "output_contract_fingerprint, profile_json, accounting_json, "
-                    + "terminal_result_json, error_code, error_message, "
+                    + "terminal_result_json, error_code, error_message, cancellation_json, "
                     + "created_at_ms, updated_at_ms, completed_at_ms";
+
+    private static final String SELECT_RUN_STATUS_COLUMNS =
+            "tenant_id, user_id, session_id, run_id, run_state, run_revision, "
+                    + "owner_id, generation, lease_until_ms, cancellation_json, "
+                    + "updated_at_ms, completed_at_ms";
 
     private static final String SELECT_OPERATION =
             "SELECT request_fingerprint, run_id FROM ja_operation "
@@ -58,14 +73,32 @@ public final class JdbcRunDao {
                     + "final_entry_id, parent_session_id, parent_run_id, subrun_depth, "
                     + "output_contract_id, output_contract_fingerprint, profile_json, "
                     + "accounting_json, terminal_result_json, error_code, error_message, "
-                    + "created_at_ms, updated_at_ms, completed_at_ms"
-                    + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                    + "cancellation_json, created_at_ms, updated_at_ms, completed_at_ms"
+                    + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
     private static final String UPDATE_RUN =
             "UPDATE ja_run SET run_state = ?, execution_phase = ?, run_revision = ?, "
                     + "owner_id = ?, generation = ?, lease_until_ms = ?, first_entry_id = ?, "
                     + "final_entry_id = ?, accounting_json = ?, terminal_result_json = ?, "
-                    + "error_code = ?, error_message = ?, updated_at_ms = ?, completed_at_ms = ? "
+                    + "error_code = ?, error_message = ?, cancellation_json = ?, "
+                    + "updated_at_ms = ?, completed_at_ms = ? "
+                    + "WHERE tenant_id = ? AND user_id = ? AND session_id = ? AND run_id = ?";
+
+    /**
+     * Records a durable cancellation intent without mutating ownership, fencing generation, lease
+     * expiry, or {@code run_revision}, preserving in-flight non-{@code SAFE} tool result commits.
+     */
+    private static final String UPDATE_CANCELLATION_INTENT =
+            "UPDATE ja_run SET cancellation_json = ?, updated_at_ms = ? "
+                    + "WHERE tenant_id = ? AND user_id = ? AND session_id = ? AND run_id = ?";
+
+    /**
+     * Converges an unleased {@code ACCEPTED} or {@code SUSPENDED} run directly to
+     * {@code CANCELLED} while leaving the monotonic {@code generation} counter intact.
+     */
+    private static final String CONVERGE_CANCELLED =
+            "UPDATE ja_run SET run_state = 'CANCELLED', owner_id = NULL, lease_until_ms = NULL, "
+                    + "cancellation_json = ?, updated_at_ms = ?, completed_at_ms = ? "
                     + "WHERE tenant_id = ? AND user_id = ? AND session_id = ? AND run_id = ?";
 
     private static final String SELECT_RUN_BY_KEY =
@@ -97,6 +130,24 @@ public final class JdbcRunDao {
             "SELECT 1 FROM ja_run WHERE tenant_id = ? AND user_id = ? AND session_id = ? "
                     + "AND run_state NOT IN ('COMPLETED', 'CANCELLED', 'FAILED') LIMIT 1";
 
+    private static final String EXISTS_BLOCKED_CHILD_OUTSIDE_SESSION =
+            "SELECT 1 FROM ja_run parent "
+                    + "INNER JOIN ja_run child "
+                    + "ON child.tenant_id = parent.tenant_id "
+                    + "AND child.user_id = parent.user_id "
+                    + "AND child.parent_session_id = parent.session_id "
+                    + "AND child.parent_run_id = parent.run_id "
+                    + "INNER JOIN ja_session child_session "
+                    + "ON child_session.tenant_id = child.tenant_id "
+                    + "AND child_session.user_id = child.user_id "
+                    + "AND child_session.session_id = child.session_id "
+                    + "WHERE parent.tenant_id = ? AND parent.user_id = ? AND parent.session_id = ? "
+                    + "AND child.session_id <> parent.session_id "
+                    + "AND (child.run_state NOT IN ('COMPLETED', 'CANCELLED', 'FAILED') "
+                    + "OR child_session.archived_at_ms IS NULL "
+                    + "OR child_session.archived_at_ms >= ?) "
+                    + "LIMIT 1";
+
     private static final String RENEW_LEASE =
             "UPDATE ja_run SET lease_until_ms = ?, updated_at_ms = ? "
                     + "WHERE tenant_id = ? AND user_id = ? AND session_id = ? AND run_id = ? "
@@ -104,9 +155,8 @@ public final class JdbcRunDao {
                     + "AND (lease_until_ms IS NOT NULL AND lease_until_ms > ?) "
                     + "AND run_state NOT IN ('COMPLETED', 'CANCELLED', 'FAILED')";
 
-    private static final String SELECT_RECOVERABLE =
-            "SELECT " + SELECT_RUN_COLUMNS + " FROM ja_run r "
-                    + "WHERE (r.lease_until_ms IS NULL OR r.lease_until_ms <= ?) "
+    private static final String RECOVERABLE_PREDICATE =
+            "(r.lease_until_ms IS NULL OR r.lease_until_ms <= ?) "
                     + "AND (r.run_state IN ('ACCEPTED', 'RUNNING', 'CANCEL_REQUESTED') "
                     + "OR (r.run_state = 'SUSPENDED' AND EXISTS ("
                     + "SELECT 1 FROM ja_suspension s "
@@ -117,25 +167,25 @@ public final class JdbcRunDao {
                     + "SELECT 1 FROM ja_suspension s2 "
                     + "WHERE s2.tenant_id = r.tenant_id AND s2.user_id = r.user_id "
                     + "AND s2.session_id = r.session_id AND s2.run_id = r.run_id "
-                    + "AND s2.suspension_state = 'OPEN'))) "
-                    + "ORDER BY r.run_id ASC LIMIT ?";
+                    + "AND s2.suspension_state = 'OPEN'))) ";
+
+    private static final String RECOVERABLE_ORDER =
+            "ORDER BY r.run_id ASC, r.tenant_id ASC, r.user_id ASC, r.session_id ASC LIMIT ?";
+
+    private static final String SELECT_RECOVERABLE =
+            "SELECT " + SELECT_RUN_COLUMNS + " FROM ja_run r "
+                    + "WHERE " + RECOVERABLE_PREDICATE
+                    + RECOVERABLE_ORDER;
 
     private static final String SELECT_RECOVERABLE_AFTER =
             "SELECT " + SELECT_RUN_COLUMNS + " FROM ja_run r "
-                    + "WHERE r.run_id > ? "
-                    + "AND (r.lease_until_ms IS NULL OR r.lease_until_ms <= ?) "
-                    + "AND (r.run_state IN ('ACCEPTED', 'RUNNING', 'CANCEL_REQUESTED') "
-                    + "OR (r.run_state = 'SUSPENDED' AND EXISTS ("
-                    + "SELECT 1 FROM ja_suspension s "
-                    + "WHERE s.tenant_id = r.tenant_id AND s.user_id = r.user_id "
-                    + "AND s.session_id = r.session_id AND s.run_id = r.run_id "
-                    + "AND s.suspension_state IN ('READY', 'CANCELLED')) "
-                    + "AND NOT EXISTS ("
-                    + "SELECT 1 FROM ja_suspension s2 "
-                    + "WHERE s2.tenant_id = r.tenant_id AND s2.user_id = r.user_id "
-                    + "AND s2.session_id = r.session_id AND s2.run_id = r.run_id "
-                    + "AND s2.suspension_state = 'OPEN'))) "
-                    + "ORDER BY r.run_id ASC LIMIT ?";
+                    + "WHERE " + RECOVERABLE_PREDICATE
+                    + "AND (r.run_id > ? "
+                    + "OR (r.run_id = ? AND r.tenant_id > ?) "
+                    + "OR (r.run_id = ? AND r.tenant_id = ? AND r.user_id > ?) "
+                    + "OR (r.run_id = ? AND r.tenant_id = ? AND r.user_id = ? "
+                    + "AND r.session_id > ?)) "
+                    + RECOVERABLE_ORDER;
 
     private final JdbcCodec codec;
 
@@ -219,9 +269,15 @@ public final class JdbcRunDao {
                             : codec.encodeJsonObject(run.terminalResultJson()));
             JdbcValues.setNullableString(statement, 21, run.errorCode());
             JdbcValues.setNullableString(statement, 22, run.errorMessage());
-            statement.setLong(23, run.createdAt().toEpochMilli());
-            statement.setLong(24, run.updatedAt().toEpochMilli());
-            JdbcValues.setNullableInstantMs(statement, 25, run.completedAt());
+            JdbcValues.setNullableString(
+                    statement,
+                    23,
+                    run.cancellation() == null
+                            ? null
+                            : codec.encodeCancellationIntent(run.cancellation()));
+            statement.setLong(24, run.createdAt().toEpochMilli());
+            statement.setLong(25, run.updatedAt().toEpochMilli());
+            JdbcValues.setNullableInstantMs(statement, 26, run.completedAt());
             statement.executeUpdate();
         }
     }
@@ -255,13 +311,111 @@ public final class JdbcRunDao {
                             : codec.encodeJsonObject(run.terminalResultJson()));
             JdbcValues.setNullableString(statement, 11, run.errorCode());
             JdbcValues.setNullableString(statement, 12, run.errorMessage());
-            statement.setLong(13, run.updatedAt().toEpochMilli());
-            JdbcValues.setNullableInstantMs(statement, 14, run.completedAt());
-            JdbcValues.bindRunKey(statement, 15, run.key());
+            JdbcValues.setNullableString(
+                    statement,
+                    13,
+                    run.cancellation() == null
+                            ? null
+                            : codec.encodeCancellationIntent(run.cancellation()));
+            statement.setLong(14, run.updatedAt().toEpochMilli());
+            JdbcValues.setNullableInstantMs(statement, 15, run.completedAt());
+            JdbcValues.bindRunKey(statement, 16, run.key());
             if (statement.executeUpdate() != 1) {
                 throw new IllegalStateException("Run row disappeared during update: " + run.runId());
             }
         }
+    }
+
+    /**
+     * Persists a monotonic {@link CancellationIntent} without touching {@code owner_id},
+     * {@code generation}, {@code lease_until_ms}, {@code run_revision}, or {@code run_state}.
+     */
+    public void updateCancellationIntent(
+            Connection connection, RunKey runKey, CancellationIntent intent, Instant now)
+            throws SQLException {
+        Objects.requireNonNull(runKey, "runKey");
+        Objects.requireNonNull(intent, "intent");
+        Objects.requireNonNull(now, "now");
+        try (PreparedStatement statement = connection.prepareStatement(UPDATE_CANCELLATION_INTENT)) {
+            statement.setString(1, codec.encodeCancellationIntent(intent));
+            statement.setLong(2, now.toEpochMilli());
+            JdbcValues.bindRunKey(statement, 3, runKey);
+            if (statement.executeUpdate() != 1) {
+                throw new IllegalStateException(
+                        "Run row disappeared during cancellation intent update: " + runKey.runId());
+            }
+        }
+    }
+
+    /**
+     * Converges an unleased {@code ACCEPTED} or {@code SUSPENDED} run directly to terminal
+     * {@code CANCELLED} while preserving its monotonic fencing {@code generation}.
+     */
+    public void convergeCancelled(
+            Connection connection, RunKey runKey, CancellationIntent intent, Instant now)
+            throws SQLException {
+        Objects.requireNonNull(runKey, "runKey");
+        Objects.requireNonNull(intent, "intent");
+        Objects.requireNonNull(now, "now");
+        try (PreparedStatement statement = connection.prepareStatement(CONVERGE_CANCELLED)) {
+            statement.setString(1, codec.encodeCancellationIntent(intent));
+            statement.setLong(2, now.toEpochMilli());
+            statement.setLong(3, now.toEpochMilli());
+            JdbcValues.bindRunKey(statement, 4, runKey);
+            if (statement.executeUpdate() != 1) {
+                throw new IllegalStateException(
+                        "Run row disappeared during cancel convergence: " + runKey.runId());
+            }
+        }
+    }
+
+    /**
+     * Batch-loads lightweight {@link RunStatus} projections in bounded chunks, omitting frozen
+     * profile snapshots, accounting blobs, error messages, and terminal payloads.
+     */
+    public Map<RunKey, RunStatus> findRunStatuses(Connection connection, Collection<RunKey> keys)
+            throws SQLException {
+        Objects.requireNonNull(keys, "keys");
+        if (keys.isEmpty()) {
+            return Map.of();
+        }
+        LinkedHashSet<RunKey> unique = new LinkedHashSet<>(keys.size());
+        for (RunKey key : keys) {
+            unique.add(Objects.requireNonNull(key, "runKey"));
+        }
+        List<RunKey> ordered = new ArrayList<>(unique);
+        Map<RunKey, RunStatus> result = new LinkedHashMap<>(ordered.size());
+        for (int start = 0; start < ordered.size(); start += STATUS_QUERY_CHUNK_SIZE) {
+            int end = Math.min(start + STATUS_QUERY_CHUNK_SIZE, ordered.size());
+            List<RunKey> chunk = ordered.subList(start, end);
+            String sql = buildRunStatusesSql(chunk.size());
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                int param = 1;
+                for (RunKey key : chunk) {
+                    JdbcValues.bindRunKey(statement, param, key);
+                    param += 4;
+                }
+                try (ResultSet rows = statement.executeQuery()) {
+                    while (rows.next()) {
+                        RunStatus status = mapStatus(rows);
+                        result.put(status.runKey(), status);
+                    }
+                }
+            }
+        }
+        return Collections.unmodifiableMap(result);
+    }
+
+    private static String buildRunStatusesSql(int batchSize) {
+        StringBuilder sql = new StringBuilder(128 + batchSize * 68);
+        sql.append("SELECT ").append(SELECT_RUN_STATUS_COLUMNS).append(" FROM ja_run WHERE ");
+        for (int i = 0; i < batchSize; i++) {
+            if (i > 0) {
+                sql.append(" OR ");
+            }
+            sql.append("(tenant_id = ? AND user_id = ? AND session_id = ? AND run_id = ?)");
+        }
+        return sql.toString();
     }
 
     /** Reads one run without locking. */
@@ -335,6 +489,26 @@ public final class JdbcRunDao {
         }
     }
 
+    /**
+     * Returns {@code true} when any run in {@code parentSessionKey} acts as parent to a child run
+     * in another session that is still non-terminal, unarchived, or archived at/after
+     * {@code cutoff}.
+     */
+    public boolean hasBlockedChildOutsideSession(
+            Connection connection, SessionKey parentSessionKey, Instant cutoff)
+            throws SQLException {
+        Objects.requireNonNull(parentSessionKey, "parentSessionKey");
+        Objects.requireNonNull(cutoff, "cutoff");
+        try (PreparedStatement statement = connection.prepareStatement(
+                EXISTS_BLOCKED_CHILD_OUTSIDE_SESSION)) {
+            JdbcValues.bindSessionKey(statement, 1, parentSessionKey);
+            statement.setLong(4, cutoff.toEpochMilli());
+            try (ResultSet rows = statement.executeQuery()) {
+                return rows.next();
+            }
+        }
+    }
+
     /** Renews an active, unexpired execution lease strictly matching owner id and fencing generation. */
     public boolean renew(
             Connection connection,
@@ -358,11 +532,13 @@ public final class JdbcRunDao {
     }
 
     /**
-     * Scans runs eligible for lease claim or recovery ordered deterministically by {@code run_id}
-     * with keyset pagination so older partitions never starve.
+     * Scans runs eligible for lease claim or recovery ordered deterministically by
+     * {@code (run_id, tenant_id, user_id, session_id)} with composite keyset pagination so
+     * partitions sharing local run identifiers never skip rows.
      */
     public List<StoredRun> findRecoverable(
-            Connection connection, Instant now, int limit, String afterRunId) throws SQLException {
+            Connection connection, Instant now, int limit, RecoveryCursor after)
+            throws SQLException {
         Objects.requireNonNull(now, "now");
         if (limit < 0) {
             throw JaException.invalidArgument("limit cannot be negative");
@@ -370,16 +546,24 @@ public final class JdbcRunDao {
         if (limit == 0) {
             return List.of();
         }
-        String sql = afterRunId == null ? SELECT_RECOVERABLE : SELECT_RECOVERABLE_AFTER;
+        String sql = after == null ? SELECT_RECOVERABLE : SELECT_RECOVERABLE_AFTER;
         List<StoredRun> matches = new ArrayList<>();
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
-            if (afterRunId == null) {
-                statement.setLong(1, now.toEpochMilli());
+            statement.setLong(1, now.toEpochMilli());
+            if (after == null) {
                 statement.setInt(2, limit);
             } else {
-                statement.setString(1, afterRunId);
-                statement.setLong(2, now.toEpochMilli());
-                statement.setInt(3, limit);
+                statement.setString(2, after.runId());
+                statement.setString(3, after.runId());
+                statement.setString(4, after.tenantId());
+                statement.setString(5, after.runId());
+                statement.setString(6, after.tenantId());
+                statement.setString(7, after.userId());
+                statement.setString(8, after.runId());
+                statement.setString(9, after.tenantId());
+                statement.setString(10, after.userId());
+                statement.setString(11, after.sessionId());
+                statement.setInt(12, limit);
             }
             try (ResultSet rows = statement.executeQuery()) {
                 while (rows.next()) {
@@ -413,6 +597,10 @@ public final class JdbcRunDao {
         JsonObject terminalResult = terminalJson == null
                 ? null
                 : codec.decodeJsonObject(terminalJson);
+        String cancellationJson = JdbcValues.readLargeText(row, "cancellation_json");
+        CancellationIntent cancellation = cancellationJson == null
+                ? null
+                : codec.decodeCancellationIntent(cancellationJson);
         StoredRun run = new StoredRun(
                 JdbcValues.readRunKey(row),
                 RunState.valueOf(row.getString("run_state")),
@@ -433,8 +621,30 @@ public final class JdbcRunDao {
                 terminalResult,
                 JdbcValues.getInstantMs(row, "created_at_ms"),
                 JdbcValues.getInstantMs(row, "updated_at_ms"),
-                JdbcValues.getNullableInstantMs(row, "completed_at_ms"));
+                JdbcValues.getNullableInstantMs(row, "completed_at_ms"),
+                cancellation);
         return new RunRecord(run, rawGeneration);
+    }
+
+    private RunStatus mapStatus(ResultSet row) throws SQLException {
+        String ownerId = row.getString("owner_id");
+        long rawGeneration = row.getLong("generation");
+        Instant leaseUntil = JdbcValues.getNullableInstantMs(row, "lease_until_ms");
+        ExecutionFence fence = ownerId != null && leaseUntil != null
+                ? new ExecutionFence(ownerId, rawGeneration, leaseUntil)
+                : null;
+        String cancellationJson = JdbcValues.readLargeText(row, "cancellation_json");
+        CancellationIntent cancellation = cancellationJson == null
+                ? null
+                : codec.decodeCancellationIntent(cancellationJson);
+        return new RunStatus(
+                JdbcValues.readRunKey(row),
+                RunState.valueOf(row.getString("run_state")),
+                row.getLong("run_revision"),
+                fence,
+                cancellation,
+                JdbcValues.getInstantMs(row, "updated_at_ms"),
+                JdbcValues.getNullableInstantMs(row, "completed_at_ms"));
     }
 
     /** Stored idempotency binding pairing a request fingerprint with its run id. */

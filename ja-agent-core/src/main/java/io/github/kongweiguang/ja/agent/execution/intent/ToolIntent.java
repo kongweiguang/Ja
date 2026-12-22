@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.agent.execution.intent;
 
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
+import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
 import java.time.Instant;
@@ -33,6 +34,7 @@ import java.util.Objects;
  * @param resolutionActor optional actor who manually resolved an unknown outcome
  * @param resolutionReason optional rationale recorded during manual resolution
  * @param updatedAt last state update timestamp
+ * @param origin authoritative tool origin captured at preflight to detect source drift on resume
  */
 public record ToolIntent(
         RunKey run,
@@ -50,7 +52,8 @@ public record ToolIntent(
         ToolResult result,
         String resolutionActor,
         String resolutionReason,
-        Instant updatedAt) {
+        Instant updatedAt,
+        ToolOrigin origin) {
 
     /** Validates required invariants so corrupted intents cannot enter or leave the ledger. */
     public ToolIntent {
@@ -69,6 +72,48 @@ public record ToolIntent(
             throw new IllegalArgumentException("generation cannot be negative");
         }
         Objects.requireNonNull(updatedAt, "updatedAt");
+        Objects.requireNonNull(origin, "origin");
+    }
+
+    /**
+     * Backward-compatible constructor defaulting {@code origin} to {@link ToolOrigin#local()} until
+     * callers pass the concrete tool origin from preflight or storage decoding.
+     */
+    public ToolIntent(
+            RunKey run,
+            String batchId,
+            int callIndex,
+            String toolCallId,
+            String toolName,
+            JsonObject arguments,
+            String toolFingerprint,
+            ReplayPolicy replayPolicy,
+            String executionKey,
+            ToolIntentState state,
+            int attempt,
+            long generation,
+            ToolResult result,
+            String resolutionActor,
+            String resolutionReason,
+            Instant updatedAt) {
+        this(
+                run,
+                batchId,
+                callIndex,
+                toolCallId,
+                toolName,
+                arguments,
+                toolFingerprint,
+                replayPolicy,
+                executionKey,
+                state,
+                attempt,
+                generation,
+                result,
+                resolutionActor,
+                resolutionReason,
+                updatedAt,
+                ToolOrigin.local());
     }
 
     /** Returns the stable composite identifier for this intent within its run. */

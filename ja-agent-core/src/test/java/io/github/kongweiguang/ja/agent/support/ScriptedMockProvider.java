@@ -10,6 +10,7 @@ import io.github.kongweiguang.ja.ai.spi.ModelProvider;
 import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
+import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 import io.github.kongweiguang.ja.ai.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.provider.MockModelProvider;
 import java.time.Duration;
@@ -74,11 +75,11 @@ public final class ScriptedMockProvider implements ModelProvider {
     /** Delegates each request to a different mock so scripts map to turns rather than content blocks. */
     @Override
     public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-            CompletionRequest request, CancellationToken cancellation) {
+            CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
         MockModelProvider script = scripts.poll();
         if (script == null) {
             script = new MockModelProvider();
         }
-        return script.stream(request, cancellation);
+        return script.stream(request, cancellation, sink);
     }
 }

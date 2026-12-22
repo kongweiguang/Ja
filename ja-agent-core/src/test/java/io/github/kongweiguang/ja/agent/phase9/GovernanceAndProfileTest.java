@@ -239,20 +239,32 @@ class GovernanceAndProfileTest {
         BudgetTracker tracker = new BudgetTracker(
                 budget, RunAccounting.ZERO, estimator, clock, clock.instant());
 
-        BudgetReservation r1 = tracker.reserve(30L, 10L, 1, 0);
+        ModelRef m1 = ModelRef.mock("m1");
+        BudgetReservation r1 = tracker.reserveModel(m1, 30L, 10L);
         RunAccounting afterSettle = tracker.settle(
-                r1, ModelRef.mock("m1"), new Usage(25L, 10L, 0L, 0L, 0L, 35L), 1, 0);
+                r1, m1, new Usage(25L, 10L, 0L, 0L, 0L, 35L), 1, 0);
         assertEquals(1, afterSettle.modelCalls());
         assertEquals(35L, afterSettle.consumedUsage().totalTokens());
         assertEquals(0, new BigDecimal("0.60").compareTo(afterSettle.estimatedCost().amount()));
 
-        // Oversized reservation fails atomically with BUDGET_EXCEEDED without mutating state.
-        JaException tooBig = assertThrows(JaException.class, () -> tracker.reserve(80L, 0L, 1, 0));
+        // Oversized token reservation fails atomically with BUDGET_EXCEEDED without mutating state.
+        JaException tooBig = assertThrows(JaException.class, () -> tracker.reserveModel(m1, 80L, 0L));
         assertEquals(JaErrorCode.BUDGET_EXCEEDED, tooBig.errorCode());
 
+        // Strict pre-call cost projection rejects a second 0.60 USD call (0.60 + 0.60 > 1.00 USD).
+        JaException overCost = assertThrows(JaException.class, () -> tracker.reserveModel(m1, 20L, 10L));
+        assertEquals(JaErrorCode.BUDGET_EXCEEDED, overCost.errorCode());
+
         // Unknown usage is flagged explicitly instead of silently recorded as zero.
-        BudgetReservation r2 = tracker.reserve(20L, 10L, 1, 0);
-        RunAccounting afterUnknown = tracker.markUnknown(r2);
+        RunBudget widerBudget = RunBudget.builder()
+                .maxModelCalls(2)
+                .maxTotalTokens(100L)
+                .maxCost(new MoneyAmount(new BigDecimal("2.00"), "USD"))
+                .build();
+        BudgetTracker unknownTracker = new BudgetTracker(
+                widerBudget, RunAccounting.ZERO, estimator, clock, clock.instant());
+        BudgetReservation r2 = unknownTracker.reserveModel(m1, 20L, 10L);
+        RunAccounting afterUnknown = unknownTracker.markUnknown(r2);
         assertTrue(afterUnknown.unknownUsagePresent());
     }
 

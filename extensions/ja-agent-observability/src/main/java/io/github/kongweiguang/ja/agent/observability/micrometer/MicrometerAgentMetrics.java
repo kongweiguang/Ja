@@ -17,6 +17,8 @@ import java.math.BigDecimal;
 import java.time.Duration;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -95,6 +97,20 @@ public final class MicrometerAgentMetrics {
     public static final String COMPACTIONS_SUMMARY_TOKENS = "ja.agent.compactions.summary.tokens";
     /** Distribution summary of observed context-window utilization ratios by estimate source. */
     public static final String CONTEXT_UTILIZATION = "ja.agent.context.utilization";
+    /** Counter of failed execution lease renewal attempts. */
+    public static final String LEASE_RENEW_FAILURES = "ja.agent.lease.renew.failures";
+    /** Timer of run recovery scan passes. */
+    public static final String RECOVERY_SCAN_DURATION = "ja.agent.recovery.scan.duration";
+    /** Gauge of recoverable runs awaiting execution after a scan pass. */
+    public static final String RECOVERY_BACKLOG = "ja.agent.recovery.backlog";
+    /** Timer of run admission wait duration tagged by bounded outcome. */
+    public static final String ADMISSION_WAIT = "ja.agent.admission.wait";
+    /** Gauge of active SSE event subscriptions. */
+    public static final String SSE_SUBSCRIPTIONS_ACTIVE = "ja.agent.sse.subscriptions.active";
+    /** Gauge of active MCP client sessions. */
+    public static final String MCP_SESSIONS_ACTIVE = "ja.agent.mcp.sessions.active";
+    /** Gauge of active sandbox containers. */
+    public static final String SANDBOX_CONTAINERS_ACTIVE = "ja.agent.sandbox.containers.active";
 
     private final MeterRegistry registry;
     private final LowCardinalityTags tags;
@@ -102,6 +118,10 @@ public final class MicrometerAgentMetrics {
     private final boolean histogramEnabled;
     private final AtomicLong activeRuns = new AtomicLong();
     private final AtomicLong waitingRuns = new AtomicLong();
+    private final GaugeState recoveryBacklog = new GaugeState();
+    private final GaugeState activeSseSubscriptions = new GaugeState();
+    private final GaugeState activeMcpSessions = new GaugeState();
+    private final GaugeState activeSandboxContainers = new GaugeState();
 
     /** Creates the metric facade using the secure default options. */
     public MicrometerAgentMetrics(MeterRegistry registry) {
@@ -109,8 +129,9 @@ public final class MicrometerAgentMetrics {
     }
 
     /**
-     * Creates the metric facade and eagerly registers the two untagged gauges when metrics are
-     * enabled. Registration failures are isolated per gauge so a partial registry still works.
+     * Creates the metric facade and eagerly registers the untagged runtime and operational gauges
+     * when metrics are enabled. Registration failures are isolated per gauge so a partial registry
+     * still works.
      */
     public MicrometerAgentMetrics(MeterRegistry registry, JaObservabilityOptions options) {
         JaObservabilityOptions effective =
@@ -122,6 +143,10 @@ public final class MicrometerAgentMetrics {
         if (metricsEnabled) {
             registerGauge(RUN_ACTIVE, activeRuns);
             registerGauge(RUN_WAITING, waitingRuns);
+            registerGauge(RECOVERY_BACKLOG, recoveryBacklog);
+            registerGauge(SSE_SUBSCRIPTIONS_ACTIVE, activeSseSubscriptions);
+            registerGauge(MCP_SESSIONS_ACTIVE, activeMcpSessions);
+            registerGauge(SANDBOX_CONTAINERS_ACTIVE, activeSandboxContainers);
         }
     }
 
@@ -129,6 +154,18 @@ public final class MicrometerAgentMetrics {
     private void registerGauge(String name, AtomicLong state) {
         try {
             Gauge.builder(name, state, AtomicLong::doubleValue)
+                    .strongReference(true)
+                    .description(name)
+                    .register(registry);
+        } catch (Throwable failure) {
+            LOGGER.debug("Failed to register Ja observability gauge {}", name, failure);
+        }
+    }
+
+    /** Registers one untagged gauge supporting either direct updates or a bound live supplier. */
+    private void registerGauge(String name, GaugeState state) {
+        try {
+            Gauge.builder(name, state, GaugeState::doubleValue)
                     .strongReference(true)
                     .description(name)
                     .register(registry);
@@ -701,8 +738,160 @@ public final class MicrometerAgentMetrics {
         value.updateAndGet(current -> current > 0L ? current - 1L : 0L);
     }
 
+    /** Records one failed execution lease renewal attempt without high-cardinality tags. */
+    public void recordLeaseRenewFailure() {
+        try {
+            if (!metricsEnabled) {
+                return;
+            }
+            Counter.builder(LEASE_RENEW_FAILURES)
+                    .description("Failed execution lease renewal attempts")
+                    .register(registry)
+                    .increment();
+        } catch (Throwable failure) {
+            LOGGER.debug("Failed to record Ja lease renewal failure metric", failure);
+        }
+    }
+
+    /** Records the wall-clock duration of one run recovery scan pass. */
+    public void recordRecoveryScan(Duration duration) {
+        try {
+            if (!metricsEnabled) {
+                return;
+            }
+            timerBuilder(RECOVERY_SCAN_DURATION)
+                    .description("Run recovery scan pass duration")
+                    .register(registry)
+                    .record(nonNegative(duration));
+        } catch (Throwable failure) {
+            LOGGER.debug("Failed to record Ja recovery scan metric", failure);
+        }
+    }
+
+    /** Records one run recovery scan pass duration and updates the recovery backlog gauge. */
+    public void recordRecoveryScan(Duration duration, long backlog) {
+        setRecoveryBacklog(backlog);
+        recordRecoveryScan(duration);
+    }
+
+    /** Updates the recovery backlog gauge, clamping negative values to zero. */
+    public void setRecoveryBacklog(long backlog) {
+        recoveryBacklog.set(backlog);
+    }
+
+    /** Binds the recovery backlog gauge to a live supplier; passing {@code null} restores push mode. */
+    public void bindRecoveryBacklog(LongSupplier backlogSupplier) {
+        recoveryBacklog.bind(backlogSupplier);
+    }
+
+    /** Returns the current non-negative recovery backlog count. */
+    public long recoveryBacklog() {
+        return recoveryBacklog.get();
+    }
+
+    /** Records a successful admission wait duration using the normalized {@code success} outcome tag. */
+    public void recordAdmissionWait(Duration duration) {
+        recordAdmissionWait(LowCardinalityTags.SUCCESS, duration);
+    }
+
+    /** Records run admission wait time tagged only by the bounded {@code outcome} vocabulary. */
+    public void recordAdmissionWait(String outcome, Duration duration) {
+        try {
+            if (!metricsEnabled) {
+                return;
+            }
+            timerBuilder(ADMISSION_WAIT)
+                    .tag("outcome", tags.outcome(outcome))
+                    .description("Time spent waiting for execution admission by outcome")
+                    .register(registry)
+                    .record(nonNegative(duration));
+        } catch (Throwable failure) {
+            LOGGER.debug("Failed to record Ja admission wait metric", failure);
+        }
+    }
+
+    /** Updates the active SSE subscription gauge, clamping negative values to zero. */
+    public void setActiveSseSubscriptions(long count) {
+        activeSseSubscriptions.set(count);
+    }
+
+    /** Binds the active SSE subscription gauge to a live supplier; passing {@code null} restores push mode. */
+    public void bindActiveSseSubscriptions(LongSupplier activeSupplier) {
+        activeSseSubscriptions.bind(activeSupplier);
+    }
+
+    /** Returns the current non-negative active SSE subscription count. */
+    public long activeSseSubscriptions() {
+        return activeSseSubscriptions.get();
+    }
+
+    /** Updates the active MCP session gauge, clamping negative values to zero. */
+    public void setActiveMcpSessions(long count) {
+        activeMcpSessions.set(count);
+    }
+
+    /** Binds the active MCP session gauge to a live supplier; passing {@code null} restores push mode. */
+    public void bindActiveMcpSessions(LongSupplier activeSupplier) {
+        activeMcpSessions.bind(activeSupplier);
+    }
+
+    /** Returns the current non-negative active MCP session count. */
+    public long activeMcpSessions() {
+        return activeMcpSessions.get();
+    }
+
+    /** Updates the active sandbox container gauge, clamping negative values to zero. */
+    public void setActiveSandboxContainers(long count) {
+        activeSandboxContainers.set(count);
+    }
+
+    /** Binds the active sandbox container gauge to a live supplier; passing {@code null} restores push mode. */
+    public void bindActiveSandboxContainers(LongSupplier activeSupplier) {
+        activeSandboxContainers.bind(activeSupplier);
+    }
+
+    /** Returns the current non-negative active sandbox container count. */
+    public long activeSandboxContainers() {
+        return activeSandboxContainers.get();
+    }
+
     /** Returns a lowercase snapshot useful for assertions and diagnostics. */
     public String normalizedProvider(String provider) {
         return tags.provider(provider).toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * Thread-safe gauge backing value supporting both direct atomic updates and optional live
+     * suppliers without registering duplicate {@code Meter.Id} instances.
+     */
+    private static final class GaugeState {
+        private final AtomicLong value = new AtomicLong();
+        private final AtomicReference<LongSupplier> supplier = new AtomicReference<>();
+
+        private void set(long count) {
+            supplier.set(null);
+            value.set(Math.max(0L, count));
+        }
+
+        private void bind(LongSupplier source) {
+            supplier.set(source);
+        }
+
+        private long get() {
+            LongSupplier source = supplier.get();
+            if (source == null) {
+                return value.get();
+            }
+            try {
+                return Math.max(0L, source.getAsLong());
+            } catch (Throwable failure) {
+                LOGGER.debug("Failed to read Ja observability gauge supplier", failure);
+                return 0L;
+            }
+        }
+
+        private double doubleValue() {
+            return (double) get();
+        }
     }
 }

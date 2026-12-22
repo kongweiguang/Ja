@@ -14,10 +14,11 @@ import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import io.github.kongweiguang.ja.agent.mcp.McpRequestContext;
 import io.github.kongweiguang.ja.agent.mcp.McpServerConfig;
 import io.github.kongweiguang.ja.agent.mcp.McpTransport;
-import java.io.BufferedReader;
+import java.io.BufferedInputStream;
 import java.io.BufferedWriter;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStreamReader;
+import java.io.InputStream;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -50,6 +51,11 @@ import org.slf4j.LoggerFactory;
  * @author kongweiguang
  */
 public final class StdioMcpTransport implements McpTransport {
+    /** Default hard cap on a single line-delimited stdout JSON-RPC frame (8 MiB). */
+    public static final int DEFAULT_MAX_STDOUT_FRAME_BYTES = 8 * 1024 * 1024;
+    /** Default hard cap on retained bytes per stderr line before truncation (64 KiB). */
+    public static final int DEFAULT_MAX_STDERR_FRAME_BYTES = 64 * 1024;
+
     private static final Logger LOGGER = LoggerFactory.getLogger(StdioMcpTransport.class);
     private static final int DEFAULT_MAX_STDERR_LINES = 64;
     private static final int DEFAULT_MAX_STDERR_BYTES = 16 * 1024;
@@ -65,6 +71,8 @@ public final class StdioMcpTransport implements McpTransport {
     private final JsonCodec codec;
     private final int maxStderrLines;
     private final int maxStderrBytes;
+    private final int maxStdoutFrameBytes;
+    private final int maxStderrFrameBytes;
 
     private final Object lifecycleLock = new Object();
     private final Object writeLock = new Object();
@@ -164,6 +172,44 @@ public final class StdioMcpTransport implements McpTransport {
             JsonCodec codec,
             int maxStderrLines,
             int maxStderrBytes) {
+        this(
+                serverId,
+                command,
+                environment,
+                workingDirectory,
+                timeout,
+                codec,
+                maxStderrLines,
+                maxStderrBytes,
+                DEFAULT_MAX_STDOUT_FRAME_BYTES,
+                DEFAULT_MAX_STDERR_FRAME_BYTES);
+    }
+
+    /**
+     * Full constructor permitting bounded frame limits for stdout and stderr reading.
+     *
+     * @param serverId logical MCP server identifier
+     * @param command explicit executable and arguments
+     * @param environment additional environment variables
+     * @param workingDirectory optional working directory
+     * @param timeout positive per-request timeout
+     * @param codec JSON codec
+     * @param maxStderrLines maximum retained stderr lines
+     * @param maxStderrBytes maximum retained UTF-8 stderr bytes
+     * @param maxStdoutFrameBytes maximum allowed bytes per stdout JSON-RPC frame
+     * @param maxStderrFrameBytes maximum buffered bytes per stderr diagnostic line
+     */
+    public StdioMcpTransport(
+            String serverId,
+            List<String> command,
+            Map<String, String> environment,
+            Path workingDirectory,
+            Duration timeout,
+            JsonCodec codec,
+            int maxStderrLines,
+            int maxStderrBytes,
+            int maxStdoutFrameBytes,
+            int maxStderrFrameBytes) {
         Objects.requireNonNull(serverId, "serverId");
         if (serverId.isBlank()) {
             throw JaException.invalidArgument("MCP stdio serverId cannot be blank");
@@ -188,6 +234,9 @@ public final class StdioMcpTransport implements McpTransport {
         if (maxStderrLines <= 0 || maxStderrBytes <= 0) {
             throw JaException.invalidArgument("MCP stdio stderr bounds must be positive");
         }
+        if (maxStdoutFrameBytes <= 0 || maxStderrFrameBytes <= 0) {
+            throw JaException.invalidArgument("MCP stdio frame bounds must be positive");
+        }
         this.serverId = serverId;
         this.command = commandCopy;
         this.environment = Collections.unmodifiableMap(envCopy);
@@ -196,6 +245,8 @@ public final class StdioMcpTransport implements McpTransport {
         this.codec = Objects.requireNonNull(codec, "codec");
         this.maxStderrLines = maxStderrLines;
         this.maxStderrBytes = maxStderrBytes;
+        this.maxStdoutFrameBytes = maxStdoutFrameBytes;
+        this.maxStderrFrameBytes = maxStderrFrameBytes;
     }
 
     /** Returns {@code true} when the subprocess has been launched and is still alive. */
@@ -220,48 +271,73 @@ public final class StdioMcpTransport implements McpTransport {
             CancellationToken cancellation) {
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(cancellation, "cancellation");
-        ensureOpen();
-        cancellation.throwIfCancelled();
-        long requestId = extractRequestId(request);
-        ensureStarted();
+        final long requestId;
+        try {
+            ensureOpen();
+            cancellation.throwIfCancelled();
+            requestId = extractRequestId(request);
+            ensureStarted();
+        } catch (JaException error) {
+            throw McpTransportException.notSent(error);
+        }
 
+        long deadlineNanos = System.nanoTime() + timeoutNanos(timeout);
+        AtomicBoolean dispatchStarted = new AtomicBoolean();
         CompletableFuture<JsonObject> future = new CompletableFuture<>();
         if (pendingRequests.putIfAbsent(requestId, future) != null) {
-            throw JaException.invalidArgument("Duplicate in-flight MCP stdio request id: " + requestId);
+            throw McpTransportException.notSent(
+                    JaException.invalidArgument("Duplicate in-flight MCP stdio request id: " + requestId));
         }
         AutoCloseable registration = cancellation.onCancel(() ->
                 future.completeExceptionally(JaException.cancelled(cancellation.reason())));
         try {
             cancellation.throwIfCancelled();
-            writeLine(codec.toJson(request));
-            return future.get(timeoutNanos(timeout), TimeUnit.NANOSECONDS);
+            writeLineBounded(codec.toJson(request), deadlineNanos, cancellation, dispatchStarted);
+            return future.get(remainingNanos(deadlineNanos), TimeUnit.NANOSECONDS);
         } catch (TimeoutException error) {
-            throw JaException.networkTimeout(
-                    withStderr("MCP stdio request timed out after " + timeout), error);
+            throw wrapByDispatch(
+                    JaException.networkTimeout(
+                            withStderr("MCP stdio request timed out after " + timeout), error),
+                    dispatchStarted.get());
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
-            throw JaException.cancelled("MCP stdio request was interrupted", error);
+            throw wrapByDispatch(
+                    JaException.cancelled("MCP stdio request was interrupted", error),
+                    dispatchStarted.get());
         } catch (CancellationException error) {
             String reason = cancellation.reason();
-            throw JaException.cancelled(
-                    reason == null ? "MCP stdio request was cancelled" : reason, error);
+            throw wrapByDispatch(
+                    JaException.cancelled(
+                            reason == null ? "MCP stdio request was cancelled" : reason, error),
+                    dispatchStarted.get());
         } catch (ExecutionException error) {
             Throwable cause = error.getCause();
-            if (cause instanceof JaException jaException) {
-                throw jaException;
+            if (cause instanceof McpTransportException transportError) {
+                throw dispatchStarted.get()
+                        ? transportError
+                        : McpTransportException.notSent(transportError);
             }
-            throw JaException.providerError(
-                    withStderr("MCP stdio transport failed: " + safeMessage(cause)),
-                    true,
-                    null,
-                    cause);
+            if (cause instanceof JaException jaException) {
+                throw wrapByDispatch(jaException, dispatchStarted.get());
+            }
+            throw wrapByDispatch(
+                    JaException.providerError(
+                            withStderr("MCP stdio transport failed: " + safeMessage(cause)),
+                            true,
+                            null,
+                            cause),
+                    dispatchStarted.get());
+        } catch (McpTransportException error) {
+            throw error;
+        } catch (JaException error) {
+            throw wrapByDispatch(error, dispatchStarted.get());
         } finally {
             pendingRequests.remove(requestId, future);
             closeQuietly(registration);
         }
     }
 
-    /** Sends one JSON-RPC notification line over stdin without waiting for a response. */
+    /** Sends one JSON-RPC notification line over stdin within the configured timeout/cancellation bound. */
     @Override
     public void sendNotification(
             JsonObject notification,
@@ -270,10 +346,15 @@ public final class StdioMcpTransport implements McpTransport {
             CancellationToken cancellation) {
         Objects.requireNonNull(notification, "notification");
         Objects.requireNonNull(cancellation, "cancellation");
-        ensureOpen();
-        cancellation.throwIfCancelled();
-        ensureStarted();
-        writeLine(codec.toJson(notification));
+        try {
+            ensureOpen();
+            cancellation.throwIfCancelled();
+            ensureStarted();
+        } catch (JaException error) {
+            throw McpTransportException.notSent(error);
+        }
+        long deadlineNanos = System.nanoTime() + timeoutNanos(timeout);
+        writeLineBounded(codec.toJson(notification), deadlineNanos, cancellation, new AtomicBoolean());
     }
 
     /** Registers a listener invoked when stdout emits {@code notifications/tools/list_changed}. */
@@ -284,13 +365,17 @@ public final class StdioMcpTransport implements McpTransport {
         return () -> listChangedListeners.remove(listener);
     }
 
-    /** Cancels pending requests, closes pipes, and cleanly destroys the subprocess tree. */
+    /**
+     * Fails pending requests, destroys the subprocess tree, closes streams, and joins reader
+     * threads with a short finite grace period.
+     */
     @Override
     public void close() {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
-        failAllPending(JaException.cancelled("MCP stdio transport closed"));
+        failAllPending(McpTransportException.maybeSent(
+                JaException.cancelled("MCP stdio transport closed")));
         Process current;
         BufferedWriter writer;
         Thread outThread;
@@ -305,9 +390,14 @@ public final class StdioMcpTransport implements McpTransport {
             stdoutThread = null;
             stderrThread = null;
         }
-        closeQuietly(writer);
         if (current != null) {
             destroyProcess(current);
+        }
+        closeQuietly(writer);
+        if (current != null) {
+            closeQuietly(current.getOutputStream());
+            closeQuietly(current.getInputStream());
+            closeQuietly(current.getErrorStream());
         }
         joinQuietly(outThread);
         joinQuietly(errThread);
@@ -355,51 +445,142 @@ public final class StdioMcpTransport implements McpTransport {
         }
     }
 
+    /**
+     * Writes one compact JSON line on a virtual thread bounded by {@code deadlineNanos} and
+     * cancellation so a child process that stops reading stdin cannot stall the caller indefinitely.
+     */
+    private void writeLineBounded(
+            String json,
+            long deadlineNanos,
+            CancellationToken cancellation,
+            AtomicBoolean dispatchStarted) {
+        CompletableFuture<Void> writeFuture = new CompletableFuture<>();
+        Thread writerThread = Thread.ofVirtual()
+                .name("ja-mcp-stdio-write-" + serverId)
+                .unstarted(() -> {
+                    try {
+                        writeLine(json, cancellation, dispatchStarted);
+                        writeFuture.complete(null);
+                    } catch (Throwable error) {
+                        writeFuture.completeExceptionally(error);
+                    }
+                });
+        AutoCloseable registration = cancellation.onCancel(() -> {
+            writeFuture.cancel(true);
+            writerThread.interrupt();
+        });
+        try {
+            cancellation.throwIfCancelled();
+            writerThread.start();
+            writeFuture.get(remainingNanos(deadlineNanos), TimeUnit.NANOSECONDS);
+        } catch (TimeoutException error) {
+            writeFuture.cancel(true);
+            writerThread.interrupt();
+            throw wrapByDispatch(
+                    JaException.networkTimeout(
+                            withStderr("MCP stdio write timed out after " + timeout), error),
+                    dispatchStarted.get());
+        } catch (InterruptedException error) {
+            writeFuture.cancel(true);
+            writerThread.interrupt();
+            Thread.currentThread().interrupt();
+            throw wrapByDispatch(
+                    JaException.cancelled("MCP stdio write was interrupted", error),
+                    dispatchStarted.get());
+        } catch (CancellationException error) {
+            writerThread.interrupt();
+            String reason = cancellation.reason();
+            throw wrapByDispatch(
+                    JaException.cancelled(
+                            reason == null ? "MCP stdio write was cancelled" : reason, error),
+                    dispatchStarted.get());
+        } catch (ExecutionException error) {
+            Throwable cause = error.getCause();
+            if (cause instanceof McpTransportException transportError) {
+                throw transportError;
+            }
+            if (cause instanceof JaException jaException) {
+                throw wrapByDispatch(jaException, dispatchStarted.get());
+            }
+            throw wrapByDispatch(
+                    JaException.providerError(
+                            withStderr("Failed writing to MCP stdio server '" + serverId + "': "
+                                    + safeMessage(cause)),
+                            true,
+                            null,
+                            cause),
+                    dispatchStarted.get());
+        } catch (JaException error) {
+            throw wrapByDispatch(error, dispatchStarted.get());
+        } finally {
+            closeQuietly(registration);
+        }
+    }
+
     /** Writes a single compact JSON line under lock so concurrent callers never interleave frames. */
-    private void writeLine(String json) {
+    private void writeLine(
+            String json, CancellationToken cancellation, AtomicBoolean dispatchStarted) {
         synchronized (writeLock) {
+            if (closed.get()) {
+                throw McpTransportException.notSent(
+                        JaException.invalidArgument("MCP stdio transport is closed"));
+            }
+            cancellation.throwIfCancelled();
             BufferedWriter writer = stdin;
             if (writer == null) {
-                throw JaException.providerError(
-                        withStderr("MCP stdio process stdin is closed"), true, null, null);
+                throw McpTransportException.notSent(
+                        JaException.providerError(
+                                withStderr("MCP stdio process stdin is closed"), true, null, null));
             }
             try {
+                dispatchStarted.set(true);
                 writer.write(json);
                 writer.write('\n');
                 writer.flush();
             } catch (IOException error) {
-                throw JaException.providerError(
+                throw McpTransportException.maybeSent(JaException.providerError(
                         withStderr("Failed writing to MCP stdio server '" + serverId + "': "
                                 + safeMessage(error)),
                         true,
                         null,
-                        error);
+                        error));
             }
         }
     }
 
-    /** Reads line-delimited JSON-RPC responses and notifications until EOF or process exit. */
+    /** Reads bounded line-delimited JSON-RPC frames until EOF, overflow, or process exit. */
     private void readStdout(Process target) {
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(target.getInputStream(), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                if (line.isBlank()) {
+        boolean failedByOverflow = false;
+        try (BoundedLineReader reader =
+                new BoundedLineReader(target.getInputStream(), maxStdoutFrameBytes)) {
+            while (!closed.get()) {
+                FrameRead frame = reader.readFrame(false);
+                if (frame.eof()) {
+                    break;
+                }
+                if (frame.overflowed()) {
+                    failedByOverflow = true;
+                    failAllPending(McpTransportException.maybeSent(JaException.protocolError(
+                            "MCP stdio stdout frame exceeds maximum allowed size of "
+                                    + maxStdoutFrameBytes + " bytes")));
+                    break;
+                }
+                if (frame.line().isBlank()) {
                     continue;
                 }
-                handleStdoutLine(line);
+                handleStdoutLine(frame.line());
             }
         } catch (IOException error) {
             if (!closed.get()) {
                 LOGGER.warn("MCP stdio stdout failed for server {}: {}", serverId, safeMessage(error));
             }
         } finally {
-            if (!closed.get()) {
-                failAllPending(JaException.providerError(
+            if (!closed.get() && !failedByOverflow) {
+                failAllPending(McpTransportException.maybeSent(JaException.providerError(
                         withStderr("MCP stdio server '" + serverId + "' exited unexpectedly"),
                         true,
                         null,
-                        null));
+                        null)));
             }
         }
     }
@@ -434,13 +615,16 @@ public final class StdioMcpTransport implements McpTransport {
         }
     }
 
-    /** Drains stderr continuously into the bounded, sanitized ring buffer. */
+    /** Drains stderr continuously into the bounded ring buffer without unbounded line allocation. */
     private void readStderr(Process target) {
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(target.getErrorStream(), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                recordStderrLine(line);
+        try (BoundedLineReader reader =
+                new BoundedLineReader(target.getErrorStream(), maxStderrFrameBytes)) {
+            while (true) {
+                FrameRead frame = reader.readFrame(true);
+                if (frame.eof()) {
+                    break;
+                }
+                recordStderrLine(frame.line());
             }
         } catch (IOException error) {
             if (!closed.get()) {
@@ -553,10 +737,24 @@ public final class StdioMcpTransport implements McpTransport {
         }
     }
 
+    /** Returns remaining nanoseconds before {@code deadlineNanos}, clamped to at least 1 ns. */
+    private static long remainingNanos(long deadlineNanos) {
+        return Math.max(1L, deadlineNanos - System.nanoTime());
+    }
+
+    /** Wraps an error according to whether writing request bytes to stdin had already started. */
+    private static McpTransportException wrapByDispatch(
+            JaException error, boolean dispatchStarted) {
+        return dispatchStarted
+                ? McpTransportException.maybeSent(error)
+                : McpTransportException.notSent(error);
+    }
+
     /** Rejects operations after {@link #close()}. */
     private void ensureOpen() {
         if (closed.get()) {
-            throw JaException.invalidArgument("MCP stdio transport is closed");
+            throw McpTransportException.notSent(
+                    JaException.invalidArgument("MCP stdio transport is closed"));
         }
     }
 
@@ -593,6 +791,86 @@ public final class StdioMcpTransport implements McpTransport {
             closeable.close();
         } catch (Exception error) {
             LOGGER.debug("Ignoring close error in MCP stdio transport", error);
+        }
+    }
+
+    /** Outcome of reading a single bounded line-delimited frame from a subprocess stream. */
+    private record FrameRead(String line, boolean overflowed, boolean eof) {
+        private static final FrameRead EOF = new FrameRead("", false, true);
+        private static final FrameRead OVERFLOW = new FrameRead("", true, false);
+
+        /** Returns the shared EOF sentinel. */
+        private static FrameRead endOfFile() {
+            return EOF;
+        }
+
+        /** Returns the shared overflow sentinel for fail-fast stdout frame rejection. */
+        private static FrameRead overflow() {
+            return OVERFLOW;
+        }
+
+        /** Returns a decoded frame line along with whether trailing bytes were truncated. */
+        private static FrameRead line(String line, boolean overflowed) {
+            return new FrameRead(line, overflowed, false);
+        }
+    }
+
+    /** Byte-bounded line reader preventing OOM from newline-less stdout or stderr floods. */
+    private static final class BoundedLineReader implements AutoCloseable {
+        private final BufferedInputStream input;
+        private final int maxBytes;
+        private final ByteArrayOutputStream buffer = new ByteArrayOutputStream(256);
+
+        /** Wraps a subprocess stream with a hard per-frame byte cap. */
+        private BoundedLineReader(InputStream input, int maxBytes) {
+            this.input = new BufferedInputStream(input, 8192);
+            this.maxBytes = maxBytes;
+        }
+
+        /**
+         * Reads one LF/CRLF-delimited frame without allocating past {@code maxBytes}.
+         *
+         * @param discardOverflowToNewline when {@code true}, discards excess bytes until newline so
+         *     stderr stays drained; when {@code false}, returns overflow immediately for fail-fast
+         *     stdout protection even on infinite newline-less floods
+         */
+        private FrameRead readFrame(boolean discardOverflowToNewline) throws IOException {
+            buffer.reset();
+            boolean overflowed = false;
+            int value;
+            while ((value = input.read()) != -1) {
+                if (value == '\n') {
+                    return FrameRead.line(decodeBuffer(), overflowed);
+                }
+                if (buffer.size() < maxBytes) {
+                    buffer.write(value);
+                } else {
+                    overflowed = true;
+                    if (!discardOverflowToNewline) {
+                        return FrameRead.overflow();
+                    }
+                }
+            }
+            if (buffer.size() == 0 && !overflowed) {
+                return FrameRead.endOfFile();
+            }
+            return FrameRead.line(decodeBuffer(), overflowed);
+        }
+
+        /** Decodes accumulated bytes as UTF-8 while stripping a single trailing CR byte. */
+        private String decodeBuffer() {
+            byte[] bytes = buffer.toByteArray();
+            int length = bytes.length;
+            if (length > 0 && bytes[length - 1] == '\r') {
+                length--;
+            }
+            return new String(bytes, 0, length, StandardCharsets.UTF_8);
+        }
+
+        /** Closes the underlying buffered subprocess stream. */
+        @Override
+        public void close() throws IOException {
+            input.close();
         }
     }
 }

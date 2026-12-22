@@ -10,6 +10,8 @@ import io.github.kongweiguang.ja.ai.spi.CredentialResolver;
 import io.github.kongweiguang.ja.ai.spi.HttpRequestSpec;
 import io.github.kongweiguang.ja.ai.spi.HttpTransport;
 import io.github.kongweiguang.ja.ai.spi.ModelProvider;
+import io.github.kongweiguang.ja.ai.spi.RetryContext;
+import io.github.kongweiguang.ja.ai.spi.RetryDecision;
 import io.github.kongweiguang.ja.ai.spi.RetryPolicy;
 import io.github.kongweiguang.ja.ai.spi.SseEvent;
 import io.github.kongweiguang.ja.ai.json.JsonCodec;
@@ -18,15 +20,18 @@ import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.CancellationTokenSource;
 import io.github.kongweiguang.ja.ai.stream.DefaultEventStream;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
+import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import java.io.IOException;
 import java.net.SocketTimeoutException;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -89,13 +94,14 @@ public abstract class AbstractStreamingProvider implements ModelProvider {
      * Starts the template on a virtual thread and returns its observable stream immediately.
      *
      * <p>The method is final so no protocol adapter can accidentally bypass the visible-output retry
-     * boundary or the atomic terminal event/result handling.
+     * boundary, synchronous internal sink delivery, or atomic terminal event/result handling.
      */
     @Override
     public final EventStream<AssistantMessageEvent, AssistantMessage> stream(
-            CompletionRequest request, CancellationToken cancellation) {
+            CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(cancellation, "cancellation");
+        Objects.requireNonNull(sink, "sink");
         if (!supports(request.model())) {
             throw JaException.invalidArgument("Provider " + api() + " does not support " + request.model().api());
         }
@@ -106,7 +112,8 @@ public abstract class AbstractStreamingProvider implements ModelProvider {
                 DefaultEventStream.DEFAULT_SUBSCRIBER_CAPACITY,
                 DefaultEventStream.DEFAULT_HISTORY_CAPACITY,
                 () -> requestCancellation.cancel("Stream cancelled"));
-        Thread.startVirtualThread(() -> execute(request, requestCancellation, parentRegistration, stream));
+        Thread.startVirtualThread(
+                () -> execute(request, requestCancellation, parentRegistration, stream, sink));
         return stream;
     }
 
@@ -115,8 +122,12 @@ public abstract class AbstractStreamingProvider implements ModelProvider {
             CompletionRequest request,
             CancellationTokenSource requestCancellation,
             AutoCloseable parentRegistration,
-            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream) {
-        AssistantMessageAccumulator accumulator = new AssistantMessageAccumulator(request, stream);
+            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
+            ModelEventSink sink) {
+        AtomicReference<Throwable> sinkFailure = new AtomicReference<>();
+        ModelEventSink guardedSink = guardedSink(sink, requestCancellation, sinkFailure);
+        AssistantMessageAccumulator accumulator =
+                new AssistantMessageAccumulator(request, stream, guardedSink);
         try {
             requestCancellation.throwIfCancelled();
             validateRequest(request);
@@ -132,9 +143,21 @@ public abstract class AbstractStreamingProvider implements ModelProvider {
                     requestCancellation.throwIfCancelled();
                     AssistantMessage message = parser.complete();
                     requestCancellation.throwIfCancelled();
-                    stream.complete(new AssistantMessageEvent.Done(message.stopReason(), message), message);
+                    accumulator.completeStream(
+                            new AssistantMessageEvent.Done(message.stopReason(), message), message);
                     return;
                 } catch (Throwable error) {
+                    Throwable recordedSinkFailure = sinkFailure.get();
+                    if (recordedSinkFailure != null) {
+                        JaException terminal = normalizeSinkFailure(recordedSinkFailure);
+                        try {
+                            parser.onError(terminal);
+                        } catch (RuntimeException parserError) {
+                            terminal.addSuppressed(parserError);
+                        }
+                        failTerminal(accumulator, stream, terminal, sinkFailure);
+                        return;
+                    }
                     JaException failure = normalize(error, requestCancellation);
                     try {
                         parser.onError(failure);
@@ -142,9 +165,16 @@ public abstract class AbstractStreamingProvider implements ModelProvider {
                         failure.addSuppressed(parserError);
                     }
                     failure = finalizeFailure(failure, requestCancellation);
-                    if (retryPolicy.shouldRetry(
-                            attempt, failure, accumulator.hasEmittedVisibleOutput())) {
-                        Duration delay = retryPolicy.nextDelay(attempt, failure);
+                    RetryDecision decision = Objects.requireNonNull(
+                            retryPolicy.evaluate(new RetryContext(
+                                    attempt,
+                                    failure,
+                                    accumulator.hasEmittedVisibleOutput(),
+                                    null,
+                                    Instant.now())),
+                            "retryPolicy.evaluate returned null");
+                    if (decision.retry()) {
+                        Duration delay = decision.delay();
                         LOGGER.warn(
                                 "Model request attempt {} failed with {}; retrying in {} ms",
                                 attempt,
@@ -155,21 +185,16 @@ public abstract class AbstractStreamingProvider implements ModelProvider {
                         continue;
                     }
                     failure = finalizeFailure(failure, requestCancellation);
-                    AssistantMessage errorMessage = accumulator.error(failure);
-                    stream.fail(
-                            new AssistantMessageEvent.Error(
-                                    errorMessage.stopReason(), errorMessage, failure),
-                            failure);
+                    failTerminal(accumulator, stream, failure, sinkFailure);
                     return;
                 }
             }
         } catch (Throwable error) {
-            JaException failure = finalizeFailure(
-                    normalize(error, requestCancellation), requestCancellation);
-            AssistantMessage errorMessage = accumulator.error(failure);
-            stream.fail(
-                    new AssistantMessageEvent.Error(errorMessage.stopReason(), errorMessage, failure),
-                    failure);
+            Throwable recordedSinkFailure = sinkFailure.get();
+            JaException failure = recordedSinkFailure != null
+                    ? normalizeSinkFailure(recordedSinkFailure)
+                    : finalizeFailure(normalize(error, requestCancellation), requestCancellation);
+            failTerminal(accumulator, stream, failure, sinkFailure);
         } finally {
             closeRegistration(parentRegistration);
             requestCancellation.close();
@@ -289,6 +314,73 @@ public abstract class AbstractStreamingProvider implements ModelProvider {
             throw JaException.cancelled("Retry backoff was interrupted", error);
         } finally {
             closeRegistration(registration);
+        }
+    }
+
+    /**
+     * Wraps a caller sink so the first thrown error cancels the request immediately and blocks all
+     * subsequent deliveries to that sink, preventing retries or late events after sink failure.
+     */
+    static ModelEventSink guardedSink(
+            ModelEventSink delegate,
+            CancellationTokenSource requestCancellation,
+            AtomicReference<Throwable> sinkFailure) {
+        return event -> {
+            Throwable existing = sinkFailure.get();
+            if (existing != null) {
+                throw existing instanceof RuntimeException runtimeError
+                        ? runtimeError
+                        : JaException.internalError("Model event sink already failed", existing);
+            }
+            try {
+                delegate.accept(event);
+            } catch (Throwable error) {
+                sinkFailure.compareAndSet(null, error);
+                requestCancellation.cancel("Model event sink failed");
+                throw error;
+            }
+        };
+    }
+
+    /** Maps a sink failure to a non-retryable diagnostic exception while preserving JaException codes. */
+    static JaException normalizeSinkFailure(Throwable sinkError) {
+        Throwable unwrapped = sinkError;
+        while (unwrapped instanceof CompletionException && unwrapped.getCause() != null) {
+            unwrapped = unwrapped.getCause();
+        }
+        if (unwrapped instanceof JaException jaException) {
+            return sanitizeFailure(jaException);
+        }
+        return JaException.internalError(
+                "Model event sink failed: "
+                        + SensitiveDataSanitizer.sanitizeDiagnostic(unwrapped.getMessage(), 256),
+                unwrapped);
+    }
+
+    /**
+     * Terminates the stream on failure while ensuring a throwing sink never leaves
+     * {@link EventStream#result()} hung or causes duplicate calls to a failed sink.
+     */
+    static void failTerminal(
+            AssistantMessageAccumulator accumulator,
+            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
+            JaException failure,
+            AtomicReference<Throwable> sinkFailure) {
+        AssistantMessage errorMessage = accumulator.error(failure);
+        AssistantMessageEvent.Error errorEvent = new AssistantMessageEvent.Error(
+                errorMessage.stopReason(), errorMessage, failure);
+        if (sinkFailure.get() != null) {
+            stream.fail(errorEvent, failure);
+            return;
+        }
+        try {
+            if (!accumulator.failStream(errorEvent, failure)) {
+                stream.fail(errorEvent, failure);
+            }
+        } catch (Throwable sinkError) {
+            sinkFailure.compareAndSet(null, sinkError);
+            failure.addSuppressed(sinkError);
+            stream.fail(errorEvent, failure);
         }
     }
 

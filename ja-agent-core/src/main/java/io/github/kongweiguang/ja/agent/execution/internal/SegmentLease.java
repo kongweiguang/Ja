@@ -3,6 +3,9 @@ package io.github.kongweiguang.ja.agent.execution.internal;
 
 import io.github.kongweiguang.ja.agent.run.ExecutionFence;
 import io.github.kongweiguang.ja.agent.run.RunKey;
+import io.github.kongweiguang.ja.agent.store.CancellationIntent;
+import io.github.kongweiguang.ja.agent.store.LeaseStatus;
+import io.github.kongweiguang.ja.agent.store.RenewResult;
 import io.github.kongweiguang.ja.agent.store.RunExecutionStore;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.error.SensitiveDataSanitizer;
@@ -15,6 +18,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -22,9 +26,11 @@ import org.slf4j.LoggerFactory;
  * Renewable execution-lease heartbeat backed by {@link ExecutionFence} and
  * {@link RunExecutionStore#renew(RunKey, ExecutionFence, Instant)}.
  *
- * <p>Uses a single daemon virtual-thread scheduler and flips {@link #isFenceLost()} permanently the
- * moment renewal is rejected by fencing or expires after repeated store failures, giving active
- * segments a deterministic abort signal without checked cleanup exceptions.
+ * <p>Consumes {@link RenewResult}: on {@link LeaseStatus#CANCEL_REQUESTED} the heartbeat notifies
+ * {@code onCancelRequested} once while <em>continuing</em> to renew the lease until cleanup commits
+ * so no peer node steals ownership mid-flight. On {@link LeaseStatus#FENCE_LOST} (or lease expiry
+ * following repeated store failures), {@link #isFenceLost()} flips permanently and
+ * {@code onFenceLost} fires once.
  *
  * @author kongweiguang
  */
@@ -39,15 +45,18 @@ public final class SegmentLease implements AutoCloseable {
     private final Duration renewInterval;
     private final Clock clock;
     private final Runnable onFenceLost;
+    private final Consumer<CancellationIntent> onCancelRequested;
     private final ScheduledExecutorService scheduler;
     private final AtomicReference<ExecutionFence> currentFence;
+    private final AtomicReference<CancellationIntent> cancellationIntent = new AtomicReference<>();
+    private final AtomicBoolean cancelNotified = new AtomicBoolean();
     private final AtomicBoolean fenceLost = new AtomicBoolean();
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
 
     /**
      * Creates a lease heartbeat renewing every one-third of {@code leaseDuration} with no extra
-     * fence-lost listener.
+     * fence-lost or cancel-requested listeners.
      */
     public SegmentLease(
             RunExecutionStore store,
@@ -55,20 +64,18 @@ public final class SegmentLease implements AutoCloseable {
             ExecutionFence initialFence,
             Duration leaseDuration,
             Clock clock) {
-        this(store, runKey, initialFence, leaseDuration, defaultRenewInterval(leaseDuration), clock, null);
+        this(
+                store,
+                runKey,
+                initialFence,
+                leaseDuration,
+                defaultRenewInterval(leaseDuration),
+                clock,
+                null,
+                null);
     }
 
-    /**
-     * Creates a lease heartbeat with explicit renewal cadence and optional fence-loss callback.
-     *
-     * @param store durable execution store enforcing owner and generation fencing
-     * @param runKey tenant-scoped run owning this lease
-     * @param initialFence fence granted by {@link RunExecutionStore#claim(RunKey, String, Instant, Instant)}
-     * @param leaseDuration positive duration added on every successful renewal
-     * @param renewInterval positive fixed delay between renewal attempts
-     * @param clock authoritative clock used to compute renewal deadlines and expiry checks
-     * @param onFenceLost optional callback fired once when fencing ownership is lost
-     */
+    /** Creates a lease heartbeat with explicit renewal cadence and optional fence-loss callback. */
     public SegmentLease(
             RunExecutionStore store,
             RunKey runKey,
@@ -77,6 +84,32 @@ public final class SegmentLease implements AutoCloseable {
             Duration renewInterval,
             Clock clock,
             Runnable onFenceLost) {
+        this(store, runKey, initialFence, leaseDuration, renewInterval, clock, onFenceLost, null);
+    }
+
+    /**
+     * Creates a lease heartbeat with explicit renewal cadence, fence-loss callback, and durable
+     * cancel-intent callback.
+     *
+     * @param store durable execution store enforcing owner and generation fencing
+     * @param runKey tenant-scoped run owning this lease
+     * @param initialFence fence granted by {@link RunExecutionStore#claim(RunKey, String, Instant, Instant)}
+     * @param leaseDuration positive duration added on every successful renewal
+     * @param renewInterval positive fixed delay between renewal attempts
+     * @param clock authoritative clock used to compute renewal deadlines and expiry checks
+     * @param onFenceLost optional callback fired once when fencing ownership is lost
+     * @param onCancelRequested optional callback fired once when {@link LeaseStatus#CANCEL_REQUESTED}
+     *     is observed while lease renewal continues
+     */
+    public SegmentLease(
+            RunExecutionStore store,
+            RunKey runKey,
+            ExecutionFence initialFence,
+            Duration leaseDuration,
+            Duration renewInterval,
+            Clock clock,
+            Runnable onFenceLost,
+            Consumer<CancellationIntent> onCancelRequested) {
         this.store = Objects.requireNonNull(store, "store");
         this.runKey = Objects.requireNonNull(runKey, "runKey");
         Objects.requireNonNull(initialFence, "initialFence");
@@ -86,12 +119,15 @@ public final class SegmentLease implements AutoCloseable {
         this.onFenceLost = onFenceLost == null ? () -> {
             // Optional callback omitted.
         } : onFenceLost;
+        this.onCancelRequested = onCancelRequested == null ? intent -> {
+            // Optional callback omitted.
+        } : onCancelRequested;
         this.currentFence = new AtomicReference<>(initialFence);
         this.scheduler = Executors.newSingleThreadScheduledExecutor(
                 Thread.ofVirtual().name("ja-lease-" + runKey.runId() + "-", 0L).factory());
     }
 
-    /** Starts and returns a new heartbeat lease immediately for convenient try-with-resources use. */
+    /** Starts and returns a new heartbeat lease immediately without a cancel callback. */
     public static SegmentLease startNew(
             RunExecutionStore store,
             RunKey runKey,
@@ -99,6 +135,18 @@ public final class SegmentLease implements AutoCloseable {
             Duration leaseDuration,
             Clock clock,
             Runnable onFenceLost) {
+        return startNew(store, runKey, initialFence, leaseDuration, clock, onFenceLost, null);
+    }
+
+    /** Starts and returns a new heartbeat lease immediately with fence-loss and cancel callbacks. */
+    public static SegmentLease startNew(
+            RunExecutionStore store,
+            RunKey runKey,
+            ExecutionFence initialFence,
+            Duration leaseDuration,
+            Clock clock,
+            Runnable onFenceLost,
+            Consumer<CancellationIntent> onCancelRequested) {
         SegmentLease lease = new SegmentLease(
                 store,
                 runKey,
@@ -106,7 +154,8 @@ public final class SegmentLease implements AutoCloseable {
                 leaseDuration,
                 defaultRenewInterval(leaseDuration),
                 clock,
-                onFenceLost);
+                onFenceLost,
+                onCancelRequested);
         lease.start();
         return lease;
     }
@@ -132,7 +181,11 @@ public final class SegmentLease implements AutoCloseable {
     /**
      * Attempts one immediate renewal against the store.
      *
-     * @return {@code true} when the store accepted renewal and the fence remains owned
+     * <p>Returns {@code true} for both {@link LeaseStatus#RENEWED} and
+     * {@link LeaseStatus#CANCEL_REQUESTED} so callers know ownership remains valid while cooperative
+     * cleanup executes.
+     *
+     * @return {@code true} when the store extended the lease and the fence remains owned
      */
     public boolean renewNow() {
         if (closed.get() || fenceLost.get()) {
@@ -142,15 +195,26 @@ public final class SegmentLease implements AutoCloseable {
         Instant now = clock.instant();
         Instant newLeaseUntil = now.plus(leaseDuration);
         try {
-            boolean renewed = store.renew(runKey, fence, newLeaseUntil);
-            if (renewed) {
-                ExecutionFence updated =
-                        new ExecutionFence(fence.ownerId(), fence.generation(), newLeaseUntil);
-                currentFence.compareAndSet(fence, updated);
-                return true;
+            RenewResult result = store.renew(runKey, fence, newLeaseUntil);
+            if (result == null) {
+                markFenceLost("Store returned null renewal result for run " + runKey.runId());
+                return false;
             }
-            markFenceLost("Store rejected lease renewal for run " + runKey.runId());
-            return false;
+            return switch (result.status()) {
+                case RENEWED -> {
+                    currentFence.compareAndSet(fence, result.fence());
+                    yield true;
+                }
+                case CANCEL_REQUESTED -> {
+                    currentFence.compareAndSet(fence, result.fence());
+                    notifyCancelRequested(result.cancellation());
+                    yield true;
+                }
+                case FENCE_LOST -> {
+                    markFenceLost("Store rejected lease renewal for run " + runKey.runId());
+                    yield false;
+                }
+            };
         } catch (RuntimeException error) {
             LOGGER.warn(
                     "Lease renewal error for run {}: {}",
@@ -166,6 +230,16 @@ public final class SegmentLease implements AutoCloseable {
     /** Returns whether fencing ownership has been lost or expired irreversibly. */
     public boolean isFenceLost() {
         return fenceLost.get();
+    }
+
+    /** Returns whether a durable cancellation intent has been observed during lease renewal. */
+    public boolean isCancelRequested() {
+        return cancellationIntent.get() != null;
+    }
+
+    /** Returns the durable cancellation intent observed during lease renewal, if any. */
+    public CancellationIntent cancellationIntent() {
+        return cancellationIntent.get();
     }
 
     /** Returns the latest confirmed {@link ExecutionFence} snapshot held by this lease. */
@@ -206,6 +280,22 @@ public final class SegmentLease implements AutoCloseable {
         } catch (RuntimeException error) {
             LOGGER.warn(
                     "Unexpected heartbeat error for run {}: {}",
+                    runKey.runId(),
+                    safeMessage(error));
+        }
+    }
+
+    /** Records the durable cancellation intent and invokes the callback at most once. */
+    private void notifyCancelRequested(CancellationIntent intent) {
+        cancellationIntent.compareAndSet(null, intent);
+        if (!cancelNotified.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            onCancelRequested.accept(intent);
+        } catch (RuntimeException error) {
+            LOGGER.warn(
+                    "Cancel-requested callback failed for run {}: {}",
                     runKey.runId(),
                     safeMessage(error));
         }

@@ -126,6 +126,8 @@ class JaAgentSolonAutoConfigurationTest {
             assertThat(runtime.approvalPolicy().requiredTools()).isEmpty();
             assertThat(runtime.executingClaimLease()).isEqualTo(Duration.ofSeconds(60L));
             assertThat(runtime.autoRecovery()).isFalse();
+            assertThat(properties.getAutoRecovery()).isNull();
+            assertThat(properties.getModel().getCredentialId()).isNull();
             assertThat(runtime.maxCachedSessions()).isEqualTo(AgentRuntime.DEFAULT_MAX_CACHED_SESSIONS);
             assertThat(runtime.contextBudget().contextWindowTokens()).isEqualTo(128_000);
             assertThat(runtime.contextBudget().outputReserveTokens()).isEqualTo(4_096);
@@ -214,6 +216,19 @@ class JaAgentSolonAutoConfigurationTest {
         props.setProperty("ja.agent.sse.buffer-size", "512");
         props.setProperty("ja.agent.sse.heartbeat-interval", "7s");
         props.setProperty("ja.agent.sse.max-timeout", "5m");
+        props.setProperty("ja.agent.sse.journal-poll-interval", "2s");
+        props.setProperty("ja.agent.model.temperature", "0.4");
+        props.setProperty("ja.agent.budget.cost-policy", "require-pricing");
+        props.setProperty("ja.agent.pending-queue.max-items", "16");
+        props.setProperty("ja.agent.pendingQueue.max-bytes", "65536");
+        props.setProperty("ja.agent.http.connect-timeout", "4s");
+        props.setProperty("ja.agent.http.read-timeout", "45s");
+        props.setProperty("ja.agent.http.write-timeout", "15s");
+        props.setProperty("ja.agent.http.call-timeout", "60s");
+        props.setProperty("ja.agent.http.max-requests", "64");
+        props.setProperty("ja.agent.http.maxRequestsPerHost", "32");
+        props.setProperty("ja.agent.http.max-idle-connections", "8");
+        props.setProperty("ja.agent.http.keep-alive-duration", "2m");
         props.setProperty("ja.agent.compaction.context-window-tokens", "64000");
         props.setProperty("ja.agent.compaction.outputReserveTokens", "4096");
         props.setProperty("ja.agent.compaction.auto-compact-threshold", "0.75");
@@ -283,7 +298,26 @@ class JaAgentSolonAutoConfigurationTest {
             assertThat(settings.sseBufferSize()).isEqualTo(512);
             assertThat(settings.sseHeartbeatInterval()).isEqualTo(Duration.ofSeconds(7L));
             assertThat(settings.sseMaxTimeout()).isEqualTo(Duration.ofMinutes(5L));
+            assertThat(settings.temperature()).isEqualTo(0.4);
+            assertThat(runtime.temperature()).isEqualTo(0.4);
+            assertThat(runtime.journalPollInterval()).isEqualTo(Duration.ofSeconds(2L));
+            assertThat(runtime.maxSubscriptionLifetime()).isEqualTo(Duration.ofMinutes(5L));
+            assertThat(runtime.costPolicy())
+                    .isEqualTo(io.github.kongweiguang.ja.agent.governance.CostPolicy.REQUIRE_PRICING);
+            assertThat(runtime.pendingQueuePolicy())
+                    .isEqualTo(new io.github.kongweiguang.ja.agent.governance.PendingQueuePolicy(16, 65_536L));
+            assertThat(runtime.transportOptions())
+                    .isEqualTo(new io.github.kongweiguang.ja.ai.http.OkHttpTransportOptions(
+                            Duration.ofSeconds(4L),
+                            Duration.ofSeconds(45L),
+                            Duration.ofSeconds(15L),
+                            Duration.ofSeconds(60L),
+                            64,
+                            32,
+                            8,
+                            Duration.ofMinutes(2L)));
             assertThat(ctx.getBean(AgentSseBridge.class).heartbeatInterval()).isEqualTo(Duration.ofSeconds(7L));
+            assertThat(ctx.getBean(AgentSseBridge.class).maxTimeout()).isEqualTo(Duration.ofMinutes(5L));
             assertThat(bound.getSteeringMode()).isEqualTo(QueueDrainMode.ALL);
             assertThat(bound.getFollowUpMode()).isEqualTo(QueueDrainMode.ALL);
             assertThat(bound.getModel().getProvider()).isEqualTo("deepseek");

@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import io.github.kongweiguang.ja.agent.delivery.EventDelivery;
 import io.github.kongweiguang.ja.agent.delivery.InMemoryLiveEventChannel;
 import io.github.kongweiguang.ja.agent.delivery.DeliveryCursor;
+import io.github.kongweiguang.ja.agent.delivery.LiveRunEvent;
 import io.github.kongweiguang.ja.agent.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.governance.RunAccounting;
 import io.github.kongweiguang.ja.agent.run.AgentResult;
@@ -22,7 +23,6 @@ import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.model.Usage;
-import io.github.kongweiguang.ja.ai.stream.SequencedEvent;
 import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import io.github.kongweiguang.ja.agent.spring.web.AgentSseTestSupport.RecordingEmitter;
 import io.github.kongweiguang.ja.agent.spring.web.AgentSseTestSupport.RecordingJournal;
@@ -65,8 +65,8 @@ class AgentSseBridgeTest {
             AgentResult<String> result = new AgentResult<>(
                     RUN_KEY, RunState.COMPLETED, null, "ok", Usage.ZERO,
                     RunAccounting.ZERO, 1, Duration.ofMillis(10L), null, "done");
-            channel.publish(RUN_KEY, new SequencedEvent<>(
-                    1L, NOW, new AgentEvent.RunCompleted(RUN_KEY, result)));
+            channel.publish(RUN_KEY, new LiveRunEvent(
+                    RUN_KEY, STREAM_EPOCH, 1L, null, new AgentEvent.RunCompleted(RUN_KEY, result)));
 
             emitter.awaitFrames(2);
             emitter.awaitCompletion();
@@ -128,8 +128,8 @@ class AgentSseBridgeTest {
         try (TestSseBridge bridge = new TestSseBridge(delivery, Duration.ofSeconds(15L))) {
             RecordingEmitter emitter = bridge.emitter();
             bridge.bridge(RUN_KEY, (String) null, Duration.ofSeconds(5L));
-            channel.publish(RUN_KEY, new SequencedEvent<>(
-                    1L, NOW, new AgentEvent.RunSuspended(RUN_KEY, "batch-1", 1)));
+            channel.publish(RUN_KEY, new LiveRunEvent(
+                    RUN_KEY, STREAM_EPOCH, 1L, null, new AgentEvent.RunSuspended(RUN_KEY, "batch-1", 1)));
 
             emitter.awaitFrames(1);
             emitter.awaitCompletion();
@@ -194,11 +194,32 @@ class AgentSseBridgeTest {
             emitter.failNextSends();
             bridge.bridge(RUN_KEY, (String) null, Duration.ofSeconds(5L));
 
-            channel.publish(RUN_KEY, new SequencedEvent<>(
-                    1L, NOW, new AgentEvent.TurnStarted(RUN_KEY, 0, ModelRef.mock("m1"))));
+            channel.publish(RUN_KEY, new LiveRunEvent(
+                    RUN_KEY,
+                    STREAM_EPOCH,
+                    1L,
+                    null,
+                    new AgentEvent.TurnStarted(RUN_KEY, 0, ModelRef.mock("m1"))));
             emitter.awaitCompletion();
             assertThat(emitter.failure()).isNotNull();
             assertThat(bridge.activeConnectionCount()).isZero();
+        }
+    }
+
+    /** Clamps caller-requested SSE timeouts down to the bridge's configured {@code maxTimeout}. */
+    @Test
+    void clampsCallerTimeoutToConfiguredMaxTimeout() throws Exception {
+        RecordingJournal journal = new RecordingJournal();
+        InMemoryLiveEventChannel channel = new InMemoryLiveEventChannel();
+        EventDelivery delivery = new EventDelivery(
+                journal, channel, new AgentEventWireCodec(new JacksonJsonCodec()), 64, STREAM_EPOCH);
+
+        try (TestSseBridge bridge = new TestSseBridge(
+                delivery, Duration.ofSeconds(15L), Duration.ofSeconds(2L))) {
+            assertThat(bridge.maxTimeout()).isEqualTo(Duration.ofSeconds(2L));
+            bridge.bridge(RUN_KEY, (String) null, Duration.ofMinutes(30L));
+            assertThat(bridge.lastRequestedTimeout()).isEqualTo(Duration.ofSeconds(2L));
+            bridge.emitter().fireCompletion();
         }
     }
 }

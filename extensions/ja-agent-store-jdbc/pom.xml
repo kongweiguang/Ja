@@ -24,6 +24,11 @@
             <artifactId>ja-ai</artifactId>
         </dependency>
         <dependency>
+            <groupId>io.github.kongweiguang</groupId>
+            <artifactId>ja-agent-testkit</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>
             <scope>test</scope>

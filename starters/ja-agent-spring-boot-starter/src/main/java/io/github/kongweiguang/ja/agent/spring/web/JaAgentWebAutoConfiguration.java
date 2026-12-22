@@ -27,7 +27,7 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 @ConditionalOnBean(EventDelivery.class)
 @ConditionalOnProperty(prefix = "ja.agent", name = "enabled", havingValue = "true", matchIfMissing = true)
 public class JaAgentWebAutoConfiguration {
-    /** Creates the thin SSE bridge bound to the shared {@link EventDelivery} and heartbeat interval. */
+    /** Creates the thin SSE bridge bound to the shared {@link EventDelivery}, heartbeat, and max timeout. */
     @Bean(destroyMethod = "close")
     @ConditionalOnMissingBean(AgentSseBridge.class)
     public AgentSseBridge agentSseBridge(
@@ -37,6 +37,9 @@ public class JaAgentWebAutoConfiguration {
         Duration heartbeat = bound == null
                 ? AgentSseBridge.DEFAULT_HEARTBEAT_INTERVAL
                 : bound.getSse().getHeartbeatInterval();
-        return new AgentSseBridge(eventDelivery, heartbeat);
+        Duration maxTimeout = bound == null
+                ? AgentSseBridge.DEFAULT_MAX_TIMEOUT
+                : bound.getSse().getMaxTimeout();
+        return new AgentSseBridge(eventDelivery, heartbeat, maxTimeout);
     }
 }

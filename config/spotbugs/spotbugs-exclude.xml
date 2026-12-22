@@ -575,4 +575,68 @@
         <Field name="files"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
+
+    <!-- Wave 1-3 reviewed immutable record default instance and Throwable context field findings. -->
+    <Match>
+        <Class name="io.github.kongweiguang.ja.ai.http.OkHttpTransportOptions"/>
+        <Method name="&lt;init&gt;"/>
+        <Bug pattern="SING_SINGLETON_HAS_NONPRIVATE_CONSTRUCTOR"/>
+    </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.ai.spi.RetryContext"/>
+        <Field name="error"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.ai.spi.RetryContext"/>
+        <Field name="error"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.agent.delivery.EventDeliveryOptions"/>
+        <Method name="&lt;init&gt;"/>
+        <Bug pattern="SING_SINGLETON_HAS_NONPRIVATE_CONSTRUCTOR"/>
+    </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.agent.governance.PendingQueuePolicy"/>
+        <Method name="&lt;init&gt;"/>
+        <Bug pattern="SING_SINGLETON_HAS_NONPRIVATE_CONSTRUCTOR"/>
+    </Match>
+    <!-- MicrometerAgentMetrics is a thread-safe shared service port matching MeterRegistry. -->
+    <Match>
+        <Class name="io.github.kongweiguang.ja.agent.observability.ObservabilityMiddleware"/>
+        <Field name="metrics"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.agent.observability.micrometer.RunEventSubscriber"/>
+        <Field name="metrics"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+    <!-- DataSource is a shared thread-safe service port, and starter nested beans require live refs. -->
+    <Match>
+        <Class name="io.github.kongweiguang.ja.agent.spring.actuator.JaAgentHealthIndicator"/>
+        <Field name="dataSource"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties"/>
+        <Field name="http"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties"/>
+        <Field name="pendingQueue"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties"/>
+        <Field name="http"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties"/>
+        <Field name="pendingQueue"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
 </FindBugsFilter>

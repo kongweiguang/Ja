@@ -5,14 +5,18 @@ import com.fasterxml.jackson.annotation.JsonIgnore;
 import io.github.kongweiguang.ja.agent.AgentRuntime;
 import io.github.kongweiguang.ja.agent.context.ContextBudget;
 import io.github.kongweiguang.ja.agent.context.ContextPolicy;
+import io.github.kongweiguang.ja.agent.delivery.EventDeliveryOptions;
 import io.github.kongweiguang.ja.agent.delivery.RuntimeSettings;
+import io.github.kongweiguang.ja.agent.governance.CostPolicy;
 import io.github.kongweiguang.ja.agent.governance.ExecutionAdmissionPolicy;
 import io.github.kongweiguang.ja.agent.governance.LoopGuardPolicy;
 import io.github.kongweiguang.ja.agent.governance.MoneyAmount;
+import io.github.kongweiguang.ja.agent.governance.PendingQueuePolicy;
 import io.github.kongweiguang.ja.agent.governance.RunBudget;
 import io.github.kongweiguang.ja.agent.internal.QueueDrainMode;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
+import io.github.kongweiguang.ja.ai.http.OkHttpTransportOptions;
 import io.github.kongweiguang.ja.ai.model.AttachmentLimits;
 import io.github.kongweiguang.ja.ai.model.PromptCachePolicy;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
@@ -48,7 +52,7 @@ public class JaAgentProperties {
     private int maxTurns = 16;
     private Duration shutdownTimeout = Duration.ofSeconds(15L);
     private Duration executingClaimLease = Duration.ofSeconds(60L);
-    private boolean autoRecovery;
+    private Boolean autoRecovery;
     private Duration recoveryInterval = AgentRuntime.DEFAULT_RECOVERY_INTERVAL;
     private int maxCachedSessions = AgentRuntime.DEFAULT_MAX_CACHED_SESSIONS;
     private QueueDrainMode steeringMode = QueueDrainMode.ONE_AT_A_TIME;
@@ -60,6 +64,8 @@ public class JaAgentProperties {
     private final LoopGuardProperties loopGuard = new LoopGuardProperties();
     private final PromptCacheProperties promptCache = new PromptCacheProperties();
     private final AdmissionProperties admission = new AdmissionProperties();
+    private final PendingQueueProperties pendingQueue = new PendingQueueProperties();
+    private final HttpProperties http = new HttpProperties();
     private final SseProperties sse = new SseProperties();
     private final RetryProperties retry = new RetryProperties();
     private final ObservabilityProperties observability = new ObservabilityProperties();
@@ -102,7 +108,7 @@ public class JaAgentProperties {
                 "shutdownTimeout", "shutdown-timeout"));
         properties.setExecutingClaimLease(readDuration(jaProps, properties.getExecutingClaimLease(),
                 "executingClaimLease", "executing-claim-lease"));
-        properties.setAutoRecovery(readBoolean(jaProps, properties.isAutoRecovery(),
+        properties.setAutoRecovery(readNullableBoolean(jaProps, properties.getAutoRecovery(),
                 "autoRecovery", "auto-recovery"));
         properties.setRecoveryInterval(readDuration(jaProps, properties.getRecoveryInterval(),
                 "recoveryInterval", "recovery-interval"));
@@ -126,6 +132,9 @@ public class JaAgentProperties {
         bindPromptCache(jaProps.getProp("prompt-cache"), properties.getPromptCache());
         bindPromptCache(jaProps.getProp("promptCache"), properties.getPromptCache());
         bindAdmission(jaProps.getProp("admission"), properties.getAdmission());
+        bindPendingQueue(jaProps.getProp("pending-queue"), properties.getPendingQueue());
+        bindPendingQueue(jaProps.getProp("pendingQueue"), properties.getPendingQueue());
+        bindHttp(jaProps.getProp("http"), properties.getHttp());
         bindSse(jaProps.getProp("sse"), properties.getSse());
         bindRetry(jaProps.getProp("retry"), properties.getRetry());
         bindObservability(jaProps.getProp("observability"), properties.getObservability());
@@ -152,6 +161,7 @@ public class JaAgentProperties {
                 .apiProtocol(model.getApi())
                 .systemPrompt(systemPrompt)
                 .thinkingLevel(model.getThinkingLevel())
+                .temperature(model.getTemperature())
                 .maxTokens(effectiveMaxTokens)
                 .maxTurns(maxTurns)
                 .contextBudget(contextPolicy.budget())
@@ -161,6 +171,7 @@ public class JaAgentProperties {
                 .loopGuardPolicy(loopGuard.toLoopGuardPolicy())
                 .promptCachePolicy(promptCache.toPromptCachePolicy())
                 .admissionPolicy(admission.toAdmissionPolicy())
+                .httpOptions(http.toTransportOptions())
                 .shutdownTimeout(shutdownTimeout)
                 .executingClaimLease(executingClaimLease)
                 .sseBufferSize(sse.getBufferSize())
@@ -245,6 +256,8 @@ public class JaAgentProperties {
         }
         target.setType(readEnum(props, StoreType.class, target.getType(), "type"));
         target.setDirectory(readString(props, target.getDirectory(), "directory"));
+        target.setAutoInstallSchema(readBoolean(props, target.isAutoInstallSchema(),
+                "autoInstallSchema", "auto-install-schema"));
     }
 
     /** Binds {@code ja.agent.compaction.*} settings. */
@@ -345,6 +358,8 @@ public class JaAgentProperties {
                 "maxCostAmount", "max-cost-amount"));
         target.setMaxCostCurrency(readString(props, target.getMaxCostCurrency(),
                 "maxCostCurrency", "max-cost-currency"));
+        target.setCostPolicy(readEnum(props, CostPolicy.class, target.getCostPolicy(),
+                "costPolicy", "cost-policy"));
     }
 
     /** Binds {@code ja.agent.tool-execution.*} settings. */
@@ -411,6 +426,38 @@ public class JaAgentProperties {
                 "acquireTimeout", "acquire-timeout"));
     }
 
+    /** Binds {@code ja.agent.pending-queue.*} settings. */
+    private static void bindPendingQueue(Props props, PendingQueueProperties target) {
+        if (props == null || props.isEmpty()) {
+            return;
+        }
+        target.setMaxItems(readInt(props, target.getMaxItems(), "maxItems", "max-items"));
+        target.setMaxBytes(readLong(props, target.getMaxBytes(), "maxBytes", "max-bytes"));
+    }
+
+    /** Binds {@code ja.agent.http.*} settings onto {@link HttpProperties}. */
+    private static void bindHttp(Props props, HttpProperties target) {
+        if (props == null || props.isEmpty()) {
+            return;
+        }
+        target.setConnectTimeout(readDuration(props, target.getConnectTimeout(),
+                "connectTimeout", "connect-timeout"));
+        target.setReadTimeout(readDuration(props, target.getReadTimeout(),
+                "readTimeout", "read-timeout"));
+        target.setWriteTimeout(readDuration(props, target.getWriteTimeout(),
+                "writeTimeout", "write-timeout"));
+        target.setCallTimeout(readDuration(props, target.getCallTimeout(),
+                "callTimeout", "call-timeout"));
+        target.setMaxRequests(readInt(props, target.getMaxRequests(),
+                "maxRequests", "max-requests"));
+        target.setMaxRequestsPerHost(readInt(props, target.getMaxRequestsPerHost(),
+                "maxRequestsPerHost", "max-requests-per-host"));
+        target.setMaxIdleConnections(readInt(props, target.getMaxIdleConnections(),
+                "maxIdleConnections", "max-idle-connections"));
+        target.setKeepAliveDuration(readDuration(props, target.getKeepAliveDuration(),
+                "keepAliveDuration", "keep-alive-duration"));
+    }
+
     /** Binds {@code ja.agent.sse.*} settings. */
     private static void bindSse(Props props, SseProperties target) {
         if (props == null || props.isEmpty()) {
@@ -421,6 +468,8 @@ public class JaAgentProperties {
                 "heartbeatInterval", "heartbeat-interval"));
         target.setMaxTimeout(readDuration(props, target.getMaxTimeout(),
                 "maxTimeout", "max-timeout"));
+        target.setJournalPollInterval(readDuration(props, target.getJournalPollInterval(),
+                "journalPollInterval", "journal-poll-interval"));
     }
 
     /** Binds {@code ja.agent.retry.*} settings. */
@@ -778,14 +827,29 @@ public class JaAgentProperties {
         this.executingClaimLease = executingClaimLease;
     }
 
-    /** Returns whether automatic background recovery scanning starts on build. */
-    public boolean isAutoRecovery() {
+    /**
+     * Returns the explicit auto-recovery setting, or {@code null} when resolved automatically from
+     * {@link #getStore()}.
+     */
+    public Boolean getAutoRecovery() {
         return autoRecovery;
     }
 
-    /** Sets whether automatic background recovery scanning starts on build. */
-    public void setAutoRecovery(boolean autoRecovery) {
+    /**
+     * Sets whether automatic background recovery scanning starts on build ({@code null} defaults to
+     * {@code true} for {@link StoreType#JDBC} and {@code false} otherwise).
+     */
+    public void setAutoRecovery(Boolean autoRecovery) {
         this.autoRecovery = autoRecovery;
+    }
+
+    /**
+     * Resolves the effective auto-recovery flag using store-aware defaults when unspecified:
+     * durable {@link StoreType#JDBC} defaults to {@code true}, while local stores default to
+     * {@code false}.
+     */
+    public boolean resolveAutoRecovery() {
+        return autoRecovery != null ? autoRecovery : store.getType() == StoreType.JDBC;
     }
 
     /** Returns the sweep interval for automatic recovery scanning. */
@@ -873,7 +937,17 @@ public class JaAgentProperties {
         return admission;
     }
 
-    /** Returns SSE buffer, heartbeat, and timeout settings. */
+    /** Returns memory bounds enforced on pending steering and follow-up queues. */
+    public PendingQueueProperties getPendingQueue() {
+        return pendingQueue;
+    }
+
+    /** Returns OkHttp provider transport timeout, dispatcher, and connection-pool settings. */
+    public HttpProperties getHttp() {
+        return http;
+    }
+
+    /** Returns SSE buffer, heartbeat, poll interval, and timeout settings. */
     public SseProperties getSse() {
         return sse;
     }
@@ -908,7 +982,9 @@ public class JaAgentProperties {
         /** Keep sessions in process memory. */
         MEMORY,
         /** Persist one JSONL file per session. */
-        JSONL
+        JSONL,
+        /** Persist sessions, runs, checkpoints, and journals via optional {@code ja-agent-store-jdbc}. */
+        JDBC
     }
 
     /**
@@ -921,7 +997,7 @@ public class JaAgentProperties {
         private String name = "gpt-4.1-mini";
         private String api = "openai-completions";
         private URI endpoint;
-        private String credentialId = "OPENAI_API_KEY";
+        private String credentialId;
         private String apiKey;
         private ThinkingLevel thinkingLevel = ThinkingLevel.OFF;
         private Double temperature;
@@ -1042,6 +1118,7 @@ public class JaAgentProperties {
     public static class StoreProperties {
         private StoreType type = StoreType.MEMORY;
         private String directory;
+        private boolean autoInstallSchema;
 
         /** Returns the selected store type. */
         public StoreType getType() {
@@ -1062,6 +1139,19 @@ public class JaAgentProperties {
         public void setDirectory(String directory) {
             this.directory = directory;
         }
+
+        /**
+         * Returns whether {@code JdbcAgentSchema.install(DataSource)} runs automatically at startup;
+         * defaults to {@code false} so production deployments verify schemas instead of mutating DDL.
+         */
+        public boolean isAutoInstallSchema() {
+            return autoInstallSchema;
+        }
+
+        /** Sets whether startup installs the JDBC schema automatically instead of only verifying it. */
+        public void setAutoInstallSchema(boolean autoInstallSchema) {
+            this.autoInstallSchema = autoInstallSchema;
+        }
     }
 
     /**
@@ -1079,6 +1169,7 @@ public class JaAgentProperties {
         private Instant deadline;
         private BigDecimal maxCostAmount;
         private String maxCostCurrency;
+        private CostPolicy costPolicy = CostPolicy.TRACK_IF_AVAILABLE;
 
         /** Converts configured caps to an immutable {@link RunBudget}. */
         public RunBudget toRunBudget() {
@@ -1099,6 +1190,7 @@ public class JaAgentProperties {
                     .maxActiveDuration(maxActiveDuration)
                     .deadline(deadline)
                     .maxCost(maxCost)
+                    .costPolicy(costPolicy)
                     .build();
         }
 
@@ -1190,6 +1282,16 @@ public class JaAgentProperties {
         /** Sets the three-letter ISO currency code for {@link #getMaxCostAmount()}. */
         public void setMaxCostCurrency(String maxCostCurrency) {
             this.maxCostCurrency = maxCostCurrency;
+        }
+
+        /** Returns the pricing-strictness policy controlling missing-pricing behavior. */
+        public CostPolicy getCostPolicy() {
+            return costPolicy;
+        }
+
+        /** Sets the pricing-strictness policy controlling missing-pricing behavior. */
+        public void setCostPolicy(CostPolicy costPolicy) {
+            this.costPolicy = costPolicy == null ? CostPolicy.TRACK_IF_AVAILABLE : costPolicy;
         }
     }
 
@@ -1493,7 +1595,151 @@ public class JaAgentProperties {
     }
 
     /**
-     * SSE delivery buffering, heartbeat, and maximum lifetime settings.
+     * Memory bounds enforced on per-session steering and follow-up message queues.
+     *
+     * @author kongweiguang
+     */
+    public static class PendingQueueProperties {
+        private int maxItems = PendingQueuePolicy.defaults().maxItems();
+        private long maxBytes = PendingQueuePolicy.defaults().maxBytes();
+
+        /** Converts bound settings to core's immutable {@link PendingQueuePolicy}. */
+        public PendingQueuePolicy toPendingQueuePolicy() {
+            return new PendingQueuePolicy(maxItems, maxBytes);
+        }
+
+        /** Returns the maximum number of queued pending messages. */
+        public int getMaxItems() {
+            return maxItems;
+        }
+
+        /** Sets the maximum number of queued pending messages. */
+        public void setMaxItems(int maxItems) {
+            this.maxItems = maxItems;
+        }
+
+        /** Returns the maximum cumulative payload bytes permitted in a pending queue. */
+        public long getMaxBytes() {
+            return maxBytes;
+        }
+
+        /** Sets the maximum cumulative payload bytes permitted in a pending queue. */
+        public void setMaxBytes(long maxBytes) {
+            this.maxBytes = maxBytes;
+        }
+    }
+
+    /**
+     * OkHttp provider transport timeout, dispatcher, and connection-pool settings.
+     *
+     * @author kongweiguang
+     */
+    public static class HttpProperties {
+        private Duration connectTimeout = OkHttpTransportOptions.DEFAULT_CONNECT_TIMEOUT;
+        private Duration readTimeout = OkHttpTransportOptions.DEFAULT_READ_TIMEOUT;
+        private Duration writeTimeout = OkHttpTransportOptions.DEFAULT_WRITE_TIMEOUT;
+        private Duration callTimeout;
+        private int maxRequests = OkHttpTransportOptions.DEFAULT_MAX_REQUESTS;
+        private int maxRequestsPerHost = OkHttpTransportOptions.DEFAULT_MAX_REQUESTS_PER_HOST;
+        private int maxIdleConnections = OkHttpTransportOptions.DEFAULT_MAX_IDLE_CONNECTIONS;
+        private Duration keepAliveDuration = OkHttpTransportOptions.DEFAULT_KEEP_ALIVE_DURATION;
+
+        /** Builds an immutable validated {@link OkHttpTransportOptions} snapshot. */
+        public OkHttpTransportOptions toTransportOptions() {
+            return new OkHttpTransportOptions(
+                    connectTimeout,
+                    readTimeout,
+                    writeTimeout,
+                    callTimeout,
+                    maxRequests,
+                    maxRequestsPerHost,
+                    maxIdleConnections,
+                    keepAliveDuration);
+        }
+
+        /** Returns the TCP/TLS connect timeout. */
+        public Duration getConnectTimeout() {
+            return connectTimeout;
+        }
+
+        /** Sets the TCP/TLS connect timeout. */
+        public void setConnectTimeout(Duration connectTimeout) {
+            this.connectTimeout = connectTimeout;
+        }
+
+        /** Returns the socket read timeout. */
+        public Duration getReadTimeout() {
+            return readTimeout;
+        }
+
+        /** Sets the socket read timeout. */
+        public void setReadTimeout(Duration readTimeout) {
+            this.readTimeout = readTimeout;
+        }
+
+        /** Returns the socket write timeout. */
+        public Duration getWriteTimeout() {
+            return writeTimeout;
+        }
+
+        /** Sets the socket write timeout. */
+        public void setWriteTimeout(Duration writeTimeout) {
+            this.writeTimeout = writeTimeout;
+        }
+
+        /** Returns the optional overall call timeout, or {@code null} when uncapped. */
+        public Duration getCallTimeout() {
+            return callTimeout;
+        }
+
+        /** Sets the optional overall call timeout ({@code null} disables it). */
+        public void setCallTimeout(Duration callTimeout) {
+            this.callTimeout = callTimeout;
+        }
+
+        /** Returns the maximum total concurrent dispatcher requests. */
+        public int getMaxRequests() {
+            return maxRequests;
+        }
+
+        /** Sets the maximum total concurrent dispatcher requests. */
+        public void setMaxRequests(int maxRequests) {
+            this.maxRequests = maxRequests;
+        }
+
+        /** Returns the maximum concurrent dispatcher requests per host. */
+        public int getMaxRequestsPerHost() {
+            return maxRequestsPerHost;
+        }
+
+        /** Sets the maximum concurrent dispatcher requests per host. */
+        public void setMaxRequestsPerHost(int maxRequestsPerHost) {
+            this.maxRequestsPerHost = maxRequestsPerHost;
+        }
+
+        /** Returns the maximum idle pooled connections. */
+        public int getMaxIdleConnections() {
+            return maxIdleConnections;
+        }
+
+        /** Sets the maximum idle pooled connections. */
+        public void setMaxIdleConnections(int maxIdleConnections) {
+            this.maxIdleConnections = maxIdleConnections;
+        }
+
+        /** Returns the idle connection keep-alive duration. */
+        public Duration getKeepAliveDuration() {
+            return keepAliveDuration;
+        }
+
+        /** Sets the idle connection keep-alive duration. */
+        public void setKeepAliveDuration(Duration keepAliveDuration) {
+            this.keepAliveDuration = keepAliveDuration;
+        }
+    }
+
+    /**
+     * SSE delivery buffering, heartbeat, journal poll interval, and maximum lifetime settings.
      *
      * @author kongweiguang
      */
@@ -1501,6 +1747,7 @@ public class JaAgentProperties {
         private int bufferSize = 256;
         private Duration heartbeatInterval = Duration.ofSeconds(15L);
         private Duration maxTimeout = Duration.ofMinutes(10L);
+        private Duration journalPollInterval = EventDeliveryOptions.DEFAULT_JOURNAL_POLL_INTERVAL;
 
         /** Returns the per-subscriber live event buffer capacity. */
         public int getBufferSize() {
@@ -1530,6 +1777,16 @@ public class JaAgentProperties {
         /** Sets the maximum lifetime for an SSE subscription. */
         public void setMaxTimeout(Duration maxTimeout) {
             this.maxTimeout = maxTimeout;
+        }
+
+        /** Returns the coalesced durable journal catch-up poll interval. */
+        public Duration getJournalPollInterval() {
+            return journalPollInterval;
+        }
+
+        /** Sets the coalesced durable journal catch-up poll interval. */
+        public void setJournalPollInterval(Duration journalPollInterval) {
+            this.journalPollInterval = journalPollInterval;
         }
     }
 

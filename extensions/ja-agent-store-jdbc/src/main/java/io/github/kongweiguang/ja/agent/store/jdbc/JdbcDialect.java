@@ -16,7 +16,7 @@ import java.util.Locale;
  *
  * @author kongweiguang
  */
-enum JdbcDialect {
+public enum JdbcDialect {
     /** H2 database, including PostgreSQL and MySQL compatibility modes. */
     H2,
     /** PostgreSQL server. */

@@ -11,6 +11,7 @@ import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
 import io.github.kongweiguang.ja.agent.workspace.WorkspaceException;
 import io.github.kongweiguang.ja.agent.workspace.WorkspacePolicy;
+import io.github.kongweiguang.ja.agent.workspace.file.DirectoryListing;
 import io.github.kongweiguang.ja.agent.workspace.file.FileContent;
 import io.github.kongweiguang.ja.agent.workspace.file.FileInfo;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
@@ -130,6 +131,44 @@ class LocalWorkspaceInternalsTest {
                         "many/file-03.txt",
                         "many/file-04.txt"),
                 listed.stream().map(FileInfo::path).toList());
+    }
+
+    @Test
+    void stopsScanningAtMaxScannedEntriesAndReportsTruncation() throws IOException {
+        Path root = Files.createDirectories(tempDir.resolve("scan-cap-root"));
+        Path dir = Files.createDirectories(root.resolve("big"));
+        for (int i = 0; i < 20; i++) {
+            Files.writeString(dir.resolve(String.format("entry-%02d.txt", i)), "x");
+        }
+        WorkspacePolicy cappedPolicy = WorkspacePolicy.builder()
+                .maxListEntries(10)
+                .maxScannedEntries(7)
+                .build();
+        LocalWorkspaceFiles files = new LocalWorkspaceFiles(LocalPathPolicy.sandboxed(root), cappedPolicy);
+
+        DirectoryListing truncated = files.listWithMetadata("big", CancellationToken.none());
+        assertTrue(truncated.truncated());
+        assertEquals(7, truncated.scannedEntries());
+        assertEquals(7, truncated.entries().size());
+        assertEquals(7, files.list("big", CancellationToken.none()).size());
+
+        WorkspacePolicy exactPolicy = WorkspacePolicy.builder()
+                .maxListEntries(10)
+                .maxScannedEntries(20)
+                .build();
+        LocalWorkspaceFiles exactFiles = new LocalWorkspaceFiles(LocalPathPolicy.sandboxed(root), exactPolicy);
+        DirectoryListing complete = exactFiles.listWithMetadata("big", CancellationToken.none());
+        assertTrue(!complete.truncated());
+        assertEquals(20, complete.scannedEntries());
+        assertEquals(10, complete.entries().size());
+
+        assertEquals(WorkspacePolicy.DEFAULT_MAX_SCANNED_ENTRIES, WorkspacePolicy.defaults().maxScannedEntries());
+        assertThrows(IllegalArgumentException.class, () -> WorkspacePolicy.builder().maxScannedEntries(0).build());
+        assertTrue(!WorkspacePolicy.defaults().fingerprint()
+                .equals(WorkspacePolicy.defaults().toBuilder().maxScannedEntries(50).build().fingerprint()));
+        WorkspacePolicy legacy = new WorkspacePolicy(
+                1024L, 1024L, 10, false, java.time.Duration.ofSeconds(5L), 4096);
+        assertEquals(WorkspacePolicy.DEFAULT_MAX_SCANNED_ENTRIES, legacy.maxScannedEntries());
     }
 
     private static ToolCallContext context(SessionKey sessionKey) {

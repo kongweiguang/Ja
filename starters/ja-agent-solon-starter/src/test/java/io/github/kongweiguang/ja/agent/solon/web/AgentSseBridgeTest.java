@@ -7,6 +7,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import io.github.kongweiguang.ja.agent.delivery.EventDelivery;
 import io.github.kongweiguang.ja.agent.delivery.InMemoryLiveEventChannel;
 import io.github.kongweiguang.ja.agent.delivery.DeliveryCursor;
+import io.github.kongweiguang.ja.agent.delivery.LiveRunEvent;
 import io.github.kongweiguang.ja.agent.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.governance.RunAccounting;
 import io.github.kongweiguang.ja.agent.run.AgentResult;
@@ -25,7 +26,6 @@ import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.model.TextContent;
 import io.github.kongweiguang.ja.ai.model.Usage;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
-import io.github.kongweiguang.ja.ai.stream.SequencedEvent;
 import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import java.time.Duration;
 import java.time.Instant;
@@ -67,8 +67,8 @@ class AgentSseBridgeTest {
 
             assertThat(emitter.awaitEventCount(1, 5L)).isTrue();
             AgentResult<String> result = completedResult();
-            live.publish(RUN_KEY, new SequencedEvent<>(
-                    1L, NOW, new AgentEvent.RunCompleted(RUN_KEY, result)));
+            live.publish(RUN_KEY, new LiveRunEvent(
+                    RUN_KEY, EPOCH, 1L, null, new AgentEvent.RunCompleted(RUN_KEY, result)));
 
             assertThat(emitter.awaitCompleted(5L)).isTrue();
             assertThat(emitter.events)
@@ -153,13 +153,13 @@ class AgentSseBridgeTest {
         try (BlockingBridge bridge = new BlockingBridge(delivery, sendEntered, releaseSend)) {
             RecordingEmitter emitter = (RecordingEmitter) bridge.bridge(
                     RUN_KEY, DeliveryCursor.START, Duration.ofSeconds(5L));
-            live.publish(RUN_KEY, new SequencedEvent<>(
-                    1L, NOW, new AgentEvent.RunStarted(RUN_KEY, "default")));
+            live.publish(RUN_KEY, new LiveRunEvent(
+                    RUN_KEY, EPOCH, 1L, null, new AgentEvent.RunStarted(RUN_KEY, "default")));
             assertThat(sendEntered.await(5L, TimeUnit.SECONDS)).isTrue();
 
             for (long seq = 2L; seq <= 20L; seq++) {
-                live.publish(RUN_KEY, new SequencedEvent<>(
-                        seq, NOW, new AgentEvent.RunStarted(RUN_KEY, "default")));
+                live.publish(RUN_KEY, new LiveRunEvent(
+                        RUN_KEY, EPOCH, seq, null, new AgentEvent.RunStarted(RUN_KEY, "default")));
             }
             releaseSend.countDown();
             assertThat(emitter.awaitEventMatching(
@@ -184,17 +184,21 @@ class AgentSseBridgeTest {
                     .put("orderId", "ORD-1")
                     .put("apiKey", "sk-top-secret-123")
                     .build();
-            live.publish(RUN_KEY, new SequencedEvent<>(
+            live.publish(RUN_KEY, new LiveRunEvent(
+                    RUN_KEY,
+                    EPOCH,
                     1L,
-                    NOW,
+                    null,
                     new AgentEvent.ToolExecutionStart(RUN_KEY, "c1", "refund", "exec-1", 0, args)));
 
             JsonObject details = JsonObject.builder()
                     .put("authorizationHeader", "Bearer sk-detail-secret")
                     .build();
-            live.publish(RUN_KEY, new SequencedEvent<>(
+            live.publish(RUN_KEY, new LiveRunEvent(
+                    RUN_KEY,
+                    EPOCH,
                     2L,
-                    NOW,
+                    null,
                     new AgentEvent.ToolExecutionEnd(
                             RUN_KEY,
                             "c1",
@@ -209,8 +213,8 @@ class AgentSseBridgeTest {
                     null,
                     "Authorization: Bearer sk-fail-secret",
                     null);
-            live.publish(RUN_KEY, new SequencedEvent<>(
-                    3L, NOW, new AgentEvent.RunFailed(RUN_KEY, failure, RunState.FAILED)));
+            live.publish(RUN_KEY, new LiveRunEvent(
+                    RUN_KEY, EPOCH, 3L, null, new AgentEvent.RunFailed(RUN_KEY, failure, RunState.FAILED)));
 
             assertThat(emitter.awaitCompleted(5L)).isTrue();
             String combined = String.join("\n", emitter.events.stream().map(SseEvent::toString).toList());
@@ -234,8 +238,8 @@ class AgentSseBridgeTest {
         try {
             RecordingEmitter emitter = (RecordingEmitter) bridge.bridge(
                     RUN_KEY, DeliveryCursor.START, Duration.ofSeconds(5L));
-            live.publish(RUN_KEY, new SequencedEvent<>(
-                    1L, NOW, new AgentEvent.RunSuspended(RUN_KEY, "batch-1", 0)));
+            live.publish(RUN_KEY, new LiveRunEvent(
+                    RUN_KEY, EPOCH, 1L, null, new AgentEvent.RunSuspended(RUN_KEY, "batch-1", 0)));
 
             assertThat(emitter.awaitCompleted(5L)).isTrue();
             assertThat(emitter.events.getFirst().toString()).contains("event:run.suspended");
@@ -245,6 +249,23 @@ class AgentSseBridgeTest {
         assertThatThrownBy(() -> bridge.bridge(RUN_KEY, DeliveryCursor.START, Duration.ofSeconds(1L)))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("closed");
+    }
+
+    /** Clamps caller-requested SSE timeouts down to the bridge's configured {@code maxTimeout}. */
+    @Test
+    void clampsCallerTimeoutToConfiguredMaxTimeout() {
+        RecordingJournal journal = new RecordingJournal();
+        InMemoryLiveEventChannel live = new InMemoryLiveEventChannel();
+        EventDelivery delivery = new EventDelivery(journal, live, codec(), 64, EPOCH);
+
+        try (RecordingBridge bridge = new RecordingBridge(
+                delivery, Duration.ofSeconds(15L), Duration.ofSeconds(3L))) {
+            assertThat(bridge.maxTimeout()).isEqualTo(Duration.ofSeconds(3L));
+            RecordingEmitter emitter = (RecordingEmitter) bridge.bridge(
+                    RUN_KEY, DeliveryCursor.START, Duration.ofMinutes(30L));
+            assertThat(bridge.lastRequestedTimeout).isEqualTo(Duration.ofSeconds(3L));
+            emitter.complete();
+        }
     }
 
     /** Delegates malformed or blank {@code Last-Event-ID} values to {@link DeliveryCursor#START} ({@code SP05}). */
@@ -306,12 +327,19 @@ class AgentSseBridgeTest {
     }
 
     private static final class RecordingBridge extends AgentSseBridge {
+        volatile Duration lastRequestedTimeout;
+
         RecordingBridge(EventDelivery delivery, Duration heartbeatInterval) {
             super(delivery, heartbeatInterval);
         }
 
+        RecordingBridge(EventDelivery delivery, Duration heartbeatInterval, Duration maxTimeout) {
+            super(delivery, heartbeatInterval, maxTimeout);
+        }
+
         @Override
         protected SseEmitter createEmitter(Duration timeout) {
+            lastRequestedTimeout = timeout;
             return new RecordingEmitter(timeout.toMillis());
         }
     }

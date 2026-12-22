@@ -5,7 +5,9 @@ import io.github.kongweiguang.ja.agent.context.PromptSection;
 import io.github.kongweiguang.ja.agent.governance.LoopGuardPolicy;
 import io.github.kongweiguang.ja.agent.governance.RunBudget;
 import io.github.kongweiguang.ja.agent.subrun.SubRunPolicy;
+import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
+import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.model.PromptCachePolicy;
@@ -114,9 +116,32 @@ public record RunProfile(
     }
 
     /**
+     * Returns whether a tool with the given name and authoritative origin is permitted by this
+     * profile's {@link #allowedTools()} and {@link #mcpServerIds()} ceilings.
+     *
+     * <p>Non-MCP origins are governed strictly by {@link #allowedTools()} and are never blocked by
+     * {@link #mcpServerIds()}; MCP origins must match an allowed server id when non-empty.
+     */
+    public boolean permits(String toolName, ToolOrigin origin) {
+        Objects.requireNonNull(toolName, "toolName");
+        Objects.requireNonNull(origin, "origin");
+        return isToolAllowed(toolName) && RunProfileSnapshot.isOriginAllowed(mcpServerIds, origin);
+    }
+
+    /** Returns whether the given tool is permitted using its declared name and authoritative origin. */
+    public boolean permits(AgentTool tool) {
+        Objects.requireNonNull(tool, "tool");
+        return permits(tool.definition().name(), tool.origin());
+    }
+
+    /**
      * Returns whether a tool following standard MCP naming conventions is permitted by this
      * profile's {@link #mcpServerIds()} ceiling.
+     *
+     * @deprecated Authoritative authorization must use {@link #permits(String, ToolOrigin)} or
+     *     {@link #permits(AgentTool)} so custom MCP tool names cannot bypass server ceilings.
      */
+    @Deprecated(forRemoval = false)
     public boolean isMcpToolAllowed(String toolName) {
         return RunProfileSnapshot.isMcpToolAllowed(mcpServerIds, toolName);
     }

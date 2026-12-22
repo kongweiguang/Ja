@@ -4,10 +4,14 @@ package io.github.kongweiguang.ja.agent.spring.autoconfigure;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.kongweiguang.ja.agent.AgentRuntime;
+import io.github.kongweiguang.ja.agent.governance.CostPolicy;
+import io.github.kongweiguang.ja.agent.governance.PendingQueuePolicy;
 import io.github.kongweiguang.ja.agent.output.OutputContracts;
+import io.github.kongweiguang.ja.agent.delivery.EventDeliveryOptions;
 import io.github.kongweiguang.ja.agent.delivery.RuntimeSettings;
 import io.github.kongweiguang.ja.agent.output.OutputContract;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
+import io.github.kongweiguang.ja.ai.http.OkHttpTransportOptions;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.model.AttachmentLimits;
 import io.github.kongweiguang.ja.ai.model.PromptCachePolicy;
@@ -56,6 +60,16 @@ class JaAgentPhase8PropertiesTest {
             assertThat(settings.sseBufferSize()).isEqualTo(256);
             assertThat(settings.sseHeartbeatInterval()).isEqualTo(Duration.ofSeconds(15L));
             assertThat(settings.sseMaxTimeout()).isEqualTo(Duration.ofMinutes(10L));
+            assertThat(settings.temperature()).isNull();
+            assertThat(settings.httpOptions()).isEqualTo(OkHttpTransportOptions.defaults());
+            assertThat(settings.runBudget().costPolicy()).isEqualTo(CostPolicy.TRACK_IF_AVAILABLE);
+            assertThat(properties.getAutoRecovery()).isNull();
+            assertThat(properties.resolveAutoRecovery()).isFalse();
+            assertThat(properties.getModel().getCredentialId()).isNull();
+            assertThat(properties.getPendingQueue().toPendingQueuePolicy())
+                    .isEqualTo(PendingQueuePolicy.defaults());
+            assertThat(properties.getSse().getJournalPollInterval())
+                    .isEqualTo(EventDeliveryOptions.DEFAULT_JOURNAL_POLL_INTERVAL);
             assertThat(properties.getApproval().getTimeout()).isEqualTo(Duration.ofHours(24L));
             assertThat(properties.getApproval().getPolicyRevision()).isEqualTo("v1");
             assertThat(properties.getSubrun().getMaxDepth()).isEqualTo(2);
@@ -103,6 +117,19 @@ class JaAgentPhase8PropertiesTest {
                         "ja.agent.sse.buffer-size=128",
                         "ja.agent.sse.heartbeat-interval=7s",
                         "ja.agent.sse.max-timeout=3m",
+                        "ja.agent.sse.journal-poll-interval=2s",
+                        "ja.agent.model.temperature=0.35",
+                        "ja.agent.budget.cost-policy=require-pricing",
+                        "ja.agent.pending-queue.max-items=16",
+                        "ja.agent.pending-queue.max-bytes=65536",
+                        "ja.agent.http.connect-timeout=4s",
+                        "ja.agent.http.read-timeout=45s",
+                        "ja.agent.http.write-timeout=15s",
+                        "ja.agent.http.call-timeout=60s",
+                        "ja.agent.http.max-requests=64",
+                        "ja.agent.http.max-requests-per-host=32",
+                        "ja.agent.http.max-idle-connections=8",
+                        "ja.agent.http.keep-alive-duration=2m",
                         "ja.agent.approval.timeout=2h",
                         "ja.agent.approval.policy-revision=rev-9",
                         "ja.agent.approval.required-tools=refund_order",
@@ -159,6 +186,24 @@ class JaAgentPhase8PropertiesTest {
                     assertThat(settings.sseBufferSize()).isEqualTo(128);
                     assertThat(settings.sseHeartbeatInterval()).isEqualTo(Duration.ofSeconds(7L));
                     assertThat(settings.sseMaxTimeout()).isEqualTo(Duration.ofMinutes(3L));
+                    assertThat(settings.temperature()).isEqualTo(0.35);
+                    assertThat(runtime.temperature()).isEqualTo(0.35);
+                    assertThat(runtime.journalPollInterval()).isEqualTo(Duration.ofSeconds(2L));
+                    assertThat(runtime.maxSubscriptionLifetime()).isEqualTo(Duration.ofMinutes(3L));
+                    assertThat(runtime.pendingQueuePolicy()).isEqualTo(new PendingQueuePolicy(16, 65_536L));
+                    assertThat(runtime.costPolicy()).isEqualTo(CostPolicy.REQUIRE_PRICING);
+                    assertThat(runtime.defaultBudget().costPolicy()).isEqualTo(CostPolicy.REQUIRE_PRICING);
+                    OkHttpTransportOptions expectedHttp = new OkHttpTransportOptions(
+                            Duration.ofSeconds(4L),
+                            Duration.ofSeconds(45L),
+                            Duration.ofSeconds(15L),
+                            Duration.ofSeconds(60L),
+                            64,
+                            32,
+                            8,
+                            Duration.ofMinutes(2L));
+                    assertThat(settings.httpOptions()).isEqualTo(expectedHttp);
+                    assertThat(runtime.transportOptions()).isEqualTo(expectedHttp);
 
                     assertThat(runtime.approvalPolicy().timeout()).isEqualTo(Duration.ofHours(2L));
                     assertThat(runtime.approvalPolicy().policyRevision()).isEqualTo("rev-9");

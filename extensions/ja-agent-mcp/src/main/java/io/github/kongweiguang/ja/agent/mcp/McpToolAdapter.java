@@ -1,15 +1,20 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.mcp;
 
+import io.github.kongweiguang.ja.agent.mcp.transport.DispatchState;
+import io.github.kongweiguang.ja.agent.mcp.transport.McpTransportException;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.tool.ToolFlags;
+import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
+import io.github.kongweiguang.ja.agent.tool.ToolOutcomeUnknownException;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
 import io.github.kongweiguang.ja.agent.trace.ExecutionTraceBridge;
 import io.github.kongweiguang.ja.agent.trace.TraceContext;
 import io.github.kongweiguang.ja.agent.trace.TraceScope;
+import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.model.ToolDefinition;
@@ -38,6 +43,8 @@ public final class McpToolAdapter implements AgentTool {
     private final ExecutionTraceBridge traceBridge;
     private final ToolDefinition definition;
     private final ToolFlags flags;
+    private final ToolOrigin origin;
+    private final String environmentFingerprint;
 
     /** Creates an adapter using a no-op trace propagation bridge. */
     public McpToolAdapter(
@@ -76,6 +83,8 @@ public final class McpToolAdapter implements AgentTool {
                 .returnDirect(false)
                 .replayPolicy(ReplayPolicy.NEVER)
                 .build();
+        this.origin = ToolOrigin.mcp(config.id(), descriptor.name());
+        this.environmentFingerprint = computeEnvironmentFingerprint(config, descriptor.name());
     }
 
     /** Returns the immutable model-facing tool definition. */
@@ -88,6 +97,23 @@ public final class McpToolAdapter implements AgentTool {
     @Override
     public ToolFlags flags() {
         return flags;
+    }
+
+    /**
+     * Returns the authoritative MCP origin independent of any custom model-facing {@code toolPrefix}.
+     */
+    @Override
+    public ToolOrigin origin() {
+        return origin;
+    }
+
+    /**
+     * Returns a deterministic SHA-256 digest of the non-secret server identity, endpoint, remote
+     * tool name, and approval policy so post-approval drift invalidates cached authorizations.
+     */
+    @Override
+    public String environmentFingerprint() {
+        return environmentFingerprint;
     }
 
     /**
@@ -148,12 +174,61 @@ public final class McpToolAdapter implements AgentTool {
             McpCallResult result =
                     client.callTool(descriptor.name(), arguments, requestContext, cancellation);
             if (result == null) {
+                if (flags.replayPolicy() == ReplayPolicy.NEVER) {
+                    throw new ToolOutcomeUnknownException(
+                            "MCP client returned a null tool result for " + descriptor.name());
+                }
                 throw JaException.internalError("MCP client returned a null tool result", null);
             }
             JsonObject details = McpCallResult.safeDetails(
                     config.id(), descriptor.name(), result.isError(), result.content());
             return ToolResult.of(result.content(), details, result.isError());
+        } catch (ToolOutcomeUnknownException error) {
+            throw error;
+        } catch (McpTransportException error) {
+            if (flags.replayPolicy() == ReplayPolicy.NEVER
+                    && error.dispatchState() == DispatchState.MAY_HAVE_BEEN_SENT) {
+                throw new ToolOutcomeUnknownException(
+                        "MCP tool call '" + descriptor.name() + "' outcome is unknown: "
+                                + error.getMessage(),
+                        error);
+            }
+            throw error;
+        } catch (JaException error) {
+            if (flags.replayPolicy() == ReplayPolicy.NEVER && isAmbiguousTransportError(error)) {
+                throw new ToolOutcomeUnknownException(
+                        "MCP tool call '" + descriptor.name() + "' outcome is unknown: "
+                                + error.getMessage(),
+                        error);
+            }
+            throw error;
         }
+    }
+
+    /** Detects ambiguous transport failures from custom clients that do not throw {@link McpTransportException}. */
+    private static boolean isAmbiguousTransportError(JaException error) {
+        JaErrorCode code = error.errorCode();
+        if (code == JaErrorCode.NETWORK_TIMEOUT || code == JaErrorCode.TOOL_TIMEOUT) {
+            return true;
+        }
+        if (code == JaErrorCode.PROVIDER_ERROR) {
+            Integer status = error.httpStatus();
+            return status == null || status == 408 || status == 502 || status == 504;
+        }
+        return false;
+    }
+
+    /** Computes a collision-free SHA-256 digest excluding secrets and headers. */
+    private static String computeEnvironmentFingerprint(
+            McpServerConfig config, String remoteToolName) {
+        String id = config.id();
+        String endpoint = config.endpoint().toString();
+        String requiresApproval = Boolean.toString(config.requiresApproval());
+        String canonical = id.length() + ":" + id + "\n"
+                + endpoint.length() + ":" + endpoint + "\n"
+                + remoteToolName.length() + ":" + remoteToolName + "\n"
+                + requiresApproval.length() + ":" + requiresApproval;
+        return sha256(canonical);
     }
 
     /** Normalizes a custom prefix to exactly one separating underscore before the remote name. */

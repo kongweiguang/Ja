@@ -14,6 +14,7 @@ import io.github.kongweiguang.ja.ai.model.ToolCall;
 import io.github.kongweiguang.ja.ai.model.Usage;
 import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.stream.DefaultEventStream;
+import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -33,6 +34,7 @@ public final class AssistantMessageAccumulator {
 
     private final CompletionRequest request;
     private final DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream;
+    private final ModelEventSink sink;
     private final List<ContentBlock> content = new ArrayList<>();
     private final Instant timestamp = Instant.now();
     private final long startedNanos = System.nanoTime();
@@ -42,14 +44,27 @@ public final class AssistantMessageAccumulator {
     private StopReason stopReason = StopReason.STOP;
     private String errorMessage;
     private boolean started;
+    private boolean terminalDelivered;
     private volatile boolean visibleOutput;
 
     /** Creates an accumulator owned by one logical request, shared only by its retry attempts. */
     public AssistantMessageAccumulator(
             CompletionRequest request,
             DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream) {
+        this(request, stream, ModelEventSink.noop());
+    }
+
+    /**
+     * Creates an accumulator owned by one logical request that forwards every ordered event to
+     * both the lossless internal sink and the bounded external event stream.
+     */
+    public AssistantMessageAccumulator(
+            CompletionRequest request,
+            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
+            ModelEventSink sink) {
         this.request = Objects.requireNonNull(request, "request");
         this.stream = Objects.requireNonNull(stream, "stream");
+        this.sink = Objects.requireNonNull(sink, "sink");
     }
 
     /** Emits Start exactly once across all retry attempts. */
@@ -58,7 +73,7 @@ public final class AssistantMessageAccumulator {
             return;
         }
         started = true;
-        stream.emit(new AssistantMessageEvent.Start(snapshot(false)));
+        emit(new AssistantMessageEvent.Start(snapshot(false)));
     }
 
     /** Starts a text block and returns its stable content index. */
@@ -66,7 +81,7 @@ public final class AssistantMessageAccumulator {
         visibleOutput = true;
         content.add(TextContent.of(""));
         int index = content.size() - 1;
-        stream.emit(new AssistantMessageEvent.TextStart(index, snapshot(false)));
+        emit(new AssistantMessageEvent.TextStart(index, snapshot(false)));
         return index;
     }
 
@@ -76,13 +91,13 @@ public final class AssistantMessageAccumulator {
         TextContent block = block(index, TextContent.class);
         content.set(index, new TextContent(block.text() + delta, block.textSignature()));
         visibleOutput = true;
-        stream.emit(new AssistantMessageEvent.TextDelta(index, delta, snapshot(false)));
+        emit(new AssistantMessageEvent.TextDelta(index, delta, snapshot(false)));
     }
 
     /** Emits the authoritative end of a text block. */
     public synchronized void endText(int index) {
         TextContent block = block(index, TextContent.class);
-        stream.emit(new AssistantMessageEvent.TextEnd(index, block.text(), snapshot(false)));
+        emit(new AssistantMessageEvent.TextEnd(index, block.text(), snapshot(false)));
     }
 
     /** Starts a visible reasoning block. */
@@ -95,7 +110,7 @@ public final class AssistantMessageAccumulator {
         visibleOutput = true;
         content.add(new ThinkingContent("", signature, redacted));
         int index = content.size() - 1;
-        stream.emit(new AssistantMessageEvent.ThinkingStart(index, snapshot(false)));
+        emit(new AssistantMessageEvent.ThinkingStart(index, snapshot(false)));
         return index;
     }
 
@@ -106,7 +121,7 @@ public final class AssistantMessageAccumulator {
         content.set(index, new ThinkingContent(
                 block.thinking() + delta, block.thinkingSignature(), block.redacted()));
         visibleOutput = true;
-        stream.emit(new AssistantMessageEvent.ThinkingDelta(index, delta, snapshot(false)));
+        emit(new AssistantMessageEvent.ThinkingDelta(index, delta, snapshot(false)));
     }
 
     /** Updates opaque reasoning replay metadata without inventing a user-visible text delta. */
@@ -118,7 +133,7 @@ public final class AssistantMessageAccumulator {
     /** Emits the authoritative end of a reasoning block. */
     public synchronized void endThinking(int index) {
         ThinkingContent block = block(index, ThinkingContent.class);
-        stream.emit(new AssistantMessageEvent.ThinkingEnd(index, block.thinking(), snapshot(false)));
+        emit(new AssistantMessageEvent.ThinkingEnd(index, block.thinking(), snapshot(false)));
     }
 
     /**
@@ -148,7 +163,7 @@ public final class AssistantMessageAccumulator {
         int index = content.size() - 1;
         // P1-05C: Never emit placeholder sentinels in the event — pass empty strings for
         // unresolved identity fields so no subscriber can observe the internal sentinels.
-        stream.emit(new AssistantMessageEvent.ToolCallStart(
+        emit(new AssistantMessageEvent.ToolCallStart(
                 index,
                 pendingId ? "" : id,
                 pendingName ? "" : name,
@@ -182,7 +197,25 @@ public final class AssistantMessageAccumulator {
             resolvedName = call.name();
         }
         if (!resolvedId.equals(call.id()) || !resolvedName.equals(call.name())) {
-            content.set(index, ToolCall.of(resolvedId, resolvedName, call.arguments()));
+            content.set(index, new ToolCall(
+                    resolvedId,
+                    resolvedName,
+                    call.arguments(),
+                    call.argumentsError(),
+                    call.thoughtSignature()));
+        }
+    }
+
+    /**
+     * Updates opaque provider replay metadata on a tool call without emitting a user-visible delta.
+     *
+     * <p>Mirrors {@link #updateThinkingSignature(int, String)} so protocols like Gemini can carry
+     * thought signatures across multi-turn tool replay without leaking them into streaming deltas.
+     */
+    public synchronized void updateToolCallThoughtSignature(int index, String thoughtSignature) {
+        ToolCall call = block(index, ToolCall.class);
+        if (!Objects.equals(call.thoughtSignature(), thoughtSignature)) {
+            content.set(index, call.withThoughtSignature(thoughtSignature));
         }
     }
 
@@ -191,14 +224,21 @@ public final class AssistantMessageAccumulator {
         Objects.requireNonNull(delta, "delta");
         block(index, ToolCall.class);
         visibleOutput = true;
-        stream.emit(new AssistantMessageEvent.ToolCallDelta(index, delta, snapshot(false)));
+        emit(new AssistantMessageEvent.ToolCallDelta(index, delta, snapshot(false)));
     }
 
-    /** Replaces a partial call with its final parsed or explicitly invalid value. */
+    /**
+     * Replaces a partial call with its final parsed or explicitly invalid value, preserving any
+     * previously recorded thought signature when the finalized call omits one.
+     */
     public synchronized void endToolCall(int index, ToolCall toolCall) {
         Objects.requireNonNull(toolCall, "toolCall");
-        content.set(index, toolCall);
-        stream.emit(new AssistantMessageEvent.ToolCallEnd(index, toolCall, snapshot(false)));
+        ToolCall existing = block(index, ToolCall.class);
+        ToolCall resolved = toolCall.thoughtSignature() == null && existing.thoughtSignature() != null
+                ? toolCall.withThoughtSignature(existing.thoughtSignature())
+                : toolCall;
+        content.set(index, resolved);
+        emit(new AssistantMessageEvent.ToolCallEnd(index, resolved, snapshot(false)));
     }
 
     /**
@@ -214,7 +254,12 @@ public final class AssistantMessageAccumulator {
         ToolCall call = block(index, ToolCall.class);
         // Always replace in-place — never remove — so content indices remain 100% stable.
         // snapshot() already drops any ToolCall still carrying a pending sentinel identity.
-        content.set(index, ToolCall.invalid(call.id(), call.name(), error));
+        content.set(index, new ToolCall(
+                call.id(),
+                call.name(),
+                io.github.kongweiguang.ja.ai.json.JsonObject.empty(),
+                error,
+                call.thoughtSignature()));
     }
 
     /** Returns the current partial call for protocol assembly bookkeeping. */
@@ -267,6 +312,53 @@ public final class AssistantMessageAccumulator {
     /** Returns the normalized terminal reason selected by {@link #error(JaException)}. */
     public synchronized StopReason errorStopReason() {
         return stopReason;
+    }
+
+    /**
+     * Delivers the terminal {@link AssistantMessageEvent.Done} event to the internal sink and then
+     * atomically completes the underlying event stream.
+     *
+     * <p>Notifying the sink first guarantees internal consumers observe the terminal event strictly
+     * before {@link DefaultEventStream#result()} completes.
+     */
+    public synchronized boolean completeStream(
+            AssistantMessageEvent.Done event, AssistantMessage message) {
+        Objects.requireNonNull(event, "event");
+        Objects.requireNonNull(message, "message");
+        if (terminalDelivered) {
+            return false;
+        }
+        terminalDelivered = true;
+        sink.accept(event);
+        return stream.complete(event, message);
+    }
+
+    /**
+     * Delivers the terminal {@link AssistantMessageEvent.Error} event to the internal sink and then
+     * atomically fails the underlying event stream.
+     *
+     * <p>Notifying the sink first guarantees internal consumers observe the terminal error event
+     * strictly before {@link DefaultEventStream#result()} completes exceptionally.
+     */
+    public synchronized boolean failStream(
+            AssistantMessageEvent.Error event, Throwable cause) {
+        Objects.requireNonNull(event, "event");
+        Objects.requireNonNull(cause, "cause");
+        if (terminalDelivered) {
+            return false;
+        }
+        terminalDelivered = true;
+        sink.accept(event);
+        return stream.fail(event, cause);
+    }
+
+    /**
+     * Dispatches one non-terminal event synchronously to the lossless internal sink before
+     * publishing to the bounded external stream.
+     */
+    private void emit(AssistantMessageEvent event) {
+        sink.accept(event);
+        stream.emit(event);
     }
 
     /**

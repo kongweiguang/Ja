@@ -28,6 +28,8 @@ class JaAgentOptionalDependencyTest {
                 getClass().getClassLoader(),
                 List.of(
                         "io.github.kongweiguang.ja.agent.observability.",
+                        "io.github.kongweiguang.ja.agent.store.jdbc.",
+                        "io.opentelemetry.",
                         "io.micrometer.",
                         "org.noear.solon.web.sse."));
 

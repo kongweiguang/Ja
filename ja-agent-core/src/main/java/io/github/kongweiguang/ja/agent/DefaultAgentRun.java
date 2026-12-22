@@ -14,7 +14,9 @@ import io.github.kongweiguang.ja.agent.run.ExecutionFence;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
 import io.github.kongweiguang.ja.agent.delivery.LiveEventChannel;
+import io.github.kongweiguang.ja.agent.delivery.LiveRunEvent;
 import io.github.kongweiguang.ja.agent.internal.QueueDrainMode;
+import io.github.kongweiguang.ja.agent.store.JournalEvent;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.tool.ToolCatalog;
 import io.github.kongweiguang.ja.ai.error.JaException;
@@ -29,7 +31,9 @@ import io.github.kongweiguang.ja.ai.stream.EventSubscriber;
 import io.github.kongweiguang.ja.ai.stream.SequencedEvent;
 import java.time.Clock;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -60,6 +64,7 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
     private final RunKey runKey;
     private final DefaultEventStream<AgentEvent, AgentResult<T>> events;
     private final LiveEventChannel liveEventChannel;
+    private final long streamEpoch;
     private final Clock clock;
     private final CancellationTokenSource cancellation;
     private final OutputContract<T> outputContract;
@@ -84,6 +89,7 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
     private final AtomicBoolean pendingCancelWhileParking = new AtomicBoolean();
     private final AtomicLong liveSequence = new AtomicLong();
     private final Object publishLock = new Object();
+    private final Map<String, Long> pendingCommittedCursors = new HashMap<>();
     private final Object observerLock = new Object();
     private final List<ObservedSubscription> observedSubscriptions = new ArrayList<>();
     private boolean observersRegistered;
@@ -134,6 +140,53 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
                 runKey,
                 initialState,
                 liveEventChannel,
+                1L,
+                clock,
+                cancellation,
+                outputContract,
+                toolCatalogSupplier,
+                systemPrompt,
+                promptSectionsSupplier,
+                turnCatalogSnapshotSupplier,
+                contextManager,
+                maxTokens,
+                temperature,
+                steeringDrainer,
+                followUpDrainer,
+                abortCallback,
+                parkCallback,
+                terminalCallback,
+                middlewares,
+                false);
+    }
+
+    /** Creates a live run handle bound to an explicit {@code streamEpoch}. */
+    DefaultAgentRun(
+            RunKey runKey,
+            RunState initialState,
+            LiveEventChannel liveEventChannel,
+            long streamEpoch,
+            Clock clock,
+            CancellationTokenSource cancellation,
+            OutputContract<T> outputContract,
+            Supplier<ToolCatalog> toolCatalogSupplier,
+            String systemPrompt,
+            Supplier<List<PromptSection>> promptSectionsSupplier,
+            Supplier<RunEngine.TurnCatalogSnapshot> turnCatalogSnapshotSupplier,
+            ContextManager contextManager,
+            Integer maxTokens,
+            Double temperature,
+            Function<QueueDrainMode, List<UserMessage>> steeringDrainer,
+            Function<QueueDrainMode, List<UserMessage>> followUpDrainer,
+            BiConsumer<DefaultAgentRun<?>, String> abortCallback,
+            Consumer<DefaultAgentRun<?>> parkCallback,
+            Consumer<DefaultAgentRun<?>> terminalCallback,
+            List<AgentMiddleware> middlewares) {
+        this(
+                runKey,
+                initialState,
+                liveEventChannel,
+                streamEpoch,
                 clock,
                 cancellation,
                 outputContract,
@@ -158,6 +211,7 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
             RunKey runKey,
             RunState initialState,
             LiveEventChannel liveEventChannel,
+            long streamEpoch,
             Clock clock,
             CancellationTokenSource cancellation,
             OutputContract<T> outputContract,
@@ -178,6 +232,7 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
         this.runKey = Objects.requireNonNull(runKey, "runKey");
         this.state = new AtomicReference<>(Objects.requireNonNull(initialState, "initialState"));
         this.liveEventChannel = liveEventChannel;
+        this.streamEpoch = streamEpoch;
         this.clock = Objects.requireNonNull(clock, "clock");
         this.cancellation = cancellation == null ? new CancellationTokenSource() : cancellation;
         this.outputContract = outputContract;
@@ -224,10 +279,44 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
             throw JaException.invalidArgument(
                     "restoredTerminal requires a terminal StoredRun state: " + stored.state());
         }
+        JaException failure = buildStoredFailure(stored);
+        Usage usage = stored.accounting().consumedUsage();
+        AgentResult<T> result = new AgentResult<>(
+                stored.key(),
+                stored.state(),
+                null,
+                decodedValue,
+                usage,
+                stored.accounting(),
+                stored.accounting().turnCount(),
+                stored.accounting().activeDuration(),
+                failure,
+                stored.errorMessage());
+        return restoredTerminal(stored, contract, result, liveEventChannel, 1L, clock);
+    }
+
+    /**
+     * Reconstructs an already-completed handle using a fully resolved {@link AgentResult}
+     * (including restored {@code finalMessage} and decoded structured DTO).
+     */
+    static <T> DefaultAgentRun<T> restoredTerminal(
+            StoredRun stored,
+            OutputContract<T> contract,
+            AgentResult<T> resolvedResult,
+            LiveEventChannel liveEventChannel,
+            long streamEpoch,
+            Clock clock) {
+        Objects.requireNonNull(stored, "stored");
+        Objects.requireNonNull(resolvedResult, "resolvedResult");
+        if (!stored.state().isTerminal()) {
+            throw JaException.invalidArgument(
+                    "restoredTerminal requires a terminal StoredRun state: " + stored.state());
+        }
         DefaultAgentRun<T> handle = new DefaultAgentRun<>(
                 stored.key(),
                 stored.state(),
                 liveEventChannel,
+                streamEpoch,
                 clock,
                 new CancellationTokenSource(),
                 contract,
@@ -244,22 +333,9 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
                 null,
                 null,
                 List.of());
-        JaException failure = buildStoredFailure(stored);
-        Usage usage = stored.accounting().consumedUsage();
-        AgentResult<T> result = new AgentResult<>(
-                stored.key(),
-                stored.state(),
-                null,
-                decodedValue,
-                usage,
-                stored.accounting(),
-                stored.accounting().turnCount(),
-                stored.accounting().activeDuration(),
-                failure,
-                stored.errorMessage());
-        handle.terminalResult.set(result);
-        AgentEvent terminalEvent = terminalEventFor(stored.key(), result);
-        handle.events.complete(terminalEvent, result);
+        handle.terminalResult.set(resolvedResult);
+        AgentEvent terminalEvent = terminalEventFor(stored.key(), resolvedResult);
+        handle.events.complete(terminalEvent, resolvedResult);
         return handle;
     }
 
@@ -281,11 +357,23 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
             LiveEventChannel liveEventChannel,
             Clock clock,
             BiConsumer<DefaultAgentRun<?>, String> abortCallback) {
+        return restoredSnapshot(stored, contract, liveEventChannel, 1L, clock, abortCallback);
+    }
+
+    /** Reconstructs a non-terminal handle bound to an explicit {@code streamEpoch}. */
+    static <T> DefaultAgentRun<T> restoredSnapshot(
+            StoredRun stored,
+            OutputContract<T> contract,
+            LiveEventChannel liveEventChannel,
+            long streamEpoch,
+            Clock clock,
+            BiConsumer<DefaultAgentRun<?>, String> abortCallback) {
         Objects.requireNonNull(stored, "stored");
         DefaultAgentRun<T> handle = new DefaultAgentRun<>(
                 stored.key(),
                 stored.state(),
                 liveEventChannel,
+                streamEpoch,
                 clock,
                 new CancellationTokenSource(),
                 contract,
@@ -506,17 +594,48 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
     }
 
     /**
+     * Records committed journal cursors for milestone event types that are emitted immediately
+     * after store commit so live delivery envelopes support O(1) cursor deduplication.
+     */
+    @Override
+    public void onCommittedEvents(List<JournalEvent> appendedEvents) {
+        if (appendedEvents == null || appendedEvents.isEmpty()) {
+            return;
+        }
+        synchronized (publishLock) {
+            for (JournalEvent journalEvent : appendedEvents) {
+                String type = journalEvent.eventType();
+                if ("suspension.opened".equals(type)
+                        || "run.suspended".equals(type)
+                        || "run.completed".equals(type)
+                        || "run.failed".equals(type)
+                        || "message.end".equals(type)) {
+                    pendingCommittedCursors.put(type, journalEvent.cursor());
+                }
+            }
+        }
+    }
+
+    /**
      * Publishes a non-terminal event to both the replayable stream and {@link LiveEventChannel}
      * while isolating live-channel faults from execution.
      */
     @Override
     public void emit(AgentEvent event) {
+        emitWithJournalCursor(event, null);
+    }
+
+    /**
+     * Publishes a non-terminal event attaching an explicit committed {@code journalCursor} when
+     * the caller already holds the durable {@code CommitResult}.
+     */
+    void emitWithJournalCursor(AgentEvent event, Long explicitJournalCursor) {
         Objects.requireNonNull(event, "event");
         synchronized (publishLock) {
             if (!events.emit(event)) {
                 return;
             }
-            publishToLiveChannel(event);
+            publishToLiveChannel(event, explicitJournalCursor);
         }
     }
 
@@ -546,7 +665,7 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
         AgentEvent terminalEvent = terminalEventFor(runKey, typedResult);
         synchronized (publishLock) {
             events.complete(terminalEvent, typedResult);
-            publishToLiveChannel(terminalEvent);
+            publishToLiveChannel(terminalEvent, null);
         }
     }
 
@@ -645,13 +764,20 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
         }
     }
 
-    /** Publishes one sequenced event to the transient live channel with strict fault isolation. */
-    private void publishToLiveChannel(AgentEvent event) {
+    /**
+     * Publishes one live event envelope attaching an explicit committed {@code journalCursor}, a
+     * cursor recorded by {@link #onCommittedEvents(List)}, or {@code null} for ephemeral events.
+     * Caller must hold {@link #publishLock}.
+     */
+    private void publishToLiveChannel(AgentEvent event, Long explicitJournalCursor) {
+        Long journalCursor = explicitJournalCursor != null
+                ? explicitJournalCursor
+                : pendingCommittedCursors.remove(AgentEvent.eventType(event));
         if (liveEventChannel == null) {
             return;
         }
-        SequencedEvent<AgentEvent> envelope =
-                new SequencedEvent<>(liveSequence.incrementAndGet(), clock.instant(), event);
+        LiveRunEvent envelope = new LiveRunEvent(
+                runKey, streamEpoch, liveSequence.incrementAndGet(), journalCursor, event);
         try {
             liveEventChannel.publish(runKey, envelope);
         } catch (Throwable error) {

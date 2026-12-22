@@ -64,10 +64,10 @@ public final class JdbcJournalDao {
     }
 
     /**
-     * Appends milestone drafts atomically inside the caller's locked transaction, returning the new
-     * high watermark cursor for {@code runKey}.
+     * Appends milestone drafts atomically inside the caller's locked transaction, returning both
+     * the new high watermark cursor and the exact {@link JournalEvent} rows appended in order.
      */
-    public long append(
+    public AppendResult append(
             Connection connection,
             RunKey runKey,
             List<JournalEventDraft> drafts,
@@ -77,13 +77,15 @@ public final class JdbcJournalDao {
         Objects.requireNonNull(createdAt, "createdAt");
         long cursor = highWatermark(connection, runKey);
         if (drafts.isEmpty()) {
-            return cursor;
+            return new AppendResult(cursor, List.of());
         }
         for (JournalEventDraft draft : drafts) {
             Objects.requireNonNull(draft, "journal event draft");
             rejectTokenDelta(draft.eventType());
         }
         long createdAtMs = createdAt.toEpochMilli();
+        Instant persistedAt = Instant.ofEpochMilli(createdAtMs);
+        List<JournalEvent> appended = new ArrayList<>(drafts.size());
         try (PreparedStatement statement = connection.prepareStatement(INSERT_EVENT)) {
             for (JournalEventDraft draft : drafts) {
                 cursor = Math.addExact(cursor, 1L);
@@ -94,9 +96,24 @@ public final class JdbcJournalDao {
                 statement.setString(8, codec.encodeJsonObject(draft.payload()));
                 statement.setLong(9, createdAtMs);
                 statement.executeUpdate();
+                appended.add(new JournalEvent(
+                        runKey,
+                        cursor,
+                        draft.eventType(),
+                        draft.entryId(),
+                        draft.payload(),
+                        persistedAt));
             }
         }
-        return cursor;
+        return new AppendResult(cursor, List.copyOf(appended));
+    }
+
+    /** Outcome of one journal append containing the updated watermark and exact appended rows. */
+    public record AppendResult(long highWatermark, List<JournalEvent> appendedEvents) {
+        /** Defensively snapshots the appended events list so callers cannot mutate it. */
+        public AppendResult {
+            appendedEvents = appendedEvents == null ? List.of() : List.copyOf(appendedEvents);
+        }
     }
 
     /** Reads up to {@code limit} milestone events strictly after {@code afterCursor} in cursor order. */

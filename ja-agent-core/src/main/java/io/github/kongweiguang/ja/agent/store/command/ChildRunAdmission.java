@@ -317,7 +317,8 @@ public record ChildRunAdmission(
                 initialRun.terminalResultJson(),
                 initialRun.createdAt(),
                 initialRun.updatedAt(),
-                initialRun.completedAt());
+                initialRun.completedAt(),
+                initialRun.cancellation());
         RunCheckpoint checkpoint = Objects.requireNonNull(
                 checkpointFactory.apply(parentId), "initialCheckpoint");
         return new ChildRunAdmission(

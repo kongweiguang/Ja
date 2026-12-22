@@ -257,6 +257,22 @@ public class JaException extends RuntimeException {
         return new JaException(JaErrorCode.RUN_OUTCOME_UNKNOWN, false, 409, null, message, null);
     }
 
+    /**
+     * Creates an ambiguous run-admission failure mapped to HTTP 409 and never retried automatically.
+     *
+     * <p>Indicates that the startup transaction outcome is unknown; callers must reconcile by
+     * {@code operationKey} instead of retrying with a new key.
+     */
+    public static JaException runAdmissionOutcomeUnknown(String message) {
+        return runAdmissionOutcomeUnknown(message, null);
+    }
+
+    /** Creates an ambiguous run-admission failure while retaining the underlying cause. */
+    public static JaException runAdmissionOutcomeUnknown(String message, Throwable cause) {
+        return new JaException(
+                JaErrorCode.RUN_ADMISSION_OUTCOME_UNKNOWN, false, 409, null, message, cause);
+    }
+
     /** Returns the structured error category. */
     public JaErrorCode errorCode() {
         return errorCode;

@@ -44,7 +44,10 @@ public final class JaAgentWebAutoConfiguration {
         Duration heartbeat = properties != null
                 ? properties.getSse().getHeartbeatInterval()
                 : AgentSseBridge.DEFAULT_HEARTBEAT_INTERVAL;
-        AgentSseBridge bridge = new AgentSseBridge(delivery, heartbeat);
+        Duration maxTimeout = properties != null
+                ? properties.getSse().getMaxTimeout()
+                : AgentSseBridge.DEFAULT_MAX_TIMEOUT;
+        AgentSseBridge bridge = new AgentSseBridge(delivery, heartbeat, maxTimeout);
         ownedCloseables.push(bridge);
         context.wrapAndPut(AgentSseBridge.class, bridge);
     }

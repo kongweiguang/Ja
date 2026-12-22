@@ -9,6 +9,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.github.kongweiguang.ja.agent.delivery.EventDelivery;
 import io.github.kongweiguang.ja.agent.delivery.InMemoryLiveEventChannel;
+import io.github.kongweiguang.ja.agent.delivery.LiveRunEvent;
 import io.github.kongweiguang.ja.agent.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
@@ -28,7 +29,6 @@ import io.github.kongweiguang.ja.ai.model.DocumentContent;
 import io.github.kongweiguang.ja.ai.model.ImageContent;
 import io.github.kongweiguang.ja.ai.model.TextContent;
 import io.github.kongweiguang.ja.ai.model.UserMessage;
-import io.github.kongweiguang.ja.ai.stream.SequencedEvent;
 import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import io.github.kongweiguang.ja.agent.spring.web.AgentSseTestSupport.RecordingEmitter;
 import io.github.kongweiguang.ja.agent.spring.web.AgentSseTestSupport.RecordingJournal;
@@ -86,8 +86,8 @@ class AgentEventRedactionTest {
         try (TestSseBridge bridge = new TestSseBridge(delivery, Duration.ofSeconds(15L))) {
             RecordingEmitter emitter = bridge.emitter();
             bridge.bridge(RUN_KEY, (String) null, Duration.ofSeconds(5L));
-            channel.publish(RUN_KEY, new SequencedEvent<>(
-                    1L, NOW, new AgentEvent.SuspensionOpened(RUN_KEY, batch)));
+            channel.publish(RUN_KEY, new LiveRunEvent(
+                    RUN_KEY, 10L, 1L, null, new AgentEvent.SuspensionOpened(RUN_KEY, batch)));
             emitter.awaitFrames(1);
 
             String frame = emitter.frames().get(0);

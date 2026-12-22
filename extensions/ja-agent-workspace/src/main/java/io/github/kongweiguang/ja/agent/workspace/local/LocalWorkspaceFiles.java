@@ -5,6 +5,7 @@ import io.github.kongweiguang.ja.agent.tool.ToolOutcomeUnknownException;
 import io.github.kongweiguang.ja.agent.workspace.WorkspaceException;
 import io.github.kongweiguang.ja.agent.workspace.WorkspaceFiles;
 import io.github.kongweiguang.ja.agent.workspace.WorkspacePolicy;
+import io.github.kongweiguang.ja.agent.workspace.file.DirectoryListing;
 import io.github.kongweiguang.ja.agent.workspace.file.FileContent;
 import io.github.kongweiguang.ja.agent.workspace.file.FileInfo;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
@@ -74,13 +75,20 @@ final class LocalWorkspaceFiles implements WorkspaceFiles {
     }
 
     /**
-     * Lists direct entries sorted deterministically by name up to {@code maxListEntries}.
-     *
-     * <p>Uses a bounded max-heap of size {@code maxListEntries} so large directories never buffer
-     * unbounded entries in memory and skipped entries do not displace valid top-K results.
+     * Lists direct entries sorted deterministically by name up to {@code maxListEntries}, stopping
+     * traversal early once {@code maxScannedEntries} raw entries have been inspected.
      */
     @Override
     public List<FileInfo> list(String path, CancellationToken cancellation) {
+        return listWithMetadata(path, cancellation).entries();
+    }
+
+    /**
+     * Lists direct entries using a bounded top-K max-heap while capping raw directory traversal at
+     * {@link WorkspacePolicy#maxScannedEntries()} so massive directories cannot stall or exhaust I/O.
+     */
+    @Override
+    public DirectoryListing listWithMetadata(String path, CancellationToken cancellation) {
         CancellationToken token = safeToken(cancellation);
         token.throwIfCancelled();
         Path directory = pathPolicy.resolve(path);
@@ -91,13 +99,21 @@ final class LocalWorkspaceFiles implements WorkspaceFiles {
             throw WorkspaceException.invalidPath("Path is not a directory: " + displayPath(path));
         }
         int maxEntries = policy.maxListEntries();
+        int maxScanned = policy.maxScannedEntries();
+        int scanned = 0;
+        boolean truncated = false;
         PriorityQueue<ListCandidate> topEntries = new PriorityQueue<>(
                 Comparator.comparing(ListCandidate::name).reversed());
         try (Stream<Path> children = Files.list(directory)) {
             Iterator<Path> iterator = children.iterator();
             while (iterator.hasNext()) {
                 token.throwIfCancelled();
+                if (scanned >= maxScanned) {
+                    truncated = true;
+                    break;
+                }
                 Path child = iterator.next();
+                scanned++;
                 String name = Objects.toString(child.getFileName(), "");
                 if (topEntries.size() == maxEntries && name.compareTo(topEntries.peek().name()) >= 0) {
                     continue;
@@ -116,7 +132,7 @@ final class LocalWorkspaceFiles implements WorkspaceFiles {
                 token.throwIfCancelled();
                 entries.add(toFileInfo(candidate.path()));
             }
-            return List.copyOf(entries);
+            return new DirectoryListing(entries, scanned, truncated);
         } catch (DirectoryIteratorException error) {
             throw WorkspaceException.ioFailure(
                     "Failed to list directory: " + displayPath(path), error.getCause());

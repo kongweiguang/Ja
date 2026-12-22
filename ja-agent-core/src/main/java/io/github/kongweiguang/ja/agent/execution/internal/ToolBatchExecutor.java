@@ -17,6 +17,7 @@ import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.tool.ToolCatalog;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
+import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
 import io.github.kongweiguang.ja.agent.tool.ToolOutcomeUnknownException;
 import io.github.kongweiguang.ja.agent.tool.ToolOutputProjector;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
@@ -204,7 +205,8 @@ public final class ToolBatchExecutor {
                     result,
                     "runtime",
                     message,
-                    now);
+                    now,
+                    ToolOrigin.local());
             events.accept(new AgentEvent.ToolExecutionEnd(
                     runKey, call.id(), call.name(), executionKey, result));
             ToolResultMessage toolMessage = new ToolResultMessage(
@@ -245,15 +247,19 @@ public final class ToolBatchExecutor {
                                 + "' is no longer registered; manual reconciliation required");
             }
             String currentFingerprint = ToolBatchPreflight.computeToolFingerprint(tool, approvalPolicy);
+            boolean originMatches = Objects.equals(intent.origin(), tool.origin());
             boolean withinReplayBudget = intent.attempt() <= policy.maxReplayAttempts();
             if (withinReplayBudget
+                    && originMatches
                     && intent.canSafeReplay(tool.flags().replayPolicy(), currentFingerprint, authorized)) {
                 return Plan.executable(intent, tool, intent.attempt() + 1);
             }
             return Plan.outcomeUnknown(
                     intent,
                     tool,
-                    "In-flight tool cannot satisfy SAFE replay guards; manual reconciliation required");
+                    originMatches
+                            ? "In-flight tool cannot satisfy SAFE replay guards; manual reconciliation required"
+                            : "In-flight tool origin changed since preflight; manual reconciliation required");
         }
         if (tool == null) {
             ToolResult error = ToolResult.error(
@@ -261,9 +267,10 @@ public final class ToolBatchExecutor {
             return Plan.preflightRejected(intent, null, error, ToolIntentState.REJECTED);
         }
         String currentFingerprint = ToolBatchPreflight.computeToolFingerprint(tool, approvalPolicy);
-        if (!Objects.equals(intent.toolFingerprint(), currentFingerprint)) {
+        if (!Objects.equals(intent.origin(), tool.origin())
+                || !Objects.equals(intent.toolFingerprint(), currentFingerprint)) {
             ToolResult error = ToolResult.error(
-                    safeError("Tool definition changed since preflight; tool not executed"));
+                    safeError("Tool definition or origin changed since preflight; tool not executed"));
             return Plan.preflightRejected(intent, tool, error, ToolIntentState.REJECTED);
         }
         return Plan.executable(intent, tool, intent.attempt() + 1);
@@ -591,8 +598,19 @@ public final class ToolBatchExecutor {
                     null,
                     intent.resolutionActor(),
                     intent.resolutionReason(),
-                    clock.instant());
-            lifecycle.onRunning(runningIntent, nextAttempt);
+                    clock.instant(),
+                    intent.origin());
+            try {
+                lifecycle.onRunning(runningIntent, nextAttempt);
+            } catch (JaException error) {
+                if (error.errorCode() == JaErrorCode.CANCELLED) {
+                    String cancelReason = error.getMessage() == null || error.getMessage().isBlank()
+                            ? ABORTED_MESSAGE
+                            : error.getMessage();
+                    return closeBeforeDispatch(runKey, plan, cancelReason, true, events, lifecycle);
+                }
+                throw error;
+            }
 
             long startedAt = System.nanoTime();
             Duration timeout = policy.timeout();
@@ -1015,7 +1033,8 @@ public final class ToolBatchExecutor {
                 result,
                 intent.resolutionActor(),
                 intent.resolutionReason(),
-                updatedAt);
+                updatedAt,
+                intent.origin());
     }
 
     /** Unreachable placeholder guarding against duplicate completion after timeout gate wins. */

@@ -19,6 +19,7 @@ import io.github.kongweiguang.ja.agent.execution.intent.ToolIntentState;
 import io.github.kongweiguang.ja.agent.run.ExecutionFence;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
+import io.github.kongweiguang.ja.agent.store.AgentStore;
 import io.github.kongweiguang.ja.agent.store.command.ChildRunAdmission;
 import io.github.kongweiguang.ja.agent.store.command.CommitResult;
 import io.github.kongweiguang.ja.agent.context.CompactionPayload;
@@ -26,6 +27,9 @@ import io.github.kongweiguang.ja.agent.session.EntryBatch;
 import io.github.kongweiguang.ja.agent.session.EntryType;
 import io.github.kongweiguang.ja.agent.store.JournalEvent;
 import io.github.kongweiguang.ja.agent.store.JournalEventDraft;
+import io.github.kongweiguang.ja.agent.store.LeaseStatus;
+import io.github.kongweiguang.ja.agent.store.RenewResult;
+import io.github.kongweiguang.ja.agent.testkit.StoreContract;
 import io.github.kongweiguang.ja.agent.store.codec.MessageCodec;
 import io.github.kongweiguang.ja.agent.store.command.RunCommit;
 import io.github.kongweiguang.ja.agent.session.SessionBusyException;
@@ -43,8 +47,6 @@ import io.github.kongweiguang.ja.agent.store.transition.RunTransitionRules;
 import io.github.kongweiguang.ja.agent.subrun.InitialContextSeed;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalAnswer;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalRequest;
-import io.github.kongweiguang.ja.agent.suspension.DueSuspension;
-import io.github.kongweiguang.ja.agent.suspension.InputRequest;
 import io.github.kongweiguang.ja.agent.suspension.ItemState;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionItem;
@@ -75,13 +77,20 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
- * Verifies the clean-slate 10-table Ja 1.0 JDBC adapter across H2 default and PostgreSQL modes
- * covering DB01, DB02, and DB05 through DB15.
+ * Executes the shared {@link StoreContract} suite from {@code ja-agent-testkit} against H2
+ * PostgreSQL-mode alongside JDBC-specific concurrency, schema, binary attachment, and default-mode
+ * tests covering DB01, DB02, and DB05 through DB15.
  *
  * @author kongweiguang
  */
-class JdbcAgentStoreContractTest {
+class JdbcAgentStoreContractTest extends StoreContract {
     private static final Instant BASE = JdbcV1TestFixtures.BASE_TIME;
+
+    /** Supplies a fresh isolated H2 PostgreSQL-mode {@link JdbcAgentStore} per contract test. */
+    @Override
+    protected AgentStore createStore() {
+        return JdbcTestSupport.store(JdbcTestSupport.dataSource(";MODE=PostgreSQL"));
+    }
 
     /** Exercises all nine sealed RunCommit variants atomically across all affected tables (DB06). */
     @ParameterizedTest
@@ -422,7 +431,9 @@ class JdbcAgentStoreContractTest {
         RunKey runKey = started.run().key();
 
         // Active heartbeat prevents stealing before expiry (DB08).
-        assertTrue(store.renew(runKey, initial, t0.plusSeconds(60)));
+        RenewResult renewed = store.renew(runKey, initial, t0.plusSeconds(60));
+        assertTrue(renewed.isOwned());
+        assertEquals(LeaseStatus.RENEWED, renewed.status());
         assertTrue(store.claim(runKey, "thief", t0.plusSeconds(20), t0.plusSeconds(120)).isEmpty());
 
         // After renewed lease expires, 8 workers race and strictly 1 wins (DB07).
@@ -449,7 +460,7 @@ class JdbcAgentStoreContractTest {
         List<ExecutionFence> winners = results.stream().flatMap(Optional::stream).toList();
         assertEquals(1, winners.size());
         assertEquals(2L, winners.getFirst().generation());
-        assertFalse(store.renew(runKey, initial, t0.plusSeconds(300)));
+        assertEquals(LeaseStatus.FENCE_LOST, store.renew(runKey, initial, t0.plusSeconds(300)).status());
     }
 
     /** Rejects conflicting operationKey reuse and isolates identical IDs across tenants (DB10, DB11). */
@@ -819,36 +830,6 @@ class JdbcAgentStoreContractTest {
         assertEquals(1, store.findChildren(parentRun).size());
     }
 
-    /** Verifies keyset pagination for findRecoverable and findDue (DB13). */
-    @Test
-    void findRecoverableAndFindDueSupportKeysetPagination() {
-        JdbcDataSource ds = JdbcTestSupport.dataSource("");
-        JdbcAgentStore store = JdbcTestSupport.store(ds);
-        Instant t0 = Instant.now();
-        ExecutionFence expired = new ExecutionFence("old", 1L, t0.minusSeconds(10));
-        ExecutionFence live = new ExecutionFence("live", 1L, t0.plusSeconds(300));
-
-        for (String id : List.of("r-a", "r-b", "r-c")) {
-            SessionKey s = SessionKey.of("s-" + id);
-            store.create(s, id, Map.of());
-            store.start(JdbcV1TestFixtures.startCommand(
-                    s, 0L, null, id, "op-" + id, "fp-" + id, expired, t0));
-        }
-        List<StoredRun> page1 = store.findRecoverable(t0, 2, null);
-        assertEquals(List.of("r-a", "r-b"), page1.stream().map(StoredRun::runId).toList());
-        List<StoredRun> page2 = store.findRecoverable(t0, 2, "r-b");
-        assertEquals(List.of("r-c"), page2.stream().map(StoredRun::runId).toList());
-
-        // Add overdue suspension items across two runs and paginate via afterItemId.
-        suspendWithDueItem(store, "s-due-1", "r-due-1", "item-a", t0.minusSeconds(5), live, t0);
-        suspendWithDueItem(store, "s-due-2", "r-due-2", "item-b", t0.minusSeconds(1), live, t0);
-        suspendWithDueItem(store, "s-due-3", "r-due-3", "item-c", t0.plusSeconds(60), live, t0);
-        List<DueSuspension> due1 = store.findDue(t0, 1, null);
-        assertEquals(List.of("item-a"), due1.stream().map(DueSuspension::itemId).toList());
-        List<DueSuspension> due2 = store.findDue(t0, 5, "item-a");
-        assertEquals(List.of("item-b"), due2.stream().map(DueSuspension::itemId).toList());
-    }
-
     /** Rejects streaming token deltas in ja_run_event and enforces milestone-only journal (DB14). */
     @Test
     void journalRejectsTokenDeltasAndMaintenanceListsAllSessions() throws SQLException {
@@ -911,7 +892,7 @@ class JdbcAgentStoreContractTest {
         ExecutionFence expired = new ExecutionFence("owner-1", 1L, now.minusSeconds(10));
         CommitResult expStarted = store.start(JdbcV1TestFixtures.startCommand(
                 expSession, 0L, null, expRun.runId(), "op-exp", "fp-exp", expired, BASE));
-        assertFalse(store.renew(expRun, expired, now.plusSeconds(60)));
+        assertFalse(store.renew(expRun, expired, now.plusSeconds(60)).isOwned());
         assertThrows(
                 SessionConflictException.class,
                 () -> store.commit(new RunCommit.AdvancePhase(
@@ -1086,37 +1067,6 @@ class JdbcAgentStoreContractTest {
                 List.of(milestone("subrun.admitted", null)),
                 BASE,
                 ChildRunAdmission::decodeBase64);
-    }
-
-    private static void suspendWithDueItem(
-            JdbcAgentStore store,
-            String sessionId,
-            String runId,
-            String itemId,
-            Instant expiresAt,
-            ExecutionFence fence,
-            Instant t0) {
-        SessionKey s = SessionKey.of(sessionId);
-        store.create(s, sessionId, Map.of());
-        CommitResult started = store.start(JdbcV1TestFixtures.startCommand(
-                s, 0L, null, runId, "op-" + runId, "fp-" + runId, fence, t0));
-        RunKey runKey = started.run().key();
-        RunCheckpoint cpRunning = JdbcV1TestFixtures.checkpoint(
-                runKey, 1L, ExecutionPhase.CALL_MODEL, 0, started.session().tipEntryId(), null, null);
-        CommitResult running = store.commit(new RunCommit.AdvancePhase(
-                runKey, 0L, started.session().tipEntryId(), fence,
-                ExecutionPhase.CALL_MODEL, RunState.RUNNING, cpRunning, List.of()));
-        RunCheckpoint cp = JdbcV1TestFixtures.checkpoint(
-                runKey, 2L, ExecutionPhase.PREPARE_TOOLS, 0, running.session().tipEntryId(), null, "b-" + runId);
-        SuspensionItem item = new SuspensionItem(
-                itemId, 0, null,
-                new InputRequest("Need info", null, JsonObject.empty()),
-                expiresAt, ItemState.PENDING, null, null, null, null);
-        SuspensionBatch batch = new SuspensionBatch(
-                "b-" + runId, runKey, 0L, SuspensionState.OPEN, List.of(item), t0, null);
-        store.commit(new RunCommit.PrepareToolBatch(
-                runKey, running.run().revision(), running.session().tipEntryId(), fence,
-                EntryBatch.of(List.of()), List.of(), batch, RunState.SUSPENDED, (cp).phase(), cp, List.of()));
     }
 
     private static void openSuspensionWithIntent(

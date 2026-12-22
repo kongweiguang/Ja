@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
+import io.github.kongweiguang.ja.ai.http.OkHttpTransportOptions;
 import io.github.kongweiguang.ja.ai.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.model.CompletionRequest;
 import io.github.kongweiguang.ja.ai.model.CompatibilityProfile;
@@ -20,6 +21,7 @@ import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.DefaultEventStream;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
+import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 import io.github.kongweiguang.ja.ai.provider.AnthropicMessagesProvider;
 import io.github.kongweiguang.ja.ai.provider.MockModelProvider;
 import io.github.kongweiguang.ja.ai.provider.OpenAiCompletionsProvider;
@@ -29,6 +31,7 @@ import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import okhttp3.OkHttpClient;
 import org.junit.jupiter.api.Test;
 
@@ -111,13 +114,32 @@ class ProviderRegistryTest {
     /** Verifies domain-facing defaults use ServiceLoader without vendor types in the registry API. */
     @Test
     void domainFactoryLoadsInfrastructureComposition() {
-        ProviderRegistry registry = ProviderRegistry.createDefault(CREDENTIALS);
+        try (ProviderRegistry registry = ProviderRegistry.createDefault(CREDENTIALS)) {
+            assertInstanceOf(OpenAiCompletionsProvider.class, registry.resolve(ModelRef.openAi("model")));
+            assertInstanceOf(io.github.kongweiguang.ja.ai.provider.google.GoogleGeminiProvider.class,
+                    registry.resolve(ModelRef.gemini("model")));
+            assertInstanceOf(MockModelProvider.class, registry.resolve(ModelRef.mock("model")));
+            assertEquals(5, registry.providers().size());
+        }
+    }
 
-        assertInstanceOf(OpenAiCompletionsProvider.class, registry.resolve(ModelRef.openAi("model")));
-        assertInstanceOf(io.github.kongweiguang.ja.ai.provider.google.GoogleGeminiProvider.class,
-                registry.resolve(ModelRef.gemini("model")));
-        assertInstanceOf(MockModelProvider.class, registry.resolve(ModelRef.mock("model")));
+    /** Verifies custom transport options factory builds a closeable registry and closes owned resources once. */
+    @Test
+    void defaultFactoryWithTransportOptionsAndOwnedResourceClose() {
+        OkHttpTransportOptions options = OkHttpTransportOptions.builder()
+                .maxRequests(32)
+                .maxRequestsPerHost(16)
+                .maxIdleConnections(8)
+                .build();
+        AtomicInteger closedCount = new AtomicInteger();
+        ProviderRegistry registry = ProviderRegistry.createDefault(CREDENTIALS, options);
+        registry.ownResource(closedCount::incrementAndGet);
+
         assertEquals(5, registry.providers().size());
+        registry.close();
+        registry.close();
+
+        assertEquals(1, closedCount.get());
     }
 
     /** Creates a model reference for routing tests. */
@@ -153,7 +175,7 @@ class ProviderRegistryTest {
         /** Returns a real empty successful stream for extension smoke tests. */
         @Override
         public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-                CompletionRequest request, CancellationToken cancellation) {
+                CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
             DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream = new DefaultEventStream<>();
             AssistantMessage message = new AssistantMessage(
                     List.of(),
@@ -166,7 +188,9 @@ class ProviderRegistryTest {
                     null,
                     Instant.now(),
                     Duration.ZERO);
-            stream.complete(new AssistantMessageEvent.Done(StopReason.STOP, message), message);
+            AssistantMessageEvent.Done done = new AssistantMessageEvent.Done(StopReason.STOP, message);
+            sink.accept(done);
+            stream.complete(done, message);
             return stream;
         }
     }

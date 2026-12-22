@@ -1,18 +1,20 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.execution.internal;
 
-import io.github.kongweiguang.ja.agent.suspension.SuspensionService;
 import io.github.kongweiguang.ja.agent.execution.RecoveryValidationResult;
 import io.github.kongweiguang.ja.agent.execution.RunCheckpoint;
+import io.github.kongweiguang.ja.agent.governance.ExecutionAdmissionController;
 import io.github.kongweiguang.ja.agent.run.ExecutionFence;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
-import io.github.kongweiguang.ja.agent.store.RunExecutionStore;
 import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
+import io.github.kongweiguang.ja.agent.store.RecoveryCursor;
+import io.github.kongweiguang.ja.agent.store.RunExecutionStore;
 import io.github.kongweiguang.ja.agent.store.SessionStore;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.store.SuspensionStore;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionService;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.error.SensitiveDataSanitizer;
 import java.time.Clock;
@@ -31,12 +33,12 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Optional background scheduler that sweeps both due suspension expirations and recoverable runs
- * using keyset pagination, pre-claim {@link RecoveryValidator} checks, and a finite shutdown
- * deadline.
+ * using composite keyset pagination ({@link RecoveryCursor}), pre-claim {@link RecoveryValidator}
+ * checks, non-blocking admission gating, and fresh per-claim lease timestamps.
  *
- * <p>Validating before {@link RunExecutionStore#claim(RunKey, String, Instant, Instant)} prevents
- * invalid, terminal, or unready runs from consuming ownership leases and advancing fencing
- * generations unnecessarily.
+ * <p>Each sweep captures one stable {@code scanNow} cutoff for consistent pagination, then refreshes
+ * {@code clock.instant()} immediately before each {@link RunExecutionStore#claim} so long scans
+ * never issue already-expired leases.
  *
  * @author kongweiguang
  */
@@ -47,6 +49,16 @@ public final class RunRecoveryScanner implements AutoCloseable {
     private static final Duration DEFAULT_SHUTDOWN_TIMEOUT = Duration.ofSeconds(5L);
     private static final int DEFAULT_PAGE_SIZE = 128;
     private static final int MAX_DIAGNOSTIC_CHARS = 256;
+
+    /** Receives a claimed run along with the optional non-blocking permit acquired before claim. */
+    @FunctionalInterface
+    public interface ClaimedRunHandler {
+        /** Accepts ownership of {@code runPermit} when non-null. */
+        void accept(
+                RunKey runKey,
+                ExecutionFence fence,
+                ExecutionAdmissionController.AdmissionPermit runPermit);
+    }
 
     private final RunExecutionStore runExecutionStore;
     private final SessionStore sessionStore;
@@ -59,10 +71,12 @@ public final class RunRecoveryScanner implements AutoCloseable {
     private final Duration shutdownTimeout;
     private final int pageSize;
     private final Clock clock;
-    private final BiConsumer<RunKey, ExecutionFence> claimHandler;
+    private final ExecutionAdmissionController admissionController;
+    private final ClaimedRunHandler claimHandler;
     private final BiConsumer<RunKey, RecoveryValidationResult.Rejected> rejectionListener;
     private final ScheduledExecutorService scheduler;
     private final AtomicBoolean started = new AtomicBoolean();
+    private final AtomicBoolean paused = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
 
     /**
@@ -109,6 +123,43 @@ public final class RunRecoveryScanner implements AutoCloseable {
             Clock clock,
             BiConsumer<RunKey, ExecutionFence> claimHandler,
             BiConsumer<RunKey, RecoveryValidationResult.Rejected> rejectionListener) {
+        this(
+                runExecutionStore,
+                sessionStore,
+                suspensionStore,
+                suspensionService,
+                recoveryValidator,
+                ownerId,
+                leaseDuration,
+                scanInterval,
+                shutdownTimeout,
+                pageSize,
+                clock,
+                null,
+                (runKey, fence, permit) -> Objects.requireNonNull(claimHandler, "claimHandler")
+                        .accept(runKey, fence),
+                rejectionListener);
+    }
+
+    /**
+     * Creates a scanner enforcing non-blocking admission before claiming leases so saturated nodes
+     * never waste ownership generations.
+     */
+    public RunRecoveryScanner(
+            RunExecutionStore runExecutionStore,
+            SessionStore sessionStore,
+            SuspensionStore suspensionStore,
+            SuspensionService suspensionService,
+            RecoveryValidator recoveryValidator,
+            String ownerId,
+            Duration leaseDuration,
+            Duration scanInterval,
+            Duration shutdownTimeout,
+            int pageSize,
+            Clock clock,
+            ExecutionAdmissionController admissionController,
+            ClaimedRunHandler claimHandler,
+            BiConsumer<RunKey, RecoveryValidationResult.Rejected> rejectionListener) {
         this.runExecutionStore = Objects.requireNonNull(runExecutionStore, "runExecutionStore");
         this.sessionStore = Objects.requireNonNull(sessionStore, "sessionStore");
         this.suspensionStore = Objects.requireNonNull(suspensionStore, "suspensionStore");
@@ -123,6 +174,7 @@ public final class RunRecoveryScanner implements AutoCloseable {
         }
         this.pageSize = pageSize;
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.admissionController = admissionController;
         this.claimHandler = Objects.requireNonNull(claimHandler, "claimHandler");
         this.rejectionListener = rejectionListener == null ? (key, rejected) -> {
             // Optional observer not registered.
@@ -133,7 +185,7 @@ public final class RunRecoveryScanner implements AutoCloseable {
 
     /** Starts periodic background scanning once; repeated or post-close calls are no-ops. */
     public void start() {
-        if (closed.get() || !started.compareAndSet(false, true)) {
+        if (closed.get() || paused.get() || !started.compareAndSet(false, true)) {
             return;
         }
         long periodMillis = Math.max(1L, scanInterval.toMillis());
@@ -146,24 +198,30 @@ public final class RunRecoveryScanner implements AutoCloseable {
         }
     }
 
+    /** Stops accepting new recovery claims during graceful drain without shutting down abruptly. */
+    public void pause() {
+        paused.set(true);
+    }
+
     /**
-     * Executes one fault-isolated sweep over overdue suspensions and recoverable runs.
+     * Executes one fault-isolated sweep over overdue suspensions and recoverable runs using a
+     * stable scan cutoff and composite {@link RecoveryCursor} pagination.
      *
      * @return counts of expired suspension items, claimed runs, and pre-claim rejections
      */
     public ScanResult scanOnce() {
-        if (closed.get()) {
+        if (closed.get() || paused.get()) {
             return new ScanResult(0, 0, 0);
         }
-        Instant now = clock.instant();
-        int expired = expireSuspensionsQuietly(now);
+        Instant scanNow = clock.instant();
+        int expired = expireSuspensionsQuietly(scanNow);
         int claimed = 0;
         int rejected = 0;
-        String cursor = null;
-        while (!closed.get()) {
+        RecoveryCursor cursor = null;
+        while (!closed.get() && !paused.get()) {
             List<StoredRun> page;
             try {
-                page = runExecutionStore.findRecoverable(now, pageSize, cursor);
+                page = runExecutionStore.findRecoverable(scanNow, pageSize, cursor);
             } catch (RuntimeException error) {
                 LOGGER.warn("Recoverable run scan failed: {}", safeMessage(error));
                 break;
@@ -172,17 +230,17 @@ public final class RunRecoveryScanner implements AutoCloseable {
                 break;
             }
             for (StoredRun run : page) {
-                if (closed.get()) {
+                if (closed.get() || paused.get()) {
                     break;
                 }
-                Outcome outcome = processRun(run, now);
+                Outcome outcome = processRun(run);
                 if (outcome == Outcome.CLAIMED) {
                     claimed++;
                 } else if (outcome == Outcome.REJECTED) {
                     rejected++;
                 }
             }
-            String nextCursor = page.getLast().runId();
+            RecoveryCursor nextCursor = RecoveryCursor.of(page.getLast());
             if (nextCursor.equals(cursor) || page.size() < pageSize) {
                 break;
             }
@@ -197,6 +255,7 @@ public final class RunRecoveryScanner implements AutoCloseable {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
+        paused.set(true);
         scheduler.shutdown();
         try {
             if (!scheduler.awaitTermination(
@@ -209,8 +268,14 @@ public final class RunRecoveryScanner implements AutoCloseable {
         }
     }
 
-    /** Validates one run before claiming its lease and dispatching it to {@link #claimHandler}. */
-    private Outcome processRun(StoredRun run, Instant now) {
+    /**
+     * Validates one run, acquires a non-blocking run permit when configured, refreshes
+     * {@code clock.instant()} right before claiming the lease, and transfers permit ownership to
+     * {@link #claimHandler}.
+     */
+    private Outcome processRun(StoredRun run) {
+        ExecutionAdmissionController.AdmissionPermit permit = null;
+        boolean permitTransferred = false;
         try {
             Optional<SessionSnapshot> sessionOpt = sessionStore.find(run.sessionKey());
             if (sessionOpt.isEmpty()) {
@@ -234,12 +299,23 @@ public final class RunRecoveryScanner implements AutoCloseable {
                 notifyRejected(run.key(), rejected);
                 return Outcome.REJECTED;
             }
-            Optional<ExecutionFence> claimed =
-                    runExecutionStore.claim(run.key(), ownerId, now, now.plus(leaseDuration));
+            if (admissionController != null) {
+                Optional<ExecutionAdmissionController.AdmissionPermit> acquired =
+                        admissionController.tryAcquireRun(run.sessionKey().tenantId());
+                if (acquired.isEmpty()) {
+                    return Outcome.SKIPPED;
+                }
+                permit = acquired.get();
+            }
+            // Refresh wall-clock right before claim so slow scans never issue already-expired leases.
+            Instant claimNow = clock.instant();
+            Optional<ExecutionFence> claimed = runExecutionStore.claim(
+                    run.key(), ownerId, claimNow, claimNow.plus(leaseDuration));
             if (claimed.isEmpty()) {
                 return Outcome.SKIPPED;
             }
-            claimHandler.accept(run.key(), claimed.get());
+            claimHandler.accept(run.key(), claimed.get(), permit);
+            permitTransferred = true;
             return Outcome.CLAIMED;
         } catch (RuntimeException error) {
             LOGGER.warn(
@@ -247,6 +323,10 @@ public final class RunRecoveryScanner implements AutoCloseable {
                     run.runId(),
                     safeMessage(error));
             return Outcome.SKIPPED;
+        } finally {
+            if (!permitTransferred && permit != null) {
+                permit.close();
+            }
         }
     }
 

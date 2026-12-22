@@ -2,6 +2,9 @@
 package io.github.kongweiguang.ja.agent.subrun;
 
 import io.github.kongweiguang.ja.agent.run.RunKey;
+import io.github.kongweiguang.ja.agent.run.RunState;
+import io.github.kongweiguang.ja.agent.store.CancelRequest;
+import io.github.kongweiguang.ja.agent.store.CancelResult;
 import io.github.kongweiguang.ja.agent.store.RunExecutionStore;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
@@ -114,11 +117,19 @@ public final class CancelSubtaskTool implements AgentTool {
                         "Subtask not found for the current parent run: " + childRunId);
             }
             RunKey childRunKey = resolved.get();
-            executor.cancelChild(parentRun, childRunKey, reason);
+            CancelRequest cancelRequest = new CancelRequest(
+                    childRunKey,
+                    "subrun-cancel:" + context.executionKey(),
+                    "subrun:" + parentRun.runId(),
+                    reason);
+            CancelResult result = executor.cancelChild(parentRun, cancelRequest);
             JsonObject payload = JsonObject.builder()
                     .put("childSessionId", childRunKey.sessionId())
                     .put("childRunId", childRunKey.runId())
-                    .put("cancelled", true)
+                    .put("state", result.state().name())
+                    .put("newlyRequested", result.newlyRequested())
+                    .put("terminal", result.terminal())
+                    .put("cancelled", result.state() == RunState.CANCELLED)
                     .put("reason", SubRunToolSupport.sanitize(reason))
                     .build();
             return SubRunToolSupport.text(SubRunToolSupport.json(payload));
