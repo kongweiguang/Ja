@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.kongweiguang.ja.agent.observability.micrometer.MicrometerAgentMetrics;
+import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
 import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.Tag;
 import io.micrometer.core.instrument.Timer;
@@ -14,7 +15,9 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Duration;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 
@@ -96,7 +99,7 @@ class ProductionMetricsTest {
         metrics.bindActiveSseSubscriptions(liveSse::get);
         metrics.bindActiveMcpSessions(liveMcp::get);
         metrics.bindActiveSandboxContainers(liveSandbox::get);
-        metrics.bindRecoveryBacklog(() -> {
+        metrics.bindRecoveryBacklog((LongSupplier) () -> {
             throw new IllegalStateException("supplier failed");
         });
 
@@ -115,11 +118,65 @@ class ProductionMetricsTest {
                         registry.get(MicrometerAgentMetrics.RECOVERY_BACKLOG).gauge().value()));
 
         // Passing null unbinds and restores push mode cleanly.
-        metrics.bindActiveSseSubscriptions(null);
+        metrics.bindActiveSseSubscriptions((LongSupplier) null);
         metrics.setActiveSseSubscriptions(1L);
         assertEquals(
                 1.0,
                 registry.get(MicrometerAgentMetrics.SSE_SUBSCRIPTIONS_ACTIVE).gauge().value());
+    }
+
+    /** Verifies OperationalMetrics SPI adapters preserve bound suppliers and update gauges cleanly. */
+    @Test
+    void implementsOperationalMetricsSpiAdapters() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        MicrometerAgentMetrics concrete = new MicrometerAgentMetrics(
+                registry, JaObservabilityOptions.defaults());
+        OperationalMetrics spi = concrete;
+
+        spi.recordLeaseRenewFailure();
+        spi.recordRecoveryScan(5, 2);
+        spi.recordAdmissionWait(Duration.ofMillis(9));
+
+        assertAll(
+                () -> assertEquals(
+                        1.0,
+                        registry.get(MicrometerAgentMetrics.LEASE_RENEW_FAILURES).counter().count()),
+                () -> assertEquals(
+                        1L,
+                        registry.get(MicrometerAgentMetrics.RECOVERY_SCAN_DURATION).timer().count()),
+                () -> assertEquals(
+                        3.0,
+                        registry.get(MicrometerAgentMetrics.RECOVERY_BACKLOG).gauge().value()),
+                () -> assertTimerMillis(
+                        registry.get(MicrometerAgentMetrics.ADMISSION_WAIT)
+                                .tag("outcome", "success")
+                                .timer(),
+                        9.0));
+
+        // Bound IntSupplier gauges stay intact even when subsequent scan passes report counts.
+        AtomicInteger liveBacklog = new AtomicInteger(12);
+        AtomicInteger liveSse = new AtomicInteger(4);
+        AtomicInteger liveMcp = new AtomicInteger(2);
+        AtomicInteger liveSandbox = new AtomicInteger(3);
+        spi.bindRecoveryBacklog(liveBacklog::get);
+        spi.bindActiveSseSubscriptions(liveSse::get);
+        spi.bindActiveMcpSessions(liveMcp::get);
+        spi.bindActiveSandboxContainers(liveSandbox::get);
+        spi.recordRecoveryScan(1, 1);
+
+        assertAll(
+                () -> assertEquals(
+                        12.0,
+                        registry.get(MicrometerAgentMetrics.RECOVERY_BACKLOG).gauge().value()),
+                () -> assertEquals(
+                        4.0,
+                        registry.get(MicrometerAgentMetrics.SSE_SUBSCRIPTIONS_ACTIVE).gauge().value()),
+                () -> assertEquals(
+                        2.0,
+                        registry.get(MicrometerAgentMetrics.MCP_SESSIONS_ACTIVE).gauge().value()),
+                () -> assertEquals(
+                        3.0,
+                        registry.get(MicrometerAgentMetrics.SANDBOX_CONTAINERS_ACTIVE).gauge().value()));
     }
 
     /** Verifies high-cardinality inputs never leak into production metric tags or inflate meter count. */

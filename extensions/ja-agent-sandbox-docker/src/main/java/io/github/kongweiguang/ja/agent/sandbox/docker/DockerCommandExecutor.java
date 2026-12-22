@@ -68,23 +68,27 @@ public final class DockerCommandExecutor implements CommandExecutor {
 
     /**
      * Fixed POSIX script terminating active container processes carrying the exact
-     * {@code JA_EXECUTION_KEY}, sending SIGTERM first and escalating to SIGKILL if any survive.
+     * {@code JA_EXECUTION_KEY}, sending SIGTERM first, escalating to SIGKILL, and verifying via
+     * {@code kill -0} that no targeted PID remains alive before returning {@code 0}.
      */
     static final String KILL_EXECUTION_SCRIPT =
             "set -eu\n"
+                    + "if [ ! -d /proc ] || [ ! -r /proc/self/environ ]; then exit 1; fi\n"
                     + "needle=\"JA_EXECUTION_KEY=$1\"\n"
-                    + "found=0\n"
+                    + "pids=\"\"\n"
                     + "for envfile in /proc/[0-9]*/environ; do\n"
                     + "  if [ ! -r \"$envfile\" ]; then continue; fi\n"
                     + "  pid=${envfile#/proc/}\n"
                     + "  pid=${pid%/environ}\n"
                     + "  if [ \"$pid\" = \"$$\" ]; then continue; fi\n"
                     + "  if tr '\\0' '\\n' < \"$envfile\" | grep -Fqx -- \"$needle\"; then\n"
-                    + "    kill -TERM \"$pid\" 2>/dev/null || true\n"
-                    + "    found=1\n"
+                    + "    pids=\"$pids $pid\"\n"
                     + "  fi\n"
                     + "done\n"
-                    + "if [ \"$found\" -eq 1 ]; then\n"
+                    + "if [ -n \"$pids\" ]; then\n"
+                    + "  for pid in $pids; do\n"
+                    + "    kill -TERM \"$pid\" 2>/dev/null || true\n"
+                    + "  done\n"
                     + "  sleep 1\n"
                     + "  for envfile in /proc/[0-9]*/environ; do\n"
                     + "    if [ ! -r \"$envfile\" ]; then continue; fi\n"
@@ -92,7 +96,32 @@ public final class DockerCommandExecutor implements CommandExecutor {
                     + "    pid=${pid%/environ}\n"
                     + "    if [ \"$pid\" = \"$$\" ]; then continue; fi\n"
                     + "    if tr '\\0' '\\n' < \"$envfile\" | grep -Fqx -- \"$needle\"; then\n"
+                    + "      case \" $pids \" in\n"
+                    + "        *\" $pid \"*) ;;\n"
+                    + "        *) pids=\"$pids $pid\" ;;\n"
+                    + "      esac\n"
+                    + "    fi\n"
+                    + "  done\n"
+                    + "  for pid in $pids; do\n"
+                    + "    if kill -0 \"$pid\" 2>/dev/null; then\n"
                     + "      kill -KILL \"$pid\" 2>/dev/null || true\n"
+                    + "    fi\n"
+                    + "  done\n"
+                    + "  sleep 1\n"
+                    + "  for pid in $pids; do\n"
+                    + "    if kill -0 \"$pid\" 2>/dev/null; then\n"
+                    + "      exit 1\n"
+                    + "    fi\n"
+                    + "  done\n"
+                    + "  for envfile in /proc/[0-9]*/environ; do\n"
+                    + "    if [ ! -r \"$envfile\" ]; then continue; fi\n"
+                    + "    pid=${envfile#/proc/}\n"
+                    + "    pid=${pid%/environ}\n"
+                    + "    if [ \"$pid\" = \"$$\" ]; then continue; fi\n"
+                    + "    if tr '\\0' '\\n' < \"$envfile\" | grep -Fqx -- \"$needle\"; then\n"
+                    + "      if kill -0 \"$pid\" 2>/dev/null; then\n"
+                    + "        exit 1\n"
+                    + "      fi\n"
                     + "    fi\n"
                     + "  done\n"
                     + "fi\n";
@@ -251,6 +280,8 @@ public final class DockerCommandExecutor implements CommandExecutor {
                 return;
             }
             if (isDaemonDisconnect(result)) {
+                // Daemon disconnect leaves in-container execution state unobservable; never reuse.
+                markTainted();
                 future.completeExceptionally(new ToolOutcomeUnknownException(
                         "Docker daemon connection lost during command execution (exitCode="
                                 + result.exitCode() + "); outcome is unknown"
@@ -266,6 +297,9 @@ public final class DockerCommandExecutor implements CommandExecutor {
                     result.truncated(),
                     result.duration()));
         } catch (ToolOutcomeUnknownException error) {
+            if (dispatched) {
+                markTainted();
+            }
             future.completeExceptionally(error);
         } catch (JaException error) {
             if (error.errorCode() == JaErrorCode.CANCELLED) {
@@ -275,20 +309,34 @@ public final class DockerCommandExecutor implements CommandExecutor {
                 future.completeExceptionally(error);
                 return;
             }
-            if (error instanceof WorkspaceException && error.errorCode() == JaErrorCode.INTERNAL_ERROR) {
+            if (error instanceof WorkspaceException
+                    && (error.errorCode() == JaErrorCode.INTERNAL_ERROR
+                            || error.errorCode() == JaErrorCode.TOOL_TIMEOUT)) {
+                if (dispatched) {
+                    markTainted();
+                }
                 future.completeExceptionally(new ToolOutcomeUnknownException(
                         "Docker CLI transport failure during command execution; outcome is unknown"
                                 + keySuffix(executionKey),
                         error));
                 return;
             }
+            if (dispatched) {
+                markTainted();
+            }
             future.completeExceptionally(error);
         } catch (UncheckedIOException error) {
+            if (dispatched) {
+                markTainted();
+            }
             future.completeExceptionally(new ToolOutcomeUnknownException(
                     "Docker CLI I/O failure during command execution; outcome is unknown"
                             + keySuffix(executionKey),
                     error));
         } catch (RuntimeException error) {
+            if (dispatched) {
+                markTainted();
+            }
             future.completeExceptionally(error);
         }
     }
@@ -334,7 +382,8 @@ public final class DockerCommandExecutor implements CommandExecutor {
     /**
      * Best-effort termination for orphaned in-container processes after CLI timeout or cancel.
      *
-     * @return {@code true} only when termination was dispatched and confirmed with exit code {@code 0}
+     * @return {@code true} only when termination verification ran without timeout or truncation
+     *     and confirmed with exit code {@code 0}
      */
     private boolean killExecutionQuietly(String executionKey) {
         if (executionKey == null || executionKey.isBlank()) {
@@ -359,13 +408,15 @@ public final class DockerCommandExecutor implements CommandExecutor {
                     cleanupTimeout,
                     CONTROL_MAX_OUTPUT_BYTES,
                     CancellationToken.none());
-            if (result.timedOut() || result.exitCode() != 0) {
+            if (result.timedOut() || result.truncated() || result.exitCode() != 0) {
                 LOG.warn(
-                        "Termination unconfirmed for executionKey={} in container={} (exitCode={}, timedOut={})",
+                        "Termination unconfirmed for executionKey={} in container={} "
+                                + "(exitCode={}, timedOut={}, truncated={})",
                         executionKey,
                         containerId,
                         result.exitCode(),
-                        result.timedOut());
+                        result.timedOut(),
+                        result.truncated());
                 return false;
             }
             return true;

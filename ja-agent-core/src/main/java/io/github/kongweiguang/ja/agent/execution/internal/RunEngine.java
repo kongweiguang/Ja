@@ -84,6 +84,7 @@ import io.github.kongweiguang.ja.agent.tool.ToolCatalog;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.trace.ExecutionTraceBridge;
+import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
 import io.github.kongweiguang.ja.agent.trace.TraceContext;
 import io.github.kongweiguang.ja.agent.trace.TraceScope;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
@@ -163,8 +164,33 @@ public final class RunEngine {
 
     private final Dependencies deps;
     private final Duration ttftTimeout;
+    private final OperationalMetrics operationalMetrics;
     private final List<AgentMiddleware> sortedMiddlewares;
     private final StructuredOutputValidator outputValidator;
+
+    /**
+     * Explicit reason explaining why an execution segment was requested to stop.
+     *
+     * <p>Distinguishes rolling {@link #RUNTIME_SHUTDOWN} from durable {@link #USER_CANCEL} so
+     * graceful drain leaves safely recoverable checkpoints intact instead of finalizing runs as
+     * business {@code CANCELLED}.
+     *
+     * @author kongweiguang
+     */
+    public enum StopCause {
+        /** No stop has been requested. */
+        NONE,
+        /** Durable or cooperative cancellation initiated by a user or caller. */
+        USER_CANCEL,
+        /** Graceful runtime drain/shutdown that must preserve recoverable checkpoints. */
+        RUNTIME_SHUTDOWN,
+        /** Execution fence ownership was lost to expiry or another instance. */
+        LEASE_LOST,
+        /** Run wall-clock or active-duration budget deadline expired. */
+        DEADLINE,
+        /** Model call exceeded its configured time-to-first-token timeout. */
+        TTFT_TIMEOUT
+    }
 
     /** Creates the shared daemon timer scheduler with cancel-policy cleanup to prevent retention. */
     private static ScheduledExecutorService createDeadlineScheduler() {
@@ -342,6 +368,14 @@ public final class RunEngine {
         }
 
         /**
+         * Returns the active stop cause for this run handle so rolling runtime shutdown can exit
+         * cleanly without finalizing the durable run as business {@code CANCELLED}.
+         */
+        default StopCause stopCause() {
+            return StopCause.NONE;
+        }
+
+        /**
          * Optional hook invoked after a durable store commit appends new journal events so live
          * delivery channels can publish exact {@code journalCursor} values without re-querying.
          */
@@ -368,11 +402,26 @@ public final class RunEngine {
      * @param ttftTimeout optional positive TTFT limit, or {@code null} to disable
      */
     public RunEngine(Dependencies dependencies, Duration ttftTimeout) {
+        this(dependencies, ttftTimeout, OperationalMetrics.noop());
+    }
+
+    /**
+     * Creates a run engine with optional TTFT timeout and operational metrics instrumentation.
+     *
+     * @param dependencies required stores, planners, governance controllers, and policies
+     * @param ttftTimeout optional positive TTFT limit, or {@code null} to disable
+     * @param operationalMetrics optional metrics sink forwarded to segment leases; null uses no-op
+     */
+    public RunEngine(
+            Dependencies dependencies, Duration ttftTimeout, OperationalMetrics operationalMetrics) {
         this.deps = Objects.requireNonNull(dependencies, "dependencies");
         if (ttftTimeout != null && (ttftTimeout.isZero() || ttftTimeout.isNegative())) {
             throw JaException.invalidArgument("ttftTimeout must be positive");
         }
         this.ttftTimeout = ttftTimeout;
+        this.operationalMetrics = operationalMetrics == null
+                ? OperationalMetrics.noop()
+                : operationalMetrics;
         List<AgentMiddleware> ordered = new ArrayList<>(deps.middlewares());
         ordered.sort(Comparator.comparingInt(AgentMiddleware::order));
         this.sortedMiddlewares = List.copyOf(ordered);
@@ -454,7 +503,8 @@ public final class RunEngine {
                         deps.clock(),
                         () -> segmentCancel.cancel("Execution fence lost"),
                         intent -> segmentCancel.cancel(
-                                defaultReason(intent == null ? null : intent.reason(), "Cancellation requested")))) {
+                                defaultReason(intent == null ? null : intent.reason(), "Cancellation requested")),
+                        operationalMetrics)) {
             SegmentState segment = loadSegmentState(handle, runKey, lease, segmentCancel, segmentStartNanos);
             if (segment == null) {
                 return;
@@ -539,9 +589,26 @@ public final class RunEngine {
         boolean resuming = lease.currentFence().generation() > 1L
                 || checkpoint.phase() != ExecutionPhase.PREPARE_TURN
                 || checkpoint.turnIndex() > 0;
+        if (!storedRun.isCancelRequested() && handle.stopCause() == StopCause.RUNTIME_SHUTDOWN) {
+            LOGGER.info(
+                    "Skipping run segment {} start during runtime shutdown; checkpoint preserved",
+                    runKey.runId());
+            return null;
+        }
         if (storedRun.state() == RunState.ACCEPTED) {
             RunCheckpoint updated =
                     withAccounting(checkpoint, segment.currentAccounting(), segment.run.revision() + 1L);
+            // Admission already records the canonical "run.started" milestone; only append
+            // "run.resumed" here so ordinary startup never duplicates start events.
+            List<JournalEventDraft> transitionEvents = resuming
+                    ? List.of(milestoneDraft(
+                            "run.resumed",
+                            null,
+                            JsonObject.builder()
+                                    .put("profileId", checkpoint.profile().profileId())
+                                    .put("turnIndex", checkpoint.turnIndex())
+                                    .build()))
+                    : List.of();
             segment.commit(new RunCommit.AdvancePhase(
                     runKey,
                     segment.run.revision(),
@@ -550,13 +617,7 @@ public final class RunEngine {
                     checkpoint.phase(),
                     RunState.RUNNING,
                     updated,
-                    List.of(milestoneDraft(
-                            resuming ? "run.resumed" : "run.started",
-                            null,
-                            JsonObject.builder()
-                                    .put("profileId", checkpoint.profile().profileId())
-                                    .put("turnIndex", checkpoint.turnIndex())
-                                    .build()))));
+                    transitionEvents));
         }
         handle.transitionState(segment.run.state());
         if (resuming) {
@@ -620,7 +681,15 @@ public final class RunEngine {
                 return;
             }
             JaException failure = toJaException(error, segment.isCancelled());
+            if (segment.isRuntimeShutdown() && failure.errorCode() == JaErrorCode.CANCELLED) {
+                exitForRuntimeShutdown(segment);
+                return;
+            }
             if (failure.errorCode() == JaErrorCode.CANCELLED || segment.isCancelled()) {
+                if (segment.isRuntimeShutdown()) {
+                    exitForRuntimeShutdown(segment);
+                    return;
+                }
                 segment.markCancelled(failure.getMessage());
             } else {
                 segment.markFailed(failure);
@@ -636,6 +705,10 @@ public final class RunEngine {
      */
     private void handlePrepareTurn(SegmentState segment) {
         if (segment.isCancelled()) {
+            if (segment.isRuntimeShutdown()) {
+                exitForRuntimeShutdown(segment);
+                return;
+            }
             transitionToFinalizeCancelled(segment);
             return;
         }
@@ -684,6 +757,10 @@ public final class RunEngine {
                     CompactionRequest.threshold(),
                     planned);
             if (outcome.status() == CompactionStatus.CANCELLED || segment.isCancelled()) {
+                if (segment.isRuntimeShutdown()) {
+                    exitForRuntimeShutdown(segment);
+                    return;
+                }
                 transitionToFinalizeCancelled(segment);
                 return;
             }
@@ -749,6 +826,10 @@ public final class RunEngine {
      */
     private void handleCallModel(SegmentState segment) {
         if (segment.isCancelled()) {
+            if (segment.isRuntimeShutdown()) {
+                exitForRuntimeShutdown(segment);
+                return;
+            }
             transitionToFinalizeCancelled(segment);
             return;
         }
@@ -767,6 +848,10 @@ public final class RunEngine {
             while (retrySameCandidate) {
                 retrySameCandidate = false;
                 if (segment.isCancelled()) {
+                    if (segment.isRuntimeShutdown()) {
+                        exitForRuntimeShutdown(segment);
+                        return;
+                    }
                     transitionToFinalizeCancelled(segment);
                     return;
                 }
@@ -922,6 +1007,10 @@ public final class RunEngine {
             return;
         }
         if (segment.isCancelled()) {
+            if (segment.isRuntimeShutdown()) {
+                exitForRuntimeShutdown(segment);
+                return;
+            }
             closeUnexecutedBatchAndFinalize(segment, assistant, "Operation aborted", true);
             return;
         }
@@ -1008,6 +1097,10 @@ public final class RunEngine {
         String batchId = segment.checkpoint.batchId();
         if (batchId == null) {
             if (segment.isCancelled()) {
+                if (segment.isRuntimeShutdown()) {
+                    exitForRuntimeShutdown(segment);
+                    return;
+                }
                 transitionToFinalizeCancelled(segment);
                 return;
             }
@@ -1018,6 +1111,10 @@ public final class RunEngine {
         List<ToolIntent> batchIntents = deps.runExecutionStore().findIntents(segment.runKey, batchId);
         if (batchIntents.isEmpty()) {
             if (segment.isCancelled()) {
+                if (segment.isRuntimeShutdown()) {
+                    exitForRuntimeShutdown(segment);
+                    return;
+                }
                 transitionToFinalizeCancelled(segment);
                 return;
             }
@@ -1061,6 +1158,10 @@ public final class RunEngine {
         }
 
         if (segment.isCancelled()) {
+            if (segment.isRuntimeShutdown()) {
+                exitForRuntimeShutdown(segment);
+                return;
+            }
             cancelUnresolvedBatchAndFinalize(segment, batchIntents);
             return;
         }
@@ -1222,6 +1323,10 @@ public final class RunEngine {
      */
     private void handleFinalizeTurn(SegmentState segment) {
         if (segment.isCancelled()) {
+            if (segment.isRuntimeShutdown()) {
+                exitForRuntimeShutdown(segment);
+                return;
+            }
             transitionToFinalizeCancelled(segment);
             return;
         }
@@ -1573,8 +1678,13 @@ public final class RunEngine {
     }
 
     /**
-     * Validates compaction summary model budget before invoking the strategy, bounds execution by
-     * the remaining run deadline, settles summary usage, and always emits both lifecycle events.
+     * Checks run time deadlines before invoking compaction and delegates per-chunk budget
+     * reservation and settlement to the strategy via {@link BudgetTracker} so billable summary
+     * calls are priced and capped against their concrete summary {@link ModelRef}.
+     *
+     * <p>Custom {@link CompactionStrategy} implementations that perform model calls must reserve
+     * and settle against the supplied {@code BudgetReserver}; {@code DefaultCompactionStrategy}
+     * handles this automatically when wired with {@code ModelSummaryGenerator}.
      */
     private CompactionOutcome runCompaction(
             SegmentState segment,
@@ -1583,13 +1693,11 @@ public final class RunEngine {
             PlannedRequest planned) {
         ContextUsage usage = planned.estimatedUsage();
         long fixedTokens = usage.systemTokens() + usage.toolSchemaTokens() + usage.responseSchemaTokens();
-        segment.budgetTracker.checkModelBudget(
-                planned.request().model(),
-                usage.effectiveInputTokens(),
-                deps.contextPolicy().maxSummaryTokens());
+        segment.budgetTracker.checkDeadline(segment.currentActiveDuration());
         segment.handle.emit(new AgentEvent.ContextCompactionStarted(
                 segment.runKey, trigger, usage.effectiveInputTokens()));
         SessionTree tree = deps.sessionStore().readTree(segment.runKey.sessionKey());
+        long modelCallsBefore = segment.budgetTracker.snapshot(segment.currentActiveDuration()).modelCalls();
         AtomicBoolean deadlineExceeded = new AtomicBoolean(false);
         CompactionOutcome outcome;
         try (CancellationTokenSource compactionCancel = new CancellationTokenSource();
@@ -1603,6 +1711,7 @@ public final class RunEngine {
                     fixedTokens,
                     usage.effectiveInputTokens(),
                     usage.source(),
+                    segment.budgetTracker,
                     compactionCancel);
         } catch (JaException error) {
             if (deadlineExceeded.get()) {
@@ -1627,7 +1736,13 @@ public final class RunEngine {
             }
             throw JaException.internalError("Failed to manage compaction lifecycle", error);
         }
-        segment.budgetTracker.recordCompactionUsage(planned.request().model(), outcome.summaryUsage());
+        // Only record summary usage when the strategy did not already reserve/settle against the tracker
+        // (legacy 7-arg CompactionStrategy implementations), avoiding double-charging ModelSummaryGenerator.
+        if (segment.budgetTracker.snapshot(segment.currentActiveDuration()).modelCalls() == modelCallsBefore
+                && outcome.summaryUsage() != null
+                && outcome.summaryUsage().totalTokens() > 0) {
+            segment.budgetTracker.recordCompactionUsage(planned.request().model(), outcome.summaryUsage());
+        }
         segment.handle.emit(new AgentEvent.ContextCompactionEnded(segment.runKey, trigger, outcome));
         if (deadlineExceeded.get()) {
             throw JaException.budgetExceeded("Run budget deadline exceeded during compaction");
@@ -1766,7 +1881,10 @@ public final class RunEngine {
         return List.copyOf(allowed);
     }
 
-    /** Adapts the planned request for the selected candidate model and structured-output strategy. */
+    /**
+     * Adapts the planned request for the selected candidate model, structured-output strategy, and
+     * remaining run deadline so provider retry policies honor the active run time budget.
+     */
     private CompletionRequest buildOutboundRequest(
             SegmentState segment,
             PlannedRequest planned,
@@ -1776,17 +1894,28 @@ public final class RunEngine {
         CompletionRequest base = planned.request().model().equals(candidate)
                 ? planned.request()
                 : CompletionRequest.Builder.from(planned.request()).model(candidate).build();
-        if (contract == null) {
-            return base;
+        if (contract != null) {
+            OutputContract<?> effectiveContract = segment.nativeFallbackUsed
+                    ? contract.withStrategy(OutputStrategyMode.TOOL_FALLBACK)
+                    : contract;
+            OutputAttempt attempt = new OutputAttempt(
+                    segment.checkpoint.output().correctionAttempts(),
+                    false,
+                    segment.pendingOutputViolations);
+            base = deps.structuredOutputCoordinator().prepare(base, effectiveContract, attempt, candidateCaps);
         }
-        OutputContract<?> effectiveContract = segment.nativeFallbackUsed
-                ? contract.withStrategy(OutputStrategyMode.TOOL_FALLBACK)
-                : contract;
-        OutputAttempt attempt = new OutputAttempt(
-                segment.checkpoint.output().correctionAttempts(),
-                false,
-                segment.pendingOutputViolations);
-        return deps.structuredOutputCoordinator().prepare(base, effectiveContract, attempt, candidateCaps);
+        Instant deadlineInstant = effectiveDeadlineInstant(segment);
+        if (deadlineInstant != null) {
+            return CompletionRequest.Builder.from(base).deadline(deadlineInstant).build();
+        }
+        return base;
+    }
+
+    /** Computes the stricter effective deadline instant from wall-clock and active-duration budgets. */
+    private Instant effectiveDeadlineInstant(SegmentState segment) {
+        return segment.budgetTracker.remainingBudgetDuration(segment.currentActiveDuration())
+                .map(remaining -> deps.clock().instant().plus(remaining))
+                .orElse(null);
     }
 
     /** Reserves budget capacity using the concrete routed model when the planner did not attach one. */
@@ -2030,12 +2159,16 @@ public final class RunEngine {
             closedResults = closed.messages();
             toAppend.addAll(closedResults);
             if (assistant.stopReason() == StopReason.ABORTED || segment.isCancelled()) {
-                nextPhase = ExecutionPhase.FINALIZE_RUN;
-                // Record CANCEL_REQUESTED on the response commit when RUNNING cannot jump straight to CANCELLED.
-                targetState = segment.run.state().canTransitionTo(RunState.CANCELLED)
-                        ? segment.run.state()
-                        : RunState.CANCEL_REQUESTED;
-                segment.markCancelled(reason);
+                if (segment.isRuntimeShutdown()) {
+                    nextPhase = ExecutionPhase.FINALIZE_TURN;
+                } else {
+                    nextPhase = ExecutionPhase.FINALIZE_RUN;
+                    // Record CANCEL_REQUESTED on the response commit when RUNNING cannot jump straight to CANCELLED.
+                    targetState = segment.run.state().canTransitionTo(RunState.CANCELLED)
+                            ? segment.run.state()
+                            : RunState.CANCEL_REQUESTED;
+                    segment.markCancelled(reason);
+                }
             } else {
                 nextPhase = ExecutionPhase.FINALIZE_TURN;
             }
@@ -2519,6 +2652,34 @@ public final class RunEngine {
                 targetState,
                 nextCheckpoint,
                 List.of()));
+    }
+
+    /**
+     * Exits an active segment during graceful runtime shutdown without committing a business
+     * {@code CANCELLED} terminal state. Non-safe in-flight tool intents are still parked in
+     * {@link RunState#OUTCOME_UNKNOWN}; all other states remain recoverable for another instance.
+     */
+    private void exitForRuntimeShutdown(SegmentState segment) {
+        if (segment.finished || segment.lease.isFenceLost()) {
+            return;
+        }
+        if (hasUnresolvedNonSafeRunningOrUnknownIntent(segment)) {
+            LOGGER.info(
+                    "Parking run {} as OUTCOME_UNKNOWN during runtime shutdown due to unresolved in-flight intent",
+                    segment.runKey.runId());
+            tryParkOutcomeUnknownAndExit(
+                    segment,
+                    JaException.cancelled(
+                            defaultReason(segment.handle.cancellation().reason(), "Runtime shutting down")));
+            return;
+        }
+        LOGGER.info(
+                "Exiting run segment {} cleanly for runtime shutdown at state={} phase={}; "
+                        + "checkpoint preserved for recovery",
+                segment.runKey.runId(),
+                segment.run.state(),
+                segment.checkpoint.phase());
+        segment.finished = true;
     }
 
     /** Marks cancellation and commits terminal state directly when permitted by {@link RunState}. */
@@ -3084,7 +3245,9 @@ public final class RunEngine {
         if (segment.terminalState != null) {
             return segment.terminalState;
         }
-        if (segment.run.isCancelRequested() || segment.isCancelled()) {
+        if (segment.run.isCancelRequested()
+                || segment.lease.isCancelRequested()
+                || (segment.isCancelled() && !segment.isRuntimeShutdown())) {
             return RunState.CANCELLED;
         }
         if (segment.terminalFailure != null || segment.run.errorCode() != null) {
@@ -3496,6 +3659,16 @@ public final class RunEngine {
 
         private RunAccounting currentAccounting() {
             return budgetTracker.snapshot(currentActiveDuration());
+        }
+
+        private boolean isDurableUserCancelled() {
+            return run.isCancelRequested()
+                    || lease.isCancelRequested()
+                    || handle.stopCause() == StopCause.USER_CANCEL;
+        }
+
+        private boolean isRuntimeShutdown() {
+            return !isDurableUserCancelled() && handle.stopCause() == StopCause.RUNTIME_SHUTDOWN;
         }
 
         private boolean isCancelled() {

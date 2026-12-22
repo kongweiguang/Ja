@@ -2,6 +2,8 @@
 package io.github.kongweiguang.ja.ai.model;
 
 import io.github.kongweiguang.ja.ai.error.JaException;
+import java.time.DateTimeException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -46,6 +48,9 @@ public record CompletionRequest(
         ResponseFormat responseFormat,
         ToolChoice toolChoice,
         PromptCachePolicy cachePolicy) {
+    /** Metadata key carrying the optional absolute request deadline as an ISO-8601 instant string. */
+    public static final String DEADLINE_METADATA_KEY = "ja.deadline";
+
     /** Takes defensive snapshots and validates values whose invalidity is provider-independent. */
     public CompletionRequest {
         Objects.requireNonNull(model, "model");
@@ -86,6 +91,48 @@ public record CompletionRequest(
     /** Creates a minimal one-user-message request. */
     public static CompletionRequest of(ModelRef model, String userText) {
         return builder().model(model).addMessage(UserMessage.text(userText)).build();
+    }
+
+    /**
+     * Parses the optional absolute deadline from {@link #DEADLINE_METADATA_KEY}.
+     *
+     * <p>Accepts {@link Instant}, ISO-8601 {@link String}, or finite epoch-millisecond {@link Number}
+     * values so metadata survives serialization boundaries; returns {@code null} when absent or
+     * unparseable rather than failing request inspection.
+     *
+     * @return parsed deadline instant, or {@code null} when absent or invalid
+     */
+    public Instant deadline() {
+        Object raw = metadata.get(DEADLINE_METADATA_KEY);
+        if (raw == null) {
+            return null;
+        }
+        if (raw instanceof Instant instant) {
+            return instant;
+        }
+        if (raw instanceof String text) {
+            String trimmed = text.trim();
+            if (trimmed.isEmpty()) {
+                return null;
+            }
+            try {
+                return Instant.parse(trimmed);
+            } catch (DateTimeException ignored) {
+                return null;
+            }
+        }
+        if (raw instanceof Number number) {
+            double value = number.doubleValue();
+            if (!Double.isFinite(value)) {
+                return null;
+            }
+            try {
+                return Instant.ofEpochMilli(number.longValue());
+            } catch (DateTimeException ignored) {
+                return null;
+            }
+        }
+        return null;
     }
 
     /**
@@ -222,6 +269,24 @@ public record CompletionRequest(
         /** Adds application metadata which is not implicitly sent to a provider. */
         public Builder metadata(String name, Object value) {
             metadata.put(name, value);
+            return this;
+        }
+
+        /**
+         * Stores or clears the optional absolute request deadline in {@link #DEADLINE_METADATA_KEY}.
+         *
+         * <p>Encoded as an ISO-8601 string so the metadata map remains JSON-serializable without
+         * changing the canonical 13-argument record signature.
+         *
+         * @param deadline absolute deadline instant, or {@code null} to clear any existing deadline
+         * @return this builder
+         */
+        public Builder deadline(Instant deadline) {
+            if (deadline == null) {
+                metadata.remove(DEADLINE_METADATA_KEY);
+            } else {
+                metadata.put(DEADLINE_METADATA_KEY, deadline.toString());
+            }
             return this;
         }
 

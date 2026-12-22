@@ -24,6 +24,7 @@ import io.github.kongweiguang.ja.agent.session.SessionReadView;
 import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.session.SessionTree;
 import io.github.kongweiguang.ja.agent.store.command.StartRunCommand;
+import io.github.kongweiguang.ja.agent.store.transition.RunTransitionRules;
 import io.github.kongweiguang.ja.agent.session.attachment.StoredAttachment;
 import io.github.kongweiguang.ja.agent.store.StoredOperation;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
@@ -228,7 +229,10 @@ public final class InMemoryAgentStore implements AgentStore {
     @Override
     public CancelResult requestCancel(CancelRequest request) {
         Objects.requireNonNull(request, "request");
-        return mutate(request.runKey().sessionKey(), state -> state.requestCancel(request).result());
+        SessionKey key = request.runKey().sessionKey();
+        synchronized (admissionLocks[stripeFor(key)]) {
+            return mutate(key, state -> state.requestCancel(request).result());
+        }
     }
 
     /** Batch-loads lightweight run status projections, omitting unknown run keys. */
@@ -374,6 +378,11 @@ public final class InMemoryAgentStore implements AgentStore {
                 throw new SessionConflictException(
                         childKey.sessionId(), 0L, existingChild.snapshot().version());
             }
+            SessionState parentState = sessions.get(admission.parentKey());
+            StoredRun parentRun = parentState == null
+                    ? null
+                    : parentState.findRun(admission.parentRunId()).orElse(null);
+            RunTransitionRules.verifyParentForChildAdmission(parentRun, clock.instant());
             int active = countActiveChildren(admission.parentKey(), admission.parentRunId());
             if (active >= admission.maxConcurrentChildren()) {
                 return Optional.empty();
@@ -551,24 +560,28 @@ public final class InMemoryAgentStore implements AgentStore {
             if (snap.archivedAt() != null && snap.archivedAt().isBefore(cutoff)) {
                 candidates.add(snap);
             }
-            state.collectProtectedParentKeys(protectedParents);
+            state.collectProtectedParentKeys(protectedParents, cutoff);
         }
         if (candidates.isEmpty()) {
             return RetentionBatchResult.EMPTY;
         }
         candidates.sort(ARCHIVED_ORDER);
-        int limit = Math.min(batchSize, candidates.size());
+        int inspected = 0;
         int purged = 0;
         int skipped = 0;
-        for (int index = 0; index < limit; index++) {
-            SessionKey candidateKey = candidates.get(index).key();
+        for (SessionSnapshot candidate : candidates) {
+            if (purged >= batchSize) {
+                break;
+            }
+            inspected++;
+            SessionKey candidateKey = candidate.key();
             if (protectedParents.contains(candidateKey)) {
                 skipped++;
                 continue;
             }
             boolean removed;
             synchronized (admissionLocks[stripeFor(candidateKey)]) {
-                if (hasProtectedChild(candidateKey)) {
+                if (hasProtectedChild(candidateKey, cutoff)) {
                     removed = false;
                 } else {
                     boolean[] deleted = {false};
@@ -588,10 +601,10 @@ public final class InMemoryAgentStore implements AgentStore {
                 skipped++;
             }
         }
-        return new RetentionBatchResult(limit, purged, skipped);
+        return new RetentionBatchResult(inspected, purged, skipped);
     }
 
-    private boolean hasProtectedChild(SessionKey parentKey) {
+    private boolean hasProtectedChild(SessionKey parentKey, Instant cutoff) {
         Set<SessionKey> protectedParents = new HashSet<>();
         for (SessionState state : sessions.values()) {
             SessionSnapshot snap = state.snapshot();
@@ -599,7 +612,7 @@ public final class InMemoryAgentStore implements AgentStore {
                     || !snap.key().userId().equals(parentKey.userId())) {
                 continue;
             }
-            state.collectProtectedParentKeys(protectedParents);
+            state.collectProtectedParentKeys(protectedParents, cutoff);
             if (protectedParents.contains(parentKey)) {
                 return true;
             }

@@ -61,6 +61,8 @@ class JaAgentPhase8PropertiesTest {
             assertThat(settings.sseHeartbeatInterval()).isEqualTo(Duration.ofSeconds(15L));
             assertThat(settings.sseMaxTimeout()).isEqualTo(Duration.ofMinutes(10L));
             assertThat(settings.temperature()).isNull();
+            assertThat(settings.ttftTimeout()).isNull();
+            assertThat(properties.getModel().getTtftTimeout()).isNull();
             assertThat(settings.httpOptions()).isEqualTo(OkHttpTransportOptions.defaults());
             assertThat(settings.runBudget().costPolicy()).isEqualTo(CostPolicy.TRACK_IF_AVAILABLE);
             assertThat(properties.getAutoRecovery()).isNull();
@@ -119,6 +121,7 @@ class JaAgentPhase8PropertiesTest {
                         "ja.agent.sse.max-timeout=3m",
                         "ja.agent.sse.journal-poll-interval=2s",
                         "ja.agent.model.temperature=0.35",
+                        "ja.agent.model.ttft-timeout=15s",
                         "ja.agent.budget.cost-policy=require-pricing",
                         "ja.agent.pending-queue.max-items=16",
                         "ja.agent.pending-queue.max-bytes=65536",
@@ -188,6 +191,8 @@ class JaAgentPhase8PropertiesTest {
                     assertThat(settings.sseMaxTimeout()).isEqualTo(Duration.ofMinutes(3L));
                     assertThat(settings.temperature()).isEqualTo(0.35);
                     assertThat(runtime.temperature()).isEqualTo(0.35);
+                    assertThat(settings.ttftTimeout()).isEqualTo(Duration.ofSeconds(15L));
+                    assertThat(runtime.settings().ttftTimeout()).isEqualTo(Duration.ofSeconds(15L));
                     assertThat(runtime.journalPollInterval()).isEqualTo(Duration.ofSeconds(2L));
                     assertThat(runtime.maxSubscriptionLifetime()).isEqualTo(Duration.ofMinutes(3L));
                     assertThat(runtime.pendingQueuePolicy()).isEqualTo(new PendingQueuePolicy(16, 65_536L));

@@ -34,6 +34,7 @@ import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.store.SessionStore;
 import io.github.kongweiguang.ja.agent.session.attachment.StoredAttachment;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
+import io.github.kongweiguang.ja.agent.store.transition.RunTransitionRules;
 import io.github.kongweiguang.ja.agent.suspension.ChildOutcomeSummary;
 import io.github.kongweiguang.ja.agent.suspension.ChildWaitRequest;
 import io.github.kongweiguang.ja.agent.suspension.ChildWaitResult;
@@ -250,14 +251,12 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
             throw JaException.cancelled(cancelMessage(effectiveParentCancel.reason()));
         }
 
-        // Verify parent state before allocating child storage or freezing context.
+        // Verify parent state (including durable cancellation intent on RUNNING parents)
+        // before allocating child storage or freezing context.
+        Instant now = clock.instant();
         Optional<StoredRun> storedParent = lookupRun(parentRun);
         if (storedParent.isPresent()) {
-            RunState state = storedParent.get().state();
-            if (state == RunState.CANCELLED || state == RunState.CANCEL_REQUESTED) {
-                throw JaException.invalidArgument(
-                        "Cannot spawn a child run from cancelled parent run: " + parentRun.runId());
-            }
+            RunTransitionRules.verifyParentForChildAdmission(storedParent.get(), now);
         }
 
         SubRunPolicy policy = parentProfile.subRunPolicy();
@@ -273,7 +272,6 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
         RunProfileSnapshot effectiveProfile = buildEffectiveProfile(
                 parentProfile, childProfile, policy, childKey, request.output(), adapter);
 
-        Instant now = clock.instant();
         InitialContextSeed seed = buildContextSeed(
                 parentRun, childDepth, request, policy.inheritAttachments(), now);
         UserMessage taskMessage = composeTaskMessage(request);
@@ -281,9 +279,8 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
         RunKey childRunKey = RunKey.of(childKey, childRunId);
         ExecutionFence fence = new ExecutionFence(ownerId, 0L, now.plus(leaseDuration));
 
-        String outputContractId = request.output() != null
-                ? request.output().id()
-                : effectiveProfile.outputContractId();
+        // Centralize effective output contract selection so (id == null) == (fingerprint == null).
+        String outputContractId = request.output() != null ? request.output().id() : null;
         String outputContractFingerprint = request.output() != null
                 ? request.output().fingerprint()
                 : null;
@@ -680,9 +677,7 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
         var thinking = childProfile == null
                 ? parentProfile.thinkingLevel()
                 : childProfile.thinkingLevel();
-        String outputContractId = requestedOutput != null
-                ? requestedOutput.id()
-                : (childProfile == null ? null : childProfile.defaultOutputContractId());
+        String outputContractId = requestedOutput != null ? requestedOutput.id() : null;
         // Preserve the registered profile's authoritative fingerprint so RecoveryValidator
         // accepts narrowed child snapshots while still catching active-profile drift.
         String fingerprint = childProfile == null

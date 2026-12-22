@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.context;
 
+import io.github.kongweiguang.ja.agent.profile.BudgetReserver;
 import io.github.kongweiguang.ja.agent.session.EntryType;
 import io.github.kongweiguang.ja.agent.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.session.SessionTree;
@@ -70,6 +71,34 @@ public final class DefaultCompactionStrategy implements CompactionStrategy {
             long currentEffectiveTokens,
             EstimateSource estimateSource,
             CancellationToken cancellation) {
+        return compact(
+                tree,
+                policy,
+                request,
+                fixedRequestTokens,
+                currentEffectiveTokens,
+                estimateSource,
+                null,
+                cancellation);
+    }
+
+    /**
+     * Plans a safe cut, summarizes removed history and any split-turn prefix with optional
+     * model-aware budget reservation, verifies strict net token reduction, and emits metadata.
+     *
+     * <p>Propagates {@link JaErrorCode#BUDGET_EXCEEDED} directly so strict pricing and budget caps
+     * fail fast instead of degrading silently into a compaction failure outcome.
+     */
+    @Override
+    public CompactionOutcome compact(
+            SessionTree tree,
+            ContextPolicy policy,
+            CompactionRequest request,
+            long fixedRequestTokens,
+            long currentEffectiveTokens,
+            EstimateSource estimateSource,
+            BudgetReserver budgetReserver,
+            CancellationToken cancellation) {
         Objects.requireNonNull(tree, "tree");
         Objects.requireNonNull(policy, "policy");
         Objects.requireNonNull(request, "request");
@@ -110,12 +139,15 @@ public final class DefaultCompactionStrategy implements CompactionStrategy {
         SummaryOutput output;
         try {
             output = Objects.requireNonNull(
-                    summaryGenerator.summarize(summaryInput, cancellation),
+                    summaryGenerator.summarize(summaryInput, budgetReserver, cancellation),
                     "summaryGenerator output");
         } catch (JaException error) {
             Duration elapsed = elapsedSince(startNanos);
             if (error.errorCode() == JaErrorCode.CANCELLED) {
                 return CompactionOutcome.cancelled(error.getMessage(), Usage.ZERO, elapsed);
+            }
+            if (error.errorCode() == JaErrorCode.BUDGET_EXCEEDED) {
+                throw error;
             }
             return CompactionOutcome.failed(error.getMessage(), Usage.ZERO, elapsed);
         } catch (RuntimeException error) {

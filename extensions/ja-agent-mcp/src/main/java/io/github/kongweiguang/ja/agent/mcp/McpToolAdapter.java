@@ -186,8 +186,9 @@ public final class McpToolAdapter implements AgentTool {
         } catch (ToolOutcomeUnknownException error) {
             throw error;
         } catch (McpTransportException error) {
-            if (flags.replayPolicy() == ReplayPolicy.NEVER
-                    && error.dispatchState() == DispatchState.MAY_HAVE_BEEN_SENT) {
+            boolean ambiguous = error.dispatchState() != DispatchState.NOT_SENT
+                    && !error.definitiveRejection();
+            if (flags.replayPolicy() == ReplayPolicy.NEVER && ambiguous) {
                 throw new ToolOutcomeUnknownException(
                         "MCP tool call '" + descriptor.name() + "' outcome is unknown: "
                                 + error.getMessage(),

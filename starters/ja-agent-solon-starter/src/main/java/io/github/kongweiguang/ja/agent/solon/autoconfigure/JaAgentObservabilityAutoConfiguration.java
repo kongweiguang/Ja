@@ -5,6 +5,7 @@ import io.github.kongweiguang.ja.agent.observability.JaObservability;
 import io.github.kongweiguang.ja.agent.observability.JaObservabilityOptions;
 import io.github.kongweiguang.ja.agent.observability.ObservabilityMiddleware;
 import io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties;
+import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.observation.ObservationRegistry;
 import org.noear.solon.core.AppContext;
@@ -31,25 +32,31 @@ public final class JaAgentObservabilityAutoConfiguration {
      */
     public static void registerIfApplicable(AppContext context, JaAgentProperties properties) {
         JaAgentProperties.ObservabilityProperties observability = properties.getObservability();
-        if (!observability.isEnabled()
-                || !context.hasWrap(MeterRegistry.class)
-                || context.hasWrap(ObservabilityMiddleware.class)) {
+        if (!observability.isEnabled()) {
             return;
         }
-        MeterRegistry meterRegistry = context.getBean(MeterRegistry.class);
-        ObservationRegistry observationRegistry = context.hasWrap(ObservationRegistry.class)
-                ? context.getBean(ObservationRegistry.class)
-                : ObservationRegistry.NOOP;
-        JaObservabilityOptions options = JaObservabilityOptions.builder()
-                .metricsEnabled(observability.isMetricsEnabled())
-                .tracingEnabled(observability.isTracingEnabled())
-                .histogramEnabled(observability.isHistogramEnabled())
-                .allowedProviders(observability.getAllowedProviders())
-                .allowedModels(observability.getAllowedModels())
-                .allowedToolNames(observability.getAllowedToolNames())
-                .build();
-        ObservabilityMiddleware middleware =
-                JaObservability.create(meterRegistry, observationRegistry, options);
-        context.wrapAndPut(ObservabilityMiddleware.class, middleware);
+        ObservabilityMiddleware middleware = context.getBean(ObservabilityMiddleware.class);
+        if (middleware == null) {
+            if (!context.hasWrap(MeterRegistry.class)) {
+                return;
+            }
+            MeterRegistry meterRegistry = context.getBean(MeterRegistry.class);
+            ObservationRegistry observationRegistry = context.hasWrap(ObservationRegistry.class)
+                    ? context.getBean(ObservationRegistry.class)
+                    : ObservationRegistry.NOOP;
+            JaObservabilityOptions options = JaObservabilityOptions.builder()
+                    .metricsEnabled(observability.isMetricsEnabled())
+                    .tracingEnabled(observability.isTracingEnabled())
+                    .histogramEnabled(observability.isHistogramEnabled())
+                    .allowedProviders(observability.getAllowedProviders())
+                    .allowedModels(observability.getAllowedModels())
+                    .allowedToolNames(observability.getAllowedToolNames())
+                    .build();
+            middleware = JaObservability.create(meterRegistry, observationRegistry, options);
+            context.wrapAndPut(ObservabilityMiddleware.class, middleware);
+        }
+        if (!context.hasWrap(OperationalMetrics.class)) {
+            context.wrapAndPut(OperationalMetrics.class, middleware.metrics());
+        }
     }
 }

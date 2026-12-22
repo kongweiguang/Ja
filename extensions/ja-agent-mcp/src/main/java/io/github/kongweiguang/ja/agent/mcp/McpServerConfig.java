@@ -89,18 +89,56 @@ public record McpServerConfig(
         this(id, endpoint, headers, timeout, requiresApproval, toolPrefix, false);
     }
 
-    /** Returns a redacted representation exposing header names only, never credential values. */
+    /** Returns a redacted representation exposing header names only, never credential values or URI secrets. */
     @Override
     public String toString() {
         return "McpServerConfig["
                 + "id=" + id
-                + ", endpoint=" + endpoint
+                + ", endpoint=" + redactEndpoint(endpoint)
                 + ", headerKeys=" + headers.keySet()
                 + ", timeout=" + timeout
                 + ", requiresApproval=" + requiresApproval
                 + ", toolPrefix=" + toolPrefix
                 + ", includeUserInSessionScope=" + includeUserInSessionScope
                 + "]";
+    }
+
+    /** Redacts embedded userinfo and query parameters from an endpoint URI for safe diagnostics. */
+    private static String redactEndpoint(URI uri) {
+        String rawUserInfo = uri.getRawUserInfo();
+        String rawQuery = uri.getRawQuery();
+        if (rawUserInfo == null && rawQuery == null) {
+            return uri.toString();
+        }
+        StringBuilder redacted = new StringBuilder();
+        if (uri.getScheme() != null) {
+            redacted.append(uri.getScheme()).append(':');
+        }
+        if (uri.isOpaque()) {
+            redacted.append(uri.getRawSchemeSpecificPart());
+        } else {
+            String rawAuthority = uri.getRawAuthority();
+            if (rawAuthority != null) {
+                redacted.append("//");
+                if (rawUserInfo != null) {
+                    int at = rawAuthority.lastIndexOf('@');
+                    redacted.append("[redacted]@")
+                            .append(at >= 0 ? rawAuthority.substring(at + 1) : rawAuthority);
+                } else {
+                    redacted.append(rawAuthority);
+                }
+            }
+            if (uri.getRawPath() != null) {
+                redacted.append(uri.getRawPath());
+            }
+            if (rawQuery != null) {
+                redacted.append("?[redacted]");
+            }
+        }
+        if (uri.getRawFragment() != null) {
+            redacted.append('#').append(uri.getRawFragment());
+        }
+        return redacted.toString();
     }
 
     /** Copies headers while rejecting null names and values at the trust boundary. */

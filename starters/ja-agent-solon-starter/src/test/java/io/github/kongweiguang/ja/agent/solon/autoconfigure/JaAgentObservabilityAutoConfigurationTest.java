@@ -8,6 +8,7 @@ import io.github.kongweiguang.ja.agent.observability.JaObservability;
 import io.github.kongweiguang.ja.agent.observability.JaObservabilityOptions;
 import io.github.kongweiguang.ja.agent.observability.ObservabilityMiddleware;
 import io.github.kongweiguang.ja.agent.solon.JaAgentSolonPlugin;
+import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.micrometer.observation.ObservationRegistry;
@@ -32,7 +33,9 @@ class JaAgentObservabilityAutoConfigurationTest {
         ctx.wrapAndPut(ObservationRegistry.class, ObservationRegistry.create());
         ctx.start();
         try {
-            assertThat(ctx.getBean(ObservabilityMiddleware.class)).isNotNull();
+            ObservabilityMiddleware middleware = ctx.getBean(ObservabilityMiddleware.class);
+            assertThat(middleware).isNotNull();
+            assertThat(ctx.getBean(OperationalMetrics.class)).isSameAs(middleware.metrics());
             AgentRuntime runtime = ctx.getBean(AgentRuntime.class);
             assertThat(runtime.middlewares())
                     .anyMatch(ObservabilityMiddleware.class::isInstance);
@@ -72,6 +75,7 @@ class JaAgentObservabilityAutoConfigurationTest {
         disabledCtx.start();
         try {
             assertThat(disabledCtx.hasWrap(ObservabilityMiddleware.class)).isFalse();
+            assertThat(disabledCtx.hasWrap(OperationalMetrics.class)).isFalse();
             assertThat(disabledCtx.getBean(AgentRuntime.class).middlewares()).isEmpty();
         } finally {
             disabledCtx.stop();
@@ -106,6 +110,7 @@ class JaAgentObservabilityAutoConfigurationTest {
         ctx.start();
         try {
             assertThat(ctx.getBean(ObservabilityMiddleware.class)).isSameAs(custom);
+            assertThat(ctx.getBean(OperationalMetrics.class)).isSameAs(custom.metrics());
             assertThat(ctx.getBean(AgentRuntime.class).middlewares())
                     .filteredOn(ObservabilityMiddleware.class::isInstance)
                     .containsExactly(custom);

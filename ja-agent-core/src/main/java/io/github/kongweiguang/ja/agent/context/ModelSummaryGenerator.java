@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.context;
 
+import io.github.kongweiguang.ja.agent.governance.BudgetReservation;
+import io.github.kongweiguang.ja.agent.governance.BudgetTracker;
+import io.github.kongweiguang.ja.agent.profile.BudgetReserver;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.model.AssistantMessage;
@@ -114,6 +117,11 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
         this.maxSummaryCalls = maxSummaryCalls;
     }
 
+    /** Returns the concrete {@link ModelRef} used for outbound summarization calls. */
+    public ModelRef model() {
+        return model;
+    }
+
     /** Requests a structured summarization using default token budgets. */
     @Override
     public String summarize(List<Message> messages) {
@@ -136,9 +144,27 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
      */
     @Override
     public SummaryOutput summarize(SummaryInput input, CancellationToken cancellation) {
+        return summarize(input, null, cancellation);
+    }
+
+    /**
+     * Generates a structured Markdown summary while reserving budget before every outbound chunk
+     * call against this generator's concrete {@link #model()}.
+     *
+     * <p>When {@code budgetReserver} is a {@link BudgetTracker}, each call is settled against
+     * {@link #model()} on completion, released on definitive pre-bill rejections, or marked unknown
+     * on ambiguous transport/runtime failures. Callers must therefore not call
+     * {@link BudgetTracker#recordCompactionUsage} again with the primary model. Pricing or budget
+     * rejections ({@link JaErrorCode#BUDGET_EXCEEDED}) propagate immediately without falling back.
+     */
+    @Override
+    public SummaryOutput summarize(
+            SummaryInput input, BudgetReserver budgetReserver, CancellationToken cancellation) {
         Objects.requireNonNull(input, "input");
         Objects.requireNonNull(cancellation, "cancellation");
         cancellation.throwIfCancelled();
+
+        BudgetTracker tracker = budgetReserver instanceof BudgetTracker bt ? bt : null;
 
         int prevReserve = input.previousSummary() == null
                 ? 0
@@ -158,7 +184,7 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
         List<String> chunks = buildChunks(input.history(), chunkCharBudget, maxSummaryCalls);
         if (chunks.isEmpty()) {
             if (turnPrefixText.isEmpty()) {
-                return fallbackOutput(input, cancellation, Usage.ZERO);
+                return fallbackOutput(input, budgetReserver, cancellation, Usage.ZERO);
             }
             // Split-turn with no earlier history: summarize the turn prefix in a single bounded call.
             chunks = List.of("");
@@ -187,32 +213,52 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
                     .metadata("ja.cacheRetention", "none")
                     .build();
 
+            // Reserve before dispatch so REQUIRE_PRICING and caps gate every chunk call.
+            // Intentionally outside the fallback catch block so BUDGET_EXCEEDED fails fast.
+            BudgetReservation reservation = null;
+            if (budgetReserver != null) {
+                long estimatedInputTokens = estimatePromptTokens(systemPrompt, userPrompt);
+                reservation = budgetReserver.reserveModel(
+                        model, estimatedInputTokens, input.maxOutputTokens());
+            }
+
             AssistantMessage response;
             try {
                 response = invokeModel(request, cancellation);
             } catch (CompletionException error) {
                 Throwable cause = error.getCause() == null ? error : error.getCause();
+                reconcileFailedReservation(tracker, reservation, cause);
                 if (isCancellation(cancellation, cause)) {
                     throw asCancellation(cancellation, cause);
                 }
-                return fallbackOutput(input, cancellation, totalUsage);
+                return fallbackOutput(input, budgetReserver, cancellation, totalUsage);
             } catch (JaException error) {
+                reconcileFailedReservation(tracker, reservation, error);
                 if (isCancellation(cancellation, error)) {
                     throw asCancellation(cancellation, error);
                 }
-                return fallbackOutput(input, cancellation, totalUsage);
+                return fallbackOutput(input, budgetReserver, cancellation, totalUsage);
             } catch (RuntimeException error) {
+                reconcileFailedReservation(tracker, reservation, error);
                 if (isCancellation(cancellation, error)) {
                     throw asCancellation(cancellation, error);
                 }
-                return fallbackOutput(input, cancellation, totalUsage);
+                return fallbackOutput(input, budgetReserver, cancellation, totalUsage);
             }
 
             if (response == null) {
-                return fallbackOutput(input, cancellation, totalUsage);
+                if (tracker != null) {
+                    tracker.markUnknown(reservation);
+                }
+                return fallbackOutput(input, budgetReserver, cancellation, totalUsage);
             }
             if (response.usage() != null) {
+                if (tracker != null) {
+                    tracker.settle(reservation, model, response.usage(), 1, 0);
+                }
                 totalUsage = totalUsage.plus(response.usage());
+            } else if (tracker != null) {
+                tracker.markUnknown(reservation);
             }
             if (response.stopReason() == StopReason.ABORTED || cancellation.isCancelled()) {
                 throw asCancellation(cancellation, null);
@@ -221,13 +267,13 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
                     || response.stopReason() == StopReason.LENGTH
                     || response.hasToolCalls()
                     || response.text().isBlank()) {
-                return fallbackOutput(input, cancellation, totalUsage);
+                return fallbackOutput(input, budgetReserver, cancellation, totalUsage);
             }
             rollingSummary = response.text().strip();
         }
 
         if (rollingSummary == null || rollingSummary.isBlank()) {
-            return fallbackOutput(input, cancellation, totalUsage);
+            return fallbackOutput(input, budgetReserver, cancellation, totalUsage);
         }
         return new SummaryOutput(rollingSummary, "model", totalUsage);
     }
@@ -320,11 +366,55 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
 
     /** Produces a deterministic fallback output while preserving any accumulated provider usage. */
     private SummaryOutput fallbackOutput(
-            SummaryInput input, CancellationToken cancellation, Usage accumulatedUsage) {
+            SummaryInput input,
+            BudgetReserver budgetReserver,
+            CancellationToken cancellation,
+            Usage accumulatedUsage) {
         cancellation.throwIfCancelled();
-        SummaryOutput output = fallback.summarize(input, cancellation);
+        SummaryOutput output = fallback.summarize(input, budgetReserver, cancellation);
         Usage combined = accumulatedUsage.plus(output.usage());
         return new SummaryOutput(output.summary(), "deterministic-fallback", combined);
+    }
+
+    /** Estimates worst-case input tokens for a single summary chunk prompt without overflow. */
+    private static long estimatePromptTokens(String systemPrompt, String userPrompt) {
+        long totalChars = (long) systemPrompt.length() + (long) userPrompt.length();
+        return Math.max(1L, (totalChars + CHARS_PER_TOKEN_ESTIMATE - 1L) / CHARS_PER_TOKEN_ESTIMATE);
+    }
+
+    /** Releases definitive pre-bill rejections and marks ambiguous in-flight failures as unknown. */
+    private static void reconcileFailedReservation(
+            BudgetTracker tracker, BudgetReservation reservation, Throwable cause) {
+        if (tracker == null || reservation == null) {
+            return;
+        }
+        if (isDefinitivePreBillFailure(cause)) {
+            tracker.release(reservation);
+        } else {
+            tracker.markUnknown(reservation);
+        }
+    }
+
+    /** Mirrors {@code RunEngine} pre-bill classification for summary model call failures. */
+    private static boolean isDefinitivePreBillFailure(Throwable cause) {
+        if (!(cause instanceof JaException error)) {
+            return false;
+        }
+        return switch (error.errorCode()) {
+            case INVALID_ARGUMENT,
+                    UNAUTHORIZED,
+                    EXECUTION_REJECTED,
+                    RATE_LIMITED,
+                    PROVIDER_NOT_FOUND,
+                    UNSUPPORTED_MEDIA,
+                    INVALID_ATTACHMENT,
+                    ATTACHMENT_TOO_LARGE,
+                    REQUEST_TOO_LARGE,
+                    UNSUPPORTED_RESPONSE_FORMAT,
+                    CONTEXT_LENGTH_EXCEEDED,
+                    CLIENT_ERROR -> true;
+            default -> false;
+        };
     }
 
     /**

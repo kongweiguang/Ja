@@ -30,6 +30,7 @@ import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.session.SessionStorageException;
 import io.github.kongweiguang.ja.agent.session.SessionTree;
 import io.github.kongweiguang.ja.agent.store.command.StartRunCommand;
+import io.github.kongweiguang.ja.agent.store.transition.RunTransitionRules;
 import io.github.kongweiguang.ja.agent.session.attachment.StoredAttachment;
 import io.github.kongweiguang.ja.agent.store.StoredOperation;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
@@ -444,8 +445,9 @@ public final class JsonlAgentStore implements AgentStore {
     @Override
     public CancelResult requestCancel(CancelRequest request) {
         Objects.requireNonNull(request, "request");
+        Path lockPath = directory.resolve(CHILD_ADMISSION_LOCK_NAME);
         Path path = fileFor(request.runKey().sessionKey());
-        return withLock(path, () -> {
+        return withLock(lockPath, () -> withLock(path, () -> {
             Log log = readRequiredLog(path, request.runKey().sessionKey());
             SessionState.CancelDelta delta = log.state().requestCancel(request);
             if (delta.persisted()) {
@@ -458,7 +460,7 @@ public final class JsonlAgentStore implements AgentStore {
                 writeLog(path, append(log.lines(), line));
             }
             return delta.result();
-        });
+        }));
     }
 
     /**
@@ -707,6 +709,16 @@ public final class JsonlAgentStore implements AgentStore {
                 }
                 throw new SessionConflictException(childKey.sessionId(), 0L, 0L);
             }
+            Path parentPath = fileFor(admission.parentKey());
+            StoredRun parentRun = withLock(parentPath, () -> {
+                SessionState parentState = readLog(parentPath).state();
+                if (parentState == null) {
+                    return null;
+                }
+                verifyHeaderKey(parentState, admission.parentKey(), parentPath);
+                return parentState.findRun(admission.parentRunId()).orElse(null);
+            });
+            RunTransitionRules.verifyParentForChildAdmission(parentRun, clock.instant());
             int active = countActiveChildren(admission.parentKey(), admission.parentRunId());
             if (active >= admission.maxConcurrentChildren()) {
                 return Optional.empty();
@@ -996,7 +1008,7 @@ public final class JsonlAgentStore implements AgentStore {
                 if (snap.archivedAt() != null && snap.archivedAt().isBefore(cutoff)) {
                     candidates.add(snap);
                 }
-                state.collectProtectedParentKeys(protectedParents);
+                state.collectProtectedParentKeys(protectedParents, cutoff);
                 return null;
             });
         }
@@ -1004,18 +1016,22 @@ public final class JsonlAgentStore implements AgentStore {
             return RetentionBatchResult.EMPTY;
         }
         candidates.sort(ARCHIVED_ORDER);
-        int limit = Math.min(batchSize, candidates.size());
         Path lockPath = directory.resolve(CHILD_ADMISSION_LOCK_NAME);
+        int inspected = 0;
         int purged = 0;
         int skipped = 0;
-        for (int index = 0; index < limit; index++) {
-            SessionKey candidateKey = candidates.get(index).key();
+        for (SessionSnapshot candidate : candidates) {
+            if (purged >= batchSize) {
+                break;
+            }
+            inspected++;
+            SessionKey candidateKey = candidate.key();
             if (protectedParents.contains(candidateKey)) {
                 skipped++;
                 continue;
             }
             boolean removed = withLock(lockPath, () -> {
-                if (hasProtectedChild(candidateKey)) {
+                if (hasProtectedChild(candidateKey, cutoff)) {
                     return false;
                 }
                 Path path = fileFor(candidateKey);
@@ -1047,10 +1063,10 @@ public final class JsonlAgentStore implements AgentStore {
                 skipped++;
             }
         }
-        return new RetentionBatchResult(limit, purged, skipped);
+        return new RetentionBatchResult(inspected, purged, skipped);
     }
 
-    private boolean hasProtectedChild(SessionKey parentKey) {
+    private boolean hasProtectedChild(SessionKey parentKey, Instant cutoff) {
         Set<SessionKey> protectedParents = new HashSet<>();
         for (Path path : sessionFiles()) {
             boolean found = withLock(path, () -> {
@@ -1063,7 +1079,7 @@ public final class JsonlAgentStore implements AgentStore {
                         || !snap.key().userId().equals(parentKey.userId())) {
                     return false;
                 }
-                state.collectProtectedParentKeys(protectedParents);
+                state.collectProtectedParentKeys(protectedParents, cutoff);
                 return protectedParents.contains(parentKey);
             });
             if (found) {

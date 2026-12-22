@@ -128,6 +128,8 @@ class JaAgentSolonAutoConfigurationTest {
             assertThat(runtime.autoRecovery()).isFalse();
             assertThat(properties.getAutoRecovery()).isNull();
             assertThat(properties.getModel().getCredentialId()).isNull();
+            assertThat(properties.getModel().getTtftTimeout()).isNull();
+            assertThat(properties.toRuntimeSettings().ttftTimeout()).isNull();
             assertThat(runtime.maxCachedSessions()).isEqualTo(AgentRuntime.DEFAULT_MAX_CACHED_SESSIONS);
             assertThat(runtime.contextBudget().contextWindowTokens()).isEqualTo(128_000);
             assertThat(runtime.contextBudget().outputReserveTokens()).isEqualTo(4_096);
@@ -218,6 +220,7 @@ class JaAgentSolonAutoConfigurationTest {
         props.setProperty("ja.agent.sse.max-timeout", "5m");
         props.setProperty("ja.agent.sse.journal-poll-interval", "2s");
         props.setProperty("ja.agent.model.temperature", "0.4");
+        props.setProperty("ja.agent.model.ttft-timeout", "15s");
         props.setProperty("ja.agent.budget.cost-policy", "require-pricing");
         props.setProperty("ja.agent.pending-queue.max-items", "16");
         props.setProperty("ja.agent.pendingQueue.max-bytes", "65536");
@@ -300,6 +303,8 @@ class JaAgentSolonAutoConfigurationTest {
             assertThat(settings.sseMaxTimeout()).isEqualTo(Duration.ofMinutes(5L));
             assertThat(settings.temperature()).isEqualTo(0.4);
             assertThat(runtime.temperature()).isEqualTo(0.4);
+            assertThat(settings.ttftTimeout()).isEqualTo(Duration.ofSeconds(15L));
+            assertThat(runtime.settings().ttftTimeout()).isEqualTo(Duration.ofSeconds(15L));
             assertThat(runtime.journalPollInterval()).isEqualTo(Duration.ofSeconds(2L));
             assertThat(runtime.maxSubscriptionLifetime()).isEqualTo(Duration.ofMinutes(5L));
             assertThat(runtime.costPolicy())

@@ -42,8 +42,18 @@ public final class JdbcMaintenanceDao {
                     + "LIMIT ? OFFSET ?";
 
     private static final String SELECT_ARCHIVED_BEFORE =
-            "SELECT tenant_id, user_id, session_id FROM ja_session "
+            "SELECT tenant_id, user_id, session_id, archived_at_ms FROM ja_session "
                     + "WHERE archived_at_ms IS NOT NULL AND archived_at_ms < ? "
+                    + "ORDER BY archived_at_ms ASC, tenant_id ASC, user_id ASC, session_id ASC "
+                    + "LIMIT ?";
+
+    private static final String SELECT_ARCHIVED_BEFORE_AFTER =
+            "SELECT tenant_id, user_id, session_id, archived_at_ms FROM ja_session "
+                    + "WHERE archived_at_ms IS NOT NULL AND archived_at_ms < ? "
+                    + "AND (archived_at_ms > ? "
+                    + "OR (archived_at_ms = ? AND tenant_id > ?) "
+                    + "OR (archived_at_ms = ? AND tenant_id = ? AND user_id > ?) "
+                    + "OR (archived_at_ms = ? AND tenant_id = ? AND user_id = ? AND session_id > ?)) "
                     + "ORDER BY archived_at_ms ASC, tenant_id ASC, user_id ASC, session_id ASC "
                     + "LIMIT ?";
 
@@ -105,6 +115,26 @@ public final class JdbcMaintenanceDao {
      */
     public List<SessionKey> findArchivedSessionsBefore(
             Connection connection, Instant cutoff, int limit) throws SQLException {
+        List<ArchivedSessionCursor> page = findArchivedSessionsPage(connection, cutoff, null, limit);
+        if (page.isEmpty()) {
+            return List.of();
+        }
+        List<SessionKey> keys = new ArrayList<>(page.size());
+        for (ArchivedSessionCursor entry : page) {
+            keys.add(entry.sessionKey());
+        }
+        return List.copyOf(keys);
+    }
+
+    /**
+     * Selects up to {@code limit} archived session cursors strictly older than {@code cutoff} and
+     * strictly after {@code after} in deterministic
+     * {@code archived_at_ms ASC, tenant_id ASC, user_id ASC, session_id ASC} order so retention
+     * purging advances past skipped sessions without starving eligible candidates.
+     */
+    public List<ArchivedSessionCursor> findArchivedSessionsPage(
+            Connection connection, Instant cutoff, ArchivedSessionCursor after, int limit)
+            throws SQLException {
         Objects.requireNonNull(cutoff, "cutoff");
         if (limit < 0) {
             throw JaException.invalidArgument("limit cannot be negative");
@@ -112,17 +142,53 @@ public final class JdbcMaintenanceDao {
         if (limit == 0) {
             return List.of();
         }
-        List<SessionKey> keys = new ArrayList<>();
-        try (PreparedStatement statement = connection.prepareStatement(SELECT_ARCHIVED_BEFORE)) {
+        String sql = after == null ? SELECT_ARCHIVED_BEFORE : SELECT_ARCHIVED_BEFORE_AFTER;
+        List<ArchivedSessionCursor> page = new ArrayList<>();
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, cutoff.toEpochMilli());
-            statement.setInt(2, limit);
+            int limitParam = 2;
+            if (after != null) {
+                long afterMs = after.archivedAtMs();
+                SessionKey key = after.sessionKey();
+                statement.setLong(2, afterMs);
+                statement.setLong(3, afterMs);
+                statement.setString(4, key.tenantId());
+                statement.setLong(5, afterMs);
+                statement.setString(6, key.tenantId());
+                statement.setString(7, key.userId());
+                statement.setLong(8, afterMs);
+                statement.setString(9, key.tenantId());
+                statement.setString(10, key.userId());
+                statement.setString(11, key.sessionId());
+                limitParam = 12;
+            }
+            statement.setInt(limitParam, limit);
             try (ResultSet rows = statement.executeQuery()) {
                 while (rows.next()) {
-                    keys.add(JdbcValues.readSessionKey(rows));
+                    SessionKey key = JdbcValues.readSessionKey(rows);
+                    Instant archivedAt = JdbcValues.getInstantMs(rows, "archived_at_ms");
+                    page.add(new ArchivedSessionCursor(archivedAt, key));
                 }
             }
         }
-        return List.copyOf(keys);
+        return List.copyOf(page);
+    }
+
+    /**
+     * Composite keyset cursor matching {@code archived_at_ms ASC, tenant_id ASC, user_id ASC,
+     * session_id ASC} for non-starving retention pagination.
+     */
+    public record ArchivedSessionCursor(Instant archivedAt, SessionKey sessionKey) {
+        /** Validates required cursor components. */
+        public ArchivedSessionCursor {
+            Objects.requireNonNull(archivedAt, "archivedAt");
+            Objects.requireNonNull(sessionKey, "sessionKey");
+        }
+
+        /** Returns the epoch-millisecond timestamp stored in {@code ja_session.archived_at_ms}. */
+        public long archivedAtMs() {
+            return archivedAt.toEpochMilli();
+        }
     }
 
     private static void validatePagination(int limit, int offset) {

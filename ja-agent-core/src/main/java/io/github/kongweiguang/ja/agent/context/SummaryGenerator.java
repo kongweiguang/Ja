@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.context;
 
+import io.github.kongweiguang.ja.agent.profile.BudgetReserver;
 import io.github.kongweiguang.ja.ai.model.Message;
 import io.github.kongweiguang.ja.ai.model.Usage;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
@@ -39,6 +40,24 @@ public interface SummaryGenerator {
         String summary = Objects.requireNonNull(
                 summarize(List.copyOf(combined), cancellation), "summaryGenerator result");
         return new SummaryOutput(summary, "custom", Usage.ZERO);
+    }
+
+    /**
+     * Summarizes with optional model-aware preflight budget reservation.
+     *
+     * <p>Model-backed implementations reserve capacity before every outbound summary call using
+     * {@code budgetReserver} and settle actual usage directly against their own {@code ModelRef}
+     * when backed by a {@code BudgetTracker}; callers supplying a tracker must not re-charge the
+     * returned usage against the primary conversation model.
+     *
+     * @param input structured rolling or split-turn summary request
+     * @param budgetReserver optional budget reserver guarding outbound summary model calls
+     * @param cancellation cooperative cancellation token
+     * @return summary text, strategy metadata, and total reported provider usage
+     */
+    default SummaryOutput summarize(
+            SummaryInput input, BudgetReserver budgetReserver, CancellationToken cancellation) {
+        return summarize(input, cancellation);
     }
 
     /** Returns the deterministic offline fallback. */

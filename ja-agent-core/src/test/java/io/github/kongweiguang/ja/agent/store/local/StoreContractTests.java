@@ -1911,8 +1911,8 @@ public abstract class StoreContractTests {
         assertEquals(RetentionBatchResult.EMPTY, store.purgeArchivedSessionsBefore(cutoff, 0));
         assertThrows(JaException.class, () -> store.purgeArchivedSessionsBefore(cutoff, -1));
 
-        // First batch size 2 inspects oldest two: oldParent (skipped) and oldIdle (purged).
-        RetentionBatchResult batch1 = store.purgeArchivedSessionsBefore(cutoff, 2);
+        // First batch (cap=1 purged) skips protected oldParent and purges oldIdle without starving.
+        RetentionBatchResult batch1 = store.purgeArchivedSessionsBefore(cutoff, 1);
         assertEquals(2, batch1.inspected());
         assertEquals(1, batch1.purged());
         assertEquals(1, batch1.skipped());

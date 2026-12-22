@@ -486,13 +486,15 @@ final class SessionState {
 
     /**
      * Collects parent session keys that cannot be purged because this session contains a child run
-     * that is either non-terminal or still belongs to an unarchived session.
+     * that is either non-terminal, unarchived, or archived at or after {@code cutoff}.
      */
-    synchronized void collectProtectedParentKeys(Set<SessionKey> protectedParents) {
+    synchronized void collectProtectedParentKeys(Set<SessionKey> protectedParents, Instant cutoff) {
         Objects.requireNonNull(protectedParents, "protectedParents");
-        boolean sessionUnarchived = snapshot.archivedAt() == null;
+        Objects.requireNonNull(cutoff, "cutoff");
+        boolean childSessionProtected =
+                snapshot.archivedAt() == null || !snapshot.archivedAt().isBefore(cutoff);
         for (StoredRun run : runs.values()) {
-            if (run.parentSessionId() != null && (!run.state().isTerminal() || sessionUnarchived)) {
+            if (run.parentSessionId() != null && (!run.state().isTerminal() || childSessionProtected)) {
                 protectedParents.add(new SessionKey(
                         snapshot.key().tenantId(), snapshot.key().userId(), run.parentSessionId()));
             }
@@ -932,7 +934,9 @@ final class SessionState {
                     plan.effectiveIntent());
             runs.put(updatedRun.runId(), updatedRun);
 
-            String eventType = plan.targetState().isTerminal() ? "run_cancelled" : "run_cancel_requested";
+            String eventType = plan.targetState() == RunState.CANCELLED
+                    ? RunTransitionRules.EVENT_RUN_CANCELLED
+                    : RunTransitionRules.EVENT_RUN_CANCEL_REQUESTED;
             JsonObject payload = JsonObject.builder()
                     .put("operationKey", plan.effectiveIntent().operationKey())
                     .put("actor", plan.effectiveIntent().actor())

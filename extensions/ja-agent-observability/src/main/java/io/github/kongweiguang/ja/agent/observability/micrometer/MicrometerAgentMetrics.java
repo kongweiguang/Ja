@@ -6,6 +6,7 @@ import io.github.kongweiguang.ja.agent.execution.intent.OutcomeDisposition;
 import io.github.kongweiguang.ja.agent.suspension.ItemState;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionItem;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionKind;
+import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
 import io.github.kongweiguang.ja.ai.model.Usage;
 import io.github.kongweiguang.ja.agent.observability.JaObservabilityOptions;
 import io.micrometer.core.instrument.Counter;
@@ -18,6 +19,7 @@ import java.time.Duration;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.IntSupplier;
 import java.util.function.LongSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -34,7 +36,7 @@ import org.slf4j.LoggerFactory;
  *
  * @author kongweiguang
  */
-public final class MicrometerAgentMetrics {
+public final class MicrometerAgentMetrics implements OperationalMetrics {
     private static final Logger LOGGER = LoggerFactory.getLogger(MicrometerAgentMetrics.class);
 
     /** Counter of terminal runs tagged by outcome. */
@@ -739,6 +741,7 @@ public final class MicrometerAgentMetrics {
     }
 
     /** Records one failed execution lease renewal attempt without high-cardinality tags. */
+    @Override
     public void recordLeaseRenewFailure() {
         try {
             if (!metricsEnabled) {
@@ -751,6 +754,18 @@ public final class MicrometerAgentMetrics {
         } catch (Throwable failure) {
             LOGGER.debug("Failed to record Ja lease renewal failure metric", failure);
         }
+    }
+
+    /**
+     * Records one recovery-scan pass count through the framework-neutral {@link OperationalMetrics}
+     * SPI. Updates the backlog gauge only when no live supplier is bound so pull-based gauges are
+     * never overwritten by scan snapshots.
+     */
+    @Override
+    public void recordRecoveryScan(int scanned, int recovered) {
+        long pending = Math.max(0L, (long) Math.max(0, scanned) - (long) Math.max(0, recovered));
+        recoveryBacklog.setIfUnbound(pending);
+        recordRecoveryScan(Duration.ZERO);
     }
 
     /** Records the wall-clock duration of one run recovery scan pass. */
@@ -779,6 +794,12 @@ public final class MicrometerAgentMetrics {
         recoveryBacklog.set(backlog);
     }
 
+    /** Binds the recovery backlog gauge to a live integer supplier; {@code null} restores push mode. */
+    @Override
+    public void bindRecoveryBacklog(IntSupplier countSupplier) {
+        bindRecoveryBacklog(countSupplier == null ? null : (LongSupplier) countSupplier::getAsInt);
+    }
+
     /** Binds the recovery backlog gauge to a live supplier; passing {@code null} restores push mode. */
     public void bindRecoveryBacklog(LongSupplier backlogSupplier) {
         recoveryBacklog.bind(backlogSupplier);
@@ -790,6 +811,7 @@ public final class MicrometerAgentMetrics {
     }
 
     /** Records a successful admission wait duration using the normalized {@code success} outcome tag. */
+    @Override
     public void recordAdmissionWait(Duration duration) {
         recordAdmissionWait(LowCardinalityTags.SUCCESS, duration);
     }
@@ -815,6 +837,12 @@ public final class MicrometerAgentMetrics {
         activeSseSubscriptions.set(count);
     }
 
+    /** Binds the active SSE subscription gauge to a live integer supplier; {@code null} restores push mode. */
+    @Override
+    public void bindActiveSseSubscriptions(IntSupplier countSupplier) {
+        bindActiveSseSubscriptions(countSupplier == null ? null : (LongSupplier) countSupplier::getAsInt);
+    }
+
     /** Binds the active SSE subscription gauge to a live supplier; passing {@code null} restores push mode. */
     public void bindActiveSseSubscriptions(LongSupplier activeSupplier) {
         activeSseSubscriptions.bind(activeSupplier);
@@ -830,6 +858,12 @@ public final class MicrometerAgentMetrics {
         activeMcpSessions.set(count);
     }
 
+    /** Binds the active MCP session gauge to a live integer supplier; {@code null} restores push mode. */
+    @Override
+    public void bindActiveMcpSessions(IntSupplier countSupplier) {
+        bindActiveMcpSessions(countSupplier == null ? null : (LongSupplier) countSupplier::getAsInt);
+    }
+
     /** Binds the active MCP session gauge to a live supplier; passing {@code null} restores push mode. */
     public void bindActiveMcpSessions(LongSupplier activeSupplier) {
         activeMcpSessions.bind(activeSupplier);
@@ -843,6 +877,12 @@ public final class MicrometerAgentMetrics {
     /** Updates the active sandbox container gauge, clamping negative values to zero. */
     public void setActiveSandboxContainers(long count) {
         activeSandboxContainers.set(count);
+    }
+
+    /** Binds the active sandbox container gauge to a live integer supplier; {@code null} restores push mode. */
+    @Override
+    public void bindActiveSandboxContainers(IntSupplier countSupplier) {
+        bindActiveSandboxContainers(countSupplier == null ? null : (LongSupplier) countSupplier::getAsInt);
     }
 
     /** Binds the active sandbox container gauge to a live supplier; passing {@code null} restores push mode. */
@@ -871,6 +911,13 @@ public final class MicrometerAgentMetrics {
         private void set(long count) {
             supplier.set(null);
             value.set(Math.max(0L, count));
+        }
+
+        /** Updates the push-mode value without clearing an explicitly bound live supplier. */
+        private void setIfUnbound(long count) {
+            if (supplier.get() == null) {
+                value.set(Math.max(0L, count));
+            }
         }
 
         private void bind(LongSupplier source) {

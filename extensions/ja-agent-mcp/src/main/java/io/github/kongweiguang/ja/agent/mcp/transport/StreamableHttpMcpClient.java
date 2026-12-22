@@ -851,6 +851,17 @@ public final class StreamableHttpMcpClient
         return !Duration.between(session.lastAccessedAt, now).minus(sessionTtl).isNegative();
     }
 
+    /**
+     * Returns the current count of live cached MCP HTTP sessions after evicting expired idle
+     * entries.
+     */
+    public int activeSessionCount() {
+        synchronized (sessionsLock) {
+            evictExpiredIdleLocked(clock.instant());
+            return sessions.size();
+        }
+    }
+
     /** Returns current cached session count for deterministic cache tests. */
     int cachedSessionCount() {
         synchronized (sessionsLock) {

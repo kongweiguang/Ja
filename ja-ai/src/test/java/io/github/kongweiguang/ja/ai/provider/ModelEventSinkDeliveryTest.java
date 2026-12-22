@@ -19,6 +19,7 @@ import io.github.kongweiguang.ja.ai.http.OkHttpTransport;
 import io.github.kongweiguang.ja.ai.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.model.CompletionRequest;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
+import io.github.kongweiguang.ja.ai.model.UserMessage;
 import io.github.kongweiguang.ja.ai.spi.RetryContext;
 import io.github.kongweiguang.ja.ai.spi.RetryDecision;
 import io.github.kongweiguang.ja.ai.spi.RetryPolicy;
@@ -28,6 +29,7 @@ import io.github.kongweiguang.ja.ai.stream.EventStream;
 import io.github.kongweiguang.ja.ai.stream.EventSubscriber;
 import io.github.kongweiguang.ja.ai.stream.SequencedEvent;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -319,5 +321,132 @@ class ModelEventSinkDeliveryTest {
         JaException cause = assertInstanceOf(JaException.class, failure.getCause());
         assertEquals(JaErrorCode.RATE_LIMITED, cause.errorCode());
         assertEquals(1, server.getRequestCount(), "Must fail fast instead of retrying before Retry-After");
+    }
+
+    /** Verifies AbstractStreamingProvider propagates remainingDeadline to RetryPolicy and stops once expired. */
+    @Test
+    void providerPropagatesRemainingDeadlineAndStopsRetryingWhenExpired() throws Exception {
+        // 1. Future deadline: remainingDeadline is non-null and positive; policy evaluates normally and stops
+        //    when backoff exceeds remaining budget.
+        server.enqueue(new MockResponse().setResponseCode(500).setBody("server error"));
+        AtomicReference<RetryContext> capturedContext = new AtomicReference<>();
+        RetryPolicy delegate = RetryPolicy.exponential(
+                3, Duration.ofSeconds(10), Duration.ofSeconds(30), Duration.ofSeconds(30), 0.0, () -> 0.0);
+        RetryPolicy capturingPolicy = new RetryPolicy() {
+            @Override
+            public boolean shouldRetry(int attempt, Throwable error, boolean hasEmittedVisibleOutput) {
+                return delegate.shouldRetry(attempt, error, hasEmittedVisibleOutput);
+            }
+
+            @Override
+            public Duration nextDelay(int attempt, Throwable error) {
+                return delegate.nextDelay(attempt, error);
+            }
+
+            @Override
+            public RetryDecision evaluate(RetryContext context) {
+                capturedContext.set(context);
+                return delegate.evaluate(context);
+            }
+        };
+        OpenAiCompletionsProvider provider = new OpenAiCompletionsProvider(
+                transport, CODEC, CREDENTIALS, capturingPolicy);
+
+        Instant futureDeadline = Instant.now().plusSeconds(2);
+        CompletionRequest futureRequest = CompletionRequest.builder()
+                .model(completions(server))
+                .addMessage(UserMessage.text("hi"))
+                .deadline(futureDeadline)
+                .build();
+        EventStream<AssistantMessageEvent, AssistantMessage> futureStream = provider.stream(
+                futureRequest,
+                CancellationToken.none(),
+                event -> {
+                });
+
+        ExecutionException futureFailure = assertThrows(ExecutionException.class,
+                () -> futureStream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        assertEquals(JaErrorCode.PROVIDER_ERROR,
+                assertInstanceOf(JaException.class, futureFailure.getCause()).errorCode());
+        RetryContext observed = capturedContext.get();
+        assertTrue(observed != null && observed.remainingDeadline() != null);
+        assertTrue(!observed.remainingDeadline().isNegative() && !observed.remainingDeadline().isZero());
+        assertTrue(observed.remainingDeadline().compareTo(Duration.ofSeconds(2)) <= 0);
+        assertEquals(1, server.getRequestCount());
+
+        // 2. Expired deadline: fails fast without retrying even with a permissive policy.
+        server.enqueue(new MockResponse().setResponseCode(500).setBody("server error"));
+        AtomicInteger expiredEvaluations = new AtomicInteger();
+        RetryPolicy alwaysRetry = new RetryPolicy() {
+            @Override
+            public boolean shouldRetry(int attempt, Throwable error, boolean hasEmittedVisibleOutput) {
+                expiredEvaluations.incrementAndGet();
+                return true;
+            }
+
+            @Override
+            public Duration nextDelay(int attempt, Throwable error) {
+                return Duration.ZERO;
+            }
+
+            @Override
+            public RetryDecision evaluate(RetryContext context) {
+                expiredEvaluations.incrementAndGet();
+                return RetryDecision.retryAfter(Duration.ZERO);
+            }
+        };
+        OpenAiCompletionsProvider expiredProvider = new OpenAiCompletionsProvider(
+                transport, CODEC, CREDENTIALS, alwaysRetry);
+        CompletionRequest expiredRequest = CompletionRequest.builder()
+                .model(completions(server))
+                .addMessage(UserMessage.text("hi"))
+                .deadline(Instant.now().minusSeconds(1))
+                .build();
+        EventStream<AssistantMessageEvent, AssistantMessage> expiredStream = expiredProvider.stream(
+                expiredRequest,
+                CancellationToken.none(),
+                event -> {
+                });
+
+        ExecutionException expiredFailure = assertThrows(ExecutionException.class,
+                () -> expiredStream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        assertEquals(JaErrorCode.PROVIDER_ERROR,
+                assertInstanceOf(JaException.class, expiredFailure.getCause()).errorCode());
+        assertEquals(0, expiredEvaluations.get(), "Expired deadline must fail fast without retrying");
+        assertEquals(2, server.getRequestCount());
+
+        // 3. No deadline: remainingDeadline is passed as null.
+        server.enqueue(new MockResponse().setResponseCode(500).setBody("server error"));
+        capturedContext.set(null);
+        RetryPolicy stopCapturing = new RetryPolicy() {
+            @Override
+            public boolean shouldRetry(int attempt, Throwable error, boolean hasEmittedVisibleOutput) {
+                return false;
+            }
+
+            @Override
+            public Duration nextDelay(int attempt, Throwable error) {
+                return Duration.ZERO;
+            }
+
+            @Override
+            public RetryDecision evaluate(RetryContext context) {
+                capturedContext.set(context);
+                return RetryDecision.stop();
+            }
+        };
+        OpenAiCompletionsProvider unboundedProvider = new OpenAiCompletionsProvider(
+                transport, CODEC, CREDENTIALS, stopCapturing);
+        EventStream<AssistantMessageEvent, AssistantMessage> unboundedStream = unboundedProvider.stream(
+                CompletionRequest.of(completions(server), "hi"),
+                CancellationToken.none(),
+                event -> {
+                });
+
+        assertThrows(ExecutionException.class,
+                () -> unboundedStream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        assertTrue(capturedContext.get() != null);
+        assertNull(capturedContext.get().remainingDeadline());
+        assertEquals(3, server.getRequestCount());
     }
 }

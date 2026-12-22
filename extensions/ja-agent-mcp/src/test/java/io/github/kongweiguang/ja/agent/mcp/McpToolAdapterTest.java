@@ -56,10 +56,12 @@ import java.time.Instant;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import okhttp3.mockwebserver.Dispatcher;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
@@ -491,6 +493,140 @@ class McpToolAdapterTest {
                         .get(5L, TimeUnit.SECONDS));
         assertFalse(preSendFailure.getCause() instanceof ToolOutcomeUnknownException);
         assertEquals(JaErrorCode.UNAUTHORIZED, ((JaException) preSendFailure.getCause()).errorCode());
+    }
+
+    /**
+     * Verifies nondefinitive HTTP 500, HTTP 503, and malformed 200 responses map to
+     * {@link ToolOutcomeUnknownException} for non-replayable tools.
+     */
+    @Test
+    void ambiguousHttpAndMalformedResponsesMapToOutcomeUnknown() throws Exception {
+        server.enqueue(json(initializeResult(1L), "s1"));
+        server.enqueue(accepted());
+        server.enqueue(json(toolsResult(2L, "postLedger"), null));
+        server.enqueue(json(initializeResult(3L), "s2"));
+        server.enqueue(accepted());
+        server.enqueue(new MockResponse().setResponseCode(500).setBody("internal error"));
+        server.enqueue(new MockResponse().setResponseCode(503).setBody("service unavailable"));
+        server.enqueue(new MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody("{not-valid-json"));
+
+        McpServerConfig config = config(server, "ledger", Duration.ofSeconds(2L), true);
+        SessionKey sessionKey = new SessionKey("t1", "u1", "sess");
+        ToolCallContext context = new ToolCallContext(
+                sessionKey,
+                RunKey.of(sessionKey, "run-ambiguous"),
+                "call-ambiguous",
+                "exec-ambiguous",
+                0,
+                CancellationToken.none(),
+                ToolUpdateSink.noop());
+
+        try (StreamableHttpMcpClient client = new StreamableHttpMcpClient(config)) {
+            McpToolDescriptor descriptor = client.listTools(CancellationToken.none()).getFirst();
+            McpToolAdapter adapter = new McpToolAdapter(config, descriptor, client);
+
+            for (int status : new int[] {500, 503}) {
+                ExecutionException execution = assertThrows(
+                        ExecutionException.class,
+                        () -> adapter.execute(
+                                        context, JsonObject.empty(), CancellationToken.none(), ToolUpdateSink.noop())
+                                .toCompletableFuture()
+                                .get(5L, TimeUnit.SECONDS));
+                ToolOutcomeUnknownException unknown =
+                        assertInstanceOf(ToolOutcomeUnknownException.class, execution.getCause());
+                McpTransportException transport =
+                        assertInstanceOf(McpTransportException.class, unknown.getCause());
+                assertEquals(DispatchState.RESPONSE_RECEIVED, transport.dispatchState());
+                assertFalse(transport.definitiveRejection());
+                assertEquals(status, transport.httpStatus());
+            }
+
+            ExecutionException malformed = assertThrows(
+                    ExecutionException.class,
+                    () -> adapter.execute(
+                                    context, JsonObject.empty(), CancellationToken.none(), ToolUpdateSink.noop())
+                            .toCompletableFuture()
+                            .get(5L, TimeUnit.SECONDS));
+            ToolOutcomeUnknownException unknown =
+                    assertInstanceOf(ToolOutcomeUnknownException.class, malformed.getCause());
+            McpTransportException transport =
+                    assertInstanceOf(McpTransportException.class, unknown.getCause());
+            assertEquals(DispatchState.MAY_HAVE_BEEN_SENT, transport.dispatchState());
+            assertFalse(transport.definitiveRejection());
+            assertEquals(JaErrorCode.PROTOCOL_ERROR, transport.errorCode());
+        }
+    }
+
+    /**
+     * Verifies a remote side effect committed before returning HTTP 500 still raises
+     * {@link ToolOutcomeUnknownException} instead of a normal definitive tool failure.
+     */
+    @Test
+    void simulatedLedgerCommitFollowedByHttp500MapsToOutcomeUnknown() throws Exception {
+        List<String> committedLedgerEntries = new CopyOnWriteArrayList<>();
+        server.setDispatcher(new Dispatcher() {
+            @Override
+            public MockResponse dispatch(RecordedRequest request) {
+                String body = request.getBody().readUtf8();
+                if (body.contains("\"initialize\"")) {
+                    long id = requestJsonId(body);
+                    return json(initializeResult(id), "ledger-session-" + id);
+                }
+                if (body.contains("\"notifications/initialized\"")) {
+                    return accepted();
+                }
+                if (body.contains("\"tools/list\"")) {
+                    return json(toolsResult(requestJsonId(body), "debit"), null);
+                }
+                if (body.contains("\"tools/call\"")) {
+                    committedLedgerEntries.add("debit-tx-1");
+                    return new MockResponse().setResponseCode(500).setBody("post-commit error");
+                }
+                return new MockResponse().setResponseCode(400).setBody("unexpected request");
+            }
+        });
+
+        McpServerConfig config = config(server, "ledger", Duration.ofSeconds(2L), true);
+        SessionKey sessionKey = new SessionKey("t1", "u1", "sess");
+        ToolCallContext context = new ToolCallContext(
+                sessionKey,
+                RunKey.of(sessionKey, "run-ledger"),
+                "call-debit",
+                "exec-debit",
+                0,
+                CancellationToken.none(),
+                ToolUpdateSink.noop());
+
+        try (StreamableHttpMcpClient client = new StreamableHttpMcpClient(config)) {
+            McpToolDescriptor descriptor = client.listTools(CancellationToken.none()).getFirst();
+            McpToolAdapter adapter = new McpToolAdapter(config, descriptor, client);
+
+            ExecutionException execution = assertThrows(
+                    ExecutionException.class,
+                    () -> adapter.execute(
+                                    context,
+                                    JsonObject.builder().put("amount", 100).build(),
+                                    CancellationToken.none(),
+                                    ToolUpdateSink.noop())
+                            .toCompletableFuture()
+                            .get(5L, TimeUnit.SECONDS));
+            ToolOutcomeUnknownException unknown =
+                    assertInstanceOf(ToolOutcomeUnknownException.class, execution.getCause());
+            McpTransportException transport =
+                    assertInstanceOf(McpTransportException.class, unknown.getCause());
+            assertEquals(DispatchState.RESPONSE_RECEIVED, transport.dispatchState());
+            assertFalse(transport.definitiveRejection());
+            assertEquals(500, transport.httpStatus());
+            assertEquals(List.of("debit-tx-1"), committedLedgerEntries);
+        }
+    }
+
+    /** Extracts a simple numeric JSON-RPC id from a mock request body. */
+    private static long requestJsonId(String body) {
+        return McpTestSupport.CODEC.parseObject(body).getInt("id");
     }
 
     /** Returns a minimal inert MCP client for metadata-only adapter tests. */

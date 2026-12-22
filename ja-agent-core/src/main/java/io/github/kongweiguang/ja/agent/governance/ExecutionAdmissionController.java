@@ -2,8 +2,10 @@
 package io.github.kongweiguang.ja.agent.governance;
 
 import io.github.kongweiguang.ja.agent.run.RunKey;
+import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
@@ -11,6 +13,8 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Bounded fair concurrency admission controller for runs and tool invocations.
@@ -23,21 +27,39 @@ import java.util.concurrent.atomic.AtomicInteger;
  * @author kongweiguang
  */
 public final class ExecutionAdmissionController {
+    private static final Logger LOGGER = LoggerFactory.getLogger(ExecutionAdmissionController.class);
     private static final long POLL_SLICE_NANOS = TimeUnit.MILLISECONDS.toNanos(25L);
 
     private final ExecutionAdmissionPolicy policy;
+    private final OperationalMetrics operationalMetrics;
     private final Semaphore globalRuns;
     private final ConcurrentHashMap<String, TenantSlot> tenantRuns = new ConcurrentHashMap<>();
     private final Semaphore globalTools;
     private final ConcurrentHashMap<RunKey, Semaphore> runTools = new ConcurrentHashMap<>();
 
     /**
-     * Creates a controller enforcing the configured concurrency limits and wait timeout.
+     * Creates a controller enforcing the configured concurrency limits and wait timeout with no-op
+     * operational metrics.
      *
      * @param policy immutable concurrency and timeout policy
      */
     public ExecutionAdmissionController(ExecutionAdmissionPolicy policy) {
+        this(policy, OperationalMetrics.noop());
+    }
+
+    /**
+     * Creates a controller enforcing the configured concurrency limits, wait timeout, and optional
+     * operational metrics instrumentation.
+     *
+     * @param policy immutable concurrency and timeout policy
+     * @param operationalMetrics optional metrics sink recording admission wait duration; null uses no-op
+     */
+    public ExecutionAdmissionController(
+            ExecutionAdmissionPolicy policy, OperationalMetrics operationalMetrics) {
         this.policy = Objects.requireNonNull(policy, "policy");
+        this.operationalMetrics = operationalMetrics == null
+                ? OperationalMetrics.noop()
+                : operationalMetrics;
         this.globalRuns = new Semaphore(policy.maxGlobalConcurrentRuns(), true);
         this.globalTools = new Semaphore(policy.maxGlobalConcurrentTools(), true);
     }
@@ -62,6 +84,7 @@ public final class ExecutionAdmissionController {
             throw JaException.invalidArgument("tenantId cannot be blank");
         }
         CancellationToken token = cancellation == null ? CancellationToken.none() : cancellation;
+        long startNanos = System.nanoTime();
         long deadlineNanos = computeDeadlineNanos();
         TenantSlot slot = retainTenantSlot(tenantId);
 
@@ -73,6 +96,8 @@ public final class ExecutionAdmissionController {
         } catch (RuntimeException failure) {
             releaseTenantSlot(tenantId, slot, tenantAcquired);
             throw failure;
+        } finally {
+            recordAdmissionWaitQuietly(Duration.ofNanos(Math.max(0L, System.nanoTime() - startNanos)));
         }
         return runPermit(tenantId, slot);
     }
@@ -206,6 +231,17 @@ public final class ExecutionAdmissionController {
 
         private TenantSlot(int permits) {
             this.semaphore = new Semaphore(permits, true);
+        }
+    }
+
+    /** Records run admission wait time without letting metrics errors interrupt acquisition. */
+    private void recordAdmissionWaitQuietly(Duration waitDuration) {
+        try {
+            operationalMetrics.recordAdmissionWait(waitDuration);
+        } catch (RuntimeException error) {
+            LOGGER.warn(
+                    "OperationalMetrics.recordAdmissionWait failed: {}",
+                    error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage());
         }
     }
 

@@ -8,6 +8,12 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.kongweiguang.ja.agent.governance.BudgetTracker;
+import io.github.kongweiguang.ja.agent.governance.CostEstimator;
+import io.github.kongweiguang.ja.agent.governance.CostPolicy;
+import io.github.kongweiguang.ja.agent.governance.MoneyAmount;
+import io.github.kongweiguang.ja.agent.governance.RunAccounting;
+import io.github.kongweiguang.ja.agent.governance.RunBudget;
 import io.github.kongweiguang.ja.agent.session.attachment.AttachmentRef;
 import io.github.kongweiguang.ja.agent.session.EntryType;
 import io.github.kongweiguang.ja.agent.store.codec.MessageCodec;
@@ -42,11 +48,13 @@ import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
 import io.github.kongweiguang.ja.ai.stream.DefaultEventStream;
 import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
+import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
@@ -525,6 +533,187 @@ class CompactionEngineTest {
             assertNull(result.payload());
             assertNotNull(result.summaryUsage());
         }
+    }
+
+    /** Verifies P1-11: multi-chunk summaries reserve and settle each call against the summary model. */
+    @Test
+    void modelSummaryGeneratorReservesAndSettlesPerChunkAgainstSummaryModel() {
+        ModelRef summaryModel = ModelRef.mock("summary-cheap");
+        ModelRef primaryModel = ModelRef.mock("primary-expensive");
+        AtomicInteger callCount = new AtomicInteger();
+        ModelProvider provider = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                int idx = callCount.incrementAndGet();
+                return completedStream(assistantWithUsage(
+                        "## Goal\nchunk-" + idx,
+                        StopReason.STOP,
+                        new Usage(10, 5, 0, 0, 0, 15)), sink);
+            }
+        };
+        CostEstimator estimatorByModel = (model, usage) -> {
+            if (summaryModel.equals(model)) {
+                return Optional.of(new MoneyAmount(BigDecimal.valueOf(usage.totalTokens()), "USD"));
+            }
+            if (primaryModel.equals(model)) {
+                return Optional.of(new MoneyAmount(BigDecimal.valueOf(usage.totalTokens() * 100L), "USD"));
+            }
+            return Optional.empty();
+        };
+        BudgetTracker tracker = new BudgetTracker(
+                RunBudget.builder().costPolicy(CostPolicy.REQUIRE_PRICING).build(),
+                RunAccounting.ZERO,
+                estimatorByModel,
+                null,
+                NOW);
+
+        List<Message> history = List.of(
+                assistant("first " + "a".repeat(900)),
+                assistant("second " + "b".repeat(900)),
+                assistant("third " + "c".repeat(900)));
+        ModelSummaryGenerator generator = new ModelSummaryGenerator(
+                provider, summaryModel, ThinkingLevel.OFF);
+        SummaryOutput output = generator.summarize(
+                new SummaryInput(null, history, List.of(), null, 256, 1_000, false),
+                tracker,
+                CancellationToken.none());
+
+        assertEquals("model", output.strategy());
+        assertEquals(summaryModel, generator.model());
+        assertTrue(callCount.get() >= 2);
+        RunAccounting settled = tracker.snapshot(null);
+        assertEquals(callCount.get(), settled.modelCalls());
+        assertEquals(Usage.ZERO, settled.reservedUsage());
+        assertEquals(0, BigDecimal.valueOf(15L * callCount.get()).compareTo(settled.estimatedCost().amount()));
+        assertFalse(settled.unknownUsagePresent());
+    }
+
+    /** Verifies P1-11: unpriced summary model fails fast under REQUIRE_PRICING without calling provider. */
+    @Test
+    void modelSummaryGeneratorEnforcesRequirePricingAndPropagatesThroughCompaction() {
+        ModelRef summaryModel = ModelRef.mock("unpriced-summary");
+        AtomicInteger calls = new AtomicInteger();
+        ModelProvider provider = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                calls.incrementAndGet();
+                return completedStream(assistantWithUsage("ok", StopReason.STOP, Usage.ZERO), sink);
+            }
+        };
+        BudgetTracker tracker = new BudgetTracker(
+                RunBudget.builder().costPolicy(CostPolicy.REQUIRE_PRICING).build(),
+                RunAccounting.ZERO,
+                CostEstimator.none(),
+                null,
+                NOW);
+        ModelSummaryGenerator generator = new ModelSummaryGenerator(
+                provider, summaryModel, ThinkingLevel.OFF);
+
+        JaException direct = assertThrows(
+                JaException.class,
+                () -> generator.summarize(
+                        new SummaryInput(null, List.of(UserMessage.text("hello")), 200, 2_000),
+                        tracker,
+                        CancellationToken.none()));
+        assertEquals(JaErrorCode.BUDGET_EXCEEDED, direct.errorCode());
+        assertEquals(0, calls.get());
+
+        List<SessionEntry> entries = List.of(
+                entry("u1", null, 1, UserMessage.text("old ".repeat(60))),
+                entry("a1", "u1", 2, assistant("ans ".repeat(60))),
+                entry("u2", "a1", 3, UserMessage.text("new")),
+                entry("a2", "u2", 4, assistant("done")));
+        DefaultCompactionStrategy strategy = new DefaultCompactionStrategy(estimator, generator);
+        ContextPolicy policy = ContextPolicy.fromBudget(new ContextBudget(2_000, 100, 0.50, 1));
+        JaException viaStrategy = assertThrows(
+                JaException.class,
+                () -> strategy.compact(
+                        treeOf(entries, 4, "a2"),
+                        policy,
+                        CompactionRequest.manual(),
+                        0L,
+                        1_500L,
+                        EstimateSource.HEURISTIC,
+                        tracker,
+                        CancellationToken.none()));
+        assertEquals(JaErrorCode.BUDGET_EXCEEDED, viaStrategy.errorCode());
+        assertEquals(0, calls.get());
+    }
+
+    /** Verifies P1-11: ambiguous summary failures mark unknown while pre-bill rejections release. */
+    @Test
+    void modelSummaryGeneratorMarksUnknownOnTransportFailureAndReleasesOnPreBillFailure() {
+        ModelRef summaryModel = ModelRef.mock("summary-priced");
+        CostEstimator flatPricing = (model, usage) ->
+                Optional.of(new MoneyAmount(BigDecimal.ONE, "USD"));
+
+        ModelProvider ambiguousProvider = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                throw JaException.providerError("connection dropped", true, 502, null);
+            }
+        };
+        BudgetTracker unknownTracker = new BudgetTracker(
+                RunBudget.builder().costPolicy(CostPolicy.REQUIRE_PRICING).build(),
+                RunAccounting.ZERO,
+                flatPricing,
+                null,
+                NOW);
+        SummaryOutput unknownFallback = new ModelSummaryGenerator(
+                ambiguousProvider, summaryModel, ThinkingLevel.OFF)
+                .summarize(
+                        new SummaryInput(null, List.of(UserMessage.text("hello")), 200, 2_000),
+                        unknownTracker,
+                        CancellationToken.none());
+        assertEquals("deterministic-fallback", unknownFallback.strategy());
+        assertTrue(unknownTracker.snapshot(null).unknownUsagePresent());
+        assertEquals(Usage.ZERO, unknownTracker.snapshot(null).reservedUsage());
+
+        ModelProvider preBillProvider = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                throw JaException.rateLimited("quota rejected", 429, null);
+            }
+        };
+        BudgetTracker releaseTracker = new BudgetTracker(
+                RunBudget.builder().costPolicy(CostPolicy.REQUIRE_PRICING).build(),
+                RunAccounting.ZERO,
+                flatPricing,
+                null,
+                NOW);
+        SummaryOutput releaseFallback = new ModelSummaryGenerator(
+                preBillProvider, summaryModel, ThinkingLevel.OFF)
+                .summarize(
+                        new SummaryInput(null, List.of(UserMessage.text("hello")), 200, 2_000),
+                        releaseTracker,
+                        CancellationToken.none());
+        assertEquals("deterministic-fallback", releaseFallback.strategy());
+        assertFalse(releaseTracker.snapshot(null).unknownUsagePresent());
+        assertEquals(Usage.ZERO, releaseTracker.snapshot(null).reservedUsage());
     }
 
     /** Builds a session tree rooted at session {@code s}. */

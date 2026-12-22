@@ -5,6 +5,7 @@ import io.github.kongweiguang.ja.agent.observability.JaObservability;
 import io.github.kongweiguang.ja.agent.observability.JaObservabilityOptions;
 import io.github.kongweiguang.ja.agent.observability.ObservabilityMiddleware;
 import io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties;
+import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.observation.ObservationRegistry;
 import org.springframework.beans.factory.ObjectProvider;
@@ -63,6 +64,17 @@ public class JaAgentObservabilityAutoConfiguration {
         ObservationRegistry registry =
                 observationRegistry.getIfAvailable(() -> ObservationRegistry.NOOP);
         return JaObservability.create(meterRegistry, registry, options);
+    }
+
+    /**
+     * Exposes the middleware's low-cardinality {@link OperationalMetrics} facade so core runtime
+     * instrumentation records lease failures, recovery scans, admission waits, and live resource
+     * gauges without making Micrometer a required dependency.
+     */
+    @Bean
+    @ConditionalOnMissingBean(OperationalMetrics.class)
+    public OperationalMetrics jaOperationalMetrics(ObservabilityMiddleware middleware) {
+        return middleware.metrics();
     }
 
     /**

@@ -21,6 +21,9 @@ import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.tool.ToolCatalog;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.error.SensitiveDataSanitizer;
+import io.github.kongweiguang.ja.ai.json.JsonObject;
+import io.github.kongweiguang.ja.ai.json.JsonString;
+import io.github.kongweiguang.ja.ai.json.JsonValue;
 import io.github.kongweiguang.ja.ai.model.Usage;
 import io.github.kongweiguang.ja.ai.model.UserMessage;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
@@ -86,6 +89,7 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
     private final AtomicReference<RunState> state;
     private final AtomicReference<AgentResult<T>> terminalResult = new AtomicReference<>();
     private final AtomicReference<ExecutionFence> fence = new AtomicReference<>();
+    private final AtomicBoolean shutdownRequested = new AtomicBoolean();
     private final AtomicBoolean pendingCancelWhileParking = new AtomicBoolean();
     private final AtomicLong liveSequence = new AtomicLong();
     private final Object publishLock = new Object();
@@ -449,6 +453,7 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
      * allowing another runtime instance to resume the run cleanly.
      */
     void detachForShutdown() {
+        shutdownRequested.set(true);
         List<ObservedSubscription> subscriptions;
         synchronized (observerLock) {
             if (observersClosed) {
@@ -461,6 +466,31 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
         for (ObservedSubscription subscription : subscriptions) {
             subscription.close();
         }
+    }
+
+    /** Marks this handle as stopped due to graceful runtime shutdown rather than user cancellation. */
+    void markShutdownRequested() {
+        shutdownRequested.set(true);
+    }
+
+    /** Returns {@code true} when runtime shutdown requested cooperative detachment of this run. */
+    boolean isShutdownRequested() {
+        return shutdownRequested.get();
+    }
+
+    /**
+     * Reports the active stop cause so {@link RunEngine} distinguishes rolling runtime shutdown
+     * from user-initiated business cancellation.
+     */
+    @Override
+    public RunEngine.StopCause stopCause() {
+        if (shutdownRequested.get()) {
+            return RunEngine.StopCause.RUNTIME_SHUTDOWN;
+        }
+        if (cancellation.isCancelled()) {
+            return RunEngine.StopCause.USER_CANCEL;
+        }
+        return RunEngine.StopCause.NONE;
     }
 
     /** Updates the execution fence currently held for this run handle. */
@@ -611,6 +641,11 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
                         || "run.failed".equals(type)
                         || "message.end".equals(type)) {
                     pendingCommittedCursors.put(type, journalEvent.cursor());
+                } else if ("tool.execution_end".equals(type)
+                        || "tool.outcome_unknown".equals(type)) {
+                    String toolCallId = extractToolCallId(journalEvent.payload());
+                    String key = toolCallId != null ? type + ":" + toolCallId : type;
+                    pendingCommittedCursors.put(key, journalEvent.cursor());
                 }
             }
         }
@@ -772,7 +807,7 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
     private void publishToLiveChannel(AgentEvent event, Long explicitJournalCursor) {
         Long journalCursor = explicitJournalCursor != null
                 ? explicitJournalCursor
-                : pendingCommittedCursors.remove(AgentEvent.eventType(event));
+                : takePendingCommittedCursor(event);
         if (liveEventChannel == null) {
             return;
         }
@@ -783,6 +818,39 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
         } catch (Throwable error) {
             logFailure("live event channel publish", error);
         }
+    }
+
+    /**
+     * Pops the committed journal cursor matching {@code event}, checking {@code eventType:toolCallId}
+     * first for parallel tool milestones before falling back to {@code eventType}.
+     * Caller must hold {@link #publishLock}.
+     */
+    private Long takePendingCommittedCursor(AgentEvent event) {
+        String eventType = AgentEvent.eventType(event);
+        String toolCallId = switch (event) {
+            case AgentEvent.ToolExecutionEnd end -> end.toolCallId();
+            case AgentEvent.ToolOutcomeUnknown unknown -> unknown.toolCallId();
+            default -> null;
+        };
+        if (toolCallId != null) {
+            Long keyed = pendingCommittedCursors.remove(eventType + ":" + toolCallId);
+            if (keyed != null) {
+                return keyed;
+            }
+        }
+        return pendingCommittedCursors.remove(eventType);
+    }
+
+    /** Extracts a non-blank {@code toolCallId} string from a committed journal payload when present. */
+    private static String extractToolCallId(JsonObject payload) {
+        if (payload == null) {
+            return null;
+        }
+        JsonValue value = payload.get("toolCallId");
+        if (value instanceof JsonString string && !string.value().isBlank()) {
+            return string.value();
+        }
+        return null;
     }
 
     /** Constructs the canonical terminal lifecycle event matching {@code result.state()}. */

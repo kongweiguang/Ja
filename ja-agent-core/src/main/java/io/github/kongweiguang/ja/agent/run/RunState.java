@@ -65,7 +65,9 @@ public enum RunState {
                     || target == CANCEL_REQUESTED
                     || target == CANCELLED
                     || target == FAILED;
-            case OUTCOME_UNKNOWN -> target == RUNNING || target == FAILED;
+            case OUTCOME_UNKNOWN -> target == RUNNING
+                    || target == CANCEL_REQUESTED
+                    || target == FAILED;
             case CANCEL_REQUESTED -> target == CANCELLED
                     || target == OUTCOME_UNKNOWN
                     || target == FAILED;

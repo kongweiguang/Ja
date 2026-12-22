@@ -163,6 +163,7 @@ public class JaAgentProperties {
                 .thinkingLevel(model.getThinkingLevel())
                 .temperature(model.getTemperature())
                 .maxTokens(effectiveMaxTokens)
+                .ttftTimeout(model.getTtftTimeout())
                 .maxTurns(maxTurns)
                 .contextBudget(contextPolicy.budget())
                 .contextPolicy(contextPolicy)
@@ -247,6 +248,8 @@ public class JaAgentProperties {
         target.setTemperature(readNullableDouble(props, target.getTemperature(), "temperature"));
         target.setMaxTokens(readNullableInt(props, target.getMaxTokens(),
                 "maxTokens", "max-tokens"));
+        target.setTtftTimeout(readDuration(props, target.getTtftTimeout(),
+                "ttftTimeout", "ttft-timeout"));
     }
 
     /** Binds {@code ja.agent.store.*} settings. */
@@ -1002,6 +1005,7 @@ public class JaAgentProperties {
         private ThinkingLevel thinkingLevel = ThinkingLevel.OFF;
         private Double temperature;
         private Integer maxTokens;
+        private Duration ttftTimeout;
 
         /** Returns the provider identifier. */
         public String getProvider() {
@@ -1094,6 +1098,16 @@ public class JaAgentProperties {
             this.maxTokens = maxTokens;
         }
 
+        /** Returns the optional time-to-first-effective-output timeout ({@code null} disables TTFT guard). */
+        public Duration getTtftTimeout() {
+            return ttftTimeout;
+        }
+
+        /** Sets the optional time-to-first-effective-output timeout. */
+        public void setTtftTimeout(Duration ttftTimeout) {
+            this.ttftTimeout = ttftTimeout;
+        }
+
         /** Returns a diagnostic representation with the credential always redacted. */
         @Override
         public String toString() {
@@ -1106,6 +1120,7 @@ public class JaAgentProperties {
                     + ", thinkingLevel=" + thinkingLevel
                     + ", temperature=" + temperature
                     + ", maxTokens=" + maxTokens
+                    + ", ttftTimeout=" + ttftTimeout
                     + ")";
         }
     }

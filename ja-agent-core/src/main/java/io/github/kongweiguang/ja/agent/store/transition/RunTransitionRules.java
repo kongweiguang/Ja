@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.store.transition;
 
+import io.github.kongweiguang.ja.agent.execution.ExecutionPhase;
 import io.github.kongweiguang.ja.agent.execution.RunCheckpoint;
 import io.github.kongweiguang.ja.agent.execution.intent.OutcomeDisposition;
 import io.github.kongweiguang.ja.agent.execution.intent.OutcomeResolutionRequest;
@@ -54,6 +55,10 @@ import java.util.TreeMap;
 public final class RunTransitionRules {
     /** Reserved prefix isolating outcome-resolution idempotency keys from run-start keys. */
     public static final String RESOLUTION_OPERATION_PREFIX = "__ja_res__:";
+    /** Canonical journal event type emitted when cancellation is requested on a non-terminal run. */
+    public static final String EVENT_RUN_CANCEL_REQUESTED = "run.cancel_requested";
+    /** Canonical journal event type emitted when a run transitions directly to {@code CANCELLED}. */
+    public static final String EVENT_RUN_CANCELLED = "run.cancelled";
 
     private static final Comparator<ToolIntent> INTENT_ORDER =
             Comparator.comparing(ToolIntent::batchId).thenComparingInt(ToolIntent::callIndex);
@@ -224,6 +229,71 @@ public final class RunTransitionRules {
     }
 
     /**
+     * Pure target state and execution phase selected after an operator resolves an
+     * {@code OUTCOME_UNKNOWN} tool intent.
+     *
+     * @param targetState resulting run state after applying the resolution
+     * @param nextPhase execution phase stored in the next checkpoint
+     */
+    public record OutcomeResolutionPlan(RunState targetState, ExecutionPhase nextPhase) {
+        /** Rejects null target state or phase values. */
+        public OutcomeResolutionPlan {
+            Objects.requireNonNull(targetState, "targetState");
+            Objects.requireNonNull(nextPhase, "nextPhase");
+        }
+    }
+
+    /**
+     * Plans the post-resolution run state and execution phase consistently across stores.
+     *
+     * <p>Preserves an earlier {@link OutcomeDisposition#TERMINATE_RUN} decision recorded on a
+     * sibling intent so parallel batches never lose termination intent when another sibling is
+     * resolved last. {@link OutcomeDisposition#AUTHORIZE_RETRY} rejection under cancellation is
+     * enforced separately by {@link #verifyResolveUnknownOutcome}.
+     */
+    public static OutcomeResolutionPlan planOutcomeResolution(
+            StoredRun run, List<ToolIntent> batchIntents, OutcomeDisposition currentDisposition) {
+        Objects.requireNonNull(run, "run");
+        Objects.requireNonNull(batchIntents, "batchIntents");
+        Objects.requireNonNull(currentDisposition, "currentDisposition");
+        if (hasRemainingOutcomeUnknown(batchIntents)) {
+            return new OutcomeResolutionPlan(RunState.OUTCOME_UNKNOWN, ExecutionPhase.EXECUTE_TOOLS);
+        }
+        if (currentDisposition == OutcomeDisposition.TERMINATE_RUN
+                || hasTerminateRunResolution(batchIntents)) {
+            return new OutcomeResolutionPlan(RunState.FAILED, ExecutionPhase.FINALIZE_RUN);
+        }
+        if (run.isCancelRequested()) {
+            return new OutcomeResolutionPlan(RunState.CANCEL_REQUESTED, ExecutionPhase.FINALIZE_RUN);
+        }
+        return new OutcomeResolutionPlan(RunState.RUNNING, ExecutionPhase.EXECUTE_TOOLS);
+    }
+
+    /**
+     * Verifies a parent run is eligible to admit a new child run, rejecting missing, terminal, or
+     * cancelled or failed parents (including {@code RUNNING} parents carrying a durable cancellation
+     * intent). {@code COMPLETED} parents remain eligible to match the public {@code spawnChild} API.
+     */
+    public static void verifyParentForChildAdmission(StoredRun parent, Instant now) {
+        Objects.requireNonNull(now, "now");
+        if (parent == null) {
+            throw JaException.invalidArgument("Parent run must exist to admit a child run");
+        }
+        if (parent.state() == RunState.CANCELLED || parent.state() == RunState.FAILED) {
+            throw new SessionConflictException(
+                    parent.sessionId(),
+                    "Cannot admit child run for cancelled/failed parent run '"
+                            + parent.runId() + "' (state=" + parent.state() + ")");
+        }
+        if (parent.state() == RunState.CANCEL_REQUESTED || parent.isCancelRequested()) {
+            throw new SessionConflictException(
+                    parent.sessionId(),
+                    "Cannot admit child run for parent run '"
+                            + parent.runId() + "' because cancellation has been requested");
+        }
+    }
+
+    /**
      * Evaluates a {@link CancelRequest} under the single cross-store cancellation matrix so Memory,
      * JSONL, and JDBC stores never diverge.
      *
@@ -363,6 +433,24 @@ public final class RunTransitionRules {
         Objects.requireNonNull(intents, "intents");
         for (ToolIntent intent : intents) {
             if (intent != null && intent.state() == ToolIntentState.OUTCOME_UNKNOWN) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Detects sibling intents already resolved with a {@link OutcomeDisposition#TERMINATE_RUN}
+     * marker (failed, operator-resolved, error result with {@code terminate=true}).
+     */
+    private static boolean hasTerminateRunResolution(Collection<ToolIntent> intents) {
+        for (ToolIntent intent : intents) {
+            if (intent != null
+                    && intent.state() == ToolIntentState.FAILED
+                    && intent.resolutionActor() != null
+                    && intent.result() != null
+                    && intent.result().isError()
+                    && intent.result().terminate()) {
                 return true;
             }
         }

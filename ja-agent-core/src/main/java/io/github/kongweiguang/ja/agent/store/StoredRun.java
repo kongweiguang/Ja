@@ -9,6 +9,7 @@ import io.github.kongweiguang.ja.agent.profile.RunProfileSnapshot;
 import io.github.kongweiguang.ja.agent.run.ExecutionFence;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
+import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -126,6 +127,10 @@ public record StoredRun(
         accounting = Objects.requireNonNull(accounting, "accounting");
         outputContractId = optionalText(outputContractId, "outputContractId");
         outputContractFingerprint = optionalText(outputContractFingerprint, "outputContractFingerprint");
+        if ((outputContractId == null) != (outputContractFingerprint == null)) {
+            throw JaException.invalidArgument(
+                    "outputContractId and outputContractFingerprint must either both be set or both be null");
+        }
         parentSessionId = optionalText(parentSessionId, "parentSessionId");
         parentRunId = optionalText(parentRunId, "parentRunId");
         if (subrunDepth < 0) {

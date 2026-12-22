@@ -24,12 +24,14 @@ import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.json.JsonValue;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
@@ -433,6 +435,202 @@ class DockerCommandExecutorTest {
                         .toCompletableFuture()
                         .join());
         assertTrue(taintedOnFailedKill.get());
+    }
+
+    @Test
+    void stubbornSurvivingProcessTaintsContainerAndScriptVerifiesKillZero() {
+        String script = DockerCommandExecutor.KILL_EXECUTION_SCRIPT;
+        assertTrue(script.contains("kill -0 \"$pid\""));
+        assertTrue(script.contains("exit 1"));
+        assertTrue(script.contains("kill -TERM"));
+        assertTrue(script.contains("kill -KILL"));
+        assertTrue(script.contains("/proc/self/environ"));
+
+        DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20").build();
+
+        // Non-zero exit code from kill script (surviving PID still answers kill -0).
+        AtomicBoolean taintedOnSurvivor = new AtomicBoolean(false);
+        DockerCommandExecutor survivor = new DockerCommandExecutor(
+                "cid-1",
+                options,
+                (argv, stdin, timeout, maxBytes, cancel) -> {
+                    if (argv.contains(DockerCommandExecutor.KILL_EXECUTION_SCRIPT)) {
+                        return new DockerCliRunner.DockerCliResult(
+                                1, new byte[0], new byte[0], false, false, Duration.ofSeconds(2L));
+                    }
+                    return new DockerCliRunner.DockerCliResult(
+                            -1, new byte[0], new byte[0], true, false, Duration.ofSeconds(2L));
+                },
+                () -> taintedOnSurvivor.set(true));
+        CompletionException survivorErr = assertThrows(
+                CompletionException.class,
+                () -> survivor.execute(new CommandRequest(List.of("sleep", "60"), "", null, "ek-surv"),
+                                CancellationToken.none())
+                        .toCompletableFuture()
+                        .join());
+        assertInstanceOf(ToolOutcomeUnknownException.class, survivorErr.getCause());
+        assertTrue(taintedOnSurvivor.get());
+
+        // Timeout during kill verification taints container.
+        AtomicBoolean taintedOnKillTimeout = new AtomicBoolean(false);
+        DockerCommandExecutor killTimeout = new DockerCommandExecutor(
+                "cid-1",
+                options,
+                (argv, stdin, timeout, maxBytes, cancel) -> {
+                    if (argv.contains(DockerCommandExecutor.KILL_EXECUTION_SCRIPT)) {
+                        return new DockerCliRunner.DockerCliResult(
+                                -1, new byte[0], new byte[0], true, false, Duration.ofSeconds(5L));
+                    }
+                    return new DockerCliRunner.DockerCliResult(
+                            -1, new byte[0], new byte[0], true, false, Duration.ofSeconds(2L));
+                },
+                () -> taintedOnKillTimeout.set(true));
+        assertThrows(
+                CompletionException.class,
+                () -> killTimeout.execute(new CommandRequest(List.of("sleep", "60"), "", null, "ek-kto"),
+                                CancellationToken.none())
+                        .toCompletableFuture()
+                        .join());
+        assertTrue(taintedOnKillTimeout.get());
+
+        // Truncated kill verification output taints container.
+        AtomicBoolean taintedOnTruncatedKill = new AtomicBoolean(false);
+        DockerCommandExecutor truncatedKill = new DockerCommandExecutor(
+                "cid-1",
+                options,
+                (argv, stdin, timeout, maxBytes, cancel) -> {
+                    if (argv.contains(DockerCommandExecutor.KILL_EXECUTION_SCRIPT)) {
+                        return new DockerCliRunner.DockerCliResult(
+                                0, new byte[0], new byte[0], false, true, Duration.ZERO);
+                    }
+                    return new DockerCliRunner.DockerCliResult(
+                            -1, new byte[0], new byte[0], true, false, Duration.ofSeconds(2L));
+                },
+                () -> taintedOnTruncatedKill.set(true));
+        assertThrows(
+                CompletionException.class,
+                () -> truncatedKill.execute(new CommandRequest(List.of("sleep", "60"), "", null, "ek-ktrunc"),
+                                CancellationToken.none())
+                        .toCompletableFuture()
+                        .join());
+        assertTrue(taintedOnTruncatedKill.get());
+
+        // Post-dispatch cancel with failed termination verification taints container.
+        AtomicBoolean taintedOnCancelSurvivor = new AtomicBoolean(false);
+        TestCancellationToken token = new TestCancellationToken();
+        DockerCommandExecutor cancelSurvivor = new DockerCommandExecutor(
+                "cid-1",
+                options,
+                (argv, stdin, timeout, maxBytes, cancel) -> {
+                    if (argv.contains(DockerCommandExecutor.KILL_EXECUTION_SCRIPT)) {
+                        return new DockerCliRunner.DockerCliResult(
+                                1, new byte[0], new byte[0], false, false, Duration.ZERO);
+                    }
+                    token.cancel("stop");
+                    throw JaException.cancelled("stop");
+                },
+                () -> taintedOnCancelSurvivor.set(true));
+        CompletionException cancelErr = assertThrows(
+                CompletionException.class,
+                () -> cancelSurvivor.execute(new CommandRequest(List.of("sleep", "60"), "", null, "ek-csurv"), token)
+                        .toCompletableFuture()
+                        .join());
+        assertEquals(JaErrorCode.CANCELLED, assertInstanceOf(JaException.class, cancelErr.getCause()).errorCode());
+        assertTrue(taintedOnCancelSurvivor.get());
+    }
+
+    @Test
+    void daemonDisconnectAndExecTransportFailuresTaintContainer() {
+        DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20").build();
+
+        // Exit 125 daemon disconnect.
+        AtomicInteger taints = new AtomicInteger();
+        DockerCommandExecutor disconnect125 = new DockerCommandExecutor(
+                "cid-1",
+                options,
+                (argv, stdin, timeout, maxBytes, cancel) -> new DockerCliRunner.DockerCliResult(
+                        125,
+                        new byte[0],
+                        "Cannot connect to the Docker daemon".getBytes(StandardCharsets.UTF_8),
+                        false,
+                        false,
+                        Duration.ofMillis(10L)),
+                taints::incrementAndGet);
+        CompletionException discErr = assertThrows(
+                CompletionException.class,
+                () -> disconnect125.execute(new CommandRequest(List.of("make"), "", null, "ek-d125"),
+                                CancellationToken.none())
+                        .toCompletableFuture()
+                        .join());
+        assertInstanceOf(ToolOutcomeUnknownException.class, discErr.getCause());
+        assertEquals(1, taints.get());
+
+        // Exit -1 daemon disconnect.
+        DockerCommandExecutor disconnectMinusOne = new DockerCommandExecutor(
+                "cid-1",
+                options,
+                (argv, stdin, timeout, maxBytes, cancel) -> new DockerCliRunner.DockerCliResult(
+                        -1, new byte[0], new byte[0], false, false, Duration.ofMillis(10L)),
+                taints::incrementAndGet);
+        CompletionException minusOneErr = assertThrows(
+                CompletionException.class,
+                () -> disconnectMinusOne.execute(new CommandRequest(List.of("make"), "", null, "ek-dm1"),
+                                CancellationToken.none())
+                        .toCompletableFuture()
+                        .join());
+        assertInstanceOf(ToolOutcomeUnknownException.class, minusOneErr.getCause());
+        assertEquals(2, taints.get());
+
+        // WorkspaceException I/O failure while command ran.
+        DockerCommandExecutor ioFailure = new DockerCommandExecutor(
+                "cid-1",
+                options,
+                (argv, stdin, timeout, maxBytes, cancel) -> {
+                    throw WorkspaceException.ioFailure("broken pipe", new IOException("pipe closed"));
+                },
+                taints::incrementAndGet);
+        CompletionException ioErr = assertThrows(
+                CompletionException.class,
+                () -> ioFailure.execute(new CommandRequest(List.of("make"), "", null, "ek-io"),
+                                CancellationToken.none())
+                        .toCompletableFuture()
+                        .join());
+        assertInstanceOf(ToolOutcomeUnknownException.class, ioErr.getCause());
+        assertEquals(3, taints.get());
+
+        // UncheckedIOException while command ran.
+        DockerCommandExecutor uncheckedIo = new DockerCommandExecutor(
+                "cid-1",
+                options,
+                (argv, stdin, timeout, maxBytes, cancel) -> {
+                    throw new UncheckedIOException(new IOException("socket reset"));
+                },
+                taints::incrementAndGet);
+        CompletionException uioErr = assertThrows(
+                CompletionException.class,
+                () -> uncheckedIo.execute(new CommandRequest(List.of("make"), "", null, "ek-uio"),
+                                CancellationToken.none())
+                        .toCompletableFuture()
+                        .join());
+        assertInstanceOf(ToolOutcomeUnknownException.class, uioErr.getCause());
+        assertEquals(4, taints.get());
+
+        // WorkspaceException timeout while command ran.
+        DockerCommandExecutor wsTimeout = new DockerCommandExecutor(
+                "cid-1",
+                options,
+                (argv, stdin, timeout, maxBytes, cancel) -> {
+                    throw WorkspaceException.commandTimeout("exec timed out", null);
+                },
+                taints::incrementAndGet);
+        CompletionException wsToErr = assertThrows(
+                CompletionException.class,
+                () -> wsTimeout.execute(new CommandRequest(List.of("make"), "", null, "ek-wsto"),
+                                CancellationToken.none())
+                        .toCompletableFuture()
+                        .join());
+        assertInstanceOf(ToolOutcomeUnknownException.class, wsToErr.getCause());
+        assertEquals(5, taints.get());
     }
 
     private static DockerCommandExecutor createExecutor(DockerCliRunner runner) {

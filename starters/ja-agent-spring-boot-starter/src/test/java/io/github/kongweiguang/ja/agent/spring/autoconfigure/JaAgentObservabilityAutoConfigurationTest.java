@@ -7,6 +7,7 @@ import io.github.kongweiguang.ja.agent.AgentRuntime;
 import io.github.kongweiguang.ja.agent.observability.JaObservability;
 import io.github.kongweiguang.ja.agent.observability.JaObservabilityOptions;
 import io.github.kongweiguang.ja.agent.observability.ObservabilityMiddleware;
+import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.micrometer.observation.ObservationRegistry;
@@ -42,9 +43,12 @@ class JaAgentObservabilityAutoConfigurationTest {
                 .run(context -> {
                     assertThat(context).hasNotFailed();
                     assertThat(context).hasSingleBean(ObservabilityMiddleware.class);
+                    assertThat(context).hasSingleBean(OperationalMetrics.class);
                     assertThat(context).doesNotHaveBean(ObservationRegistry.class);
                     ObservabilityMiddleware middleware =
                             context.getBean(ObservabilityMiddleware.class);
+                    assertThat(context.getBean(OperationalMetrics.class))
+                            .isSameAs(middleware.metrics());
                     JaObservabilityOptions options = middleware.options();
                     assertThat(options.metricsEnabled()).isFalse();
                     assertThat(options.tracingEnabled()).isTrue();
@@ -74,6 +78,7 @@ class JaAgentObservabilityAutoConfigurationTest {
                 .run(context -> {
                     assertThat(context).hasNotFailed();
                     assertThat(context).doesNotHaveBean(ObservabilityMiddleware.class);
+                    assertThat(context).doesNotHaveBean(OperationalMetrics.class);
                     assertThat(context.getBean(AgentRuntime.class).middlewares())
                             .noneMatch(ObservabilityMiddleware.class::isInstance);
                 });
@@ -107,14 +112,33 @@ class JaAgentObservabilityAutoConfigurationTest {
                 .run(context -> {
                     assertThat(context).hasNotFailed();
                     assertThat(context).hasSingleBean(ObservabilityMiddleware.class);
+                    assertThat(context).hasSingleBean(OperationalMetrics.class);
                     assertThat(context).hasSingleBean(MeterRegistry.class);
                     ObservabilityMiddleware middleware =
                             context.getBean(ObservabilityMiddleware.class);
+                    assertThat(context.getBean(OperationalMetrics.class))
+                            .isSameAs(middleware.metrics());
                     assertThat(middleware)
                             .isSameAs(context.getBean("customObservabilityMiddleware"));
                     assertThat(middleware.options().metricsEnabled()).isFalse();
                     assertThat(context.getBean(AgentRuntime.class).middlewares())
                             .contains(middleware);
+                });
+    }
+
+    /** Allows a host-defined OperationalMetrics bean to override the middleware adapter. */
+    @Test
+    void customOperationalMetricsTakesPrecedence() {
+        OperationalMetrics customMetrics = new OperationalMetrics() {
+        };
+        contextRunner
+                .withUserConfiguration(MeterRegistryConfiguration.class)
+                .withBean(OperationalMetrics.class, () -> customMetrics)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).hasSingleBean(ObservabilityMiddleware.class);
+                    assertThat(context).hasSingleBean(OperationalMetrics.class);
+                    assertThat(context.getBean(OperationalMetrics.class)).isSameAs(customMetrics);
                 });
     }
 

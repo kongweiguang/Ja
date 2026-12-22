@@ -20,14 +20,17 @@ import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Real subprocess tests verifying line-delimited JSON-RPC, stderr ring buffer sanitization,
@@ -248,6 +251,144 @@ class StdioMcpTransportTest {
         }
     }
 
+    /**
+     * Verifies a queued writer that times out waiting for {@code writeLock} never writes to stdin
+     * after the lock holder unblocks.
+     */
+    @Test
+    void queuedWriteTimeoutNeverDispatchesAfterLockUnblocks(@TempDir Path tempDir) throws Exception {
+        Path javaExecutable = findJavaExecutable();
+        Assumptions.assumeTrue(javaExecutable != null, "java executable unavailable");
+        Path classesDir = Path.of(
+                StdioEchoServer.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        Path logFile = tempDir.resolve("received-ids.log");
+        List<String> command = List.of(
+                javaExecutable.toString(),
+                "-cp",
+                classesDir.toString(),
+                StdioEchoServer.class.getName(),
+                "record-pings",
+                logFile.toString());
+
+        try (StdioMcpTransport transport = new StdioMcpTransport(
+                "stdio-queued-timeout",
+                command,
+                Map.of(),
+                null,
+                Duration.ofMillis(250L))) {
+            JsonObject requestA = pingRequest(1L);
+            JsonObject responseA = transport.sendRequest(
+                    requestA, Map.of(), McpRequestContext.of("stdio-queued-timeout"), CancellationToken.none());
+            assertEquals("pong", responseA.getObject("result").getString("reply"));
+            assertTrue(transport.isAlive());
+
+            // Hold writeLock to simulate request A stalling before request B can acquire the write gate.
+            transport.writeLock.lock();
+            try {
+                CompletableFuture<Throwable> outcomeB = CompletableFuture.supplyAsync(() -> {
+                    try {
+                        transport.sendRequest(
+                                pingRequest(2L),
+                                Map.of(),
+                                McpRequestContext.of("stdio-queued-timeout"),
+                                CancellationToken.none());
+                        return null;
+                    } catch (Throwable error) {
+                        return error;
+                    }
+                });
+                Throwable failureB = outcomeB.get(3L, TimeUnit.SECONDS);
+                McpTransportException transportError =
+                        assertInstanceOf(McpTransportException.class, failureB);
+                assertEquals(JaErrorCode.NETWORK_TIMEOUT, transportError.errorCode());
+                assertEquals(DispatchState.NOT_SENT, transportError.dispatchState());
+                assertTrue(transportError.definitiveRejection());
+            } finally {
+                transport.writeLock.unlock();
+            }
+
+            // Give the cancelled/timed-out writer thread ample time to misbehave if it could still dispatch.
+            Thread.sleep(250L);
+            JsonObject responseC = transport.sendRequest(
+                    pingRequest(3L),
+                    Map.of(),
+                    McpRequestContext.of("stdio-queued-timeout"),
+                    CancellationToken.none());
+            assertEquals("pong", responseC.getObject("result").getString("reply"));
+            assertTrue(transport.isAlive());
+
+            List<String> receivedIds = Files.readAllLines(logFile, StandardCharsets.UTF_8);
+            assertTrue(receivedIds.contains("1"));
+            assertTrue(receivedIds.contains("3"));
+            assertFalse(receivedIds.contains("2"), "Timed-out request B must never reach stdin: " + receivedIds);
+        }
+    }
+
+    /**
+     * Verifies an oversized stdout frame invalidates and terminates the subprocess generation so
+     * the next request spawns a fresh subprocess instead of reusing the desynchronized process.
+     */
+    @Test
+    void oversizedStdoutFrameInvalidatesAndRestartsSubprocessGeneration(@TempDir Path tempDir)
+            throws Exception {
+        Path javaExecutable = findJavaExecutable();
+        Assumptions.assumeTrue(javaExecutable != null, "java executable unavailable");
+        Path classesDir = Path.of(
+                StdioEchoServer.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        Path markerFile = tempDir.resolve("first-pid.txt");
+        List<String> command = List.of(
+                javaExecutable.toString(),
+                "-cp",
+                classesDir.toString(),
+                StdioEchoServer.class.getName(),
+                "flood-once-then-ping",
+                markerFile.toString());
+
+        try (StdioMcpTransport transport = new StdioMcpTransport(
+                "stdio-restart",
+                command,
+                Map.of(),
+                null,
+                Duration.ofSeconds(3L),
+                new JacksonJsonCodec(),
+                8,
+                1024,
+                512,
+                256)) {
+            McpTransportException overflow = assertThrows(
+                    McpTransportException.class,
+                    () -> transport.sendRequest(
+                            pingRequest(1L),
+                            Map.of(),
+                            McpRequestContext.of("stdio-restart"),
+                            CancellationToken.none()));
+            assertEquals(JaErrorCode.PROTOCOL_ERROR, overflow.errorCode());
+            assertEquals(DispatchState.MAY_HAVE_BEEN_SENT, overflow.dispatchState());
+            assertFalse(transport.isAlive());
+
+            long firstPid = Long.parseLong(Files.readString(markerFile, StandardCharsets.UTF_8).trim());
+            JsonObject response = transport.sendRequest(
+                    pingRequest(2L),
+                    Map.of(),
+                    McpRequestContext.of("stdio-restart"),
+                    CancellationToken.none());
+            assertEquals("pong", response.getObject("result").getString("reply"));
+            long secondPid = Long.parseLong(response.getObject("result").getString("pid"));
+            assertTrue(secondPid != firstPid, "Expected fresh subprocess generation after stdout overflow");
+            assertTrue(transport.isAlive());
+        }
+    }
+
+    /** Builds a minimal JSON-RPC ping request with the supplied numeric id. */
+    private static JsonObject pingRequest(long id) {
+        return JsonObject.builder()
+                .put("jsonrpc", "2.0")
+                .put("id", id)
+                .put("method", "ping")
+                .put("params", JsonObject.empty())
+                .build();
+    }
+
     /** Resolves the current JVM launcher across Windows and Unix platforms. */
     private static Path findJavaExecutable() {
         String javaHome = System.getProperty("java.home");
@@ -285,6 +426,26 @@ class StdioMcpTransportTest {
                 Thread.sleep(5_000L);
                 return;
             }
+            if (args.length > 0 && "flood-once-then-ping".equals(args[0])) {
+                Path marker = Path.of(args[1]);
+                if (!Files.exists(marker)) {
+                    Files.writeString(
+                            marker,
+                            Long.toString(ProcessHandle.current().pid()),
+                            StandardCharsets.UTF_8);
+                    byte[] chunk = new byte[1024];
+                    java.util.Arrays.fill(chunk, (byte) 'a');
+                    for (int i = 0; i < 64; i++) {
+                        System.out.write(chunk);
+                    }
+                    System.out.flush();
+                    Thread.sleep(5_000L);
+                    return;
+                }
+            }
+            Path recordLog = args.length > 1 && "record-pings".equals(args[0])
+                    ? Path.of(args[1])
+                    : null;
             BufferedReader reader = new BufferedReader(
                     new InputStreamReader(System.in, StandardCharsets.UTF_8));
             BufferedWriter writer = new BufferedWriter(
@@ -302,15 +463,45 @@ class StdioMcpTransportTest {
                     return;
                 }
                 if (line.contains("\"ping\"")) {
+                    String id = extractNumericId(line);
+                    if (recordLog != null) {
+                        Files.writeString(
+                                recordLog,
+                                id + "\n",
+                                StandardCharsets.UTF_8,
+                                StandardOpenOption.CREATE,
+                                StandardOpenOption.APPEND);
+                    }
                     stderr.write("stderr-dropped\n");
                     stderr.write("Authorization: Bearer secret-stdio-token\n");
                     stderr.write("stderr-final\n");
                     stderr.flush();
                     writer.write("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n");
-                    writer.write("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"reply\":\"pong\"}}\n");
+                    writer.write("{\"jsonrpc\":\"2.0\",\"id\":"
+                            + id
+                            + ",\"result\":{\"reply\":\"pong\",\"pid\":\""
+                            + ProcessHandle.current().pid()
+                            + "\"}}\n");
                     writer.flush();
                 }
             }
+        }
+
+        /** Extracts the numeric id field from a compact JSON-RPC line without external dependencies. */
+        private static String extractNumericId(String line) {
+            int start = line.indexOf("\"id\":");
+            if (start < 0) {
+                return "1";
+            }
+            int index = start + 5;
+            while (index < line.length() && Character.isWhitespace(line.charAt(index))) {
+                index++;
+            }
+            int end = index;
+            while (end < line.length() && Character.isDigit(line.charAt(end))) {
+                end++;
+            }
+            return end > index ? line.substring(index, end) : "1";
         }
     }
 }

@@ -23,6 +23,7 @@ import io.github.kongweiguang.ja.agent.store.CancelResult;
 import io.github.kongweiguang.ja.agent.store.CancellationIntent;
 import io.github.kongweiguang.ja.agent.store.DueSuspensionCursor;
 import io.github.kongweiguang.ja.agent.store.JournalEvent;
+import io.github.kongweiguang.ja.agent.store.JournalEventDraft;
 import io.github.kongweiguang.ja.agent.store.RecoveryCursor;
 import io.github.kongweiguang.ja.agent.store.RenewResult;
 import io.github.kongweiguang.ja.agent.store.RetentionBatchResult;
@@ -105,6 +106,7 @@ import javax.sql.DataSource;
 public final class JdbcAgentStore implements AgentStore {
     /** Reserved actor identity accepted for trusted clock-driven suspension expirations. */
     private static final String SYSTEM_EXPIRY_ACTOR = "system:expiry";
+    private static final int MAX_RETENTION_PAGE_SIZE = 256;
 
     private static final Comparator<SessionKey> SESSION_KEY_ORDER = Comparator
             .comparing(SessionKey::tenantId)
@@ -529,11 +531,41 @@ public final class JdbcAgentStore implements AgentStore {
                             session.archivedAt());
                     sessionDao.updateHeader(connection, released);
                 }
+                appendCancelJournalEvent(
+                        connection,
+                        runKey,
+                        effective,
+                        RunTransitionRules.EVENT_RUN_CANCELLED,
+                        plan.targetState(),
+                        now);
             } else if (plan.newlyRequested()) {
                 runDao.updateCancellationIntent(connection, runKey, effective, now);
+                appendCancelJournalEvent(
+                        connection,
+                        runKey,
+                        effective,
+                        RunTransitionRules.EVENT_RUN_CANCEL_REQUESTED,
+                        plan.targetState(),
+                        now);
             }
             return plan.toResult(runKey);
         });
+    }
+
+    private void appendCancelJournalEvent(
+            Connection connection,
+            RunKey runKey,
+            CancellationIntent intent,
+            String eventType,
+            RunState targetState,
+            Instant now) throws SQLException {
+        JsonObject payload = JsonObject.builder()
+                .put("operationKey", intent.operationKey())
+                .put("actor", intent.actor())
+                .put("reason", intent.reason())
+                .put("state", targetState.name())
+                .build();
+        journalDao.append(connection, runKey, List.of(new JournalEventDraft(eventType, null, payload)), now);
     }
 
     /** Batch-loads lightweight {@link RunStatus} projections without large JSON columns. */
@@ -723,6 +755,11 @@ public final class JdbcAgentStore implements AgentStore {
                         childKey.sessionId(), 0L, existingChild.version());
             }
 
+            StoredRun parentRun = runDao.lockRun(connection, admission.parentRun(), forUpdate)
+                    .map(JdbcRunDao.RunRecord::run)
+                    .orElse(null);
+            RunTransitionRules.verifyParentForChildAdmission(
+                    parentRun, JdbcTransactions.nowMillis(clock));
             int activeChildren = runDao.countActiveChildren(connection, admission.parentRun());
             if (activeChildren >= admission.maxConcurrentChildren()) {
                 return Optional.empty();
@@ -1070,35 +1107,54 @@ public final class JdbcAgentStore implements AgentStore {
         }
         return JdbcTransactions.execute(dataSource, "purge archived sessions", connection -> {
             boolean forUpdate = JdbcTransactions.supportsForUpdate(connection);
-            List<SessionKey> candidates = new ArrayList<>(
-                    maintenanceDao.findArchivedSessionsBefore(connection, cutoff, batchSize));
-            if (candidates.isEmpty()) {
-                return RetentionBatchResult.EMPTY;
-            }
-            candidates.sort(SESSION_KEY_ORDER);
+            int inspected = 0;
             int purged = 0;
             int skipped = 0;
-            for (SessionKey candidate : candidates) {
-                Optional<SessionSnapshot> locked = sessionDao.lock(connection, candidate, forUpdate);
-                if (locked.isEmpty()) {
-                    skipped++;
-                    continue;
+            JdbcMaintenanceDao.ArchivedSessionCursor cursor = null;
+            while (purged < batchSize) {
+                int remaining = batchSize - purged;
+                int pageSize = Math.min(remaining, MAX_RETENTION_PAGE_SIZE);
+                List<JdbcMaintenanceDao.ArchivedSessionCursor> page =
+                        maintenanceDao.findArchivedSessionsPage(connection, cutoff, cursor, pageSize);
+                if (page.isEmpty()) {
+                    break;
                 }
-                SessionSnapshot session = locked.get();
-                if (session.archivedAt() == null
-                        || !session.archivedAt().isBefore(cutoff)
-                        || session.activeRunId() != null
-                        || runDao.hasNonTerminalRun(connection, candidate)
-                        || suspensionDao.hasNonTerminalSuspension(connection, candidate)
-                        || intentDao.hasOutcomeUnknownForSession(connection, candidate)
-                        || runDao.hasBlockedChildOutsideSession(connection, candidate, cutoff)) {
-                    skipped++;
-                    continue;
+                JdbcMaintenanceDao.ArchivedSessionCursor pageEnd = page.getLast();
+                if (cursor != null && cursor.equals(pageEnd)) {
+                    break;
                 }
-                sessionDao.delete(connection, candidate);
-                purged++;
+                List<SessionKey> candidates = new ArrayList<>(page.size());
+                for (JdbcMaintenanceDao.ArchivedSessionCursor entry : page) {
+                    candidates.add(entry.sessionKey());
+                }
+                candidates.sort(SESSION_KEY_ORDER);
+                for (SessionKey candidate : candidates) {
+                    inspected++;
+                    Optional<SessionSnapshot> locked = sessionDao.lock(connection, candidate, forUpdate);
+                    if (locked.isEmpty()) {
+                        skipped++;
+                        continue;
+                    }
+                    SessionSnapshot session = locked.get();
+                    if (session.archivedAt() == null
+                            || !session.archivedAt().isBefore(cutoff)
+                            || session.activeRunId() != null
+                            || runDao.hasNonTerminalRun(connection, candidate)
+                            || suspensionDao.hasNonTerminalSuspension(connection, candidate)
+                            || intentDao.hasOutcomeUnknownForSession(connection, candidate)
+                            || runDao.hasBlockedChildOutsideSession(connection, candidate, cutoff)) {
+                        skipped++;
+                        continue;
+                    }
+                    sessionDao.delete(connection, candidate);
+                    purged++;
+                }
+                if (page.size() < pageSize) {
+                    break;
+                }
+                cursor = pageEnd;
             }
-            return new RetentionBatchResult(candidates.size(), purged, skipped);
+            return new RetentionBatchResult(inspected, purged, skipped);
         });
     }
 

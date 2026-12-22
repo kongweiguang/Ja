@@ -28,7 +28,9 @@ import io.github.kongweiguang.ja.agent.trace.TraceScope;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.error.SensitiveDataSanitizer;
+import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.model.AssistantMessage;
+import io.github.kongweiguang.ja.ai.model.TextContent;
 import io.github.kongweiguang.ja.ai.model.ToolCall;
 import io.github.kongweiguang.ja.ai.model.ToolResultMessage;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
@@ -866,7 +868,10 @@ public final class ToolBatchExecutor {
         return new CompletedCall(unknownIntent, tool, placeholder, toolMessage);
     }
 
-    /** Applies post-call middleware and output projection, then records and emits the outcome. */
+    /**
+     * Applies post-call middleware and output projection without allowing processing failures to
+     * overwrite confirmed business execution facts or {@link ToolIntentState#SUCCEEDED}.
+     */
     private CompletedCall finalizeCompletedTool(
             RunKey runKey,
             ToolIntent runningIntent,
@@ -876,6 +881,8 @@ public final class ToolBatchExecutor {
             Consumer<AgentEvent> events,
             IntentLifecycleListener lifecycle) {
         ToolResult result = rawResult;
+        boolean processingFailed = false;
+        String safeProcessingError = null;
         try {
             for (AgentMiddleware middleware : middlewares) {
                 result = Objects.requireNonNull(
@@ -886,31 +893,69 @@ public final class ToolBatchExecutor {
         } catch (IntentFenceLostException | IntentPersistenceException | SessionConflictException fatal) {
             throw fatal;
         } catch (RuntimeException error) {
-            result = ToolResult.error(safeError(
-                            "Tool result processing failed: " + safeMessage(error)))
-                    .withTerminate(result.terminate())
-                    .withDuration(rawResult.duration());
+            processingFailed = true;
+            safeProcessingError = safeError("Tool result processing failed: " + safeMessage(error));
+            LOGGER.warn(
+                    "Tool result processing failed after confirmed {} outcome for tool '{}' "
+                            + "(executionKey={}): {}",
+                    rawResult.isError() ? "FAILED" : "SUCCEEDED",
+                    runningIntent.toolName(),
+                    runningIntent.executionKey(),
+                    safeMessage(error));
         }
-        result = result.withDuration(rawResult.duration());
+        Duration duration = rawResult.duration();
+        ToolResult persistedResult;
+        ToolResult modelResult;
+        if (processingFailed) {
+            persistedResult = rawResult.withDuration(duration);
+            if (rawResult.isError()) {
+                modelResult = ToolResult.error(safeProcessingError)
+                        .withTerminate(rawResult.terminate())
+                        .withDuration(duration);
+            } else {
+                JsonObject diagnostic = JsonObject.builder()
+                        .put("executionKey", runningIntent.executionKey())
+                        .put("businessOutcome", "SUCCEEDED")
+                        .put("processingError", safeProcessingError)
+                        .build();
+                modelResult = ToolResult.of(
+                        List.of(TextContent.of(
+                                "Tool '"
+                                        + runningIntent.toolName()
+                                        + "' succeeded (executionKey="
+                                        + runningIntent.executionKey()
+                                        + "), but result projection failed: "
+                                        + safeProcessingError)),
+                        diagnostic,
+                        false,
+                        rawResult.terminate(),
+                        duration);
+            }
+        } else {
+            persistedResult = result.withDuration(duration);
+            modelResult = persistedResult;
+        }
         Instant now = clock.instant();
+        // Always derive durable intent state from the raw tool outcome so post-call middleware or
+        // projector errors never flip a committed business success into FAILED.
         ToolIntentState terminalState =
-                result.isError() ? ToolIntentState.FAILED : ToolIntentState.SUCCEEDED;
-        ToolIntent completedIntent = withState(runningIntent, terminalState, result, now);
+                rawResult.isError() ? ToolIntentState.FAILED : ToolIntentState.SUCCEEDED;
+        ToolIntent completedIntent = withState(runningIntent, terminalState, persistedResult, now);
         lifecycle.onOutcome(completedIntent);
         events.accept(new AgentEvent.ToolExecutionEnd(
                 runKey,
                 completedIntent.toolCallId(),
                 completedIntent.toolName(),
                 completedIntent.executionKey(),
-                result));
+                modelResult));
         ToolResultMessage message = new ToolResultMessage(
                 completedIntent.toolCallId(),
                 completedIntent.toolName(),
-                result.content(),
-                result.isError(),
+                modelResult.content(),
+                modelResult.isError(),
                 now,
-                result.duration());
-        return new CompletedCall(completedIntent, tool, result, message);
+                modelResult.duration());
+        return new CompletedCall(completedIntent, tool, modelResult, message);
     }
 
     /** Publishes projected live updates only while the invocation has not finished or timed out. */

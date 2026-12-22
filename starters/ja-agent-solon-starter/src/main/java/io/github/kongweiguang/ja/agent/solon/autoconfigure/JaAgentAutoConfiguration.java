@@ -28,6 +28,7 @@ import io.github.kongweiguang.ja.agent.suspension.ApprovalPolicy;
 import io.github.kongweiguang.ja.agent.suspension.DefaultApprovalArgumentProjector;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.trace.ExecutionTraceBridge;
+import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
 import io.github.kongweiguang.ja.agent.store.local.InMemoryAgentStore;
 import io.github.kongweiguang.ja.agent.store.local.JsonlAgentStore;
 import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
@@ -47,17 +48,23 @@ import io.github.kongweiguang.ja.ai.http.OkHttpTransport;
 import io.github.kongweiguang.ja.ai.http.OkHttpTransportOptions;
 import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties;
+import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
+import java.util.function.IntSupplier;
 import org.noear.solon.core.AppContext;
 import org.noear.solon.core.BeanWrap;
 import org.noear.solon.core.util.ClassUtil;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Conditional Solon composition root for the Ja 1.0 agent runtime.
@@ -72,6 +79,7 @@ import org.noear.solon.core.util.ClassUtil;
  * @author kongweiguang
  */
 public final class JaAgentAutoConfiguration {
+    private static final Logger LOGGER = LoggerFactory.getLogger(JaAgentAutoConfiguration.class);
     private static final String OBSERVABILITY_CLASS =
             "io.github.kongweiguang.ja.agent.observability.JaObservability";
     private static final String METER_REGISTRY_CLASS =
@@ -85,6 +93,10 @@ public final class JaAgentAutoConfiguration {
             "io.github.kongweiguang.ja.agent.store.jdbc.JdbcAgentStore";
     private static final String JDBC_SCHEMA_CLASS =
             "io.github.kongweiguang.ja.agent.store.jdbc.JdbcAgentSchema";
+    private static final String MCP_EXTENSION_CLASS =
+            "io.github.kongweiguang.ja.agent.mcp.McpExtension";
+    private static final String DOCKER_WORKSPACE_PROVIDER_CLASS =
+            "io.github.kongweiguang.ja.agent.sandbox.docker.DockerWorkspaceProvider";
 
     private JaAgentAutoConfiguration() {
     }
@@ -323,6 +335,7 @@ public final class JaAgentAutoConfiguration {
                 .settings(settings)
                 .model(primaryModel)
                 .temperature(properties.getModel().getTemperature())
+                .ttftTimeout(properties.getModel().getTtftTimeout())
                 .transportOptions(transportOptions)
                 .credentialResolver(credentialResolver)
                 .providerRegistry(providerRegistry)
@@ -380,6 +393,11 @@ public final class JaAgentAutoConfiguration {
         ExecutionTraceBridge traceBridge = context.getBean(ExecutionTraceBridge.class);
         if (traceBridge != null) {
             builder.traceBridge(traceBridge);
+        }
+        OperationalMetrics operationalMetrics = context.getBean(OperationalMetrics.class);
+        if (operationalMetrics != null) {
+            bindOptionalResourceGauges(context, operationalMetrics);
+            builder.operationalMetrics(operationalMetrics);
         }
         Clock clock = context.getBean(Clock.class);
         if (clock != null) {
@@ -470,5 +488,79 @@ public final class JaAgentAutoConfiguration {
     /** Normalizes a nullable prompt to the non-null value required by the core builder. */
     private static String nullToEmpty(String value) {
         return value == null ? "" : value;
+    }
+
+    /**
+     * Binds live MCP session and Docker sandbox container counts when those optional extension
+     * modules are loadable and registered in the Solon context.
+     */
+    private static void bindOptionalResourceGauges(AppContext context, OperationalMetrics metrics) {
+        ClassLoader loader = context.getClassLoader();
+        bindOptionalBeanGauge(
+                context,
+                loader,
+                MCP_EXTENSION_CLASS,
+                "activeSessionCount",
+                metrics::bindActiveMcpSessions);
+        bindOptionalBeanGauge(
+                context,
+                loader,
+                DOCKER_WORKSPACE_PROVIDER_CLASS,
+                "activeContainerCount",
+                metrics::bindActiveSandboxContainers);
+    }
+
+    /** Loads an optional bean class without hard linkage and binds its zero-arg count method. */
+    private static void bindOptionalBeanGauge(
+            AppContext context,
+            ClassLoader loader,
+            String className,
+            String methodName,
+            Consumer<IntSupplier> binder) {
+        Class<?> type = ClassUtil.loadClass(loader, className);
+        if (type == null) {
+            return;
+        }
+        Collection<?> beans = orderedBeansOfType(context, type);
+        if (beans.isEmpty()) {
+            return;
+        }
+        List<MethodCountSource> sources = new ArrayList<>(beans.size());
+        for (Object bean : beans) {
+            try {
+                Method method = bean.getClass().getMethod(methodName);
+                sources.add(new MethodCountSource(bean, method));
+            } catch (NoSuchMethodException | RuntimeException failure) {
+                LOGGER.debug("Skipping {} gauge binding on {}", methodName, bean.getClass().getName(), failure);
+            }
+        }
+        if (sources.isEmpty()) {
+            return;
+        }
+        binder.accept(() -> sumCounts(sources, methodName));
+    }
+
+    /** Reads and saturating-sums non-negative live counts while isolating reflection failures. */
+    private static int sumCounts(List<MethodCountSource> sources, String methodName) {
+        long total = 0L;
+        for (MethodCountSource source : sources) {
+            try {
+                Object value = source.method().invoke(source.target());
+                if (value instanceof Number number) {
+                    total += Math.max(0L, number.longValue());
+                }
+            } catch (ReflectiveOperationException | RuntimeException failure) {
+                LOGGER.debug(
+                        "Failed to read {} from {}",
+                        methodName,
+                        source.target().getClass().getName(),
+                        failure);
+            }
+        }
+        return total >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) total;
+    }
+
+    /** Pairs an optional resource bean with its cached zero-argument count accessor. */
+    private record MethodCountSource(Object target, Method method) {
     }
 }

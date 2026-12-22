@@ -20,6 +20,7 @@ import io.github.kongweiguang.ja.agent.governance.CostPolicy;
 import io.github.kongweiguang.ja.agent.governance.ExecutionAdmissionController;
 import io.github.kongweiguang.ja.agent.governance.PendingQueuePolicy;
 import io.github.kongweiguang.ja.agent.profile.RunFingerprints;
+import io.github.kongweiguang.ja.agent.run.AgentResult;
 import io.github.kongweiguang.ja.agent.run.DrainResult;
 import io.github.kongweiguang.ja.agent.run.RuntimeState;
 import io.github.kongweiguang.ja.agent.subrun.DefaultSubRunExecutor;
@@ -88,6 +89,7 @@ import io.github.kongweiguang.ja.agent.tool.ToolCatalog;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolOutputProjector;
 import io.github.kongweiguang.ja.agent.trace.ExecutionTraceBridge;
+import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
 import io.github.kongweiguang.ja.agent.tool.internal.NetworkntJsonSchemaValidator;
 import io.github.kongweiguang.ja.agent.store.local.InMemoryAgentStore;
 import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
@@ -144,6 +146,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
@@ -227,6 +230,8 @@ public final class AgentRuntime implements AutoCloseable {
     private final CostEstimator costEstimator;
     private final CostPolicy costPolicy;
     private final ExecutionTraceBridge traceBridge;
+    private final OperationalMetrics operationalMetrics;
+    private final Duration ttftTimeout;
     private final AgentStore store;
     private final LiveEventChannel liveEventChannel;
     private final long streamEpoch;
@@ -275,6 +280,9 @@ public final class AgentRuntime implements AutoCloseable {
             new ConcurrentHashMap<>();
     private final ConcurrentLinkedQueue<PendingChildDispatch<?>> pendingChildDispatches =
             new ConcurrentLinkedQueue<>();
+    private final Set<RunKey> pendingResumeKeys = ConcurrentHashMap.newKeySet();
+    private final ConcurrentLinkedQueue<RunKey> pendingResumeQueue = new ConcurrentLinkedQueue<>();
+    private final AtomicInteger inFlightAdmissions = new AtomicInteger();
     private final DefaultSubRunExecutor subRunExecutor;
     private final ToolBatchPreflight toolBatchPreflight;
     private final ToolBatchExecutor toolBatchExecutor;
@@ -293,7 +301,8 @@ public final class AgentRuntime implements AutoCloseable {
     private final Object evictionLock = new Object();
     private final AtomicReference<RuntimeState> runtimeState =
             new AtomicReference<>(RuntimeState.RUNNING);
-    private final AtomicBoolean drainingChildPump = new AtomicBoolean();
+    private final AtomicBoolean workPumpRunning = new AtomicBoolean();
+    private final AtomicBoolean workPumpRescan = new AtomicBoolean();
 
     /** Freezes builder state, wires the 1.0 runtime graph, and starts optional recovery scanning. */
     private AgentRuntime(Builder builder, ProfileResolution resolution) {
@@ -323,12 +332,18 @@ public final class AgentRuntime implements AutoCloseable {
         traceBridge = builder.traceBridge == null
                 ? ExecutionTraceBridge.noop()
                 : builder.traceBridge;
+        operationalMetrics = builder.operationalMetrics == null
+                ? OperationalMetrics.noop()
+                : builder.operationalMetrics;
+        ttftTimeout = builder.ttftTimeout;
         // Resolve clock before store fallback so default InMemoryAgentStore stays lease-aligned.
         store = builder.store != null ? builder.store : new InMemoryAgentStore(builder.clock);
         liveEventChannel = builder.liveEventChannel == null
                 ? new InMemoryLiveEventChannel()
                 : builder.liveEventChannel;
-        streamEpoch = Math.max(1L, System.currentTimeMillis());
+        streamEpoch = builder.streamEpoch != null
+                ? builder.streamEpoch
+                : Math.max(1L, System.currentTimeMillis());
         journalPollInterval = builder.journalPollInterval;
         maxSubscriptionLifetime = builder.maxSubscriptionLifetime != null
                 ? builder.maxSubscriptionLifetime
@@ -361,7 +376,7 @@ public final class AgentRuntime implements AutoCloseable {
         loopGuardPolicy = builder.loopGuardPolicy;
         promptCachePolicy = builder.promptCachePolicy;
         admissionPolicy = builder.admissionPolicy;
-        admissionController = new ExecutionAdmissionController(admissionPolicy);
+        admissionController = new ExecutionAdmissionController(admissionPolicy, operationalMetrics);
         pendingQueuePolicy = builder.pendingQueuePolicy;
         steeringMode = builder.steeringMode;
         followUpMode = builder.followUpMode;
@@ -441,29 +456,32 @@ public final class AgentRuntime implements AutoCloseable {
                 this::publishRunEvent,
                 subRunExecutor::evaluateChildWaitForTimeout);
         ContextManager runContextManager = new ContextManager(tokenEstimator);
-        runEngine = new RunEngine(new RunEngine.Dependencies(
-                store,
-                store,
-                store,
-                providerRegistry,
-                modelRouter,
-                newRequestPlanner(runContextManager, null),
-                runContextManager,
-                compactionStrategy,
-                contextPolicy,
-                toolBatchPreflight,
-                toolBatchExecutor,
-                new io.github.kongweiguang.ja.agent.output.StructuredOutputCoordinator(),
-                middlewares,
-                approvalPolicy,
-                costEstimator,
-                admissionController,
-                traceBridge,
-                clock,
-                executingClaimLease,
-                maxTurns,
-                steeringMode,
-                followUpMode));
+        runEngine = new RunEngine(
+                new RunEngine.Dependencies(
+                        store,
+                        store,
+                        store,
+                        providerRegistry,
+                        modelRouter,
+                        newRequestPlanner(runContextManager, null),
+                        runContextManager,
+                        compactionStrategy,
+                        contextPolicy,
+                        toolBatchPreflight,
+                        toolBatchExecutor,
+                        new io.github.kongweiguang.ja.agent.output.StructuredOutputCoordinator(),
+                        middlewares,
+                        approvalPolicy,
+                        costEstimator,
+                        admissionController,
+                        traceBridge,
+                        clock,
+                        executingClaimLease,
+                        maxTurns,
+                        steeringMode,
+                        followUpMode),
+                ttftTimeout,
+                operationalMetrics);
         runDispatcher = new RunDispatcher(
                 store,
                 store,
@@ -472,7 +490,7 @@ public final class AgentRuntime implements AutoCloseable {
                 traceBridge,
                 executor,
                 clock,
-                this::drainPendingChildDispatches);
+                this::onRunPermitReleased);
         recoveryScanner = new RunRecoveryScanner(
                 store,
                 store,
@@ -487,7 +505,10 @@ public final class AgentRuntime implements AutoCloseable {
                 clock,
                 admissionController,
                 this::dispatchAdvance,
-                this::logRecoveryRejection);
+                this::logRecoveryRejection,
+                operationalMetrics);
+        operationalMetrics.bindActiveSseSubscriptions(eventDelivery::activeSubscriptionCount);
+        operationalMetrics.bindRecoveryBacklog(recoveryScanner::lastBacklogCount);
 
         OPEN_INSTANCES.add(instanceId);
         CLOSED_INSTANCES.remove(instanceId);
@@ -975,6 +996,16 @@ public final class AgentRuntime implements AutoCloseable {
         return traceBridge;
     }
 
+    /** Returns the framework-neutral operational metrics SPI wired into this runtime. */
+    public OperationalMetrics operationalMetrics() {
+        return operationalMetrics;
+    }
+
+    /** Returns the optional time-to-first-token (TTFT) ceiling enforced on streamed model calls. */
+    public Duration ttftTimeout() {
+        return ttftTimeout;
+    }
+
     /** Returns the unified durable agent store implementing all five persistence ports. */
     public AgentStore store() {
         return store;
@@ -1229,7 +1260,8 @@ public final class AgentRuntime implements AutoCloseable {
         while (true) {
             int activeRuns = admissionController.activeGlobalRuns();
             int remainingTools = admissionController.activeGlobalTools();
-            if (activeRuns == 0 && remainingTools == 0) {
+            int admissions = inFlightAdmissions.get();
+            if (activeRuns == 0 && remainingTools == 0 && admissions == 0) {
                 return new DrainResult(
                         true,
                         0,
@@ -1293,6 +1325,8 @@ public final class AgentRuntime implements AutoCloseable {
             }
         }
         try {
+            pendingResumeKeys.clear();
+            pendingResumeQueue.clear();
             cancelPendingChildDispatches();
             closeQuietly("recoveryScanner", recoveryScanner::close);
             List<AgentSession> openSessions = List.copyOf(sessions.values());
@@ -1662,7 +1696,7 @@ public final class AgentRuntime implements AutoCloseable {
         }
     }
 
-    /** Reconciles cached sessions with locally pinned non-terminal handles against store state. */
+    /** Reconciles cached sessions with locally pinned non-terminal handles and drains pending work. */
     private void reconcileCachedSessionsQuietly() {
         if (runtimeState.get() == RuntimeState.CLOSING
                 || runtimeState.get() == RuntimeState.CLOSED) {
@@ -1678,6 +1712,7 @@ public final class AgentRuntime implements AutoCloseable {
                         safeMessage(error));
             }
         }
+        drainPendingWork();
     }
 
     /** Queues a durably admitted child run to start as soon as a run permit is released. */
@@ -1689,38 +1724,130 @@ public final class AgentRuntime implements AutoCloseable {
         CompletableFuture<ChildRunResult<T>> future = new CompletableFuture<>();
         pendingChildDispatches.add(
                 new PendingChildDispatch<>(admission, effectiveProfile, output, childCancellation, future));
-        drainPendingChildDispatches();
+        drainPendingWork();
         return future;
     }
 
     /**
-     * Attempts to claim and dispatch queued child runs whenever a run permit returns to the pool,
-     * preventing deadlock under {@code maxGlobalConcurrentRuns=1} even when {@code autoRecovery=false}.
+     * Enqueues a deferred READY suspension or operator-resolved run into the deduplicated
+     * pending-resume set and performs one non-recursive probe to close lost-wakeup races.
      */
-    private void drainPendingChildDispatches() {
-        if (isNotAccepting() || !drainingChildPump.compareAndSet(false, true)) {
+    private void enqueuePendingResume(RunKey runKey) {
+        if (runKey == null || isNotAccepting()) {
+            return;
+        }
+        if (pendingResumeKeys.add(runKey)) {
+            pendingResumeQueue.add(runKey);
+        }
+        Optional<ExecutionAdmissionController.AdmissionPermit> retry =
+                runDispatcher.tryAcquireNonBlockingRunPermit(runKey.tenantId());
+        if (retry.isPresent()) {
+            if (!pendingResumeKeys.remove(runKey)) {
+                retry.get().close();
+                return;
+            }
+            dispatchPendingResumeWithPermit(runKey, retry.get());
+        }
+    }
+
+    /** Handles any returned run permit by waking deferred resumes and queued child runs. */
+    private void onRunPermitReleased() {
+        if (isNotAccepting()) {
+            return;
+        }
+        workPumpRescan.set(true);
+        drainPendingWork();
+    }
+
+    /**
+     * Drains deduplicated pending resumes and queued child dispatches with a re-scan loop so
+     * permit releases arriving during an active drain never lose a wakeup, even when
+     * {@code autoRecovery=false}.
+     */
+    private void drainPendingWork() {
+        if (isNotAccepting() || !workPumpRunning.compareAndSet(false, true)) {
             return;
         }
         try {
-            while (!isNotAccepting() && !pendingChildDispatches.isEmpty()) {
-                PendingChildDispatch<?> next = pendingChildDispatches.peek();
-                if (next == null) {
-                    break;
-                }
-                String tenantId = next.admission().initialRun().sessionKey().tenantId();
-                Optional<ExecutionAdmissionController.AdmissionPermit> permitOpt =
-                        runDispatcher.tryAcquireNonBlockingRunPermit(tenantId);
-                if (permitOpt.isEmpty()) {
-                    break;
-                }
-                if (!pendingChildDispatches.remove(next)) {
-                    permitOpt.get().close();
-                    continue;
-                }
-                dispatchPendingChild(next, permitOpt.get());
-            }
+            do {
+                workPumpRescan.set(false);
+                drainPendingResumesOnce();
+                drainPendingChildDispatchesOnce();
+            } while (workPumpRescan.get() && !isNotAccepting());
         } finally {
-            drainingChildPump.set(false);
+            workPumpRunning.set(false);
+            if (workPumpRescan.get() && !isNotAccepting()) {
+                drainPendingWork();
+            }
+        }
+    }
+
+    /** Performs one bounded sweep over pending resumes so a saturated tenant cannot block others. */
+    private void drainPendingResumesOnce() {
+        int budget = pendingResumeQueue.size();
+        for (int index = 0; index < budget && !isNotAccepting(); index++) {
+            RunKey runKey = pendingResumeQueue.poll();
+            if (runKey == null) {
+                break;
+            }
+            if (!pendingResumeKeys.contains(runKey)) {
+                continue;
+            }
+            Optional<ExecutionAdmissionController.AdmissionPermit> permitOpt =
+                    runDispatcher.tryAcquireNonBlockingRunPermit(runKey.tenantId());
+            if (permitOpt.isEmpty()) {
+                if (pendingResumeKeys.contains(runKey)) {
+                    pendingResumeQueue.add(runKey);
+                }
+                continue;
+            }
+            if (!pendingResumeKeys.remove(runKey)) {
+                permitOpt.get().close();
+                continue;
+            }
+            dispatchPendingResumeWithPermit(runKey, permitOpt.get());
+        }
+    }
+
+    /** Transfers a pre-acquired permit to the owning session for a deferred READY or resolved resume. */
+    private void dispatchPendingResumeWithPermit(
+            RunKey runKey, ExecutionAdmissionController.AdmissionPermit runPermit) {
+        boolean transferred = false;
+        try {
+            Optional<AgentSession> sessionOpt = findSession(runKey.sessionKey());
+            if (sessionOpt.isEmpty()) {
+                return;
+            }
+            transferred = true;
+            sessionOpt.get().resumeWithPreAcquiredPermit(runKey, runPermit);
+        } catch (RuntimeException error) {
+            LOGGER.debug(
+                    "Pending resume dispatch failed for {}: {}",
+                    runKey,
+                    safeMessage(error));
+        } finally {
+            if (!transferred) {
+                runPermit.close();
+            }
+        }
+    }
+
+    /** Performs one bounded sweep over queued child runs so a saturated tenant cannot block others. */
+    private void drainPendingChildDispatchesOnce() {
+        int budget = pendingChildDispatches.size();
+        for (int index = 0; index < budget && !isNotAccepting(); index++) {
+            PendingChildDispatch<?> next = pendingChildDispatches.poll();
+            if (next == null) {
+                break;
+            }
+            String tenantId = next.admission().initialRun().sessionKey().tenantId();
+            Optional<ExecutionAdmissionController.AdmissionPermit> permitOpt =
+                    runDispatcher.tryAcquireNonBlockingRunPermit(tenantId);
+            if (permitOpt.isEmpty()) {
+                pendingChildDispatches.add(next);
+                continue;
+            }
+            dispatchPendingChild(next, permitOpt.get());
         }
     }
 
@@ -1749,18 +1876,49 @@ public final class AgentRuntime implements AutoCloseable {
         }
     }
 
-    /** Fails any still-queued child dispatches cleanly during forced runtime shutdown. */
+    /**
+     * Reconciles still-queued child dispatches against durable state during runtime shutdown so
+     * local futures never report a fabricated {@code CANCELLED} terminal outcome for persisted work.
+     */
     private void cancelPendingChildDispatches() {
         PendingChildDispatch<?> pending;
         while ((pending = pendingChildDispatches.poll()) != null) {
-            pending.childCancellation().cancel("Runtime shutting down");
-            pending.future().complete(new ChildRunResult<>(
-                    pending.admission().initialRun().key(),
-                    RunState.CANCELLED,
-                    "",
-                    null,
-                    io.github.kongweiguang.ja.ai.model.Usage.ZERO,
-                    JaException.cancelled("Runtime shutting down")));
+            completePendingChildOnShutdown(pending);
+        }
+    }
+
+    /** Resolves one queued child future factually from {@link AgentStore#findRun(RunKey)} during shutdown. */
+    private <T> void completePendingChildOnShutdown(PendingChildDispatch<T> pending) {
+        RunKey childKey = pending.admission().initialRun().key();
+        pending.childCancellation().cancel("Runtime shutting down");
+        try {
+            Optional<StoredRun> storedOpt = store.findRun(childKey);
+            if (storedOpt.isEmpty()) {
+                pending.future().completeExceptionally(JaException.cancelled("Runtime shutting down"));
+                return;
+            }
+            StoredRun stored = storedOpt.get();
+            if (stored.state().isTerminal()) {
+                @SuppressWarnings("unchecked")
+                AgentResult<T> resolved =
+                        (AgentResult<T>) resultResolver.resolveWithRegisteredContract(stored);
+                pending.future().complete(new ChildRunResult<>(
+                        childKey,
+                        resolved.state(),
+                        resolved.finalMessage() == null ? "" : resolved.finalMessage().text(),
+                        resolved.value(),
+                        resolved.usage(),
+                        resolved.failure()));
+                return;
+            }
+            pending.future().completeExceptionally(JaException.runAdmissionOutcomeUnknown(
+                    "Runtime shut down before queued child run '" + childKey.runId()
+                            + "' could be dispatched; durable state is " + stored.state(),
+                    null));
+        } catch (RuntimeException error) {
+            pending.future().completeExceptionally(JaException.runAdmissionOutcomeUnknown(
+                    "Runtime shut down while reconciling queued child run '" + childKey.runId() + "'",
+                    error));
         }
     }
 
@@ -2308,7 +2466,10 @@ public final class AgentRuntime implements AutoCloseable {
                 this::onRunParked,
                 admissionController,
                 () -> runtimeState.get() == RuntimeState.RUNNING,
-                this::enqueuePendingChild);
+                this::enqueuePendingChild,
+                this::enqueuePendingResume,
+                inFlightAdmissions::incrementAndGet,
+                inFlightAdmissions::decrementAndGet);
     }
 
     /** Logs pre-claim recovery rejections with sanitized diagnostics. */
@@ -2607,12 +2768,15 @@ public final class AgentRuntime implements AutoCloseable {
         private CostPolicy costPolicy = CostPolicy.TRACK_IF_AVAILABLE;
         private OkHttpTransportOptions transportOptions = OkHttpTransportOptions.defaults();
         private ExecutionTraceBridge traceBridge;
+        private OperationalMetrics operationalMetrics = OperationalMetrics.noop();
         private final List<AgentExtension> extensions = new ArrayList<>();
         private final Set<String> extensionIds = new HashSet<>();
         private AgentStore store;
         private LiveEventChannel liveEventChannel;
+        private Long streamEpoch;
         private Duration journalPollInterval = DEFAULT_JOURNAL_POLL_INTERVAL;
         private Duration maxSubscriptionLifetime;
+        private Duration ttftTimeout;
         private ContextBudget contextBudget = ContextBudget.defaults();
         private ContextPolicy contextPolicy;
         private TokenEstimator tokenEstimator = new DefaultTokenEstimator();
@@ -2675,6 +2839,7 @@ public final class AgentRuntime implements AutoCloseable {
             shutdownTimeout = value.shutdownTimeout();
             executingClaimLease = value.executingClaimLease();
             maxSubscriptionLifetime = value.sseMaxTimeout();
+            ttftTimeout = value.ttftTimeout();
             return this;
         }
 
@@ -2839,6 +3004,36 @@ public final class AgentRuntime implements AutoCloseable {
         /** Sets the framework-neutral trace propagation bridge. */
         public Builder traceBridge(ExecutionTraceBridge value) {
             traceBridge = Objects.requireNonNull(value, "traceBridge");
+            return this;
+        }
+
+        /** Sets the framework-neutral operational metrics SPI wired into live runtime gauges. */
+        public Builder operationalMetrics(OperationalMetrics value) {
+            operationalMetrics = Objects.requireNonNull(value, "operationalMetrics");
+            return this;
+        }
+
+        /**
+         * Sets the authoritative positive stream epoch shared across live event publishing,
+         * {@link EventDelivery}, and embedding application SSE headers.
+         */
+        public Builder streamEpoch(long value) {
+            if (value <= 0L) {
+                throw JaException.invalidArgument("streamEpoch must be positive");
+            }
+            streamEpoch = value;
+            return this;
+        }
+
+        /**
+         * Sets an optional positive time-to-first-token (TTFT) ceiling enforced on effective
+         * streamed model output (never reset by keepalives or headers).
+         */
+        public Builder ttftTimeout(Duration value) {
+            if (value != null && (value.isZero() || value.isNegative())) {
+                throw JaException.invalidArgument("ttftTimeout must be positive");
+            }
+            ttftTimeout = value;
             return this;
         }
 

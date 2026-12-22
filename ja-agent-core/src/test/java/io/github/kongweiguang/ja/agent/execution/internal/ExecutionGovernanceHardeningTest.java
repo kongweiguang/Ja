@@ -8,42 +8,77 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.kongweiguang.ja.agent.context.CompactionOutcome;
+import io.github.kongweiguang.ja.agent.context.CompactionStrategy;
+import io.github.kongweiguang.ja.agent.context.ContextBudget;
 import io.github.kongweiguang.ja.agent.context.ContextManager;
 import io.github.kongweiguang.ja.agent.context.ContextPolicy;
 import io.github.kongweiguang.ja.agent.context.DefaultTokenEstimator;
 import io.github.kongweiguang.ja.agent.context.ModelSummaryGenerator;
 import io.github.kongweiguang.ja.agent.context.SummaryInput;
 import io.github.kongweiguang.ja.agent.context.SummaryOutput;
+import io.github.kongweiguang.ja.agent.event.AgentEvent;
+import io.github.kongweiguang.ja.agent.execution.ExecutionPhase;
+import io.github.kongweiguang.ja.agent.execution.OutputProgress;
+import io.github.kongweiguang.ja.agent.execution.PendingQueues;
+import io.github.kongweiguang.ja.agent.execution.RunCheckpoint;
+import io.github.kongweiguang.ja.agent.execution.TurnSnapshot;
 import io.github.kongweiguang.ja.agent.execution.intent.ToolIntent;
 import io.github.kongweiguang.ja.agent.execution.intent.ToolIntentState;
 import io.github.kongweiguang.ja.agent.governance.BudgetReservation;
 import io.github.kongweiguang.ja.agent.governance.BudgetTracker;
 import io.github.kongweiguang.ja.agent.governance.CostEstimator;
 import io.github.kongweiguang.ja.agent.governance.CostPolicy;
+import io.github.kongweiguang.ja.agent.governance.ExecutionAdmissionController;
+import io.github.kongweiguang.ja.agent.governance.ExecutionAdmissionPolicy;
 import io.github.kongweiguang.ja.agent.governance.MoneyAmount;
 import io.github.kongweiguang.ja.agent.governance.RunAccounting;
 import io.github.kongweiguang.ja.agent.governance.RunBudget;
+import io.github.kongweiguang.ja.agent.internal.QueueDrainMode;
+import io.github.kongweiguang.ja.agent.middleware.AgentMiddleware;
+import io.github.kongweiguang.ja.agent.output.OutputContract;
+import io.github.kongweiguang.ja.agent.output.StructuredOutputCoordinator;
+import io.github.kongweiguang.ja.agent.profile.BudgetReserver;
 import io.github.kongweiguang.ja.agent.profile.PlannedRequest;
 import io.github.kongweiguang.ja.agent.profile.RequestPlanner;
 import io.github.kongweiguang.ja.agent.profile.RunProfile;
 import io.github.kongweiguang.ja.agent.profile.RunProfileSnapshot;
 import io.github.kongweiguang.ja.agent.profile.TurnPlanningInput;
+import io.github.kongweiguang.ja.agent.run.AgentResult;
+import io.github.kongweiguang.ja.agent.run.ExecutionFence;
 import io.github.kongweiguang.ja.agent.run.RunKey;
+import io.github.kongweiguang.ja.agent.run.RunState;
 import io.github.kongweiguang.ja.agent.run.TurnContext;
+import io.github.kongweiguang.ja.agent.session.EntryBatch;
+import io.github.kongweiguang.ja.agent.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.session.SessionReadView;
+import io.github.kongweiguang.ja.agent.store.JournalEvent;
+import io.github.kongweiguang.ja.agent.store.RecoveryCursor;
+import io.github.kongweiguang.ja.agent.store.RenewResult;
+import io.github.kongweiguang.ja.agent.store.RunExecutionStore;
+import io.github.kongweiguang.ja.agent.store.RunStatus;
+import io.github.kongweiguang.ja.agent.store.StoredRun;
+import io.github.kongweiguang.ja.agent.store.command.ChildRunAdmission;
+import io.github.kongweiguang.ja.agent.store.command.CommitResult;
+import io.github.kongweiguang.ja.agent.store.command.RunCommit;
+import io.github.kongweiguang.ja.agent.store.command.StartRunCommand;
 import io.github.kongweiguang.ja.agent.store.local.InMemoryAgentStore;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalPolicy;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
+import io.github.kongweiguang.ja.agent.tool.DefaultToolOutputProjector;
 import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.tool.ToolCatalog;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolFlags;
 import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
+import io.github.kongweiguang.ja.agent.tool.ToolOutputProjector;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
 import io.github.kongweiguang.ja.agent.tool.internal.NetworkntJsonSchemaValidator;
+import io.github.kongweiguang.ja.agent.trace.ExecutionTraceBridge;
+import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
@@ -60,6 +95,7 @@ import io.github.kongweiguang.ja.ai.model.ToolCall;
 import io.github.kongweiguang.ja.ai.model.ToolDefinition;
 import io.github.kongweiguang.ja.ai.model.Usage;
 import io.github.kongweiguang.ja.ai.model.UserMessage;
+import io.github.kongweiguang.ja.ai.spi.FallbackModelRouter;
 import io.github.kongweiguang.ja.ai.spi.ModelProvider;
 import io.github.kongweiguang.ja.ai.spi.ProviderRegistry;
 import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
@@ -73,6 +109,8 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -80,6 +118,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -437,6 +476,738 @@ class ExecutionGovernanceHardeningTest {
             assertEquals(JaErrorCode.CANCELLED, cancelled.errorCode());
             assertFalse(cancelled.getMessage().isBlank());
         }
+    }
+
+    /** P0-03: throwing outputProjector must never overwrite a succeeded business tool intent as FAILED. */
+    @Test
+    void throwingOutputProjectorPreservesSucceededToolIntentAndReceipt() {
+        AtomicInteger ledger = new AtomicInteger();
+        AgentTool refundTool = sideEffectTool("refund_order", ledger, "receipt-123");
+        ToolIntent intent = preparedIntent(
+                RunKey.of(new SessionKey("t", "u", "s-proj"), "r-proj"),
+                "b-proj",
+                refundTool,
+                "exec-proj-1");
+        ToolOutputProjector throwingProjector = (ctx, tool, result) -> {
+            throw new IllegalStateException("projector boom");
+        };
+        ToolBatchExecutor executor = new ToolBatchExecutor(
+                throwingProjector,
+                ApprovalPolicy.defaults(),
+                List.of(),
+                ExecutionTraceBridge.noop(),
+                null,
+                FIXED_CLOCK);
+
+        List<AgentEvent> emitted = new ArrayList<>();
+        AtomicReference<ToolIntent> persistedOutcome = new AtomicReference<>();
+        ToolBatchExecutor.BatchOutcome outcome = executor.execute(
+                intent.run(),
+                List.of(intent),
+                new ToolCatalog().register(refundTool).freeze(),
+                ToolExecutionPolicy.defaults(),
+                CancellationToken.none(),
+                true,
+                emitted::add,
+                recordingOutcomeListener(persistedOutcome));
+
+        assertEquals(1, ledger.get());
+        assertEquals(ToolIntentState.SUCCEEDED, outcome.intents().getFirst().state());
+        assertEquals(ToolIntentState.SUCCEEDED, persistedOutcome.get().state());
+        assertEquals("exec-proj-1", persistedOutcome.get().executionKey());
+        assertFalse(persistedOutcome.get().result().isError());
+        assertEquals("receipt-123", persistedOutcome.get().result().text());
+        assertFalse(outcome.messages().getFirst().isError());
+        String modelMessageText = ((TextContent) outcome.messages().getFirst().content().getFirst()).text();
+        assertTrue(modelMessageText.contains("exec-proj-1"));
+        assertFalse(modelMessageText.contains("receipt-123"));
+        AgentEvent.ToolExecutionEnd endEvent = emitted.stream()
+                .filter(AgentEvent.ToolExecutionEnd.class::isInstance)
+                .map(AgentEvent.ToolExecutionEnd.class::cast)
+                .findFirst()
+                .orElseThrow();
+        assertFalse(endEvent.result().isError());
+        assertEquals("exec-proj-1", endEvent.executionKey());
+    }
+
+    /** P0-03: throwing afterToolCall middleware must never overwrite a succeeded business tool intent as FAILED. */
+    @Test
+    void throwingAfterToolCallMiddlewarePreservesSucceededToolIntentAndReceipt() {
+        AtomicInteger ledger = new AtomicInteger();
+        AgentTool refundTool = sideEffectTool("charge_card", ledger, "receipt-456");
+        ToolIntent intent = preparedIntent(
+                RunKey.of(new SessionKey("t", "u", "s-mw"), "r-mw"),
+                "b-mw",
+                refundTool,
+                "exec-mw-1");
+        AgentMiddleware throwingMiddleware = new AgentMiddleware() {
+            @Override
+            public ToolResult afterToolCall(
+                    ToolCallContext context, AgentTool tool, JsonObject arguments, ToolResult result) {
+                throw new IllegalStateException("afterToolCall boom");
+            }
+        };
+        ToolBatchExecutor executor = new ToolBatchExecutor(
+                new DefaultToolOutputProjector(),
+                ApprovalPolicy.defaults(),
+                List.of(throwingMiddleware),
+                ExecutionTraceBridge.noop(),
+                null,
+                FIXED_CLOCK);
+
+        AtomicReference<ToolIntent> persistedOutcome = new AtomicReference<>();
+        ToolBatchExecutor.BatchOutcome outcome = executor.execute(
+                intent.run(),
+                List.of(intent),
+                new ToolCatalog().register(refundTool).freeze(),
+                ToolExecutionPolicy.defaults(),
+                CancellationToken.none(),
+                true,
+                event -> {},
+                recordingOutcomeListener(persistedOutcome));
+
+        assertEquals(1, ledger.get());
+        assertEquals(ToolIntentState.SUCCEEDED, outcome.intents().getFirst().state());
+        assertEquals(ToolIntentState.SUCCEEDED, persistedOutcome.get().state());
+        assertEquals("exec-mw-1", persistedOutcome.get().executionKey());
+        assertFalse(persistedOutcome.get().result().isError());
+        assertEquals("receipt-456", persistedOutcome.get().result().text());
+        assertFalse(outcome.messages().getFirst().isError());
+    }
+
+    /** P1-05: RUNTIME_SHUTDOWN preserves recoverable state while USER_CANCEL commits CANCELLED. */
+    @Test
+    void runtimeShutdownDoesNotCommitCancelledWhileUserCancelDoes() {
+        InMemoryAgentStore shutdownStore = new InMemoryAgentStore(FIXED_CLOCK);
+        SessionKey shutdownSession = new SessionKey("t", "u", "s-shutdown");
+        RunKey shutdownRunKey = RunKey.of(shutdownSession, "r-shutdown");
+        ExecutionFence shutdownFence = startAcceptedRun(
+                shutdownStore, shutdownSession, shutdownRunKey, ModelRef.mock("m"), RunBudget.unlimited());
+        RunEngine engine = newSimpleRunEngine(
+                shutdownStore,
+                neverCalledProvider(),
+                ContextPolicy.defaults(),
+                noOpCompaction(),
+                OperationalMetrics.noop());
+        AtomicReference<AgentResult<?>> shutdownResult = new AtomicReference<>();
+        try (CancellationTokenSource shutdownCancel = new CancellationTokenSource()) {
+            shutdownCancel.cancel("Runtime shutting down");
+            RunEngine.RunHandle handle = testHandle(
+                    shutdownRunKey,
+                    new ToolCatalog().freeze(),
+                    shutdownResult,
+                    shutdownCancel,
+                    RunEngine.StopCause.RUNTIME_SHUTDOWN);
+            engine.advance(new ExecutionSegment(handle, shutdownFence, null, null, null));
+        }
+        assertNull(shutdownResult.get());
+        assertEquals(RunState.ACCEPTED, shutdownStore.findRun(shutdownRunKey).orElseThrow().state());
+
+        InMemoryAgentStore runningStore = new InMemoryAgentStore(FIXED_CLOCK);
+        SessionKey runningSession = new SessionKey("t", "u", "s-shutdown-running");
+        RunKey runningRunKey = RunKey.of(runningSession, "r-shutdown-running");
+        ExecutionFence runningFence = startAcceptedRun(
+                runningStore, runningSession, runningRunKey, ModelRef.mock("m"), RunBudget.unlimited());
+        RunEngine runningEngine = newSimpleRunEngine(
+                runningStore,
+                neverCalledProvider(),
+                ContextPolicy.defaults(),
+                noOpCompaction(),
+                OperationalMetrics.noop());
+        AtomicReference<AgentResult<?>> runningResult = new AtomicReference<>();
+        AtomicReference<RunEngine.StopCause> stopCause =
+                new AtomicReference<>(RunEngine.StopCause.NONE);
+        try (CancellationTokenSource shutdownCancel = new CancellationTokenSource()) {
+            RunEngine.RunHandle handle = new RunEngine.RunHandle() {
+                @Override
+                public RunKey runKey() {
+                    return runningRunKey;
+                }
+
+                @Override
+                public CancellationToken cancellation() {
+                    return shutdownCancel;
+                }
+
+                @Override
+                public RunEngine.StopCause stopCause() {
+                    return stopCause.get();
+                }
+
+                @Override
+                public void transitionState(RunState target) {
+                    if (target == RunState.RUNNING) {
+                        stopCause.set(RunEngine.StopCause.RUNTIME_SHUTDOWN);
+                        shutdownCancel.cancel("Runtime shutting down mid-run");
+                    }
+                }
+
+                @Override
+                public void emit(AgentEvent event) {
+                    // Ignored in focused unit test.
+                }
+
+                @Override
+                public void complete(AgentResult<?> result) {
+                    runningResult.set(result);
+                }
+
+                @Override
+                public List<UserMessage> drainSteering(QueueDrainMode mode) {
+                    return List.of();
+                }
+
+                @Override
+                public List<UserMessage> drainFollowUp(QueueDrainMode mode) {
+                    return List.of();
+                }
+
+                @Override
+                public OutputContract<?> outputContract() {
+                    return null;
+                }
+
+                @Override
+                public ToolCatalog currentToolCatalog() {
+                    return new ToolCatalog().freeze();
+                }
+            };
+            runningEngine.advance(new ExecutionSegment(handle, runningFence, null, null, null));
+        }
+        assertNull(runningResult.get());
+        assertEquals(RunState.RUNNING, runningStore.findRun(runningRunKey).orElseThrow().state());
+    }
+
+    /** P1-05: USER_CANCEL commits terminal CANCELLED on an ACCEPTED run. */
+    @Test
+    void userCancelCommitsTerminalCancelled() {
+        InMemoryAgentStore store = new InMemoryAgentStore(FIXED_CLOCK);
+        SessionKey session = new SessionKey("t", "u", "s-ucancel");
+        RunKey runKey = RunKey.of(session, "r-ucancel");
+        ExecutionFence fence = startAcceptedRun(
+                store, session, runKey, ModelRef.mock("m"), RunBudget.unlimited());
+        RunEngine engine = newSimpleRunEngine(
+                store,
+                neverCalledProvider(),
+                ContextPolicy.defaults(),
+                noOpCompaction(),
+                OperationalMetrics.noop());
+        AtomicReference<AgentResult<?>> terminal = new AtomicReference<>();
+        try (CancellationTokenSource cancel = new CancellationTokenSource()) {
+            cancel.cancel("User requested stop");
+            RunEngine.RunHandle handle = testHandle(
+                    runKey,
+                    new ToolCatalog().freeze(),
+                    terminal,
+                    cancel,
+                    RunEngine.StopCause.USER_CANCEL);
+            engine.advance(new ExecutionSegment(handle, fence, null, null, null));
+        }
+        assertEquals(RunState.CANCELLED, terminal.get().state());
+        assertEquals(RunState.CANCELLED, store.findRun(runKey).orElseThrow().state());
+    }
+
+    /** P1-07A: initial ACCEPTED -> RUNNING transition does not append a duplicate run.started event. */
+    @Test
+    void initialAcceptedToRunningDoesNotEmitDuplicateRunStartedJournalEvent() {
+        InMemoryAgentStore store = new InMemoryAgentStore(FIXED_CLOCK);
+        SessionKey session = new SessionKey("t", "u", "s-nostartdup");
+        RunKey runKey = RunKey.of(session, "r-nostartdup");
+        ExecutionFence fence = startAcceptedRun(
+                store, session, runKey, ModelRef.mock("m"), RunBudget.unlimited());
+        AtomicReference<Instant> capturedDeadline = new AtomicReference<>();
+        ModelProvider provider = singleTextProvider("done", capturedDeadline);
+        RunEngine engine = newSimpleRunEngine(
+                store, provider, ContextPolicy.defaults(), noOpCompaction(), OperationalMetrics.noop());
+        AtomicReference<AgentResult<?>> terminal = new AtomicReference<>();
+        engine.advance(
+                testHandle(
+                        runKey,
+                        new ToolCatalog().freeze(),
+                        terminal,
+                        CancellationToken.none(),
+                        RunEngine.StopCause.NONE),
+                fence);
+        assertEquals(RunState.COMPLETED, terminal.get().state());
+        List<String> eventTypes = store.readAfter(runKey, 0L, 50).stream()
+                .map(JournalEvent::eventType)
+                .toList();
+        assertFalse(eventTypes.contains("run.started"), "RunEngine must not duplicate run.started");
+    }
+
+    /** P1-11 & P1-12: compaction receives BudgetTracker without double-charge; deadline reaches provider. */
+    @Test
+    void runCompactionPassesBudgetReserverWithoutDoubleChargeAndPropagatesDeadline() {
+        InMemoryAgentStore store = new InMemoryAgentStore(FIXED_CLOCK);
+        SessionKey session = new SessionKey("t", "u", "s-compact-dl");
+        RunKey runKey = RunKey.of(session, "r-compact-dl");
+        ModelRef primaryModel = ModelRef.mock("primary");
+        ModelRef summaryModel = ModelRef.mock("summary");
+        Instant deadline = BASE_TIME.plusSeconds(120L);
+        RunBudget budget = RunBudget.builder().deadline(deadline).build();
+        ExecutionFence fence = startAcceptedRun(store, session, runKey, primaryModel, budget);
+
+        AtomicReference<BudgetReserver> receivedReserver = new AtomicReference<>();
+        Usage summaryUsage = new Usage(20L, 10L, 0L, 0L, 0L, 30L);
+        CompactionStrategy strategy = new CompactionStrategy() {
+            @Override
+            public CompactionOutcome compact(
+                    io.github.kongweiguang.ja.agent.session.SessionTree tree,
+                    ContextPolicy policy,
+                    io.github.kongweiguang.ja.agent.context.CompactionRequest request,
+                    long fixedRequestTokens,
+                    long currentEffectiveTokens,
+                    io.github.kongweiguang.ja.agent.context.EstimateSource estimateSource,
+                    CancellationToken cancellation) {
+                throw new AssertionError("Expected 8-arg compact overload with BudgetReserver");
+            }
+
+            @Override
+            public CompactionOutcome compact(
+                    io.github.kongweiguang.ja.agent.session.SessionTree tree,
+                    ContextPolicy policy,
+                    io.github.kongweiguang.ja.agent.context.CompactionRequest request,
+                    long fixedRequestTokens,
+                    long currentEffectiveTokens,
+                    io.github.kongweiguang.ja.agent.context.EstimateSource estimateSource,
+                    BudgetReserver budgetReserver,
+                    CancellationToken cancellation) {
+                receivedReserver.set(budgetReserver);
+                if (budgetReserver instanceof BudgetTracker tracker) {
+                    BudgetReservation res = tracker.reserveModel(summaryModel, 20L, 10L);
+                    tracker.settle(res, summaryModel, summaryUsage, 1, 0);
+                }
+                return CompactionOutcome.skipped(
+                        CompactionOutcome.SkipReason.NO_TOKEN_GAIN, summaryUsage, Duration.ofMillis(1L));
+            }
+        };
+        ContextPolicy tinyThreshold = ContextPolicy.fromBudget(new ContextBudget(200, 100, 0.01, 1));
+        AtomicReference<Instant> capturedDeadline = new AtomicReference<>();
+        ModelProvider provider = singleTextProvider("ok", capturedDeadline);
+        RunEngine engine = newSimpleRunEngine(
+                store, provider, tinyThreshold, strategy, OperationalMetrics.noop());
+        AtomicReference<AgentResult<?>> terminal = new AtomicReference<>();
+        engine.advance(
+                testHandle(
+                        runKey,
+                        new ToolCatalog().freeze(),
+                        terminal,
+                        CancellationToken.none(),
+                        RunEngine.StopCause.NONE),
+                fence);
+
+        assertEquals(RunState.COMPLETED, terminal.get().state());
+        assertEquals(deadline, capturedDeadline.get());
+        assertTrue(receivedReserver.get() instanceof BudgetTracker);
+        // 1 summary call + 1 primary turn call = 2 (no duplicate recordCompactionUsage call).
+        assertEquals(2, terminal.get().accounting().modelCalls());
+        assertEquals(35L, terminal.get().accounting().consumedUsage().totalTokens());
+    }
+
+    /** P1-14: SegmentLease records lease renewal failures and ExecutionAdmissionController records wait time. */
+    @Test
+    void operationalMetricsRecordLeaseFailuresAndAdmissionWaits() {
+        AtomicInteger leaseFailures = new AtomicInteger();
+        List<Duration> admissionWaits = new ArrayList<>();
+        OperationalMetrics metrics = new OperationalMetrics() {
+            @Override
+            public void recordLeaseRenewFailure() {
+                leaseFailures.incrementAndGet();
+            }
+
+            @Override
+            public void recordAdmissionWait(Duration waitDuration) {
+                admissionWaits.add(waitDuration);
+            }
+        };
+
+        InMemoryAgentStore store = new InMemoryAgentStore(FIXED_CLOCK);
+        SessionKey session = new SessionKey("t", "u", "s-metrics");
+        RunKey runKey = RunKey.of(session, "r-metrics");
+        ExecutionFence fence = startAcceptedRun(
+                store, session, runKey, ModelRef.mock("m"), RunBudget.unlimited());
+        RunExecutionStore failingRenewStore = new RunExecutionStore() {
+            @Override
+            public CommitResult start(StartRunCommand command) {
+                return store.start(command);
+            }
+
+            @Override
+            public Optional<ExecutionFence> claim(
+                    RunKey key, String ownerId, Instant now, Instant leaseUntil) {
+                return store.claim(key, ownerId, now, leaseUntil);
+            }
+
+            @Override
+            public RenewResult renew(RunKey key, ExecutionFence current, Instant newLeaseUntil) {
+                return RenewResult.fenceLost();
+            }
+
+            @Override
+            public io.github.kongweiguang.ja.agent.store.CancelResult requestCancel(
+                    io.github.kongweiguang.ja.agent.store.CancelRequest request) {
+                return store.requestCancel(request);
+            }
+
+            @Override
+            public Map<RunKey, RunStatus> findRunStatuses(Collection<RunKey> keys) {
+                return store.findRunStatuses(keys);
+            }
+
+            @Override
+            public CommitResult commit(RunCommit commit) {
+                return store.commit(commit);
+            }
+
+            @Override
+            public Optional<StoredRun> findRun(RunKey key) {
+                return store.findRun(key);
+            }
+
+            @Override
+            public List<StoredRun> listRuns(SessionKey key) {
+                return store.listRuns(key);
+            }
+
+            @Override
+            public List<StoredRun> findChildren(RunKey parentRun) {
+                return store.findChildren(parentRun);
+            }
+
+            @Override
+            public Optional<RunCheckpoint> findCheckpoint(RunKey key) {
+                return store.findCheckpoint(key);
+            }
+
+            @Override
+            public List<ToolIntent> findIntents(RunKey key, String batchId) {
+                return store.findIntents(key, batchId);
+            }
+
+            @Override
+            public List<ToolIntent> findAllIntents(RunKey key) {
+                return store.findAllIntents(key);
+            }
+
+            @Override
+            public List<StoredRun> findRecoverable(Instant now, int limit, RecoveryCursor after) {
+                return store.findRecoverable(now, limit, after);
+            }
+
+            @Override
+            public Optional<CommitResult> admitChildRun(ChildRunAdmission admission) {
+                return store.admitChildRun(admission);
+            }
+        };
+        try (SegmentLease lease = new SegmentLease(
+                failingRenewStore,
+                runKey,
+                fence,
+                Duration.ofSeconds(30L),
+                Duration.ofSeconds(10L),
+                FIXED_CLOCK,
+                () -> {},
+                null,
+                metrics)) {
+            assertFalse(lease.renewNow());
+        }
+        assertEquals(1, leaseFailures.get());
+
+        ExecutionAdmissionController controller = new ExecutionAdmissionController(
+                ExecutionAdmissionPolicy.defaults(), metrics);
+        try (ExecutionAdmissionController.AdmissionPermit permit =
+                controller.acquireRun("t", CancellationToken.none())) {
+            assertEquals(1, admissionWaits.size());
+            assertFalse(admissionWaits.getFirst().isNegative());
+        }
+    }
+
+    private static AgentTool sideEffectTool(String name, AtomicInteger ledger, String receipt) {
+        return new AgentTool() {
+            @Override
+            public ToolDefinition definition() {
+                return new ToolDefinition(name, "desc", JsonObject.builder().put("type", "object").build());
+            }
+
+            @Override
+            public ToolFlags flags() {
+                return ToolFlags.builder().readOnly(false).replayPolicy(ReplayPolicy.NEVER).build();
+            }
+
+            @Override
+            public CompletionStage<ToolResult> execute(
+                    ToolCallContext context,
+                    JsonObject arguments,
+                    CancellationToken cancellation,
+                    ToolUpdateSink updates) {
+                ledger.incrementAndGet();
+                return CompletableFuture.completedFuture(ToolResult.text(receipt));
+            }
+        };
+    }
+
+    private static ToolIntent preparedIntent(
+            RunKey runKey, String batchId, AgentTool tool, String executionKey) {
+        return new ToolIntent(
+                runKey,
+                batchId,
+                0,
+                "call-1",
+                tool.definition().name(),
+                JsonObject.empty(),
+                ToolBatchPreflight.computeToolFingerprint(tool, ApprovalPolicy.defaults()),
+                ReplayPolicy.NEVER,
+                executionKey,
+                ToolIntentState.PREPARED,
+                0,
+                0L,
+                null,
+                null,
+                null,
+                BASE_TIME,
+                ToolOrigin.local());
+    }
+
+    private static ToolBatchExecutor.IntentLifecycleListener recordingOutcomeListener(
+            AtomicReference<ToolIntent> persistedOutcome) {
+        return new ToolBatchExecutor.IntentLifecycleListener() {
+            @Override
+            public void onRunning(ToolIntent runningIntent, int attempt) {
+                // Confirmed before tool invocation.
+            }
+
+            @Override
+            public void onOutcome(ToolIntent updatedIntent) {
+                persistedOutcome.set(updatedIntent);
+            }
+        };
+    }
+
+    private static ExecutionFence startAcceptedRun(
+            InMemoryAgentStore store,
+            SessionKey sessionKey,
+            RunKey runKey,
+            ModelRef model,
+            RunBudget budget) {
+        store.create(sessionKey, "test", Map.of());
+        SessionEntry userEntry = SessionEntry.message(
+                "msg-1",
+                sessionKey.sessionId(),
+                null,
+                1L,
+                UserMessage.text("Trigger test prompt for compaction and deadline checks"),
+                BASE_TIME);
+        RunProfile profile = RunProfile.builder("p", model).defaultBudget(budget).build();
+        RunProfileSnapshot snapshot = RunProfileSnapshot.fromProfile(
+                profile, "1.0", "fp-p", sessionKey);
+        ExecutionFence fence = new ExecutionFence("node-a", 1L, BASE_TIME.plusSeconds(60L));
+        StoredRun run = new StoredRun(
+                runKey,
+                RunState.ACCEPTED,
+                ExecutionPhase.PREPARE_TURN,
+                0L,
+                fence,
+                userEntry.id(),
+                null,
+                snapshot,
+                RunAccounting.ZERO,
+                null,
+                null,
+                null,
+                null,
+                0,
+                null,
+                null,
+                null,
+                BASE_TIME,
+                BASE_TIME,
+                null);
+        RunCheckpoint cp = new RunCheckpoint(
+                runKey,
+                0L,
+                ExecutionPhase.PREPARE_TURN,
+                0,
+                userEntry.id(),
+                null,
+                null,
+                snapshot,
+                TurnSnapshot.initial(0),
+                RunAccounting.ZERO,
+                OutputProgress.none(),
+                PendingQueues.empty());
+        store.start(new StartRunCommand(
+                sessionKey,
+                0L,
+                null,
+                EntryBatch.single(userEntry),
+                run,
+                cp,
+                "op-" + runKey.runId(),
+                "fp-" + runKey.runId(),
+                fence,
+                List.of()));
+        return fence;
+    }
+
+    private static RunEngine newSimpleRunEngine(
+            InMemoryAgentStore store,
+            ModelProvider provider,
+            ContextPolicy contextPolicy,
+            CompactionStrategy compactionStrategy,
+            OperationalMetrics metrics) {
+        DefaultTokenEstimator estimator = new DefaultTokenEstimator();
+        ContextManager contextManager = new ContextManager(estimator);
+        ProviderRegistry registry = new ProviderRegistry(List.of(provider));
+        RequestPlanner planner = new RequestPlanner(
+                registry,
+                AttachmentPolicy.withDefaults(),
+                estimator,
+                contextManager,
+                contextPolicy,
+                null,
+                null,
+                List.of(),
+                List.of(),
+                FallbackModelRouter.defaults(),
+                null,
+                null);
+        return new RunEngine(
+                new RunEngine.Dependencies(
+                        store,
+                        store,
+                        store,
+                        registry,
+                        FallbackModelRouter.defaults(),
+                        planner,
+                        contextManager,
+                        compactionStrategy,
+                        contextPolicy,
+                        new ToolBatchPreflight(new NetworkntJsonSchemaValidator(), List.of(), List.of()),
+                        new ToolBatchExecutor(),
+                        new StructuredOutputCoordinator(),
+                        List.of(),
+                        ApprovalPolicy.defaults(),
+                        CostEstimator.none(),
+                        new ExecutionAdmissionController(ExecutionAdmissionPolicy.defaults(), metrics),
+                        ExecutionTraceBridge.noop(),
+                        FIXED_CLOCK,
+                        Duration.ofMinutes(5L),
+                        8,
+                        QueueDrainMode.ONE_AT_A_TIME,
+                        QueueDrainMode.ONE_AT_A_TIME),
+                null,
+                metrics);
+    }
+
+    private static CompactionStrategy noOpCompaction() {
+        return (tree, policy, req, fixed, current, src, cancel) ->
+                CompactionOutcome.skipped("not needed", Usage.ZERO, Duration.ZERO);
+    }
+
+    private static ModelProvider neverCalledProvider() {
+        return new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                throw new AssertionError("Provider should not be called");
+            }
+        };
+    }
+
+    private static ModelProvider singleTextProvider(
+            String text, AtomicReference<Instant> capturedDeadline) {
+        return new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                capturedDeadline.set(request.deadline());
+                AssistantMessage done = new AssistantMessage(
+                        List.of(TextContent.of(text)),
+                        ModelApi.MOCK,
+                        "mock",
+                        request.model().model(),
+                        null,
+                        new Usage(3L, 2L, 0L, 0L, 0L, 5L),
+                        StopReason.STOP,
+                        null,
+                        BASE_TIME,
+                        Duration.ZERO);
+                sink.accept(new AssistantMessageEvent.Done(StopReason.STOP, done));
+                DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream =
+                        new DefaultEventStream<>();
+                stream.complete(done);
+                return stream;
+            }
+        };
+    }
+
+    private static RunEngine.RunHandle testHandle(
+            RunKey runKey,
+            ToolCatalog catalog,
+            AtomicReference<AgentResult<?>> terminal,
+            CancellationToken cancellation,
+            RunEngine.StopCause stopCause) {
+        return new RunEngine.RunHandle() {
+            @Override
+            public RunKey runKey() {
+                return runKey;
+            }
+
+            @Override
+            public CancellationToken cancellation() {
+                return cancellation;
+            }
+
+            @Override
+            public RunEngine.StopCause stopCause() {
+                return stopCause;
+            }
+
+            @Override
+            public void transitionState(RunState target) {
+                // Ignored in focused unit test.
+            }
+
+            @Override
+            public void emit(AgentEvent event) {
+                // Ignored in focused unit test.
+            }
+
+            @Override
+            public void complete(AgentResult<?> result) {
+                terminal.set(result);
+            }
+
+            @Override
+            public List<UserMessage> drainSteering(QueueDrainMode mode) {
+                return List.of();
+            }
+
+            @Override
+            public List<UserMessage> drainFollowUp(QueueDrainMode mode) {
+                return List.of();
+            }
+
+            @Override
+            public OutputContract<?> outputContract() {
+                return null;
+            }
+
+            @Override
+            public ToolCatalog currentToolCatalog() {
+                return catalog;
+            }
+        };
     }
 
     private static AgentTool toolWithOrigin(String name, ToolOrigin origin) {

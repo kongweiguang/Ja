@@ -141,12 +141,12 @@ class McpDomainModelTest {
         assertEquals(1, promptResult.messages().size());
     }
 
-    /** Verifies {@code toString()} prints header names only and never leaks credential values. */
+    /** Verifies {@code toString()} prints header names only and redacts header and URI secrets. */
     @Test
     void serverConfigToStringRedactsHeaderValues() {
         McpServerConfig config = new McpServerConfig(
                 "billing",
-                URI.create("https://mcp.example.com/rpc"),
+                URI.create("https://svc-user:uri-secret-pass@mcp.example.com:8443/rpc?token=uri-secret-token&v=1"),
                 Map.of("Authorization", "Bearer sk-super-secret-value", "X-Api-Key", "top-secret-key"),
                 Duration.ofSeconds(15),
                 true,
@@ -155,9 +155,14 @@ class McpDomainModelTest {
         String rendered = config.toString();
         assertTrue(rendered.contains("Authorization"));
         assertTrue(rendered.contains("X-Api-Key"));
+        assertTrue(rendered.contains("https://[redacted]@mcp.example.com:8443/rpc?[redacted]"));
         assertFalse(rendered.contains("sk-super-secret-value"));
         assertFalse(rendered.contains("top-secret-key"));
         assertFalse(rendered.contains("Bearer"));
+        assertFalse(rendered.contains("svc-user"));
+        assertFalse(rendered.contains("uri-secret-pass"));
+        assertFalse(rendered.contains("uri-secret-token"));
+        assertFalse(rendered.contains("token="));
     }
 
     /** Verifies host allowlist and private-address SSRF guards reject disallowed endpoints. */

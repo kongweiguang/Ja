@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -195,6 +196,65 @@ class CompletionRequestContractTest {
         assertInvalidArgument(() -> ToolChoice.named(""));
         assertInvalidArgument(() -> ToolChoice.named("   "));
         assertInvalidArgument(() -> new ToolChoice.Named("\t"));
+    }
+
+    /** Verifies deadline metadata round-trips across Instant, ISO-8601 String, Number, and invalid inputs. */
+    @Test
+    void deadlineMetadataParsesSupportedFormsAndClearsOnNull() {
+        Instant deadline = Instant.parse("2026-12-22T12:34:56.789Z");
+
+        CompletionRequest absent = CompletionRequest.of(ModelRef.mock("model"), "hi");
+        assertNull(absent.deadline());
+
+        CompletionRequest fromBuilder = CompletionRequest.builder()
+                .model(ModelRef.mock("model"))
+                .addMessage(UserMessage.text("hi"))
+                .deadline(deadline)
+                .build();
+        assertEquals(deadline.toString(), fromBuilder.metadata().get(CompletionRequest.DEADLINE_METADATA_KEY));
+        assertEquals(deadline, fromBuilder.deadline());
+        assertEquals(deadline, CompletionRequest.Builder.from(fromBuilder).build().deadline());
+
+        CompletionRequest cleared = CompletionRequest.Builder.from(fromBuilder)
+                .deadline(null)
+                .build();
+        assertNull(cleared.deadline());
+        assertTrue(!cleared.metadata().containsKey(CompletionRequest.DEADLINE_METADATA_KEY));
+
+        CompletionRequest fromInstant = CompletionRequest.builder()
+                .model(ModelRef.mock("model"))
+                .addMessage(UserMessage.text("hi"))
+                .metadata(CompletionRequest.DEADLINE_METADATA_KEY, deadline)
+                .build();
+        assertEquals(deadline, fromInstant.deadline());
+
+        CompletionRequest fromMillis = CompletionRequest.builder()
+                .model(ModelRef.mock("model"))
+                .addMessage(UserMessage.text("hi"))
+                .metadata(CompletionRequest.DEADLINE_METADATA_KEY, deadline.toEpochMilli())
+                .build();
+        assertEquals(deadline, fromMillis.deadline());
+
+        CompletionRequest unparseable = CompletionRequest.builder()
+                .model(ModelRef.mock("model"))
+                .addMessage(UserMessage.text("hi"))
+                .metadata(CompletionRequest.DEADLINE_METADATA_KEY, "not-an-instant")
+                .build();
+        assertNull(unparseable.deadline());
+
+        CompletionRequest blank = CompletionRequest.builder()
+                .model(ModelRef.mock("model"))
+                .addMessage(UserMessage.text("hi"))
+                .metadata(CompletionRequest.DEADLINE_METADATA_KEY, "   ")
+                .build();
+        assertNull(blank.deadline());
+
+        CompletionRequest nonFinite = CompletionRequest.builder()
+                .model(ModelRef.mock("model"))
+                .addMessage(UserMessage.text("hi"))
+                .metadata(CompletionRequest.DEADLINE_METADATA_KEY, Double.NaN)
+                .build();
+        assertNull(nonFinite.deadline());
     }
 
     /** Asserts a validation failure uses the stable invalid-argument error category. */

@@ -55,7 +55,11 @@ class RunStateAndExecutionPhaseTest {
                         RunState.FAILED));
         expected.put(
                 RunState.OUTCOME_UNKNOWN,
-                EnumSet.of(RunState.OUTCOME_UNKNOWN, RunState.RUNNING, RunState.FAILED));
+                EnumSet.of(
+                        RunState.OUTCOME_UNKNOWN,
+                        RunState.RUNNING,
+                        RunState.CANCEL_REQUESTED,
+                        RunState.FAILED));
         expected.put(
                 RunState.CANCEL_REQUESTED,
                 EnumSet.of(

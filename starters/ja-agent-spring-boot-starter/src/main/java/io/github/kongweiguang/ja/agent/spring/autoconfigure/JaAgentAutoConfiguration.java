@@ -27,6 +27,7 @@ import io.github.kongweiguang.ja.agent.suspension.ApprovalPolicy;
 import io.github.kongweiguang.ja.agent.suspension.DefaultApprovalArgumentProjector;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.trace.ExecutionTraceBridge;
+import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
 import io.github.kongweiguang.ja.agent.store.local.InMemoryAgentStore;
 import io.github.kongweiguang.ja.agent.store.local.JsonlAgentStore;
 import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
@@ -46,9 +47,17 @@ import io.github.kongweiguang.ja.ai.http.OkHttpTransport;
 import io.github.kongweiguang.ja.ai.http.OkHttpTransportOptions;
 import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties;
+import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
+import java.util.function.IntSupplier;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
@@ -57,6 +66,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
+import org.springframework.util.ClassUtils;
 
 /**
  * Conditional Spring Boot composition root for the Ja 1.0 agent runtime.
@@ -73,6 +83,12 @@ import org.springframework.context.annotation.Bean;
 @EnableConfigurationProperties(JaAgentProperties.class)
 @ConditionalOnProperty(prefix = "ja.agent", name = "enabled", havingValue = "true", matchIfMissing = true)
 public class JaAgentAutoConfiguration {
+    private static final Logger LOGGER = LoggerFactory.getLogger(JaAgentAutoConfiguration.class);
+    private static final String MCP_EXTENSION_CLASS =
+            "io.github.kongweiguang.ja.agent.mcp.McpExtension";
+    private static final String DOCKER_WORKSPACE_PROVIDER_CLASS =
+            "io.github.kongweiguang.ja.agent.sandbox.docker.DockerWorkspaceProvider";
+
     /**
      * Creates the tool post-processor early enough to observe every application bean.
      *
@@ -177,6 +193,7 @@ public class JaAgentAutoConfiguration {
             ObjectProvider<ModelRouter> modelRouter,
             ObjectProvider<CostEstimator> costEstimator,
             ObjectProvider<ExecutionTraceBridge> traceBridge,
+            ObjectProvider<OperationalMetrics> operationalMetrics,
             ObjectProvider<TokenEstimator> tokenEstimator,
             ObjectProvider<SummaryGenerator> summaryGenerator,
             ObjectProvider<CompactionStrategy> compactionStrategy,
@@ -210,6 +227,7 @@ public class JaAgentAutoConfiguration {
                 .settings(settings)
                 .model(primaryModel)
                 .temperature(properties.getModel().getTemperature())
+                .ttftTimeout(properties.getModel().getTtftTimeout())
                 .transportOptions(transportOptions)
                 .credentialResolver(credentialResolver)
                 .providerRegistry(providerRegistry)
@@ -240,6 +258,11 @@ public class JaAgentAutoConfiguration {
         modelRouter.ifAvailable(builder::modelRouter);
         costEstimator.ifAvailable(builder::costEstimator);
         traceBridge.ifAvailable(builder::traceBridge);
+        OperationalMetrics resolvedMetrics = operationalMetrics.getIfAvailable();
+        if (resolvedMetrics != null) {
+            bindOptionalResourceGauges(applicationContext, resolvedMetrics);
+            builder.operationalMetrics(resolvedMetrics);
+        }
         profiles.orderedStream().forEach(builder::profile);
         if (hasText(properties.getDefaultProfile())) {
             builder.defaultProfile(properties.getDefaultProfile());
@@ -332,5 +355,95 @@ public class JaAgentAutoConfiguration {
             return Path.of(configuredDirectory);
         }
         return Path.of(System.getProperty("java.io.tmpdir"), "ja-agent-sessions");
+    }
+
+    /**
+     * Binds live MCP session and Docker sandbox container counts when those optional extension
+     * modules are present on the classpath and registered as Spring beans.
+     */
+    private static void bindOptionalResourceGauges(
+            ConfigurableApplicationContext context, OperationalMetrics metrics) {
+        ClassLoader loader = context.getClassLoader() != null
+                ? context.getClassLoader()
+                : ClassUtils.getDefaultClassLoader();
+        bindOptionalBeanGauge(
+                context,
+                loader,
+                MCP_EXTENSION_CLASS,
+                "activeSessionCount",
+                metrics::bindActiveMcpSessions);
+        bindOptionalBeanGauge(
+                context,
+                loader,
+                DOCKER_WORKSPACE_PROVIDER_CLASS,
+                "activeContainerCount",
+                metrics::bindActiveSandboxContainers);
+    }
+
+    /** Loads an optional bean class without hard linkage and binds its zero-arg count method. */
+    private static void bindOptionalBeanGauge(
+            ConfigurableApplicationContext context,
+            ClassLoader loader,
+            String className,
+            String methodName,
+            Consumer<IntSupplier> binder) {
+        if (!ClassUtils.isPresent(className, loader)) {
+            return;
+        }
+        try {
+            Class<?> type = ClassUtils.forName(className, loader);
+            Collection<?> beans = context.getBeansOfType(type).values();
+            bindResourceGauge(beans, methodName, binder);
+        } catch (ClassNotFoundException | LinkageError | RuntimeException failure) {
+            LOGGER.debug("Skipping optional {} gauge discovery for {}", methodName, className, failure);
+        }
+    }
+
+    /** Binds a summing {@link IntSupplier} across discovered beans exposing {@code methodName}. */
+    private static void bindResourceGauge(
+            Collection<?> beans, String methodName, Consumer<IntSupplier> binder) {
+        if (beans.isEmpty()) {
+            return;
+        }
+        List<MethodCountSource> sources = new ArrayList<>(beans.size());
+        for (Object bean : beans) {
+            if (bean == null) {
+                continue;
+            }
+            try {
+                Method method = bean.getClass().getMethod(methodName);
+                sources.add(new MethodCountSource(bean, method));
+            } catch (NoSuchMethodException | RuntimeException failure) {
+                LOGGER.debug("Skipping {} gauge binding on {}", methodName, bean.getClass().getName(), failure);
+            }
+        }
+        if (sources.isEmpty()) {
+            return;
+        }
+        binder.accept(() -> sumCounts(sources, methodName));
+    }
+
+    /** Reads and saturating-sums non-negative live counts while isolating reflection failures. */
+    private static int sumCounts(List<MethodCountSource> sources, String methodName) {
+        long total = 0L;
+        for (MethodCountSource source : sources) {
+            try {
+                Object value = source.method().invoke(source.target());
+                if (value instanceof Number number) {
+                    total += Math.max(0L, number.longValue());
+                }
+            } catch (ReflectiveOperationException | RuntimeException failure) {
+                LOGGER.debug(
+                        "Failed to read {} from {}",
+                        methodName,
+                        source.target().getClass().getName(),
+                        failure);
+            }
+        }
+        return total >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) total;
+    }
+
+    /** Pairs an optional resource bean with its cached zero-argument count accessor. */
+    private record MethodCountSource(Object target, Method method) {
     }
 }

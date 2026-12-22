@@ -23,6 +23,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
@@ -49,6 +50,11 @@ import java.util.concurrent.locks.LockSupport;
  * <p>Closing the returned {@link DeliverySubscription} only detaches this observer and interrupts
  * its writer virtual thread; it never cancels or mutates the underlying run.
  *
+ * <p>This instance is the single authoritative owner of {@link #streamEpoch()} for every stream it
+ * opens. Embedding applications that share one {@code EventDelivery} across runtime generations
+ * should pass {@link #streamEpoch()} into {@code AgentRuntime.Builder.streamEpoch(long)} so HTTP
+ * headers, replayed journal milestones, and live frames agree on one epoch.
+ *
  * @author kongweiguang
  */
 public final class EventDelivery implements AutoCloseable {
@@ -61,7 +67,8 @@ public final class EventDelivery implements AutoCloseable {
 
     private static final Set<String> TERMINAL_EVENT_TYPES = Set.of(
             "run.completed",
-            "run.failed");
+            "run.failed",
+            "run.cancelled");
 
     private final RunEventJournal journal;
     private final RunExecutionStore runStore;
@@ -70,6 +77,7 @@ public final class EventDelivery implements AutoCloseable {
     private final EventDeliveryOptions options;
     private final long streamEpoch;
     private final JournalCatchUpCoordinator catchUpCoordinator;
+    private final AtomicInteger activeSubscriptions = new AtomicInteger();
 
     /**
      * Creates a delivery engine using {@link EventDeliveryOptions#defaults()} and a positive
@@ -116,6 +124,36 @@ public final class EventDelivery implements AutoCloseable {
                         EventDeliveryOptions.DEFAULT_HEARTBEAT_INTERVAL,
                         EventDeliveryOptions.DEFAULT_MAX_SUBSCRIPTION_LIFETIME),
                 streamEpoch);
+    }
+
+    /**
+     * Creates a delivery engine owning a newly generated positive wall-clock stream epoch, with
+     * explicit authoritative state lookup and delivery limits.
+     *
+     * <p>Embedding applications sharing this instance across runtime generations should pass
+     * {@link #streamEpoch()} into {@code AgentRuntime.Builder.streamEpoch(long)} so HTTP headers,
+     * replayed milestones, and live events share one authoritative epoch.
+     *
+     * @param journal durable milestone replay store
+     * @param runStore optional authoritative execution store for lightweight status checks; when
+     *     {@code null}, status checks fall back to {@link RunEventJournal#snapshot(RunKey)}
+     * @param liveChannel transient live event broadcast channel
+     * @param codec shared redacted wire encoder
+     * @param options validated delivery buffer, polling, heartbeat, and max-lifetime limits
+     */
+    public EventDelivery(
+            RunEventJournal journal,
+            RunExecutionStore runStore,
+            LiveEventChannel liveChannel,
+            AgentEventWireCodec codec,
+            EventDeliveryOptions options) {
+        this(
+                journal,
+                runStore,
+                liveChannel,
+                codec,
+                options,
+                Math.max(1L, System.currentTimeMillis()));
     }
 
     /**
@@ -180,9 +218,21 @@ public final class EventDelivery implements AutoCloseable {
         }
     }
 
-    /** Returns the epoch identifier stamped onto replayed frames produced by this delivery instance. */
+    /**
+     * Returns the authoritative stream epoch owned by this delivery instance.
+     *
+     * <p>Replayed journal frames always carry this epoch. Embedding applications that share one
+     * {@code EventDelivery} across runtime generations should pass this value into
+     * {@code AgentRuntime.Builder.streamEpoch(long)} so HTTP response headers, replay frames, and
+     * live frames stay aligned on one epoch.
+     */
     public long streamEpoch() {
         return streamEpoch;
+    }
+
+    /** Returns the number of currently active streaming subscriptions managed by this instance. */
+    public int activeSubscriptionCount() {
+        return activeSubscriptions.get();
     }
 
     /** Returns the validated options governing buffers, polling, heartbeats, and max lifetime. */
@@ -272,6 +322,7 @@ public final class EventDelivery implements AutoCloseable {
         private final ArrayBlockingQueue<LiveRunEvent> queue;
         private final AtomicBoolean active = new AtomicBoolean(true);
         private final AtomicBoolean closed = new AtomicBoolean(false);
+        private final AtomicBoolean counted = new AtomicBoolean(false);
         private final AtomicBoolean gapPending = new AtomicBoolean(false);
         private final AtomicBoolean liveClosed = new AtomicBoolean(false);
         private final AtomicLong pendingCatchUpWatermark = new AtomicLong(-1L);
@@ -280,6 +331,7 @@ public final class EventDelivery implements AutoCloseable {
         private final AtomicReference<AutoCloseable> catchUpHandle = new AtomicReference<>();
         private volatile Thread writerThread;
 
+        private long deadlineNanos;
         private long currentJournalCursor;
         private long lastLiveSequence;
         private boolean sequenceGapChecked;
@@ -305,14 +357,33 @@ public final class EventDelivery implements AutoCloseable {
         private void start() {
             AutoCloseable subHandle = liveChannel.subscribe(runKey, new LiveBufferSubscriber());
             liveHandle.set(subHandle);
-            AutoCloseable pollHandle = catchUpCoordinator.register(runKey, this::onJournalWatermark);
-            catchUpHandle.set(pollHandle);
-            if (closed.get()) {
-                closeQuietly(pollHandle);
+            AutoCloseable pollHandle;
+            try {
+                pollHandle = catchUpCoordinator.register(runKey, this::onJournalWatermark);
+                catchUpHandle.set(pollHandle);
+            } catch (RuntimeException error) {
+                liveHandle.compareAndSet(subHandle, null);
                 closeQuietly(subHandle);
+                throw error;
+            }
+            if (closed.get()) {
+                releaseResources();
                 return;
             }
-            writerThread = Thread.startVirtualThread(this::runLoop);
+            // Account for the subscription before the virtual thread starts so its finally block
+            // can never race ahead of the increment.
+            if (counted.compareAndSet(false, true)) {
+                activeSubscriptions.incrementAndGet();
+            }
+            boolean started = false;
+            try {
+                writerThread = Thread.startVirtualThread(this::runLoop);
+                started = true;
+            } finally {
+                if (!started) {
+                    releaseResources();
+                }
+            }
         }
 
         /** Detaches only this subscriber and interrupts its writer thread without touching the run. */
@@ -321,9 +392,7 @@ public final class EventDelivery implements AutoCloseable {
             if (!closed.compareAndSet(false, true)) {
                 return;
             }
-            active.set(false);
-            closeQuietly(catchUpHandle.getAndSet(null));
-            closeQuietly(liveHandle.getAndSet(null));
+            releaseResources();
             Thread thread = writerThread;
             if (thread != null) {
                 thread.interrupt();
@@ -341,7 +410,7 @@ public final class EventDelivery implements AutoCloseable {
 
         /** Runs replay, O(1) cursor-based live deduplication, and sequential frame emission. */
         private void runLoop() {
-            long deadlineNanos = System.nanoTime() + toNanosSaturating(timeout);
+            deadlineNanos = System.nanoTime() + toNanosSaturating(timeout);
             long heartbeatNanos = toNanosSaturating(heartbeatInterval);
             long nextHeartbeatNanos = System.nanoTime() + heartbeatNanos;
             boolean epochMismatch = initialCursor.streamEpoch() != 0L
@@ -364,6 +433,10 @@ public final class EventDelivery implements AutoCloseable {
                 if (!isRunning()) {
                     return;
                 }
+                if (isDeadlineExpired()) {
+                    completeIfActive();
+                    return;
+                }
 
                 if (epochMismatch) {
                     sendFrame(codec.gapFrame(
@@ -375,6 +448,10 @@ public final class EventDelivery implements AutoCloseable {
                 queue.drainTo(buffered);
                 for (LiveRunEvent liveEvent : buffered) {
                     if (!isRunning()) {
+                        return;
+                    }
+                    if (isDeadlineExpired()) {
+                        completeIfActive();
                         return;
                     }
                     if (processLiveEvent(liveEvent)) {
@@ -394,8 +471,18 @@ public final class EventDelivery implements AutoCloseable {
                 }
 
                 while (isRunning()) {
+                    // Enforce maxSubscriptionLifetime before dequeuing live traffic so continuous
+                    // producers cannot postpone stream expiry indefinitely.
+                    if (isDeadlineExpired()) {
+                        completeIfActive();
+                        return;
+                    }
                     flushPendingGapIfAny();
                     if (catchUpIfAdvanced()) {
+                        completeIfActive();
+                        return;
+                    }
+                    if (isDeadlineExpired()) {
                         completeIfActive();
                         return;
                     }
@@ -447,10 +534,7 @@ public final class EventDelivery implements AutoCloseable {
                     failSafely(error);
                 }
             } finally {
-                active.set(false);
-                closeQuietly(catchUpHandle.getAndSet(null));
-                closeQuietly(liveHandle.getAndSet(null));
-                queue.clear();
+                releaseResources();
             }
         }
 
@@ -463,6 +547,9 @@ public final class EventDelivery implements AutoCloseable {
             int pageSize = options.replayPageSize();
             long targetWatermark = initialTargetWatermark;
             while (isRunning() && currentJournalCursor < targetWatermark) {
+                if (isDeadlineExpired()) {
+                    return true;
+                }
                 List<JournalEvent> page = journal.readAfter(runKey, currentJournalCursor, pageSize);
                 if (page.isEmpty()) {
                     break;
@@ -501,6 +588,9 @@ public final class EventDelivery implements AutoCloseable {
         private boolean replayMissingBefore(long exclusiveUpperBound) throws IOException {
             int pageSize = options.replayPageSize();
             while (isRunning() && currentJournalCursor + 1L < exclusiveUpperBound) {
+                if (isDeadlineExpired()) {
+                    return true;
+                }
                 List<JournalEvent> page = journal.readAfter(runKey, currentJournalCursor, pageSize);
                 if (page.isEmpty()) {
                     break;
@@ -688,16 +778,34 @@ public final class EventDelivery implements AutoCloseable {
             return active.get() && !closed.get() && !Thread.currentThread().isInterrupted();
         }
 
-        /** Marks the delivery inactive and completes the sink exactly once. */
+        /** Returns whether the subscription lifetime deadline has been reached. */
+        private boolean isDeadlineExpired() {
+            return deadlineNanos - System.nanoTime() <= 0L;
+        }
+
+        /** Detaches handles, clears queued events, and decrements the active counter at most once. */
+        private void releaseResources() {
+            active.set(false);
+            closeQuietly(catchUpHandle.getAndSet(null));
+            closeQuietly(liveHandle.getAndSet(null));
+            queue.clear();
+            if (counted.compareAndSet(true, false)) {
+                activeSubscriptions.decrementAndGet();
+            }
+        }
+
+        /** Marks the delivery inactive, releases subscription resources, and completes the sink once. */
         private void completeIfActive() {
             if (active.compareAndSet(true, false)) {
+                releaseResources();
                 sink.complete();
             }
         }
 
-        /** Marks the delivery inactive and reports a transport or unexpected failure once. */
+        /** Marks the delivery inactive, releases subscription resources, and reports failure once. */
         private void failSafely(Throwable error) {
             if (active.compareAndSet(true, false)) {
+                releaseResources();
                 try {
                     sink.fail(error);
                 } catch (RuntimeException ignored) {

@@ -109,6 +109,7 @@ public class JaAgentProperties {
                 .thinkingLevel(model.getThinkingLevel())
                 .temperature(model.getTemperature())
                 .maxTokens(resolvedMaxTokens)
+                .ttftTimeout(model.getTtftTimeout())
                 .maxTurns(maxTurns)
                 .contextBudget(contextBudget)
                 .contextPolicy(contextPolicy)
@@ -367,6 +368,7 @@ public class JaAgentProperties {
         private ThinkingLevel thinkingLevel = ThinkingLevel.OFF;
         private Double temperature;
         private Integer maxTokens;
+        private Duration ttftTimeout;
 
         /** Returns the provider identifier. */
         public String getProvider() {
@@ -459,6 +461,16 @@ public class JaAgentProperties {
             this.maxTokens = maxTokens;
         }
 
+        /** Returns the optional time-to-first-effective-output timeout ({@code null} disables TTFT guard). */
+        public Duration getTtftTimeout() {
+            return ttftTimeout;
+        }
+
+        /** Sets the optional time-to-first-effective-output timeout. */
+        public void setTtftTimeout(Duration ttftTimeout) {
+            this.ttftTimeout = ttftTimeout;
+        }
+
         /** Returns a diagnostic representation with the credential always redacted. */
         @Override
         public String toString() {
@@ -471,6 +483,7 @@ public class JaAgentProperties {
                     + ", thinkingLevel=" + thinkingLevel
                     + ", temperature=" + temperature
                     + ", maxTokens=" + maxTokens
+                    + ", ttftTimeout=" + ttftTimeout
                     + ")";
         }
     }

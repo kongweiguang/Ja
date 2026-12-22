@@ -165,13 +165,24 @@ public abstract class AbstractStreamingProvider implements ModelProvider {
                         failure.addSuppressed(parserError);
                     }
                     failure = finalizeFailure(failure, requestCancellation);
+                    Instant now = Instant.now();
+                    Duration remainingDeadline = remainingDeadline(request, now);
+                    if (remainingDeadline != null
+                            && (remainingDeadline.isZero() || remainingDeadline.isNegative())) {
+                        LOGGER.debug(
+                                "Model request attempt {} failed with {} and deadline is exhausted; not retrying",
+                                attempt,
+                                failure.code());
+                        failTerminal(accumulator, stream, failure, sinkFailure);
+                        return;
+                    }
                     RetryDecision decision = Objects.requireNonNull(
                             retryPolicy.evaluate(new RetryContext(
                                     attempt,
                                     failure,
                                     accumulator.hasEmittedVisibleOutput(),
-                                    null,
-                                    Instant.now())),
+                                    remainingDeadline,
+                                    now)),
                             "retryPolicy.evaluate returned null");
                     if (decision.retry()) {
                         Duration delay = decision.delay();
@@ -199,6 +210,18 @@ public abstract class AbstractStreamingProvider implements ModelProvider {
             closeRegistration(parentRegistration);
             requestCancellation.close();
         }
+    }
+
+    /**
+     * Computes remaining deadline budget relative to {@code now}, or {@code null} when unbounded.
+     *
+     * @param request completion request carrying optional {@link CompletionRequest#DEADLINE_METADATA_KEY}
+     * @param now evaluation timestamp
+     * @return duration until deadline, possibly zero or negative when expired, or {@code null}
+     */
+    private static Duration remainingDeadline(CompletionRequest request, Instant now) {
+        Instant deadline = request.deadline();
+        return deadline == null ? null : Duration.between(now, deadline);
     }
 
     /** Resolves a secret without logging its value or retaining it in the model reference. */

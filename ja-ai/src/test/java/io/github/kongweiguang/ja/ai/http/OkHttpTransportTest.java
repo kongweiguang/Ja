@@ -16,6 +16,9 @@ import io.github.kongweiguang.ja.ai.stream.CancellationTokenSource;
 import io.github.kongweiguang.ja.ai.support.StreamingSseServer;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.SocketAddress;
 import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.time.Duration;
@@ -32,6 +35,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import javax.net.ServerSocketFactory;
 import okhttp3.OkHttpClient;
 import okhttp3.mockwebserver.Dispatcher;
 import okhttp3.mockwebserver.MockResponse;
@@ -297,56 +301,103 @@ class OkHttpTransportTest {
                 .keepAliveDuration(Duration.ZERO).build());
     }
 
-    /** Verifies more than 5 concurrent SSE streams reach the same host simultaneously without blocking. */
+    /** Verifies 64 concurrent SSE streams reach the same host simultaneously without blocking. */
     @Test
     void allowsMoreThanFiveConcurrentSseStreamsToSameHost() throws Exception {
-        int concurrent = 16;
+        int concurrent = 64;
         CountDownLatch allArrived = new CountDownLatch(concurrent);
         AtomicInteger active = new AtomicInteger();
         AtomicInteger peak = new AtomicInteger();
-        server.setDispatcher(new Dispatcher() {
-            @Override
-            public MockResponse dispatch(RecordedRequest request) throws InterruptedException {
-                int current = active.incrementAndGet();
-                peak.accumulateAndGet(current, Math::max);
-                allArrived.countDown();
-                try {
-                    if (!allArrived.await(5, TimeUnit.SECONDS)) {
-                        return new MockResponse().setResponseCode(504).setBody("barrier timeout");
+        OkHttpTransportOptions options = OkHttpTransportOptions.defaults();
+        // MockWebServer.start() hardcodes a listen backlog of 50, which drops or stalls excess
+        // simultaneous loopback SYNs before they reach the dispatcher barrier.
+        try (MockWebServer highBacklogServer = new MockWebServer()) {
+            highBacklogServer.setServerSocketFactory(new HighBacklogServerSocketFactory(256));
+            highBacklogServer.setDispatcher(new Dispatcher() {
+                @Override
+                public MockResponse dispatch(RecordedRequest request) throws InterruptedException {
+                    int current = active.incrementAndGet();
+                    peak.accumulateAndGet(current, Math::max);
+                    allArrived.countDown();
+                    try {
+                        if (!allArrived.await(15, TimeUnit.SECONDS)) {
+                            return new MockResponse().setResponseCode(504).setBody("barrier timeout");
+                        }
+                        return new MockResponse()
+                                .setResponseCode(200)
+                                .setHeader("Content-Type", "text/event-stream")
+                                .setBody("data: ok-" + request.getPath() + "\n\n");
+                    } finally {
+                        active.decrementAndGet();
                     }
-                    return new MockResponse()
-                            .setResponseCode(200)
-                            .setHeader("Content-Type", "text/event-stream")
-                            .setBody("data: ok-" + request.getPath() + "\n\n");
-                } finally {
-                    active.decrementAndGet();
                 }
-            }
-        });
+            });
+            highBacklogServer.start();
 
-        OkHttpTransportOptions options = OkHttpTransportOptions.builder()
-                .maxRequests(32)
-                .maxRequestsPerHost(16)
-                .build();
-        try (OkHttpTransport tuned = new OkHttpTransport(options);
-             ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
-            List<Future<List<String>>> futures = new ArrayList<>();
-            for (int index = 0; index < concurrent; index++) {
-                String path = "/sse/" + index;
-                futures.add(pool.submit(() -> {
-                    List<String> events = new ArrayList<>();
-                    tuned.streamSse(
-                            new HttpRequestSpec(URI.create(server.url(path).toString()), "GET", Map.of(), null),
-                            event -> events.add(event.data()),
-                            CancellationToken.none());
-                    return events;
-                }));
-            }
+            try (OkHttpTransport tuned = new OkHttpTransport(options);
+                 ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+                List<Future<List<String>>> futures = new ArrayList<>();
+                for (int index = 0; index < concurrent; index++) {
+                    String path = "/sse/" + index;
+                    futures.add(pool.submit(() -> {
+                        List<String> events = new ArrayList<>();
+                        tuned.streamSse(
+                                new HttpRequestSpec(
+                                        URI.create(highBacklogServer.url(path).toString()),
+                                        "GET",
+                                        Map.of(),
+                                        null),
+                                event -> events.add(event.data()),
+                                CancellationToken.none());
+                        return events;
+                    }));
+                }
 
-            for (int index = 0; index < concurrent; index++) {
-                assertEquals(List.of("ok-/sse/" + index), futures.get(index).get(10, TimeUnit.SECONDS));
+                for (int index = 0; index < concurrent; index++) {
+                    assertEquals(List.of("ok-/sse/" + index), futures.get(index).get(20, TimeUnit.SECONDS));
+                }
+                assertEquals(concurrent, peak.get());
             }
-            assertEquals(concurrent, peak.get());
+        }
+    }
+
+    /** Raises MockWebServer's listen backlog above its hardcoded default of 50 for high-concurrency tests. */
+    private static final class HighBacklogServerSocketFactory extends ServerSocketFactory {
+        private final int minBacklog;
+
+        private HighBacklogServerSocketFactory(int minBacklog) {
+            this.minBacklog = minBacklog;
+        }
+
+        @Override
+        public ServerSocket createServerSocket() throws IOException {
+            return new ServerSocket() {
+                @Override
+                public void bind(SocketAddress endpoint) throws IOException {
+                    super.bind(endpoint, minBacklog);
+                }
+
+                @Override
+                public void bind(SocketAddress endpoint, int backlog) throws IOException {
+                    super.bind(endpoint, Math.max(backlog, minBacklog));
+                }
+            };
+        }
+
+        @Override
+        public ServerSocket createServerSocket(int port) throws IOException {
+            return new ServerSocket(port, minBacklog);
+        }
+
+        @Override
+        public ServerSocket createServerSocket(int port, int backlog) throws IOException {
+            return new ServerSocket(port, Math.max(backlog, minBacklog));
+        }
+
+        @Override
+        public ServerSocket createServerSocket(int port, int backlog, InetAddress ifAddress)
+                throws IOException {
+            return new ServerSocket(port, Math.max(backlog, minBacklog), ifAddress);
         }
     }
 

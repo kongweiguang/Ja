@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.agent.execution.internal;
 
 import io.github.kongweiguang.ja.agent.run.AgentResult;
 import io.github.kongweiguang.ja.agent.run.RunKey;
+import io.github.kongweiguang.ja.agent.run.RunState;
 import io.github.kongweiguang.ja.agent.store.RunExecutionStore;
 import io.github.kongweiguang.ja.agent.store.RunStatus;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
@@ -70,6 +71,27 @@ public final class RunReconciler {
             Collection<RunKey> runKeys,
             Consumer<ReconciledTerminal> onTerminal,
             Consumer<RunStatus> onCancelRequested) {
+        return reconcile(runKeys, onTerminal, onCancelRequested, null);
+    }
+
+    /**
+     * Reconciles a collection of locally held non-terminal run keys using batched lightweight
+     * status queries, performing zero store IO when {@code runKeys} is empty.
+     *
+     * @param runKeys locally held non-terminal run keys to inspect
+     * @param onTerminal invoked with the resolved durable result when the store reports a terminal
+     *     state
+     * @param onCancelRequested optional callback invoked when a non-terminal run has a persisted
+     *     cancellation intent
+     * @param onSuspendedCheck optional callback invoked for non-terminal {@code SUSPENDED} runs so
+     *     ready batches are resumed even when {@code autoRecovery=false}
+     * @return number of runs reconciled to a terminal state
+     */
+    public int reconcile(
+            Collection<RunKey> runKeys,
+            Consumer<ReconciledTerminal> onTerminal,
+            Consumer<RunStatus> onCancelRequested,
+            Consumer<RunKey> onSuspendedCheck) {
         Objects.requireNonNull(onTerminal, "onTerminal");
         if (runKeys == null || runKeys.isEmpty()) {
             return 0;
@@ -106,6 +128,17 @@ public final class RunReconciler {
                     } catch (RuntimeException error) {
                         LOGGER.debug(
                                 "Cancel-intent reconciliation callback failed for {}: {}",
+                                runKey,
+                                safeMessage(error));
+                    }
+                    continue;
+                }
+                if (status.state() == RunState.SUSPENDED && onSuspendedCheck != null) {
+                    try {
+                        onSuspendedCheck.accept(runKey);
+                    } catch (RuntimeException error) {
+                        LOGGER.debug(
+                                "Suspended-run reconciliation callback failed for {}: {}",
                                 runKey,
                                 safeMessage(error));
                     }

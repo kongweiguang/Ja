@@ -282,6 +282,23 @@ public final class McpExtension implements AgentExtension {
         return List.copyOf(statuses);
     }
 
+    /**
+     * Returns the sum of live cached HTTP sessions across all active
+     * {@link StreamableHttpMcpClient} bindings.
+     */
+    public int activeSessionCount() {
+        if (closed) {
+            return 0;
+        }
+        int total = 0;
+        for (ServerBinding binding : bindings) {
+            if (binding.client() instanceof StreamableHttpMcpClient httpClient) {
+                total += httpClient.activeSessionCount();
+            }
+        }
+        return total;
+    }
+
     /** Starts discovery once; subsequent calls return the current snapshot without duplicate handshakes. */
     public List<McpServerStatus> start() {
         synchronized (refreshLock) {

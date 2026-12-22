@@ -1656,6 +1656,305 @@ public abstract class StoreContract {
         Assertions.assertTrue(store.findOperation(childKey, "op-child").isPresent());
     }
 
+    /**
+     * Verifies a cancelled {@code OUTCOME_UNKNOWN} run transitions cleanly through
+     * {@code OUTCOME_UNKNOWN -> CANCEL_REQUESTED -> CANCELLED} upon final resolution (P1-01).
+     */
+    @Test
+    void cancelledOutcomeUnknownResolvesToCancelRequestedThenCancelled() {
+        SessionKey key = SessionKey.of("s-unk-cancel-conv");
+        store.create(key, "Unknown Cancel", Map.of());
+        RunKey runKey = RunKey.of(key, "r-unk-cancel");
+        ExecutionFence fence = liveFence("owner-1", 1L, 300L);
+        CommitResult started = startRun(
+                key, 0L, null, userEntry("e-1", key, null, 1L, "refund"), runKey, fence, "op-uc");
+        CommitResult running = store.commit(new RunCommit.AdvancePhase(
+                runKey, started.run().revision(), "e-1", fence,
+                ExecutionPhase.CALL_MODEL, RunState.RUNNING,
+                checkpoint(runKey, 1L, ExecutionPhase.CALL_MODEL, "e-1", started.run().profile()),
+                List.of()));
+
+        ToolOrigin mcpOrigin = ToolOrigin.mcp("billing", "refund_order");
+        ToolIntent intent = new ToolIntent(
+                runKey, "b-uc", 0, "tc-uc", "refund_order", JsonObject.empty(), "fp-uc",
+                ReplayPolicy.NEVER, "ek-uc-0", ToolIntentState.PREPARED, 0, fence.generation(),
+                null, null, null, T0, mcpOrigin);
+        CommitResult step = store.commit(new RunCommit.PrepareToolBatch(
+                runKey, running.run().revision(), "e-1", fence, EntryBatch.of(List.of()),
+                List.of(intent), null, RunState.RUNNING, ExecutionPhase.PREPARE_TOOLS,
+                checkpointWithBatch(runKey, 2L, ExecutionPhase.PREPARE_TOOLS, "e-1", "b-uc", started.run().profile()),
+                List.of()));
+        step = store.commit(new RunCommit.RecordToolIntentRunning(
+                runKey, step.run().revision(), "e-1", fence, "b-uc", 0, 1, List.of()));
+        step = store.commit(new RunCommit.CommitToolIntentResult(
+                runKey, step.run().revision(), "e-1", fence, "b-uc", 0,
+                ToolIntentState.OUTCOME_UNKNOWN, null, List.of()));
+        CommitResult unkRun = store.commit(new RunCommit.AdvancePhase(
+                runKey, step.run().revision(), "e-1", fence,
+                ExecutionPhase.EXECUTE_TOOLS, RunState.OUTCOME_UNKNOWN,
+                checkpointWithBatch(runKey, step.run().revision() + 1L, ExecutionPhase.EXECUTE_TOOLS, "e-1", "b-uc", started.run().profile()),
+                List.of()));
+
+        CancelResult cancelRes = store.requestCancel(
+                new CancelRequest(runKey, "op-c-uc", "ops", "cancel after unknown"));
+        Assertions.assertEquals(RunState.OUTCOME_UNKNOWN, cancelRes.state());
+        Assertions.assertTrue(cancelRes.newlyRequested());
+        Assertions.assertFalse(cancelRes.terminal());
+
+        ToolResult confirmed = ToolResult.text("confirmed");
+        ToolIntent resolvedIntent = new ToolIntent(
+                runKey, "b-uc", 0, "tc-uc", "refund_order", JsonObject.empty(), "fp-uc",
+                ReplayPolicy.NEVER, "ek-uc-0", ToolIntentState.SUCCEEDED, 1, fence.generation(),
+                confirmed, "ops", "verified ledger", T0, mcpOrigin);
+        StoredRun cancelledUnknown = store.findRun(runKey).orElseThrow();
+        RunTransitionRules.OutcomeResolutionPlan plan = RunTransitionRules.planOutcomeResolution(
+                cancelledUnknown, List.of(resolvedIntent), OutcomeDisposition.CONFIRM_SUCCEEDED);
+        Assertions.assertEquals(RunState.CANCEL_REQUESTED, plan.targetState());
+        Assertions.assertEquals(ExecutionPhase.FINALIZE_RUN, plan.nextPhase());
+
+        OutcomeResolutionRequest resolution = new OutcomeResolutionRequest(
+                runKey, "b-uc", 0, unkRun.run().revision(),
+                OutcomeDisposition.CONFIRM_SUCCEEDED, "ops", "verified ledger", "op-res-uc", confirmed);
+        ExecutionFence placeholder = new ExecutionFence("ops", 0L, T0);
+        CommitResult afterResolve = store.commit(new RunCommit.ResolveUnknownOutcome(
+                runKey, unkRun.run().revision(), "e-1", placeholder,
+                resolution, resolvedIntent, plan.targetState(), plan.nextPhase(),
+                checkpointWithBatch(runKey, unkRun.run().revision() + 1L, plan.nextPhase(), "e-1", "b-uc", started.run().profile()),
+                List.of(draft("tool.outcome_resolved", "e-1"))));
+        Assertions.assertEquals(RunState.CANCEL_REQUESTED, afterResolve.run().state());
+        Assertions.assertEquals(ExecutionPhase.FINALIZE_RUN, afterResolve.run().phase());
+        Assertions.assertTrue(afterResolve.run().isCancelRequested());
+        Assertions.assertEquals("op-c-uc", afterResolve.run().cancellation().operationKey());
+        Assertions.assertNull(afterResolve.run().fence());
+        Assertions.assertEquals(
+                ToolIntentState.SUCCEEDED, store.findIntents(runKey, "b-uc").getFirst().state());
+
+        // Reclaim the CANCEL_REQUESTED run and finish convergence cleanly into CANCELLED.
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+        ExecutionFence cleanupFence = store.claim(runKey, "owner-cleanup", now, now.plusSeconds(300L))
+                .orElseThrow();
+        CommitResult finished = finishRun(
+                afterResolve, cleanupFence, EntryBatch.of(List.of()), "e-1", RunState.CANCELLED);
+        Assertions.assertEquals(RunState.CANCELLED, finished.run().state());
+        Assertions.assertNull(finished.session().activeRunId());
+        Assertions.assertTrue(store.findCheckpoint(runKey).isEmpty());
+        Assertions.assertEquals("op-c-uc", finished.run().cancellation().operationKey());
+    }
+
+    /**
+     * Verifies {@code admitChildRun} rejects a {@code RUNNING} parent carrying a durable
+     * {@code CancellationIntent} without creating any child session or run record (P1-04).
+     */
+    @Test
+    void admitChildRunRejectsCancelledRunningParent() {
+        SessionKey parentKey = SessionKey.of("s-parent-cancel");
+        store.create(parentKey, "Parent Cancel", Map.of());
+        RunKey parentRun = RunKey.of(parentKey, "r-parent-cancel");
+        ExecutionFence parentFence = liveFence("owner-1", 1L, 300L);
+        CommitResult parentStarted = startRun(
+                parentKey, 0L, null, userEntry("p-1", parentKey, null, 1L, "delegate"),
+                parentRun, parentFence, "op-pc-1");
+        store.commit(new RunCommit.AdvancePhase(
+                parentRun, parentStarted.run().revision(), "p-1", parentFence,
+                ExecutionPhase.CALL_MODEL, RunState.RUNNING,
+                checkpoint(parentRun, 1L, ExecutionPhase.CALL_MODEL, "p-1", parentStarted.run().profile()),
+                List.of()));
+
+        CancelResult cancelled = store.requestCancel(
+                new CancelRequest(parentRun, "op-pc-stop", "alice", "stop parent"));
+        Assertions.assertEquals(RunState.RUNNING, cancelled.state());
+        Assertions.assertTrue(store.findRun(parentRun).orElseThrow().isCancelRequested());
+
+        SessionKey childKey = SessionKey.of("s-child-rejected");
+        ChildRunAdmission admission = prepareChildAdmission(
+                parentRun,
+                parentStarted.run().profile(),
+                2,
+                childKey,
+                "r-child-rejected",
+                "op-child-rejected",
+                "fp-child-rejected",
+                parentFence);
+        Assertions.assertThrows(SessionConflictException.class, () -> store.admitChildRun(admission));
+        Assertions.assertTrue(store.findChildren(parentRun).isEmpty());
+        Assertions.assertTrue(store.find(childKey).isEmpty());
+    }
+
+    /**
+     * Verifies {@code requestCancel} appends canonical {@code run.cancel_requested} and
+     * {@code run.cancelled} journal events across live leased and unowned convergence paths (P1-07C).
+     */
+    @Test
+    void requestCancelAppendsCanonicalJournalEvents() {
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+
+        // 1. Live leased RUNNING run records a single canonical run.cancel_requested event.
+        SessionKey liveSession = new SessionKey("t-cancel-ev", "u-1", "s-live-ev");
+        store.create(liveSession, "Live Cancel Event", Map.of());
+        RunKey liveRun = RunKey.of(liveSession, "r-live-ev");
+        ExecutionFence liveFence = new ExecutionFence("owner-live", 1L, now.plusSeconds(300L));
+        CommitResult started = startRun(
+                liveSession, 0L, null, userEntry("e-live", liveSession, null, 1L, "run"),
+                liveRun, liveFence, "op-live-ev");
+        store.commit(new RunCommit.AdvancePhase(
+                liveRun, started.run().revision(), "e-live", liveFence,
+                ExecutionPhase.CALL_MODEL, RunState.RUNNING,
+                checkpoint(liveRun, 1L, ExecutionPhase.CALL_MODEL, "e-live", started.run().profile()),
+                List.of()));
+
+        store.requestCancel(new CancelRequest(liveRun, "op-c-live", "alice", "stop live"));
+        store.requestCancel(new CancelRequest(liveRun, "op-c-live-dup", "bob", "duplicate"));
+        List<JournalEvent> liveEvents = store.readAfter(liveRun, 0L, 100).stream()
+                .filter(event -> RunTransitionRules.EVENT_RUN_CANCEL_REQUESTED.equals(event.eventType()))
+                .toList();
+        Assertions.assertEquals(1, liveEvents.size());
+        Assertions.assertEquals("op-c-live", liveEvents.getFirst().payload().getString("operationKey"));
+        Assertions.assertEquals("alice", liveEvents.getFirst().payload().getString("actor"));
+        Assertions.assertEquals("stop live", liveEvents.getFirst().payload().getString("reason"));
+        Assertions.assertEquals(RunState.RUNNING.name(), liveEvents.getFirst().payload().getString("state"));
+
+        // 2. Unowned expired-lease ACCEPTED run converges directly and appends run.cancelled.
+        SessionKey accSession = new SessionKey("t-cancel-ev", "u-1", "s-acc-ev");
+        store.create(accSession, "Accepted Cancel Event", Map.of());
+        RunKey accRun = RunKey.of(accSession, "r-acc-ev");
+        ExecutionFence expired = new ExecutionFence("dead-owner", 1L, now.minusSeconds(10L));
+        startRun(accSession, 0L, null, userEntry("e-acc", accSession, null, 1L, "wait"),
+                accRun, expired, "op-acc-ev");
+
+        CancelResult accCancelled = store.requestCancel(
+                new CancelRequest(accRun, "op-c-acc", "bob", "never started"));
+        Assertions.assertTrue(accCancelled.terminal());
+        List<JournalEvent> accEvents = store.readAfter(accRun, 0L, 100).stream()
+                .filter(event -> RunTransitionRules.EVENT_RUN_CANCELLED.equals(event.eventType()))
+                .toList();
+        Assertions.assertEquals(1, accEvents.size());
+        Assertions.assertEquals("op-c-acc", accEvents.getFirst().payload().getString("operationKey"));
+        Assertions.assertEquals("bob", accEvents.getFirst().payload().getString("actor"));
+        Assertions.assertEquals("never started", accEvents.getFirst().payload().getString("reason"));
+        Assertions.assertEquals(RunState.CANCELLED.name(), accEvents.getFirst().payload().getString("state"));
+
+        // 3. Unowned SUSPENDED run converges directly and appends run.cancelled.
+        SessionKey suspSession = new SessionKey("t-cancel-ev", "u-1", "s-susp-ev");
+        store.create(suspSession, "Suspended Cancel Event", Map.of());
+        RunKey suspRun = RunKey.of(suspSession, "r-susp-ev");
+        CommitResult suspStarted = startRun(
+                suspSession, 0L, null, userEntry("e-susp", suspSession, null, 1L, "approve"),
+                suspRun, liveFence, "op-susp-ev");
+        CommitResult suspRunning = store.commit(new RunCommit.AdvancePhase(
+                suspRun, suspStarted.run().revision(), "e-susp", liveFence,
+                ExecutionPhase.CALL_MODEL, RunState.RUNNING,
+                checkpoint(suspRun, 1L, ExecutionPhase.CALL_MODEL, "e-susp", suspStarted.run().profile()),
+                List.of()));
+        ToolIntent intent = new ToolIntent(
+                suspRun, "b-susp-ev", 0, "tc-sev", "refund_order", JsonObject.empty(), "fp-sev",
+                ReplayPolicy.NEVER, "ek-sev-0", ToolIntentState.PREPARED, 0, liveFence.generation(),
+                null, null, null, T0);
+        SuspensionBatch batch = new SuspensionBatch(
+                "b-susp-ev", suspRun, 0L, SuspensionState.OPEN,
+                List.of(approvalItem("item-sev", 0, intent.intentId(), "tc-sev", now.plusSeconds(300L))),
+                T0, null);
+        store.commit(new RunCommit.PrepareToolBatch(
+                suspRun, suspRunning.run().revision(), "e-susp", liveFence, EntryBatch.of(List.of()),
+                List.of(intent), batch, RunState.SUSPENDED, ExecutionPhase.PREPARE_TOOLS,
+                checkpointWithBatch(suspRun, 2L, ExecutionPhase.PREPARE_TOOLS, "e-susp", "b-susp-ev", suspStarted.run().profile()),
+                List.of()));
+
+        CancelResult suspCancelled = store.requestCancel(
+                new CancelRequest(suspRun, "op-c-susp", "carol", "abort wait"));
+        Assertions.assertTrue(suspCancelled.terminal());
+        List<JournalEvent> suspEvents = store.readAfter(suspRun, 0L, 100).stream()
+                .filter(event -> RunTransitionRules.EVENT_RUN_CANCELLED.equals(event.eventType()))
+                .toList();
+        Assertions.assertEquals(1, suspEvents.size());
+        Assertions.assertEquals("op-c-susp", suspEvents.getFirst().payload().getString("operationKey"));
+        Assertions.assertEquals("carol", suspEvents.getFirst().payload().getString("actor"));
+        Assertions.assertEquals("abort wait", suspEvents.getFirst().payload().getString("reason"));
+        Assertions.assertEquals(RunState.CANCELLED.name(), suspEvents.getFirst().payload().getString("state"));
+    }
+
+    /**
+     * Verifies {@code purgeArchivedSessionsBefore} skips protected oldest candidates without
+     * starving newer eligible sessions when {@code batchSize == 1}, and treats children archived
+     * at or after {@code cutoff} as protective across all stores (P1-13).
+     */
+    @Test
+    void purgeArchivedSessionsBeforeSkipsProtectedOldestWithoutStarvation() {
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+        Instant oldestArchived = now.minusSeconds(7200L);
+        Instant newerArchived = now.minusSeconds(3600L);
+        Instant cutoff = now.minusSeconds(600L);
+        Instant postCutoffArchived = cutoff.plusSeconds(60L);
+        ExecutionFence live = new ExecutionFence("owner-1", 1L, now.plusSeconds(300L));
+
+        // 1. Oldest archived parent protected by a child archived strictly after cutoff.
+        SessionKey postCutoffParent = new SessionKey("t-ret-ns", "u-1", "s-parent-post");
+        store.create(postCutoffParent, "post-cutoff parent", Map.of());
+        CommitResult postParentStarted = startRun(
+                postCutoffParent, 0L, null, userEntry("p-1", postCutoffParent, null, 1L, "par"),
+                RunKey.of(postCutoffParent, "r-parent-post"), live, "op-parent-post");
+        SessionKey postCutoffChild = new SessionKey("t-ret-ns", "u-1", "s-child-post");
+        CommitResult postChildStarted = store.admitChildRun(prepareChildAdmission(
+                postParentStarted.run().key(),
+                postParentStarted.run().profile(),
+                2,
+                postCutoffChild,
+                "r-child-post",
+                "op-child-post",
+                "fp-child-post",
+                live)).orElseThrow();
+        finishRun(postChildStarted, live, EntryBatch.of(List.of()),
+                postChildStarted.session().tipEntryId(), RunState.COMPLETED);
+        finishRun(postParentStarted, live, EntryBatch.of(List.of()), "p-1", RunState.COMPLETED);
+        store.archive(postCutoffChild, postCutoffArchived);
+        store.archive(postCutoffParent, oldestArchived);
+
+        // 2. Newer eligible archived session must NOT be starved behind postCutoffParent.
+        SessionKey eligible = new SessionKey("t-ret-ns", "u-1", "s-eligible-newer");
+        store.create(eligible, "eligible newer", Map.of());
+        CommitResult eligibleStarted = startRun(
+                eligible, 0L, null, userEntry("e-el", eligible, null, 1L, "el"),
+                RunKey.of(eligible, "r-el-newer"), live, "op-el-newer");
+        finishRun(eligibleStarted, live, EntryBatch.of(List.of()), "e-el", RunState.COMPLETED);
+        store.archive(eligible, newerArchived);
+
+        RetentionBatchResult firstPass = store.purgeArchivedSessionsBefore(cutoff, 1);
+        Assertions.assertEquals(1, firstPass.purged());
+        Assertions.assertTrue(firstPass.skipped() >= 1);
+        Assertions.assertTrue(firstPass.inspected() >= 2);
+        Assertions.assertTrue(store.find(eligible).isEmpty());
+        Assertions.assertTrue(store.find(postCutoffParent).isPresent());
+        Assertions.assertTrue(store.find(postCutoffChild).isPresent());
+
+        // 3. Exact boundary: child archived exactly at cutoff (>= cutoff) still protects its parent.
+        SessionKey boundaryParent = new SessionKey("t-ret-ns", "u-1", "s-parent-eq");
+        store.create(boundaryParent, "boundary parent", Map.of());
+        CommitResult boundaryParentStarted = startRun(
+                boundaryParent, 0L, null, userEntry("p-1", boundaryParent, null, 1L, "par"),
+                RunKey.of(boundaryParent, "r-parent-eq"), live, "op-parent-eq");
+        SessionKey boundaryChild = new SessionKey("t-ret-ns", "u-1", "s-child-eq");
+        CommitResult boundaryChildStarted = store.admitChildRun(prepareChildAdmission(
+                boundaryParentStarted.run().key(),
+                boundaryParentStarted.run().profile(),
+                2,
+                boundaryChild,
+                "r-child-eq",
+                "op-child-eq",
+                "fp-child-eq",
+                live)).orElseThrow();
+        finishRun(boundaryChildStarted, live, EntryBatch.of(List.of()),
+                boundaryChildStarted.session().tipEntryId(), RunState.COMPLETED);
+        finishRun(boundaryParentStarted, live, EntryBatch.of(List.of()), "p-1", RunState.COMPLETED);
+        store.archive(boundaryChild, cutoff);
+        store.archive(boundaryParent, oldestArchived.plusSeconds(60L));
+
+        RetentionBatchResult secondPass = store.purgeArchivedSessionsBefore(cutoff, 1);
+        Assertions.assertEquals(0, secondPass.purged());
+        Assertions.assertTrue(secondPass.skipped() >= 2);
+        Assertions.assertTrue(store.find(postCutoffParent).isPresent());
+        Assertions.assertTrue(store.find(boundaryParent).isPresent());
+        Assertions.assertTrue(store.find(boundaryChild).isPresent());
+    }
+
     /** Starts a run using the contract's canonical profile and initial checkpoint fixtures. */
     private CommitResult startRun(
             SessionKey key,

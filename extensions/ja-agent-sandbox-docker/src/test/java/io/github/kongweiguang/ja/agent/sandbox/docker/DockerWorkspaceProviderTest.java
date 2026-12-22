@@ -15,6 +15,7 @@ import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
 import io.github.kongweiguang.ja.agent.workspace.Workspace;
 import io.github.kongweiguang.ja.agent.workspace.WorkspaceException;
 import io.github.kongweiguang.ja.agent.workspace.WorkspacePolicy;
+import io.github.kongweiguang.ja.agent.workspace.command.CommandRequest;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
@@ -23,9 +24,14 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -395,15 +401,247 @@ class DockerWorkspaceProviderTest {
                 .build();
         try (DockerWorkspaceProvider provider = new DockerWorkspaceProvider(options, fake, clock::get)) {
             Workspace wsA = provider.acquire(context("t1", "u1", "sA"), CancellationToken.none());
+            assertEquals(1, provider.activeContainerCount());
             clock.addAndGet(Duration.ofSeconds(20L).toNanos());
-            Workspace wsB = provider.acquire(context("t1", "u1", "sB"), CancellationToken.none());
 
-            // wsA is actively held, so neither TTL nor maxReusableContainers=1 may evict it.
+            // wsA is actively held, so neither TTL nor maxReusableContainers=1 may evict it,
+            // and acquiring another session must be rejected cleanly without exceeding the cap.
+            WorkspaceException capErr = assertThrows(
+                    WorkspaceException.class,
+                    () -> provider.acquire(context("t1", "u1", "sB"), CancellationToken.none()));
+            assertEquals(JaErrorCode.INVALID_ARGUMENT, capErr.errorCode());
+            assertEquals(1, ids.get());
+            assertEquals(1, provider.activeContainerCount());
             assertFalse(calls.contains(List.of("docker", "rm", "-f", "ref-cid-1")));
             wsA.close();
-            // Once wsA is released, it is expired/over-capacity and evicted immediately.
+            // Once wsA is released, it is expired and evicted immediately.
             assertTrue(calls.contains(List.of("docker", "rm", "-f", "ref-cid-1")));
+            assertEquals(0, provider.activeContainerCount());
+        }
+
+        calls.clear();
+        ids.set(0);
+        DockerSandboxOptions twoCap = DockerSandboxOptions.builder("alpine:3.20")
+                .maxReusableContainers(2)
+                .containerIdleTtl(Duration.ofSeconds(10L))
+                .build();
+        try (DockerWorkspaceProvider provider = new DockerWorkspaceProvider(twoCap, fake, clock::get)) {
+            Workspace wsA = provider.acquire(context("t1", "u1", "sA"), CancellationToken.none());
+            clock.addAndGet(Duration.ofSeconds(20L).toNanos());
+            Workspace wsB = provider.acquire(context("t1", "u1", "sB"), CancellationToken.none());
+            assertEquals(2, provider.activeContainerCount());
+            // wsA is actively held, so TTL expiration must not evict it while open.
+            assertFalse(calls.contains(List.of("docker", "rm", "-f", "ref-cid-1")));
+            wsA.close();
+            assertTrue(calls.contains(List.of("docker", "rm", "-f", "ref-cid-1")));
+            assertEquals(1, provider.activeContainerCount());
             wsB.close();
+        }
+    }
+
+    @Test
+    void capacityLimitEnforcedWhenAllContainersActiveAndReleasedOnFailedCreateOrRemoval() {
+        AtomicInteger runCount = new AtomicInteger();
+        AtomicBoolean failNextRun = new AtomicBoolean(false);
+        AtomicBoolean failNextRm = new AtomicBoolean(false);
+        DockerCliRunner fake = (argv, stdin, timeout, maxBytes, cancel) -> {
+            if ("run".equals(argv.get(1))) {
+                if (failNextRun.getAndSet(false)) {
+                    return new DockerCliRunner.DockerCliResult(
+                            1,
+                            new byte[0],
+                            "image pull failed".getBytes(StandardCharsets.UTF_8),
+                            false,
+                            false,
+                            Duration.ZERO);
+                }
+                String out = "cap-cid-" + runCount.incrementAndGet() + "\n";
+                return new DockerCliRunner.DockerCliResult(
+                        0, out.getBytes(StandardCharsets.UTF_8), new byte[0], false, false, Duration.ZERO);
+            }
+            if ("rm".equals(argv.get(1)) && failNextRm.getAndSet(false)) {
+                return new DockerCliRunner.DockerCliResult(
+                        1,
+                        new byte[0],
+                        "cannot connect to the docker daemon".getBytes(StandardCharsets.UTF_8),
+                        false,
+                        false,
+                        Duration.ZERO);
+            }
+            return new DockerCliRunner.DockerCliResult(
+                    0, new byte[0], new byte[0], false, false, Duration.ZERO);
+        };
+
+        DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20")
+                .maxReusableContainers(2)
+                .build();
+        try (DockerWorkspaceProvider provider = new DockerWorkspaceProvider(options, fake)) {
+            assertEquals(0, provider.activeContainerCount());
+
+            // Failed creation releases its reserved capacity slot.
+            failNextRun.set(true);
+            assertThrows(
+                    WorkspaceException.class,
+                    () -> provider.acquire(context("t1", "u1", "s-fail"), CancellationToken.none()));
+            assertEquals(0, provider.activeContainerCount());
+
+            Workspace ws1 = provider.acquire(context("t1", "u1", "s1"), CancellationToken.none());
+            Workspace ws2 = provider.acquire(context("t1", "u1", "s2"), CancellationToken.none());
+            assertEquals(2, provider.activeContainerCount());
+            assertEquals(2, runCount.get());
+
+            // Both containers active -> third session rejected without invoking docker run.
+            WorkspaceException exhausted = assertThrows(
+                    WorkspaceException.class,
+                    () -> provider.acquire(context("t1", "u1", "s3"), CancellationToken.none()));
+            assertEquals(JaErrorCode.INVALID_ARGUMENT, exhausted.errorCode());
+            assertEquals(2, runCount.get());
+            assertEquals(2, provider.activeContainerCount());
+
+            // Closing ws1 makes it idle; unconfirmed removal retains capacity and blocks s3.
+            ws1.close();
+            failNextRm.set(true);
+            assertThrows(
+                    WorkspaceException.class,
+                    () -> provider.acquire(context("t1", "u1", "s3"), CancellationToken.none()));
+            assertEquals(2, runCount.get());
+            assertEquals(2, provider.activeContainerCount());
+
+            ws2.close();
+            provider.close();
+            assertEquals(1, provider.activeContainerCount());
+        }
+    }
+
+    @Test
+    void concurrentDistinctSessionCreationsCannotExceedMaxReusableContainers() throws Exception {
+        int maxContainers = 2;
+        int totalThreads = 6;
+        CountDownLatch startGate = new CountDownLatch(1);
+        CountDownLatch twoEnteredRun = new CountDownLatch(maxContainers);
+        CountDownLatch releaseRun = new CountDownLatch(1);
+        AtomicInteger inFlightRuns = new AtomicInteger();
+        AtomicInteger peakInFlightRuns = new AtomicInteger();
+        AtomicInteger totalRuns = new AtomicInteger();
+
+        DockerCliRunner fake = (argv, stdin, timeout, maxBytes, cancel) -> {
+            if ("run".equals(argv.get(1))) {
+                int current = inFlightRuns.incrementAndGet();
+                peakInFlightRuns.accumulateAndGet(current, Math::max);
+                int id = totalRuns.incrementAndGet();
+                twoEnteredRun.countDown();
+                try {
+                    releaseRun.await(5L, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    inFlightRuns.decrementAndGet();
+                }
+                String out = "conc-cid-" + id + "\n";
+                return new DockerCliRunner.DockerCliResult(
+                        0, out.getBytes(StandardCharsets.UTF_8), new byte[0], false, false, Duration.ZERO);
+            }
+            return new DockerCliRunner.DockerCliResult(
+                    0, new byte[0], new byte[0], false, false, Duration.ZERO);
+        };
+
+        DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20")
+                .maxReusableContainers(maxContainers)
+                .build();
+        List<Workspace> acquired = new CopyOnWriteArrayList<>();
+        AtomicInteger rejected = new AtomicInteger();
+        ExecutorService pool = Executors.newFixedThreadPool(totalThreads);
+        try (DockerWorkspaceProvider provider = new DockerWorkspaceProvider(options, fake)) {
+            List<Future<?>> futures = new ArrayList<>();
+            for (int i = 0; i < totalThreads; i++) {
+                String sessionId = "sess-" + i;
+                futures.add(pool.submit(() -> {
+                    try {
+                        startGate.await(5L, TimeUnit.SECONDS);
+                        acquired.add(provider.acquire(context("t1", "u1", sessionId), CancellationToken.none()));
+                    } catch (WorkspaceException error) {
+                        assertEquals(JaErrorCode.INVALID_ARGUMENT, error.errorCode());
+                        rejected.incrementAndGet();
+                    } catch (InterruptedException error) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(error);
+                    }
+                }));
+            }
+            startGate.countDown();
+            assertTrue(twoEnteredRun.await(5L, TimeUnit.SECONDS));
+            releaseRun.countDown();
+            for (Future<?> future : futures) {
+                future.get(5L, TimeUnit.SECONDS);
+            }
+
+            assertEquals(maxContainers, peakInFlightRuns.get());
+            assertEquals(maxContainers, totalRuns.get());
+            assertEquals(maxContainers, acquired.size());
+            assertEquals(totalThreads - maxContainers, rejected.get());
+            assertEquals(maxContainers, provider.activeContainerCount());
+
+            for (Workspace ws : acquired) {
+                ws.close();
+            }
+            provider.close();
+            assertEquals(0, provider.activeContainerCount());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void daemonDisconnectTaintsReusableContainerAndTracksDetachedActiveCount() {
+        List<List<String>> calls = new CopyOnWriteArrayList<>();
+        AtomicInteger ids = new AtomicInteger();
+        DockerCliRunner fake = (argv, stdin, timeout, maxBytes, cancel) -> {
+            calls.add(List.copyOf(argv));
+            if ("run".equals(argv.get(1))) {
+                String out = "disc-cid-" + ids.incrementAndGet() + "\n";
+                return new DockerCliRunner.DockerCliResult(
+                        0, out.getBytes(StandardCharsets.UTF_8), new byte[0], false, false, Duration.ZERO);
+            }
+            if ("exec".equals(argv.get(1))) {
+                return new DockerCliRunner.DockerCliResult(
+                        125,
+                        new byte[0],
+                        "Cannot connect to the Docker daemon".getBytes(StandardCharsets.UTF_8),
+                        false,
+                        false,
+                        Duration.ofMillis(10L));
+            }
+            return new DockerCliRunner.DockerCliResult(
+                    0, new byte[0], new byte[0], false, false, Duration.ZERO);
+        };
+
+        DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20")
+                .maxReusableContainers(1)
+                .build();
+        try (DockerWorkspaceProvider provider = new DockerWorkspaceProvider(options, fake)) {
+            Workspace ws1 = provider.acquire(context("t1", "u1", "s-disc"), CancellationToken.none());
+            CompletionException err = assertThrows(
+                    CompletionException.class,
+                    () -> ws1.commands().orElseThrow()
+                            .execute(new CommandRequest(List.of("echo", "hi"), "", null, "ek-disc"),
+                                    CancellationToken.none())
+                            .toCompletableFuture()
+                            .join());
+            assertTrue(err.getCause() instanceof ToolOutcomeUnknownException);
+            // Still accounted for while open even though detached from cache.
+            assertEquals(1, provider.activeContainerCount());
+            assertFalse(calls.contains(List.of("docker", "rm", "-f", "disc-cid-1")));
+            assertThrows(
+                    WorkspaceException.class,
+                    () -> provider.acquire(context("t1", "u1", "s-other"), CancellationToken.none()));
+
+            ws1.close();
+            assertTrue(calls.contains(List.of("docker", "rm", "-f", "disc-cid-1")));
+            assertEquals(0, provider.activeContainerCount());
+
+            try (Workspace ws2 = provider.acquire(context("t1", "u1", "s-disc"), CancellationToken.none())) {
+                assertEquals("disc-cid-2", ((DockerWorkspace) ws2).containerId());
+            }
         }
     }
 

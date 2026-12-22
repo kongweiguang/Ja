@@ -44,6 +44,7 @@ import java.util.Objects;
  * @param sseMaxTimeout positive maximum SSE subscription lifetime
  * @param temperature optional default sampling temperature (finite and {@code >= 0.0} when set)
  * @param httpOptions non-null OkHttp transport tuning and timeout configuration
+ * @param ttftTimeout optional time-to-first-effective-output timeout (strictly positive when set)
  */
 public record RuntimeSettings(
         String model,
@@ -67,10 +68,63 @@ public record RuntimeSettings(
         Duration sseHeartbeatInterval,
         Duration sseMaxTimeout,
         Double temperature,
-        OkHttpTransportOptions httpOptions) {
+        OkHttpTransportOptions httpOptions,
+        Duration ttftTimeout) {
     /**
-     * Backward-compatible constructor defaulting {@code temperature} to {@code null} and
-     * {@code httpOptions} to {@link OkHttpTransportOptions#defaults()}.
+     * Backward-compatible constructor defaulting {@code ttftTimeout} to {@code null}.
+     */
+    public RuntimeSettings(
+            String model,
+            String baseUrl,
+            String apiKey,
+            String apiProtocol,
+            String systemPrompt,
+            ThinkingLevel thinkingLevel,
+            int maxTokens,
+            int maxTurns,
+            ContextBudget contextBudget,
+            ContextPolicy contextPolicy,
+            RunBudget runBudget,
+            ToolExecutionPolicy toolExecutionPolicy,
+            LoopGuardPolicy loopGuardPolicy,
+            PromptCachePolicy promptCachePolicy,
+            ExecutionAdmissionPolicy admissionPolicy,
+            Duration shutdownTimeout,
+            Duration executingClaimLease,
+            int sseBufferSize,
+            Duration sseHeartbeatInterval,
+            Duration sseMaxTimeout,
+            Double temperature,
+            OkHttpTransportOptions httpOptions) {
+        this(
+                model,
+                baseUrl,
+                apiKey,
+                apiProtocol,
+                systemPrompt,
+                thinkingLevel,
+                maxTokens,
+                maxTurns,
+                contextBudget,
+                contextPolicy,
+                runBudget,
+                toolExecutionPolicy,
+                loopGuardPolicy,
+                promptCachePolicy,
+                admissionPolicy,
+                shutdownTimeout,
+                executingClaimLease,
+                sseBufferSize,
+                sseHeartbeatInterval,
+                sseMaxTimeout,
+                temperature,
+                httpOptions,
+                null);
+    }
+
+    /**
+     * Backward-compatible constructor defaulting {@code temperature} and {@code ttftTimeout} to
+     * {@code null}, and {@code httpOptions} to {@link OkHttpTransportOptions#defaults()}.
      */
     public RuntimeSettings(
             String model,
@@ -150,6 +204,9 @@ public record RuntimeSettings(
             throw JaException.invalidArgument("temperature must be finite and >= 0.0");
         }
         Objects.requireNonNull(httpOptions, "httpOptions");
+        if (ttftTimeout != null && (ttftTimeout.isZero() || ttftTimeout.isNegative())) {
+            throw JaException.invalidArgument("ttftTimeout must be positive");
+        }
     }
 
     /** Returns validated defaults suitable for local tests and thin starter fallbacks. */
@@ -186,7 +243,8 @@ public record RuntimeSettings(
                 .sseHeartbeatInterval(sseHeartbeatInterval)
                 .sseMaxTimeout(sseMaxTimeout)
                 .temperature(temperature)
-                .httpOptions(httpOptions);
+                .httpOptions(httpOptions)
+                .ttftTimeout(ttftTimeout);
     }
 
     /** Redacts {@link #apiKey()} so diagnostic logs never expose credentials. */
@@ -207,6 +265,7 @@ public record RuntimeSettings(
                 + ", sseHeartbeatInterval=" + sseHeartbeatInterval
                 + ", sseMaxTimeout=" + sseMaxTimeout
                 + ", httpOptions=" + httpOptions
+                + ", ttftTimeout=" + ttftTimeout
                 + "]";
     }
 
@@ -262,6 +321,7 @@ public record RuntimeSettings(
         private Duration sseMaxTimeout = Duration.ofMinutes(10);
         private Double temperature;
         private OkHttpTransportOptions httpOptions = OkHttpTransportOptions.defaults();
+        private Duration ttftTimeout;
 
         /** Sets the optional default model identifier. */
         public Builder model(String value) {
@@ -395,6 +455,12 @@ public record RuntimeSettings(
             return this;
         }
 
+        /** Sets the optional time-to-first-effective-output timeout ({@code null} disables TTFT guard). */
+        public Builder ttftTimeout(Duration value) {
+            ttftTimeout = value;
+            return this;
+        }
+
         /** Builds an immutable validated {@link RuntimeSettings} snapshot. */
         public RuntimeSettings build() {
             ContextPolicy resolvedPolicy = contextPolicy != null
@@ -422,7 +488,8 @@ public record RuntimeSettings(
                     sseHeartbeatInterval,
                     sseMaxTimeout,
                     temperature,
-                    httpOptions);
+                    httpOptions,
+                    ttftTimeout);
         }
     }
 }

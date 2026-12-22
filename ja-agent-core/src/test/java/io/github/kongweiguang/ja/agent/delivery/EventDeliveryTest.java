@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.agent.delivery;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
@@ -26,6 +27,7 @@ import io.github.kongweiguang.ja.ai.model.StopReason;
 import io.github.kongweiguang.ja.ai.model.TextContent;
 import io.github.kongweiguang.ja.ai.model.Usage;
 import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
+import java.io.IOException;
 import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.time.Instant;
@@ -37,7 +39,9 @@ import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
@@ -368,6 +372,239 @@ class EventDeliveryTest {
         }
         Duration elapsed = Duration.ofNanos(System.nanoTime() - startNanos);
         assertTrue(elapsed.compareTo(Duration.ofSeconds(2)) < 0, "Expected clamped lifetime, got " + elapsed);
+    }
+
+    /** A durable {@code run.cancelled} milestone closes the replay stream as terminal. */
+    @Test
+    void runCancelledJournalMilestoneClosesStreamAsTerminal() throws Exception {
+        FakeJournal journal = new FakeJournal(RunState.CANCELLED);
+        journal.append(RUN_KEY, "run.started");
+        journal.append(RUN_KEY, "run.cancelled");
+        journal.append(RUN_KEY, "turn.started");
+
+        InMemoryLiveEventChannel channel = new InMemoryLiveEventChannel();
+        AgentEventWireCodec codec = new AgentEventWireCodec(JSON_CODEC);
+        RecordingSink sink = new RecordingSink();
+
+        try (EventDelivery delivery = new EventDelivery(
+                journal, stubRunStore(journal), channel, codec, EventDeliveryOptions.defaults());
+                DeliverySubscription ignored = delivery.open(
+                        RUN_KEY,
+                        DeliveryCursor.START,
+                        sink,
+                        Duration.ofSeconds(5),
+                        Duration.ofSeconds(5))) {
+            assertTrue(delivery.streamEpoch() > 0L);
+            assertTrue(sink.awaitComplete(Duration.ofSeconds(5)));
+            assertEquals(0, delivery.activeSubscriptionCount());
+        }
+
+        assertEquals(List.of("run.started", "run.cancelled"), sink.eventTypes());
+        assertEquals("REPLAY", jsonString(sink.frames.get(1).data(), "deliveryMode"));
+    }
+
+    /** Continuous non-empty live traffic still terminates once {@code maxSubscriptionLifetime} expires. */
+    @Test
+    void continuousLiveTrafficStillExpiresAtMaxSubscriptionLifetime() throws Exception {
+        FakeJournal journal = new FakeJournal(RunState.RUNNING);
+        InMemoryLiveEventChannel channel = new InMemoryLiveEventChannel();
+        AgentEventWireCodec codec = new AgentEventWireCodec(JSON_CODEC);
+        long epoch = 42L;
+        EventDeliveryOptions options = new EventDeliveryOptions(
+                32, 10, Duration.ofSeconds(5), Duration.ofSeconds(5), Duration.ofMillis(120));
+        AtomicLong sequence = new AtomicLong();
+        AtomicBoolean stopPublishing = new AtomicBoolean(false);
+        CountDownLatch completed = new CountDownLatch(1);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        AtomicInteger deltasSent = new AtomicInteger();
+
+        AssistantMessage partial = new AssistantMessage(
+                List.of(TextContent.of("x")),
+                ModelApi.MOCK,
+                "mock",
+                "m",
+                null,
+                Usage.ZERO,
+                StopReason.STOP,
+                null,
+                Instant.now(),
+                Duration.ZERO);
+        EventSink selfFeedingSink = new EventSink() {
+            @Override
+            public void send(WireFrame frame) {
+                if ("message.delta".equals(frame.event())) {
+                    deltasSent.incrementAndGet();
+                    if (!stopPublishing.get()) {
+                        long seq = sequence.incrementAndGet();
+                        channel.publish(RUN_KEY, new LiveRunEvent(
+                                RUN_KEY, epoch, seq, null,
+                                new AgentEvent.MessageDelta(
+                                        RUN_KEY, "att-1", new AssistantMessageEvent.TextDelta(0, "x", partial))));
+                    }
+                }
+            }
+
+            @Override
+            public void complete() {
+                stopPublishing.set(true);
+                completed.countDown();
+            }
+
+            @Override
+            public void fail(Throwable error) {
+                stopPublishing.set(true);
+                failure.set(error);
+                completed.countDown();
+            }
+        };
+
+        long startNanos = System.nanoTime();
+        try (EventDelivery delivery = new EventDelivery(
+                journal, stubRunStore(journal), channel, codec, options, epoch);
+                DeliverySubscription ignored = delivery.open(
+                        RUN_KEY,
+                        DeliveryCursor.START,
+                        selfFeedingSink,
+                        Duration.ofMinutes(5),
+                        Duration.ofSeconds(5))) {
+            // Seed the first live delta so send() keeps the queue continuously non-empty.
+            long seq = sequence.incrementAndGet();
+            channel.publish(RUN_KEY, new LiveRunEvent(
+                    RUN_KEY, epoch, seq, null,
+                    new AgentEvent.MessageDelta(
+                            RUN_KEY, "att-1", new AssistantMessageEvent.TextDelta(0, "x", partial))));
+            assertTrue(completed.await(3, TimeUnit.SECONDS));
+            assertEquals(0, delivery.activeSubscriptionCount());
+        } finally {
+            stopPublishing.set(true);
+        }
+
+        Duration elapsed = Duration.ofNanos(System.nanoTime() - startNanos);
+        assertNull(failure.get());
+        assertTrue(deltasSent.get() > 0, "Expected at least one live delta before expiry");
+        assertTrue(elapsed.compareTo(Duration.ofSeconds(2)) < 0, "Expected bounded expiry, got " + elapsed);
+    }
+
+    /** Replay stops cleanly between pages once {@code maxSubscriptionLifetime} expires. */
+    @Test
+    void replayStopsBetweenPagesWhenMaxSubscriptionLifetimeExpires() throws Exception {
+        FakeJournal journal = new FakeJournal(RunState.RUNNING);
+        for (int i = 0; i < 40; i++) {
+            journal.append(RUN_KEY, "turn.started");
+        }
+        InMemoryLiveEventChannel channel = new InMemoryLiveEventChannel();
+        AgentEventWireCodec codec = new AgentEventWireCodec(JSON_CODEC);
+        EventDeliveryOptions options = new EventDeliveryOptions(
+                16, 1, Duration.ofSeconds(5), Duration.ofSeconds(5), Duration.ofMillis(80));
+        CountDownLatch completed = new CountDownLatch(1);
+        AtomicInteger framesSent = new AtomicInteger();
+        EventSink slowSink = new EventSink() {
+            @Override
+            public void send(WireFrame frame) throws IOException {
+                framesSent.incrementAndGet();
+                try {
+                    Thread.sleep(25L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("interrupted", e);
+                }
+            }
+
+            @Override
+            public void complete() {
+                completed.countDown();
+            }
+
+            @Override
+            public void fail(Throwable error) {
+                completed.countDown();
+            }
+        };
+
+        try (EventDelivery delivery = new EventDelivery(
+                journal, stubRunStore(journal), channel, codec, options, 1L);
+                DeliverySubscription ignored = delivery.open(
+                        RUN_KEY,
+                        DeliveryCursor.START,
+                        slowSink,
+                        Duration.ofMinutes(5),
+                        Duration.ofSeconds(5))) {
+            assertTrue(completed.await(3, TimeUnit.SECONDS));
+            assertEquals(0, delivery.activeSubscriptionCount());
+        }
+
+        assertTrue(framesSent.get() > 0 && framesSent.get() < 40,
+                "Expected replay to stop before draining all pages, got " + framesSent.get());
+    }
+
+    /** {@link EventDelivery#activeSubscriptionCount()} tracks open, close, terminal, and error exits. */
+    @Test
+    void activeSubscriptionCountTracksCloseTerminalAndError() throws Exception {
+        FakeJournal journal = new FakeJournal(RunState.RUNNING);
+        InMemoryLiveEventChannel channel = new InMemoryLiveEventChannel();
+        AgentEventWireCodec codec = new AgentEventWireCodec(JSON_CODEC);
+        EventDeliveryOptions options = new EventDeliveryOptions(
+                16, 10, Duration.ofSeconds(5), Duration.ofSeconds(5), Duration.ofSeconds(10));
+
+        try (EventDelivery delivery = new EventDelivery(
+                journal, stubRunStore(journal), channel, codec, options, 1L)) {
+            assertEquals(0, delivery.activeSubscriptionCount());
+
+            // 1. Explicit close (including idempotent second close).
+            RecordingSink closeSink = new RecordingSink();
+            DeliverySubscription sub = delivery.open(
+                    RUN_KEY, DeliveryCursor.START, closeSink, Duration.ofSeconds(10), Duration.ofSeconds(5));
+            assertEquals(1, delivery.activeSubscriptionCount());
+            sub.close();
+            assertEquals(0, delivery.activeSubscriptionCount());
+            sub.close();
+            assertEquals(0, delivery.activeSubscriptionCount());
+
+            // 2. Terminal milestone completion.
+            journal.setState(RUN_KEY, RunState.COMPLETED);
+            journal.append(RUN_KEY, "run.completed");
+            RecordingSink terminalSink = new RecordingSink();
+            try (DeliverySubscription ignored = delivery.open(
+                    RUN_KEY,
+                    DeliveryCursor.START,
+                    terminalSink,
+                    Duration.ofSeconds(10),
+                    Duration.ofSeconds(5))) {
+                assertTrue(terminalSink.awaitComplete(Duration.ofSeconds(5)));
+                assertEquals(0, delivery.activeSubscriptionCount());
+            }
+
+            // 3. Transport error during frame send.
+            CountDownLatch failed = new CountDownLatch(1);
+            AtomicReference<Throwable> captured = new AtomicReference<>();
+            EventSink failingSink = new EventSink() {
+                @Override
+                public void send(WireFrame frame) throws IOException {
+                    throw new IOException("broken pipe");
+                }
+
+                @Override
+                public void complete() {
+                    failed.countDown();
+                }
+
+                @Override
+                public void fail(Throwable error) {
+                    captured.set(error);
+                    failed.countDown();
+                }
+            };
+            try (DeliverySubscription ignored = delivery.open(
+                    RUN_KEY,
+                    DeliveryCursor.START,
+                    failingSink,
+                    Duration.ofSeconds(10),
+                    Duration.ofSeconds(5))) {
+                assertTrue(failed.await(5, TimeUnit.SECONDS));
+                assertEquals(0, delivery.activeSubscriptionCount());
+            }
+            assertTrue(captured.get() instanceof IOException);
+        }
     }
 
     /** Reads a top-level string field from a serialized wire JSON payload. */

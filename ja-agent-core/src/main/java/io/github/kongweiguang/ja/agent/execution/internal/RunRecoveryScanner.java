@@ -15,6 +15,7 @@ import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.store.SuspensionStore;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionService;
+import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.error.SensitiveDataSanitizer;
 import java.time.Clock;
@@ -27,6 +28,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -74,6 +76,8 @@ public final class RunRecoveryScanner implements AutoCloseable {
     private final ExecutionAdmissionController admissionController;
     private final ClaimedRunHandler claimHandler;
     private final BiConsumer<RunKey, RecoveryValidationResult.Rejected> rejectionListener;
+    private final OperationalMetrics operationalMetrics;
+    private final AtomicInteger lastBacklogCount = new AtomicInteger();
     private final ScheduledExecutorService scheduler;
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean paused = new AtomicBoolean();
@@ -160,6 +164,44 @@ public final class RunRecoveryScanner implements AutoCloseable {
             ExecutionAdmissionController admissionController,
             ClaimedRunHandler claimHandler,
             BiConsumer<RunKey, RecoveryValidationResult.Rejected> rejectionListener) {
+        this(
+                runExecutionStore,
+                sessionStore,
+                suspensionStore,
+                suspensionService,
+                recoveryValidator,
+                ownerId,
+                leaseDuration,
+                scanInterval,
+                shutdownTimeout,
+                pageSize,
+                clock,
+                admissionController,
+                claimHandler,
+                rejectionListener,
+                OperationalMetrics.noop());
+    }
+
+    /**
+     * Creates a scanner enforcing non-blocking admission before claiming leases and reporting live
+     * sweep outcomes and backlog counts through {@link OperationalMetrics}.
+     */
+    public RunRecoveryScanner(
+            RunExecutionStore runExecutionStore,
+            SessionStore sessionStore,
+            SuspensionStore suspensionStore,
+            SuspensionService suspensionService,
+            RecoveryValidator recoveryValidator,
+            String ownerId,
+            Duration leaseDuration,
+            Duration scanInterval,
+            Duration shutdownTimeout,
+            int pageSize,
+            Clock clock,
+            ExecutionAdmissionController admissionController,
+            ClaimedRunHandler claimHandler,
+            BiConsumer<RunKey, RecoveryValidationResult.Rejected> rejectionListener,
+            OperationalMetrics operationalMetrics) {
         this.runExecutionStore = Objects.requireNonNull(runExecutionStore, "runExecutionStore");
         this.sessionStore = Objects.requireNonNull(sessionStore, "sessionStore");
         this.suspensionStore = Objects.requireNonNull(suspensionStore, "suspensionStore");
@@ -179,8 +221,16 @@ public final class RunRecoveryScanner implements AutoCloseable {
         this.rejectionListener = rejectionListener == null ? (key, rejected) -> {
             // Optional observer not registered.
         } : rejectionListener;
+        this.operationalMetrics = operationalMetrics == null
+                ? OperationalMetrics.noop()
+                : operationalMetrics;
         this.scheduler = Executors.newSingleThreadScheduledExecutor(
                 Thread.ofVirtual().name("ja-recovery-scanner-", 0L).factory());
+    }
+
+    /** Returns the number of recoverable candidate runs skipped during the most recent sweep. */
+    public int lastBacklogCount() {
+        return lastBacklogCount.get();
     }
 
     /** Starts periodic background scanning once; repeated or post-close calls are no-ops. */
@@ -215,8 +265,10 @@ public final class RunRecoveryScanner implements AutoCloseable {
         }
         Instant scanNow = clock.instant();
         int expired = expireSuspensionsQuietly(scanNow);
+        int scanned = 0;
         int claimed = 0;
         int rejected = 0;
+        int skipped = 0;
         RecoveryCursor cursor = null;
         while (!closed.get() && !paused.get()) {
             List<StoredRun> page;
@@ -233,11 +285,14 @@ public final class RunRecoveryScanner implements AutoCloseable {
                 if (closed.get() || paused.get()) {
                     break;
                 }
+                scanned++;
                 Outcome outcome = processRun(run);
                 if (outcome == Outcome.CLAIMED) {
                     claimed++;
                 } else if (outcome == Outcome.REJECTED) {
                     rejected++;
+                } else {
+                    skipped++;
                 }
             }
             RecoveryCursor nextCursor = RecoveryCursor.of(page.getLast());
@@ -245,6 +300,12 @@ public final class RunRecoveryScanner implements AutoCloseable {
                 break;
             }
             cursor = nextCursor;
+        }
+        lastBacklogCount.set(skipped);
+        try {
+            operationalMetrics.recordRecoveryScan(scanned, claimed);
+        } catch (RuntimeException error) {
+            LOGGER.debug("Operational metrics recovery scan hook failed: {}", safeMessage(error));
         }
         return new ScanResult(expired, claimed, rejected);
     }
