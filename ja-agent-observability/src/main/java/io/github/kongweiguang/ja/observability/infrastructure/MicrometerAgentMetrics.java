@@ -5,6 +5,7 @@ import io.github.kongweiguang.ja.agent.domain.approval.ApprovalView;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.observability.JaObservabilityOptions;
 import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.DistributionSummary;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
@@ -15,7 +16,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Owns all sixteen Ja Micrometer metrics and the atomic active/waiting run gauges.
+ * Owns Ja Micrometer metrics (runs, turns, models, tools, approvals, compactions, context usage,
+ * structured output corrections, sub-runs) and the atomic active/waiting run gauges.
  *
  * <p>Every registry interaction is guarded so a broken exporter or meter registry can never throw
  * into the agent runtime. Metric tags are always restricted to {@link LowCardinalityTags}; raw
@@ -58,6 +60,16 @@ public final class MicrometerAgentMetrics {
     public static final String OUTPUT_CORRECTION = "ja.agent.output.correction";
     /** Counter of delegated child-run outcomes. */
     public static final String SUBRUN = "ja.agent.subrun";
+    /** Counter of context compaction outcomes tagged by trigger, strategy, and outcome. */
+    public static final String COMPACTIONS_TOTAL = "ja.agent.compactions.total";
+    /** Counter of net input tokens saved by applied compactions. */
+    public static final String COMPACTIONS_TOKENS_SAVED = "ja.agent.compactions.tokens.saved";
+    /** Timer of context compaction wall-clock duration when reported in compaction details. */
+    public static final String COMPACTIONS_DURATION = "ja.agent.compactions.duration";
+    /** Dedicated counter of summary-generation tokens, kept separate from model turn billing. */
+    public static final String COMPACTIONS_SUMMARY_TOKENS = "ja.agent.compactions.summary.tokens";
+    /** Distribution summary of observed context-window utilization ratios by estimate source. */
+    public static final String CONTEXT_UTILIZATION = "ja.agent.context.utilization";
 
     private final MeterRegistry registry;
     private final LowCardinalityTags tags;
@@ -359,6 +371,133 @@ public final class MicrometerAgentMetrics {
                     .increment();
         } catch (Throwable failure) {
             LOGGER.debug("Failed to record Ja subrun metrics", failure);
+        }
+    }
+
+    /**
+     * Records one committed compaction boundary without mixing summary-generation tokens into the
+     * main {@link #MODEL_TOKENS} billing series.
+     *
+     * <p>A {@code null} duration skips the latency timer so legacy boundaries without extended
+     * details do not skew duration statistics with synthetic zero-millisecond samples.
+     */
+    public void recordCompactionApplied(
+            String trigger,
+            String strategy,
+            long tokensBefore,
+            long tokensAfter,
+            Duration duration,
+            Usage summaryUsage) {
+        try {
+            if (!metricsEnabled) {
+                return;
+            }
+            String normalizedTrigger = tags.compactionTrigger(trigger);
+            String normalizedStrategy = tags.compactionStrategy(strategy);
+            Counter.builder(COMPACTIONS_TOTAL)
+                    .tags(
+                            "trigger",
+                            normalizedTrigger,
+                            "strategy",
+                            normalizedStrategy,
+                            "outcome",
+                            "applied")
+                    .description("Context compaction attempts by trigger, strategy, and outcome")
+                    .register(registry)
+                    .increment();
+            long saved = Math.max(0L, tokensBefore - tokensAfter);
+            Counter.builder(COMPACTIONS_TOKENS_SAVED)
+                    .tags("trigger", normalizedTrigger, "strategy", normalizedStrategy)
+                    .description("Estimated tokens saved by applied context compactions")
+                    .register(registry)
+                    .increment((double) saved);
+            if (duration != null) {
+                timerBuilder(COMPACTIONS_DURATION)
+                        .tags("trigger", normalizedTrigger, "strategy", normalizedStrategy)
+                        .description("Context compaction duration")
+                        .register(registry)
+                        .record(nonNegative(duration));
+            }
+            if (summaryUsage != null) {
+                recordCompactionSummaryToken(
+                        normalizedTrigger, normalizedStrategy, "input", summaryUsage.inputTokens());
+                recordCompactionSummaryToken(
+                        normalizedTrigger, normalizedStrategy, "output", summaryUsage.outputTokens());
+                recordCompactionSummaryToken(
+                        normalizedTrigger,
+                        normalizedStrategy,
+                        "cache_read",
+                        summaryUsage.cacheReadTokens());
+                recordCompactionSummaryToken(
+                        normalizedTrigger,
+                        normalizedStrategy,
+                        "cache_write",
+                        summaryUsage.cacheWriteTokens());
+                recordCompactionSummaryToken(
+                        normalizedTrigger,
+                        normalizedStrategy,
+                        "reasoning",
+                        summaryUsage.reasoningTokens());
+                recordCompactionSummaryToken(
+                        normalizedTrigger, normalizedStrategy, "total", summaryUsage.totalTokens());
+            }
+        } catch (Throwable failure) {
+            LOGGER.debug("Failed to record Ja compaction applied metrics", failure);
+        }
+    }
+
+    /** Records one failed compaction attempt under the bounded compaction counter. */
+    public void recordCompactionFailed(String trigger, String strategy) {
+        try {
+            if (!metricsEnabled) {
+                return;
+            }
+            Counter.builder(COMPACTIONS_TOTAL)
+                    .tags(
+                            "trigger",
+                            tags.compactionTrigger(trigger),
+                            "strategy",
+                            tags.compactionStrategy(strategy),
+                            "outcome",
+                            "failed")
+                    .description("Context compaction attempts by trigger, strategy, and outcome")
+                    .register(registry)
+                    .increment();
+        } catch (Throwable failure) {
+            LOGGER.debug("Failed to record Ja compaction failure metrics", failure);
+        }
+    }
+
+    /** Records one context utilization ratio sample grouped by estimate provenance. */
+    public void recordContextUsage(String source, double utilizationRatio) {
+        try {
+            if (!metricsEnabled || !Double.isFinite(utilizationRatio) || utilizationRatio < 0.0) {
+                return;
+            }
+            DistributionSummary.builder(CONTEXT_UTILIZATION)
+                    .tag("source", tags.estimateSource(source))
+                    .description("Context input token utilization ratio by estimate source")
+                    .register(registry)
+                    .record(utilizationRatio);
+        } catch (Throwable failure) {
+            LOGGER.debug("Failed to record Ja context usage metrics", failure);
+        }
+    }
+
+    /** Records one non-zero compaction summary token dimension separately from turn model usage. */
+    private void recordCompactionSummaryToken(
+            String trigger, String strategy, String kind, long amount) {
+        if (amount <= 0L) {
+            return;
+        }
+        try {
+            Counter.builder(COMPACTIONS_SUMMARY_TOKENS)
+                    .tags("trigger", trigger, "strategy", strategy, "kind", kind)
+                    .description("Tokens consumed by compaction summarization")
+                    .register(registry)
+                    .increment((double) amount);
+        } catch (Throwable failure) {
+            LOGGER.debug("Failed to record Ja compaction summary token metric", failure);
         }
     }
 

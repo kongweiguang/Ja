@@ -184,6 +184,21 @@
         <Field name="subrun"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties$CompactionProperties"/>
+        <Field name="pruning"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties$CompactionProperties"/>
+        <Field name="summary"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties$CompactionProperties"/>
+        <Field name="overflowRecovery"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
     <!-- These property setters enforce Set.copyOf, so the exposed sets are immutable snapshots. -->
     <Match>
         <Class name="io.github.kongweiguang.ja.spring.properties.JaAgentProperties$ObservabilityProperties"/>
@@ -252,6 +267,21 @@
     <Match>
         <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties"/>
         <Field name="subrun"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties$CompactionProperties"/>
+        <Field name="pruning"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties$CompactionProperties"/>
+        <Field name="summary"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties$CompactionProperties"/>
+        <Field name="overflowRecovery"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <!-- These property setters enforce Set.copyOf, so the exposed sets are immutable snapshots. -->

@@ -212,11 +212,11 @@ class SessionTreeAndCompactionTest {
     /** Verifies compaction skips an unsafe user boundary and appends rather than rewriting old entries. */
     @Test
     void compactionSkipsOpenToolPairAndPreservesHistory() {
-        SessionEntry e1 = entry("e1", null, 1, UserMessage.text("old-1"));
+        SessionEntry e1 = entry("e1", null, 1, UserMessage.text("old-1 " + "historical context detail ".repeat(120)));
         SessionEntry e2 = entry("e2", "e1", 2, assistant("call", toolCall("c1")));
         SessionEntry e3 = entry("e3", "e2", 3, UserMessage.text("unsafe-cut"));
         SessionEntry e4 = entry("e4", "e3", 4, toolResult("c1"));
-        SessionEntry e5 = entry("e5", "e4", 5, assistant("old-answer"));
+        SessionEntry e5 = entry("e5", "e4", 5, assistant("old-answer " + "historical response detail ".repeat(120)));
         SessionEntry e6 = entry("e6", "e5", 6, UserMessage.text("recent-1"));
         SessionEntry e7 = entry("e7", "e6", 7, assistant("answer-1"));
         SessionEntry e8 = entry("e8", "e7", 8, UserMessage.text("recent-2"));
@@ -243,7 +243,9 @@ class SessionTreeAndCompactionTest {
         assertEquals(10, updated.allEntries().size());
         assertEquals(e2, updated.allEntries().get(1));
         assertEquals(5, projected.size());
-        assertTrue(projected.getFirst() instanceof io.github.kongweiguang.ja.ai.domain.model.SystemMessage);
+        assertTrue(projected.getFirst() instanceof UserMessage);
+        String summaryText = ((TextContent) ((UserMessage) projected.getFirst()).content().getFirst()).text();
+        assertTrue(summaryText.contains("<previous-context-summary>"));
         assertTrue(projected.stream().noneMatch(message -> message instanceof AssistantMessage assistant
                 && assistant.hasToolCalls()));
         assertEquals(

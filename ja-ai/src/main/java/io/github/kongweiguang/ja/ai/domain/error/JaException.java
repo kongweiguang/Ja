@@ -180,6 +180,38 @@ public class JaException extends RuntimeException {
                 JaErrorCode.UNSUPPORTED_RESPONSE_FORMAT, false, status, null, message, null);
     }
 
+    /**
+     * Creates a non-retryable upstream context-window overflow failure.
+     *
+     * <p>Resending an identical prompt cannot recover from an overflow, so callers must compact or
+     * truncate history rather than handing this failure to generic retry backoff.
+     */
+    public static JaException contextLengthExceeded(
+            String message, Integer httpStatus, Throwable cause) {
+        return new JaException(
+                JaErrorCode.CONTEXT_LENGTH_EXCEEDED, false, httpStatus, null, message, cause);
+    }
+
+    /**
+     * Creates a non-retryable upstream request-size failure, typically mapped from HTTP 413.
+     *
+     * <p>Kept distinct from {@link #contextLengthExceeded(String, Integer, Throwable)} because a
+     * transport or gateway body-size rejection may stem from attachments rather than token count.
+     */
+    public static JaException requestTooLarge(
+            String message, Integer httpStatus, Throwable cause) {
+        return new JaException(
+                JaErrorCode.REQUEST_TOO_LARGE, false, httpStatus, null, message, cause);
+    }
+
+    /**
+     * Creates a non-retryable local context-budget failure before an upstream request is sent.
+     */
+    public static JaException contextBudgetExceeded(String message) {
+        return new JaException(
+                JaErrorCode.CONTEXT_BUDGET_EXCEEDED, false, null, null, message, null);
+    }
+
     /** Creates an approval state conflict failure mapped to HTTP 409. */
     public static JaException approvalConflict(String message) {
         return new JaException(JaErrorCode.APPROVAL_CONFLICT, false, 409, null, message, null);

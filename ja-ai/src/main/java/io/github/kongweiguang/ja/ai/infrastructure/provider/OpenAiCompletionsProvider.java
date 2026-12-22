@@ -35,6 +35,7 @@ import io.github.kongweiguang.ja.ai.domain.spi.HttpRequestSpec;
 import io.github.kongweiguang.ja.ai.domain.spi.HttpTransport;
 import io.github.kongweiguang.ja.ai.domain.spi.RetryPolicy;
 import io.github.kongweiguang.ja.ai.domain.spi.SseEvent;
+import io.github.kongweiguang.ja.ai.infrastructure.http.ContextOverflowClassifier;
 import io.github.kongweiguang.ja.ai.infrastructure.http.OkHttpTransport;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -593,15 +594,30 @@ public final class OpenAiCompletionsProvider extends AbstractStreamingProvider {
             if (error == null || error instanceof JsonNull) {
                 return;
             }
-            String message;
+            String code = ProviderRequestSupport.optionalString(root, "code");
+            String type = ProviderRequestSupport.optionalString(root, "type");
+            String rawMessage;
             if (error instanceof JsonObject object) {
-                message = Objects.toString(ProviderRequestSupport.string(object, "message"), error.toString());
+                String nestedCode = ProviderRequestSupport.optionalString(object, "code");
+                if (nestedCode != null) {
+                    code = nestedCode;
+                }
+                String nestedType = ProviderRequestSupport.optionalString(object, "type");
+                if (nestedType != null) {
+                    type = nestedType;
+                }
+                String nestedMessage = ProviderRequestSupport.optionalString(object, "message");
+                rawMessage = nestedMessage != null ? nestedMessage : error.toString();
             } else if (error instanceof JsonString string) {
-                message = string.value();
+                rawMessage = string.value();
             } else {
-                message = codec().toJson(error);
+                rawMessage = codec().toJson(error);
             }
-            throw JaException.providerError("OpenAI stream error: " + message, false, null, null);
+            String diagnostic = "OpenAI stream error: " + rawMessage;
+            throw ContextOverflowClassifier.classify(null, code, type, rawMessage, null)
+                    .map(classified -> JaException.of(
+                            classified.errorCode(), false, null, null, diagnostic, null))
+                    .orElseGet(() -> JaException.providerError(diagnostic, false, null, null));
         }
     }
 

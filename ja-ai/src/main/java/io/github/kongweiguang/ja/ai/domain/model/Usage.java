@@ -4,7 +4,9 @@ package io.github.kongweiguang.ja.ai.domain.model;
 import java.util.Objects;
 
 /**
- * Token accounting where cache and reasoning values are subsets rather than extra billable tokens.
+ * Token accounting snapshot; OpenAI providers report cache and reasoning values as subsets of
+ * input/output, whereas Anthropic currently preserves raw {@code input_tokens} excluding cache
+ * tokens. Use {@link #promptTokensForApi(String)} when computing context-window size.
  *
  * @author kongweiguang
  * @param inputTokens input tokens
@@ -50,5 +52,33 @@ public record Usage(
                 Math.addExact(cacheWriteTokens, other.cacheWriteTokens),
                 Math.addExact(reasoningTokens, other.reasoningTokens),
                 Math.addExact(totalTokens, other.totalTokens));
+    }
+
+    /**
+     * Returns effective prompt tokens for context-window budgeting.
+     *
+     * <p>OpenAI protocols report cache tokens as subsets of {@link #inputTokens()}, whereas
+     * Anthropic reports {@code cache_read_input_tokens} and {@code cache_creation_input_tokens}
+     * outside {@code input_tokens}. Taking an explicit flag avoids magnitude heuristics that would
+     * undercount Anthropic whenever uncached tail tokens exceed the cached prefix.
+     *
+     * @param cacheIncludedInInput whether {@link #inputTokens()} already includes cached tokens
+     * @return total prompt token count with overflow detection
+     */
+    public long promptTokens(boolean cacheIncludedInInput) {
+        if (cacheIncludedInInput) {
+            return inputTokens;
+        }
+        return Math.addExact(inputTokens, Math.addExact(cacheReadTokens, cacheWriteTokens));
+    }
+
+    /**
+     * Returns effective prompt tokens using the known accounting convention for {@code api}.
+     *
+     * @param api protocol identifier such as {@link ModelApi#ANTHROPIC_MESSAGES}
+     * @return total prompt token count with overflow detection
+     */
+    public long promptTokensForApi(String api) {
+        return promptTokens(!ModelApi.ANTHROPIC_MESSAGES.equals(api));
     }
 }

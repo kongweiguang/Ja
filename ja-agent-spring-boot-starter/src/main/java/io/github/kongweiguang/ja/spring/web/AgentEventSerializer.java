@@ -35,8 +35,11 @@ import io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchView;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalRequest;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalResolution;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalView;
+import io.github.kongweiguang.ja.agent.domain.context.ContextUsage;
 import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
+import io.github.kongweiguang.ja.agent.domain.session.CompactionDetails;
+import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -229,12 +232,24 @@ public final class AgentEventSerializer {
                 node.put("toolName", ended.toolName());
                 putToolResult(node, ended.result());
             }
+            case AgentEvent.ContextUsageUpdated updated -> {
+                node = base(event, updated.sessionId(), updated.runId());
+                putContextUsage(node, updated.usage());
+            }
+            case AgentEvent.ContextCompactionStarted started -> {
+                node = base(event, started.sessionId(), started.runId());
+                node.put("trigger", started.trigger().name());
+                node.put("tokensBefore", started.tokensBefore());
+            }
             case AgentEvent.ContextCompacted compacted -> {
                 node = base(event, compacted.sessionId(), compacted.runId());
-                node.put("firstKeptEntryId", compacted.compaction().firstKeptEntryId());
-                node.put("summary", sanitize(compacted.compaction().summary()));
-                node.put("tokensBefore", compacted.compaction().tokensBefore());
-                node.put("tokensAfter", compacted.compaction().tokensAfter());
+                putContextCompacted(node, compacted.compaction());
+            }
+            case AgentEvent.ContextCompactionFailed failed -> {
+                node = base(event, failed.sessionId(), failed.runId());
+                node.put("trigger", failed.trigger().name());
+                node.put("reason", sanitize(failed.reason()));
+                node.put("recoverable", failed.recoverable());
             }
             case AgentEvent.TurnEnd ended -> {
                 node = base(event, ended.sessionId(), ended.runId());
@@ -299,7 +314,6 @@ public final class AgentEventSerializer {
                 node.put("childRunId", sanitize(ended.childRunId()));
                 node.put("outcome", sanitize(ended.outcome()));
             }
-            default -> throw new IllegalArgumentException("Unsupported agent event: " + event.getClass().getName());
         }
         return node;
     }
@@ -392,67 +406,31 @@ public final class AgentEventSerializer {
     /** Returns the stable SSE event name for every member of the sealed event union. */
     public static String eventName(AgentEvent event) {
         Objects.requireNonNull(event, "event");
-        if (event instanceof AgentEvent.RunStarted) {
-            return "run_started";
-        }
-        if (event instanceof AgentEvent.TurnStarted) {
-            return "turn_started";
-        }
-        if (event instanceof AgentEvent.MessageStart) {
-            return "message_start";
-        }
-        if (event instanceof AgentEvent.MessageDelta) {
-            return "message_delta";
-        }
-        if (event instanceof AgentEvent.MessageEnd) {
-            return "message_end";
-        }
-        if (event instanceof AgentEvent.ToolExecutionStart) {
-            return "tool_start";
-        }
-        if (event instanceof AgentEvent.ToolExecutionUpdate) {
-            return "tool_update";
-        }
-        if (event instanceof AgentEvent.ToolExecutionEnd) {
-            return "tool_end";
-        }
-        if (event instanceof AgentEvent.ContextCompacted) {
-            return "context_compacted";
-        }
-        if (event instanceof AgentEvent.TurnEnd) {
-            return "turn_end";
-        }
-        if (event instanceof AgentEvent.RunCompleted) {
-            return "run_completed";
-        }
-        if (event instanceof AgentEvent.RunFailed) {
-            return "run_failed";
-        }
-        if (event instanceof AgentEvent.ApprovalRequested) {
-            return "approval_requested";
-        }
-        if (event instanceof AgentEvent.ApprovalResolved) {
-            return "approval_resolved";
-        }
-        if (event instanceof AgentEvent.RunSuspended) {
-            return "run_suspended";
-        }
-        if (event instanceof AgentEvent.RunResumed) {
-            return "run_resumed";
-        }
-        if (event instanceof AgentEvent.ModelCallStarted) {
-            return "model_call_started";
-        }
-        if (event instanceof AgentEvent.ModelCallEnded) {
-            return "model_call_ended";
-        }
-        if (event instanceof AgentEvent.OutputCorrectionRequested) {
-            return "output_correction_requested";
-        }
-        if (event instanceof AgentEvent.SubRunEnded) {
-            return "sub_run_ended";
-        }
-        throw new IllegalArgumentException("Unsupported agent event: " + event.getClass().getName());
+        return switch (event) {
+            case AgentEvent.RunStarted ignored -> "run_started";
+            case AgentEvent.TurnStarted ignored -> "turn_started";
+            case AgentEvent.MessageStart ignored -> "message_start";
+            case AgentEvent.MessageDelta ignored -> "message_delta";
+            case AgentEvent.MessageEnd ignored -> "message_end";
+            case AgentEvent.ToolExecutionStart ignored -> "tool_start";
+            case AgentEvent.ToolExecutionUpdate ignored -> "tool_update";
+            case AgentEvent.ToolExecutionEnd ignored -> "tool_end";
+            case AgentEvent.ContextUsageUpdated ignored -> "context_usage_updated";
+            case AgentEvent.ContextCompactionStarted ignored -> "context_compaction_started";
+            case AgentEvent.ContextCompacted ignored -> "context_compacted";
+            case AgentEvent.ContextCompactionFailed ignored -> "context_compaction_failed";
+            case AgentEvent.TurnEnd ignored -> "turn_end";
+            case AgentEvent.RunCompleted ignored -> "run_completed";
+            case AgentEvent.RunFailed ignored -> "run_failed";
+            case AgentEvent.ApprovalRequested ignored -> "approval_requested";
+            case AgentEvent.ApprovalResolved ignored -> "approval_resolved";
+            case AgentEvent.RunSuspended ignored -> "run_suspended";
+            case AgentEvent.RunResumed ignored -> "run_resumed";
+            case AgentEvent.ModelCallStarted ignored -> "model_call_started";
+            case AgentEvent.ModelCallEnded ignored -> "model_call_ended";
+            case AgentEvent.OutputCorrectionRequested ignored -> "output_correction_requested";
+            case AgentEvent.SubRunEnded ignored -> "sub_run_ended";
+        };
     }
 
     /** Creates the common correlation envelope without serializing the event implementation. */
@@ -508,6 +486,61 @@ public final class AgentEventSerializer {
             node.put("errorMessage", sanitize(message.errorMessage()));
         }
         putUsage(node, message.usage());
+    }
+
+    /** Adds context accounting breakdown fields and policy thresholds for live usage gauges. */
+    private static void putContextUsage(ObjectNode node, ContextUsage usage) {
+        node.put("systemTokens", usage.systemTokens());
+        node.put("toolSchemaTokens", usage.toolSchemaTokens());
+        node.put("responseSchemaTokens", usage.responseSchemaTokens());
+        node.put("conversationTokens", usage.conversationTokens());
+        node.put("toolObservationTokens", usage.toolObservationTokens());
+        node.put("attachmentTokens", usage.attachmentTokens());
+        node.put("estimatedInputTokens", usage.estimatedInputTokens());
+        node.put("effectiveInputTokens", usage.effectiveInputTokens());
+        node.put("inputLimitTokens", usage.inputLimitTokens());
+        node.put("triggerTokens", usage.triggerTokens());
+        node.put("targetTokens", usage.targetTokens());
+        node.put("contextWindowTokens", usage.contextWindowTokens());
+        node.put("outputReserveTokens", usage.outputReserveTokens());
+        node.put("utilizationRatio", usage.utilizationRatio());
+        node.put("estimateSource", usage.source().name());
+        if (usage.latestCompactionEntryId() != null) {
+            node.put("latestCompactionEntryId", usage.latestCompactionEntryId());
+        } else {
+            node.putNull("latestCompactionEntryId");
+        }
+        node.put("compactionCount", usage.compactionCount());
+    }
+
+    /** Adds backward-compatible compaction fields plus saved token count and optional sanitized details. */
+    private static void putContextCompacted(ObjectNode node, CompactionPayload compaction) {
+        node.put("firstKeptEntryId", compaction.firstKeptEntryId());
+        node.put("summary", sanitize(compaction.summary()));
+        node.put("tokensBefore", compaction.tokensBefore());
+        node.put("tokensAfter", compaction.tokensAfter());
+        node.put("savedTokens", Math.max(0L, compaction.tokensBefore() - compaction.tokensAfter()));
+        CompactionDetails details = compaction.details();
+        if (details == null) {
+            return;
+        }
+        ObjectNode detailsNode = node.putObject("details");
+        if (details.trigger() != null) {
+            detailsNode.put("trigger", details.trigger());
+        }
+        if (details.strategy() != null) {
+            detailsNode.put("strategy", details.strategy());
+        }
+        detailsNode.put("splitTurn", details.splitTurn());
+        detailsNode.put("removedMessages", details.removedMessages());
+        detailsNode.put("retainedMessages", details.retainedMessages());
+        detailsNode.put("durationMillis", details.durationMillis());
+        if (details.estimateSource() != null) {
+            detailsNode.put("estimateSource", details.estimateSource());
+        }
+        if (details.customInstructions() != null) {
+            detailsNode.put("customInstructions", sanitize(details.customInstructions()));
+        }
     }
 
     /** Adds token accounting as top-level fields rather than leaking the complete message object. */

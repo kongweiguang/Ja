@@ -219,6 +219,38 @@ class AnthropicMessagesProviderTest {
         collector.close();
     }
 
+    /** Verifies Anthropic SSE overflow and request-too-large events emit C0212 and A0413. */
+    @Test
+    void classifiesContextOverflowAndRequestTooLargeEvents() throws Exception {
+        enqueueSse(sse("{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\","
+                + "\"message\":\"prompt is too long: 210000 tokens > 200000 maximum\"}}"));
+        EventStream<AssistantMessageEvent, AssistantMessage> overflowStream = provider.stream(
+                request(anthropic(server)), CancellationToken.none());
+        Collector overflowCollector = new Collector().attach(overflowStream);
+        ExecutionException overflowFailure = assertThrows(ExecutionException.class,
+                () -> overflowStream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        overflowCollector.awaitTerminal();
+        JaException overflow = assertInstanceOf(JaException.class, overflowFailure.getCause());
+        assertEquals(JaErrorCode.CONTEXT_LENGTH_EXCEEDED, overflow.errorCode());
+        assertEquals("C0212", overflow.code());
+        assertTrue(!overflow.retryable());
+        overflowCollector.close();
+
+        enqueueSse(sse("{\"type\":\"error\",\"error\":{\"type\":\"request_too_large\","
+                + "\"message\":\"Request exceeds the maximum size\"}}"));
+        EventStream<AssistantMessageEvent, AssistantMessage> tooLargeStream = provider.stream(
+                request(anthropic(server)), CancellationToken.none());
+        Collector tooLargeCollector = new Collector().attach(tooLargeStream);
+        ExecutionException tooLargeFailure = assertThrows(ExecutionException.class,
+                () -> tooLargeStream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        tooLargeCollector.awaitTerminal();
+        JaException tooLarge = assertInstanceOf(JaException.class, tooLargeFailure.getCause());
+        assertEquals(JaErrorCode.REQUEST_TOO_LARGE, tooLarge.errorCode());
+        assertEquals("A0413", tooLarge.code());
+        assertTrue(!tooLarge.retryable());
+        tooLargeCollector.close();
+    }
+
     /** Verifies external cancellation interrupts an open Anthropic stream as CANCELLED/ABORTED. */
     @Test
     void cancellationInterruptsOpenSseStream() throws Exception {

@@ -36,6 +36,7 @@ import io.github.kongweiguang.ja.ai.domain.spi.HttpRequestSpec;
 import io.github.kongweiguang.ja.ai.domain.spi.HttpTransport;
 import io.github.kongweiguang.ja.ai.domain.spi.RetryPolicy;
 import io.github.kongweiguang.ja.ai.domain.spi.SseEvent;
+import io.github.kongweiguang.ja.ai.infrastructure.http.ContextOverflowClassifier;
 import io.github.kongweiguang.ja.ai.infrastructure.http.OkHttpTransport;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -736,22 +737,26 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
             };
         }
 
-        /** Maps stream error payloads, retaining retry semantics for overload and rate limiting. */
+        /** Maps stream error payloads, preserving retryability for overload/rate limits and classifying overflow. */
         private JaException streamError(JsonObject root) {
             JsonValue errorValue = root.get("error");
             JsonObject error = errorValue instanceof JsonObject object ? object : root;
-            String type = ProviderRequestSupport.string(error, "type");
+            String type = ProviderRequestSupport.optionalString(error, "type");
+            String code = ProviderRequestSupport.optionalString(error, "code");
             String message = errorValue instanceof JsonString string
                     ? string.value()
                     : Objects.toString(
-                            ProviderRequestSupport.string(error, "message"), "Anthropic stream error");
+                            ProviderRequestSupport.optionalString(error, "message"), "Anthropic stream error");
             if ("overloaded_error".equals(type)) {
                 return JaException.providerError(message, true, null, null);
             }
             if ("rate_limit_error".equals(type)) {
                 return JaException.rateLimited(message, null, null);
             }
-            return JaException.providerError(message, false, null, null);
+            return ContextOverflowClassifier.classify(null, code, type, message, null)
+                    .map(classified -> JaException.of(
+                            classified.errorCode(), false, null, null, message, null))
+                    .orElseGet(() -> JaException.providerError(message, false, null, null));
         }
     }
 

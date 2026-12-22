@@ -587,6 +587,19 @@ final class DefaultAgentRun implements AgentRun {
         }
     }
 
+    /**
+     * Atomically transitions from {@code expected} to {@code next} without throwing when a
+     * concurrent {@link #abort(String)} already moved the run to cancellation or a terminal state.
+     */
+    boolean compareAndSetState(RunState expected, RunState next) {
+        Objects.requireNonNull(expected, "expected");
+        Objects.requireNonNull(next, "next");
+        if (!expected.canTransitionTo(next)) {
+            return false;
+        }
+        return state.compareAndSet(expected, next);
+    }
+
     /** Transitions a running segment to suspended and releases the session execution slot. */
     void markSuspended() {
         transition(RunState.WAITING_APPROVAL);

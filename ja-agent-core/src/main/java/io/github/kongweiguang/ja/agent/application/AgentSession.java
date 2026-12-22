@@ -16,6 +16,7 @@ import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities;
 import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
+import io.github.kongweiguang.ja.ai.domain.model.ToolDefinition;
 import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationTokenSource;
@@ -25,6 +26,11 @@ import io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchView;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalPort;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalSubmission;
 import io.github.kongweiguang.ja.agent.domain.approval.RunContinuation;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionRequest;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionResult;
+import io.github.kongweiguang.ja.agent.domain.context.ContextPolicy;
+import io.github.kongweiguang.ja.agent.domain.context.ContextProjection;
+import io.github.kongweiguang.ja.agent.domain.context.ContextUsage;
 import io.github.kongweiguang.ja.agent.domain.output.OutputContract;
 import io.github.kongweiguang.ja.agent.domain.output.OutputStrategyMode;
 import io.github.kongweiguang.ja.agent.domain.output.OutputViolation;
@@ -112,9 +118,12 @@ public final class AgentSession implements AutoCloseable, ApprovalPort {
     /** Explicit structured-output contracts bound via restoreStructured, keyed by run id. */
     private final Map<String, OutputContract<?>> explicitContractsByRunId = new HashMap<>();
     private final StructuredOutputValidator structuredOutputValidator = new StructuredOutputValidator();
+    private final ContextManager contextManager;
 
     private DefaultAgentRun activeRun;
     private DefaultAgentRun lastRun;
+    private boolean manualCompacting;
+    private CancellationTokenSource activeManualCompactionCancellation;
     private boolean closing;
     private boolean closed;
 
@@ -124,6 +133,7 @@ public final class AgentSession implements AutoCloseable, ApprovalPort {
         this.key = Objects.requireNonNull(key, "key");
         store = runtime.sessionStore();
         this.closeListener = Objects.requireNonNull(closeListener, "closeListener");
+        this.contextManager = new ContextManager(runtime.tokenEstimator());
     }
 
     /** Returns the tenant-scoped session key. */
@@ -479,12 +489,99 @@ public final class AgentSession implements AutoCloseable, ApprovalPort {
         }
     }
 
+    /** Returns a current context-usage snapshot computed without loading attachment bytes. */
+    public ContextUsage contextUsage() {
+        SessionTree tree = tree();
+        return contextManager.measure(
+                tree,
+                runtime.contextPolicy(),
+                runtime.model(),
+                runtime.systemPrompt(),
+                runtime.promptSections(),
+                runtime.effectiveToolDefinitions(0),
+                0L,
+                null);
+    }
+
     /** Manually compacts an idle session at a safe boundary, ignoring only the automatic threshold. */
     public Optional<CompactionPayload> compact() {
+        CompactionResult result = compact(CompactionRequest.manual());
+        return result instanceof CompactionResult.Applied applied
+                ? Optional.of(applied.payload())
+                : Optional.empty();
+    }
+
+    /**
+     * Manually compacts an idle session without holding the lifecycle lock across summarization
+     * I/O, committing strictly against the snapshot captured before summarization began.
+     */
+    public CompactionResult compact(CompactionRequest request) {
+        Objects.requireNonNull(request, "request");
+        CancellationTokenSource cancellationSource;
+        SessionTree tree;
+        SessionSnapshot expectedSnapshot;
         synchronized (lock) {
             ensureAvailableLocked();
             ensureNoActiveOrWaitingRunLocked();
-            return compactInternal(null, true);
+            manualCompacting = true;
+            cancellationSource = new CancellationTokenSource();
+            activeManualCompactionCancellation = cancellationSource;
+            tree = tree();
+            expectedSnapshot = tree.snapshot();
+        }
+        try {
+            ContextPolicy policy = runtime.contextPolicy();
+            List<ToolDefinition> tools = runtime.effectiveToolDefinitions(0);
+            ContextUsage usage = contextManager.measure(
+                    tree,
+                    policy,
+                    runtime.model(),
+                    runtime.systemPrompt(),
+                    runtime.promptSections(),
+                    tools,
+                    0L,
+                    null);
+            long fixedRequestTokens = contextManager.fixedRequestTokens(
+                    runtime.systemPrompt(), runtime.promptSections(), tools, 0L);
+            CompactionResult result = runtime.compactionStrategy().compact(
+                    tree,
+                    policy,
+                    request,
+                    fixedRequestTokens,
+                    usage.effectiveInputTokens(),
+                    usage.source(),
+                    cancellationSource);
+            if (result instanceof CompactionResult.Skipped skipped) {
+                return skipped;
+            }
+            CompactionResult.Applied applied = (CompactionResult.Applied) result;
+            cancellationSource.throwIfCancelled();
+            String compactionEntryId = UUID.randomUUID().toString();
+            synchronized (lock) {
+                ensureNotClosedLocked();
+                cancellationSource.throwIfCancelled();
+                ensureNoActiveOrWaitingRunDuringManualCompactLocked();
+                SessionEntry entry = SessionEntry.compaction(
+                        compactionEntryId,
+                        sessionId(),
+                        expectedSnapshot.tipEntryId(),
+                        expectedSnapshot.version() + 1L,
+                        applied.payload(),
+                        runtime.clock().instant());
+                store.appendEntries(
+                        key, expectedSnapshot.version(), expectedSnapshot.tipEntryId(), List.of(entry));
+                contextManager.invalidateAnchor();
+            }
+            return new CompactionResult.Applied(
+                    compactionEntryId, applied.payload(), applied.trigger());
+        } finally {
+            synchronized (lock) {
+                if (activeManualCompactionCancellation == cancellationSource) {
+                    activeManualCompactionCancellation = null;
+                    manualCompacting = false;
+                }
+                lock.notifyAll();
+            }
         }
     }
 
@@ -494,7 +591,9 @@ public final class AgentSession implements AutoCloseable, ApprovalPort {
             ensureAvailableLocked();
             ensureNoActiveOrWaitingRunLocked();
             SessionSnapshot snapshot = snapshot();
-            return store.switchTip(key, snapshot.version(), targetEntryId);
+            SessionSnapshot updated = store.switchTip(key, snapshot.version(), targetEntryId);
+            contextManager.invalidateAnchor();
+            return updated;
         }
     }
 
@@ -606,6 +705,7 @@ public final class AgentSession implements AutoCloseable, ApprovalPort {
             throw JaException.invalidArgument("timeout cannot be negative");
         }
         DefaultAgentRun active;
+        CancellationTokenSource manualCompactionCancellation;
         List<DefaultAgentRun> suspended;
         synchronized (lock) {
             if (closed || closing) {
@@ -613,6 +713,7 @@ public final class AgentSession implements AutoCloseable, ApprovalPort {
             }
             closing = true;
             active = activeRun;
+            manualCompactionCancellation = activeManualCompactionCancellation;
             suspended = new ArrayList<>(suspendedRunsById.values());
             for (DefaultAgentRun run : suspended) {
                 runsById.remove(run.runId(), run);
@@ -621,6 +722,9 @@ public final class AgentSession implements AutoCloseable, ApprovalPort {
             lock.notifyAll();
         }
         try {
+            if (manualCompactionCancellation != null) {
+                manualCompactionCancellation.cancel(abortReason);
+            }
             for (DefaultAgentRun run : suspended) {
                 if (run != active) {
                     run.detachForShutdown();
@@ -976,7 +1080,7 @@ public final class AgentSession implements AutoCloseable, ApprovalPort {
         AttachmentLimits limits = runtime.attachmentLimits().intersect(capabilities.attachmentLimits());
         int totalCount = 0;
         long totalBytes = 0L;
-        for (SessionEntry entry : tree.activePath()) {
+        for (SessionEntry entry : new ContextProjection().effectiveHistory(tree).effectiveEntries()) {
             if (entry.type() != EntryType.MESSAGE) {
                 continue;
             }
@@ -1170,9 +1274,68 @@ public final class AgentSession implements AutoCloseable, ApprovalPort {
         }
     }
 
-    /** Executes automatic or manual compaction for the loop and emits its committed boundary. */
-    Optional<CompactionPayload> compactForRun(DefaultAgentRun run, boolean force) {
-        return compactInternal(run, force);
+    /**
+     * Executes automatic or overflow compaction for the active loop outside the lifecycle lock,
+     * committing strictly against the captured snapshot and emitting its committed boundary.
+     */
+    CompactionResult compactForRun(
+            DefaultAgentRun run,
+            CompactionRequest request,
+            long fixedRequestTokens,
+            ContextUsage usage) {
+        Objects.requireNonNull(run, "run");
+        Objects.requireNonNull(request, "request");
+        Objects.requireNonNull(usage, "usage");
+        SessionTree tree = tree();
+        SessionSnapshot expectedSnapshot = tree.snapshot();
+        CompactionResult result = runtime.compactionStrategy().compact(
+                tree,
+                runtime.contextPolicy(),
+                request,
+                fixedRequestTokens,
+                usage.effectiveInputTokens(),
+                usage.source(),
+                run.cancellation());
+        if (result instanceof CompactionResult.Skipped skipped) {
+            return skipped;
+        }
+        CompactionResult.Applied applied = (CompactionResult.Applied) result;
+        run.cancellation().throwIfCancelled();
+        String compactionEntryId = UUID.randomUUID().toString();
+        synchronized (lock) {
+            ensureNotClosedLocked();
+            run.cancellation().throwIfCancelled();
+            SessionEntry entry = SessionEntry.compaction(
+                    compactionEntryId,
+                    sessionId(),
+                    expectedSnapshot.tipEntryId(),
+                    expectedSnapshot.version() + 1L,
+                    applied.payload(),
+                    runtime.clock().instant());
+            store.appendEntriesOwned(
+                    key,
+                    expectedSnapshot.version(),
+                    expectedSnapshot.tipEntryId(),
+                    List.of(entry),
+                    run.runId(),
+                    run.executionOwnership());
+            contextManager.invalidateAnchor();
+        }
+        run.emit(new io.github.kongweiguang.ja.agent.domain.event.AgentEvent.ContextCompacted(
+                sessionId(), run.runId(), applied.payload()));
+        return new CompactionResult.Applied(
+                compactionEntryId, applied.payload(), applied.trigger());
+    }
+
+    /** Returns the per-session context manager coordinating usage anchors and pruning. */
+    ContextManager contextManager() {
+        return contextManager;
+    }
+
+    /** Counts compaction boundary entries along the active path of the supplied tree. */
+    int compactionCount(SessionTree tree) {
+        Objects.requireNonNull(tree, "tree");
+        return ContextManager.countCompactions(tree);
     }
 
     /** Returns the strictly inner-loop queue. */
@@ -1969,50 +2132,6 @@ public final class AgentSession implements AutoCloseable, ApprovalPort {
         return suspended;
     }
 
-    /** Executes automatic or manual compaction while keeping public idle-only and internal active entry points. */
-    private Optional<CompactionPayload> compactInternal(DefaultAgentRun run, boolean force) {
-        SessionTree tree = tree();
-        io.github.kongweiguang.ja.agent.domain.context.CompactionStrategy strategy =
-                runtime.compactionStrategy();
-        io.github.kongweiguang.ja.ai.domain.stream.CancellationToken cancellation =
-                run == null
-                        ? io.github.kongweiguang.ja.ai.domain.stream.CancellationToken.none()
-                        : run.cancellation();
-        Optional<CompactionPayload> payload = force
-                ? strategy.compactNow(tree, runtime.contextBudget(), cancellation)
-                : strategy.compact(tree, runtime.contextBudget(), cancellation);
-        if (payload.isEmpty()) {
-            return payload;
-        }
-        synchronized (lock) {
-            ensureNotClosedLocked();
-            SessionSnapshot snapshot = snapshot();
-            SessionEntry entry = SessionEntry.compaction(
-                    UUID.randomUUID().toString(),
-                    sessionId(),
-                    snapshot.tipEntryId(),
-                    snapshot.version() + 1,
-                    payload.get(),
-                    runtime.clock().instant());
-            if (run != null) {
-                store.appendEntriesOwned(
-                        key,
-                        snapshot.version(),
-                        snapshot.tipEntryId(),
-                        List.of(entry),
-                        run.runId(),
-                        run.executionOwnership());
-            } else {
-                store.appendEntries(key, snapshot.version(), snapshot.tipEntryId(), List.of(entry));
-            }
-        }
-        if (run != null) {
-            run.emit(new io.github.kongweiguang.ja.agent.domain.event.AgentEvent.ContextCompacted(
-                    sessionId(), run.runId(), payload.get()));
-        }
-        return payload;
-    }
-
     /** Evicts least-recently-used terminal runs beyond the fixed bound while preserving active and suspended runs. */
     private void evictOverflowTerminalRunsLocked() {
         int terminalCount = 0;
@@ -2068,8 +2187,16 @@ public final class AgentSession implements AutoCloseable, ApprovalPort {
         }
     }
 
-    /** Rejects overlapping new runs and branch/compaction while a run or approval wait is active. */
+    /** Rejects overlapping new runs and branch/compaction while a run, manual compact, or wait is active. */
     private void ensureNoActiveOrWaitingRunLocked() {
+        if (activeRun != null || manualCompacting) {
+            throw new SessionBusyException(sessionId());
+        }
+        ensureNotWaitingApprovalLocked();
+    }
+
+    /** Verifies no active run or approval wait raced ahead while the current call owns manual compact. */
+    private void ensureNoActiveOrWaitingRunDuringManualCompactLocked() {
         if (activeRun != null) {
             throw new SessionBusyException(sessionId());
         }

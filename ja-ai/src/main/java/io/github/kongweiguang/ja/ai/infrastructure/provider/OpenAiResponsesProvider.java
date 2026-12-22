@@ -35,6 +35,7 @@ import io.github.kongweiguang.ja.ai.domain.spi.HttpRequestSpec;
 import io.github.kongweiguang.ja.ai.domain.spi.HttpTransport;
 import io.github.kongweiguang.ja.ai.domain.spi.RetryPolicy;
 import io.github.kongweiguang.ja.ai.domain.spi.SseEvent;
+import io.github.kongweiguang.ja.ai.infrastructure.http.ContextOverflowClassifier;
 import io.github.kongweiguang.ja.ai.infrastructure.http.OkHttpTransport;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -708,19 +709,33 @@ public final class OpenAiResponsesProvider extends AbstractStreamingProvider {
             JsonObject response = ProviderRequestSupport.object(root, "response");
             JsonObject container = response == null ? root : response;
             JsonValue error = container.get("error");
-            String message = ProviderRequestSupport.string(container, "message");
+            String code = ProviderRequestSupport.optionalString(container, "code");
+            String type = ProviderRequestSupport.optionalString(container, "type");
+            String message = ProviderRequestSupport.optionalString(container, "message");
             if (error instanceof JsonObject object) {
-                message = Objects.toString(ProviderRequestSupport.string(object, "message"), message);
+                String nestedCode = ProviderRequestSupport.optionalString(object, "code");
+                if (nestedCode != null) {
+                    code = nestedCode;
+                }
+                String nestedType = ProviderRequestSupport.optionalString(object, "type");
+                if (nestedType != null) {
+                    type = nestedType;
+                }
+                String nestedMessage = ProviderRequestSupport.optionalString(object, "message");
+                if (nestedMessage != null) {
+                    message = nestedMessage;
+                }
             } else if (error instanceof JsonString string) {
                 message = string.value();
             } else if (error != null && !(error instanceof JsonNull) && message == null) {
                 message = codec().toJson(error);
             }
-            return JaException.providerError(
-                    "OpenAI Responses error: " + Objects.toString(message, "unknown provider error"),
-                    false,
-                    null,
-                    null);
+            String effectiveMessage = Objects.toString(message, "unknown provider error");
+            String diagnostic = "OpenAI Responses error: " + effectiveMessage;
+            return ContextOverflowClassifier.classify(null, code, type, effectiveMessage, null)
+                    .map(classified -> JaException.of(
+                            classified.errorCode(), false, null, null, diagnostic, null))
+                    .orElseGet(() -> JaException.providerError(diagnostic, false, null, null));
         }
     }
 

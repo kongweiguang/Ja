@@ -4,9 +4,15 @@ package io.github.kongweiguang.ja.solon.autoconfigure;
 import io.github.kongweiguang.ja.agent.application.AgentRuntime;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalPolicy;
 import io.github.kongweiguang.ja.agent.domain.approval.DefaultApprovalArgumentProjector;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionStrategy;
 import io.github.kongweiguang.ja.agent.domain.context.ContextBudget;
+import io.github.kongweiguang.ja.agent.domain.context.ContextPolicy;
 import io.github.kongweiguang.ja.agent.domain.context.DefaultCompactionStrategy;
+import io.github.kongweiguang.ja.agent.domain.context.DefaultTokenEstimator;
+import io.github.kongweiguang.ja.agent.domain.context.ModelSummaryGenerator;
 import io.github.kongweiguang.ja.agent.domain.context.PromptSection;
+import io.github.kongweiguang.ja.agent.domain.context.SummaryGenerator;
+import io.github.kongweiguang.ja.agent.domain.context.TokenEstimator;
 import io.github.kongweiguang.ja.agent.domain.extension.AgentExtension;
 import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
 import io.github.kongweiguang.ja.agent.domain.middleware.ToolGuardrail;
@@ -23,6 +29,7 @@ import io.github.kongweiguang.ja.ai.domain.model.CompatibilityProfile;
 import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
 import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
 import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
+import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.domain.spi.CredentialResolver;
 import io.github.kongweiguang.ja.ai.domain.spi.Credentials;
 import io.github.kongweiguang.ja.ai.domain.spi.HttpTransport;
@@ -206,8 +213,29 @@ public final class JaAgentAutoConfiguration {
         JaAgentProperties.SubrunProperties subrun = properties.getSubrun();
         JaAgentProperties.AttachmentProperties attachments = properties.getAttachments();
 
+        ModelRef primaryModel = modelRef(properties.getModel());
+        ContextPolicy policy = contextPolicy(properties);
+
+        TokenEstimator estimator = context.getBean(TokenEstimator.class);
+        if (estimator == null) {
+            estimator = new DefaultTokenEstimator();
+            context.wrapAndPut(TokenEstimator.class, estimator);
+        }
+
+        // Resolve the default summary provider lazily so custom strategy or generator beans avoid extra lookup.
+        CompactionStrategy strategy = context.getBean(CompactionStrategy.class);
+        if (strategy == null) {
+            SummaryGenerator generator = context.getBean(SummaryGenerator.class);
+            if (generator == null) {
+                generator = defaultSummaryGenerator(properties, providerRegistry, primaryModel, policy);
+                context.wrapAndPut(SummaryGenerator.class, generator);
+            }
+            strategy = new DefaultCompactionStrategy(estimator, generator);
+            context.wrapAndPut(CompactionStrategy.class, strategy);
+        }
+
         AgentRuntime.Builder builder = AgentRuntime.builder()
-                .model(modelRef(properties.getModel()))
+                .model(primaryModel)
                 .credentialResolver(credentialResolver)
                 .providerRegistry(providerRegistry)
                 .systemPrompt(nullToEmpty(properties.getSystemPrompt()))
@@ -218,7 +246,8 @@ public final class JaAgentAutoConfiguration {
                 .followUpMode(properties.getFollowUpMode())
                 .thinkingLevel(properties.getModel().getThinkingLevel())
                 .sessionStore(sessionStore)
-                .compaction(contextBudget(properties), new DefaultCompactionStrategy())
+                .tokenEstimator(estimator)
+                .compaction(policy, strategy)
                 .approvalPolicy(new ApprovalPolicy(
                         approval.getTimeout(),
                         DefaultApprovalArgumentProjector.strictDefault(),
@@ -235,6 +264,9 @@ public final class JaAgentAutoConfiguration {
                         attachments.getMaxAttachmentsPerMessage(),
                         attachments.getMaxAttachmentsPerRequest(),
                         AttachmentLimits.defaults().allowedMimeTypes()));
+        if (properties.getModel().getMaxTokens() != null) {
+            builder.maxTokens(properties.getModel().getMaxTokens());
+        }
 
         // Request defaults run first so application middleware can intentionally override them.
         if (properties.getModel().getTemperature() != null
@@ -326,14 +358,110 @@ public final class JaAgentAutoConfiguration {
                 || ModelApi.MOCK.equals(api);
     }
 
-    /** Creates the core context budget from the external compaction settings. */
-    private static ContextBudget contextBudget(JaAgentProperties properties) {
+    /**
+     * Builds the unified context policy from external compaction properties while clamping token
+     * reserves so small test windows satisfy compaction invariants without throwing.
+     */
+    private static ContextPolicy contextPolicy(JaAgentProperties properties) {
         JaAgentProperties.CompactionProperties compaction = properties.getCompaction();
-        return new ContextBudget(
+        ContextBudget budget = new ContextBudget(
                 compaction.getContextWindowTokens(),
                 compaction.getOutputReserveTokens(),
                 compaction.getAutoCompactThreshold(),
                 compaction.getKeepRecentTurns());
+        int usable = budget.usableInputTokens();
+        int safetyMargin = compaction.getSafetyMarginTokens() < 0
+                ? compaction.getSafetyMarginTokens()
+                : Math.min(compaction.getSafetyMarginTokens(), usable / 10);
+        int keepRecent = compaction.getKeepRecentTokens() <= 0
+                ? compaction.getKeepRecentTokens()
+                : Math.min(compaction.getKeepRecentTokens(), Math.max(1, usable / 2));
+        double rawTarget = compaction.getTargetUtilization();
+        double targetUtil = Double.isFinite(rawTarget) && rawTarget > 0.0 && rawTarget <= 1.0
+                ? Math.min(rawTarget, budget.autoCompactThreshold())
+                : rawTarget;
+        int rawProtected = compaction.getPruning().getProtectRecentTokens();
+        int protectedTools = rawProtected < 0
+                ? rawProtected
+                : Math.min(rawProtected, usable / 4);
+        int rawMaxSummary = compaction.getSummary().getMaxTokens();
+        int maxSummaryCap = Math.max(1, Math.max(budget.outputReserveTokens(), usable / 4));
+        int maxSummary = rawMaxSummary <= 0
+                ? rawMaxSummary
+                : Math.max(1, Math.min(rawMaxSummary, maxSummaryCap));
+        return new ContextPolicy(
+                budget,
+                compaction.isEnabled(),
+                safetyMargin,
+                keepRecent,
+                targetUtil,
+                protectedTools,
+                maxSummary,
+                compaction.getSummary().getMaxCalls(),
+                compaction.getPruning().isEnabled(),
+                compaction.getOverflowRecovery().isEnabled(),
+                compaction.getOverflowRecovery().getMaxAttempts());
+    }
+
+    /**
+     * Builds the default summary generator from {@code summary.mode}, keeping mock routes offline
+     * when {@link JaAgentProperties.CompactionProperties.SummaryMode#AUTO} is selected.
+     */
+    private static SummaryGenerator defaultSummaryGenerator(
+            JaAgentProperties properties,
+            ProviderRegistry providerRegistry,
+            ModelRef primaryModel,
+            ContextPolicy policy) {
+        JaAgentProperties.CompactionProperties.SummaryProperties summary =
+                properties.getCompaction().getSummary();
+        JaAgentProperties.CompactionProperties.SummaryMode mode = summary.getMode();
+        if (mode == null || mode == JaAgentProperties.CompactionProperties.SummaryMode.DETERMINISTIC) {
+            return SummaryGenerator.deterministic();
+        }
+        ModelRef summaryModel = summaryModelRef(summary, primaryModel);
+        if (mode == JaAgentProperties.CompactionProperties.SummaryMode.AUTO
+                && ModelApi.MOCK.equals(summaryModel.api())) {
+            return SummaryGenerator.deterministic();
+        }
+        ModelProvider provider = providerRegistry.resolve(summaryModel);
+        return new ModelSummaryGenerator(
+                provider,
+                summaryModel,
+                ThinkingLevel.OFF,
+                SummaryGenerator.deterministic(),
+                policy.maxSummaryCalls());
+    }
+
+    /** Resolves an optional dedicated summary route, falling back field-by-field to the primary model. */
+    private static ModelRef summaryModelRef(
+            JaAgentProperties.CompactionProperties.SummaryProperties summary, ModelRef primaryModel) {
+        String provider = hasText(summary.getModelProvider())
+                ? summary.getModelProvider()
+                : primaryModel.provider();
+        String name = hasText(summary.getModelName())
+                ? summary.getModelName()
+                : primaryModel.model();
+        String api = hasText(summary.getModelApi())
+                ? summary.getModelApi()
+                : primaryModel.api();
+        boolean apiChanged = !api.equals(primaryModel.api());
+        URI endpoint = summary.getModelEndpoint() != null
+                ? summary.getModelEndpoint()
+                : (apiChanged ? defaultEndpoint(api) : primaryModel.endpoint());
+        String credentialId = hasText(summary.getModelCredentialId())
+                ? summary.getModelCredentialId()
+                : primaryModel.credentialId();
+        CompatibilityProfile compatibility = apiChanged
+                ? (isKnownProtocol(api)
+                        ? CompatibilityProfile.standard()
+                        : CompatibilityProfile.openAiCompatible())
+                : primaryModel.compatibility();
+        return new ModelRef(provider, name, api, endpoint, credentialId, compatibility);
+    }
+
+    /** Returns whether an optional configuration override carries non-whitespace text. */
+    private static boolean hasText(String value) {
+        return value != null && !value.isBlank();
     }
 
     /** Resolves a JSONL path without writing into the application directory by default. */

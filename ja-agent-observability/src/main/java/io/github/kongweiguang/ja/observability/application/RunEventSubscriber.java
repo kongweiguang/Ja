@@ -3,9 +3,13 @@ package io.github.kongweiguang.ja.observability.application;
 
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalRequest;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalView;
+import io.github.kongweiguang.ja.agent.domain.context.ContextUsage;
 import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
+import io.github.kongweiguang.ja.agent.domain.session.CompactionDetails;
+import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
+import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.ai.domain.stream.EventSubscriber;
 import io.github.kongweiguang.ja.ai.domain.stream.SequencedEvent;
 import io.github.kongweiguang.ja.observability.infrastructure.MicrometerAgentMetrics;
@@ -167,6 +171,14 @@ public final class RunEventSubscriber implements EventSubscriber<AgentEvent>, Au
                 handleApprovalRequested(requested);
             } else if (event instanceof AgentEvent.ApprovalResolved resolved) {
                 handleApprovalResolved(resolved);
+            } else if (event instanceof AgentEvent.ContextUsageUpdated updated) {
+                handleContextUsageUpdated(updated);
+            } else if (event instanceof AgentEvent.ContextCompactionStarted started) {
+                handleContextCompactionStarted(started);
+            } else if (event instanceof AgentEvent.ContextCompacted compacted) {
+                handleContextCompacted(compacted);
+            } else if (event instanceof AgentEvent.ContextCompactionFailed failed) {
+                handleContextCompactionFailed(failed);
             } else if (event instanceof AgentEvent.OutputCorrectionRequested correction) {
                 handleOutputCorrection(correction);
             } else if (event instanceof AgentEvent.SubRunEnded ended) {
@@ -477,6 +489,73 @@ public final class RunEventSubscriber implements EventSubscriber<AgentEvent>, Au
         }
         if (metrics != null) {
             metrics.recordApprovalResolved(view, wait);
+        }
+    }
+
+    /** Records one context utilization snapshot grouped by its estimate source. */
+    private void handleContextUsageUpdated(AgentEvent.ContextUsageUpdated updated) {
+        if (state.get() == LifecycleState.TERMINAL) {
+            return;
+        }
+        ContextUsage usage = updated.usage();
+        if (usage == null || metrics == null) {
+            return;
+        }
+        metrics.recordContextUsage(usage.source().name(), usage.utilizationRatio());
+    }
+
+    /** Opens a compaction observation span for the triggered attempt. */
+    private void handleContextCompactionStarted(AgentEvent.ContextCompactionStarted started) {
+        if (state.get() == LifecycleState.TERMINAL) {
+            return;
+        }
+        if (observationSession != null) {
+            observationSession.onCompactionStarted(started.trigger().name());
+        }
+    }
+
+    /**
+     * Records an applied compaction boundary, tolerating legacy payloads whose {@code details} are
+     * absent by collapsing trigger and strategy to {@code unknown} and skipping the duration timer.
+     */
+    private void handleContextCompacted(AgentEvent.ContextCompacted compacted) {
+        if (state.get() == LifecycleState.TERMINAL) {
+            return;
+        }
+        CompactionPayload payload = compacted.compaction();
+        if (payload == null) {
+            return;
+        }
+        CompactionDetails details = payload.details();
+        String trigger = details == null ? null : details.trigger();
+        String strategy = details == null ? null : details.strategy();
+        Duration duration = details == null ? null : Duration.ofMillis(details.durationMillis());
+        Usage summaryUsage = details == null ? null : details.summaryUsage();
+        if (metrics != null) {
+            metrics.recordCompactionApplied(
+                    trigger,
+                    strategy,
+                    payload.tokensBefore(),
+                    payload.tokensAfter(),
+                    duration,
+                    summaryUsage);
+        }
+        if (observationSession != null) {
+            observationSession.onCompactionEnded(trigger, strategy, "applied", null);
+        }
+    }
+
+    /** Records a failed compaction attempt and closes its active observation with recoverability. */
+    private void handleContextCompactionFailed(AgentEvent.ContextCompactionFailed failed) {
+        if (state.get() == LifecycleState.TERMINAL) {
+            return;
+        }
+        String trigger = failed.trigger().name();
+        if (metrics != null) {
+            metrics.recordCompactionFailed(trigger, null);
+        }
+        if (observationSession != null) {
+            observationSession.onCompactionEnded(trigger, null, "failed", failed.recoverable());
         }
     }
 

@@ -57,9 +57,11 @@ class JdbcAgentRuntimeIntegrationTest {
         JdbcDataSource dataSource = JdbcTestSupport.dataSource(mode);
         JdbcSessionStore store = JdbcTestSupport.store(dataSource);
         SessionKey key = new SessionKey("tenant", "user", "runtime-session");
+        String longFirstPrompt = "first " + "context-detail ".repeat(120);
+        String longFirstAnswer = "after-tool " + "analysis-result ".repeat(120);
         ScriptedProvider firstProvider = new ScriptedProvider()
                 .enqueue(new MockModelProvider().enqueueToolCall("call-1", "echo", JsonObject.empty()))
-                .enqueue(new MockModelProvider().enqueueText("after-tool"))
+                .enqueue(new MockModelProvider().enqueueText(longFirstAnswer))
                 .enqueue(new MockModelProvider().enqueueText("second-answer"));
         String originalRunId;
         SessionSnapshot persistedSnapshot;
@@ -68,10 +70,10 @@ class JdbcAgentRuntimeIntegrationTest {
 
         try (AgentRuntime runtime = runtime(firstProvider, store)) {
             AgentSession session = runtime.openSession(key);
-            AgentResult first = await(session.prompt(UserMessage.text("first"), "integration-op"));
+            AgentResult first = await(session.prompt(UserMessage.text(longFirstPrompt), "integration-op"));
             originalRunId = first.runId();
             assertEquals(RunState.COMPLETED, first.state());
-            assertEquals("after-tool", first.finalMessage().text());
+            assertEquals(longFirstAnswer, first.finalMessage().text());
             AgentResult second = await(session.prompt("second"));
             assertEquals(RunState.COMPLETED, second.state());
             assertEquals("second-answer", second.finalMessage().text());
@@ -106,7 +108,7 @@ class JdbcAgentRuntimeIntegrationTest {
             assertTrue(restored.tree().allEntries().stream()
                     .anyMatch(entry -> entry.type() == EntryType.COMPACTION));
 
-            AgentResult restoredRun = await(restored.prompt(UserMessage.text("first"), "integration-op"));
+            AgentResult restoredRun = await(restored.prompt(UserMessage.text(longFirstPrompt), "integration-op"));
             assertEquals(originalRunId, restoredRun.runId());
             assertEquals(RunState.COMPLETED, restoredRun.state());
             assertEquals(persistedEntryCount, restored.tree().allEntries().size());

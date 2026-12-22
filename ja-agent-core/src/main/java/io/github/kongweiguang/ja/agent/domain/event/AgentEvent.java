@@ -9,6 +9,8 @@ import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
 import io.github.kongweiguang.ja.ai.domain.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchView;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalView;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionTrigger;
+import io.github.kongweiguang.ja.agent.domain.context.ContextUsage;
 import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
 import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
@@ -32,7 +34,10 @@ public sealed interface AgentEvent permits
         AgentEvent.ToolExecutionStart,
         AgentEvent.ToolExecutionUpdate,
         AgentEvent.ToolExecutionEnd,
+        AgentEvent.ContextUsageUpdated,
+        AgentEvent.ContextCompactionStarted,
         AgentEvent.ContextCompacted,
+        AgentEvent.ContextCompactionFailed,
         AgentEvent.TurnEnd,
         AgentEvent.RunCompleted,
         AgentEvent.RunFailed,
@@ -136,12 +141,49 @@ public sealed interface AgentEvent permits
         }
     }
 
+    /** Measured context token usage snapshot emitted before or after context changes. */
+    record ContextUsageUpdated(String sessionId, String runId, ContextUsage usage)
+            implements AgentEvent {
+        public ContextUsageUpdated {
+            requireIds(sessionId, runId);
+            Objects.requireNonNull(usage, "usage");
+        }
+    }
+
+    /** Context compaction attempt started for the given trigger and pre-compaction token estimate. */
+    record ContextCompactionStarted(
+            String sessionId, String runId, CompactionTrigger trigger, long tokensBefore)
+            implements AgentEvent {
+        public ContextCompactionStarted {
+            requireIds(sessionId, runId);
+            Objects.requireNonNull(trigger, "trigger");
+            if (tokensBefore < 0L) {
+                throw new IllegalArgumentException("tokensBefore cannot be negative");
+            }
+        }
+    }
+
     /** Append-only compaction boundary committed to the session. */
     record ContextCompacted(String sessionId, String runId, CompactionPayload compaction)
             implements AgentEvent {
         public ContextCompacted {
             requireIds(sessionId, runId);
             Objects.requireNonNull(compaction, "compaction");
+        }
+    }
+
+    /** Context compaction attempt failed with explicit recoverability classification. */
+    record ContextCompactionFailed(
+            String sessionId,
+            String runId,
+            CompactionTrigger trigger,
+            String reason,
+            boolean recoverable)
+            implements AgentEvent {
+        public ContextCompactionFailed {
+            requireIds(sessionId, runId);
+            Objects.requireNonNull(trigger, "trigger");
+            requireNonBlank(reason, "reason");
         }
     }
 

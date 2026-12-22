@@ -868,4 +868,46 @@ class OpenAiCompletionsProviderTest {
                 "Tool 1 must carry a non-null argumentsError diagnostic");
         collector.close();
     }
+
+    /** Verifies SSE error payloads reporting context overflow emit non-retryable C0212. */
+    @Test
+    void classifiesSseContextOverflowError() throws Exception {
+        enqueueSse(200, sse("{\"error\":{\"code\":\"context_length_exceeded\","
+                + "\"type\":\"invalid_request_error\","
+                + "\"message\":\"This model's maximum context length is 128000 tokens.\"}}"));
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(completions(server)),
+                io.github.kongweiguang.ja.ai.domain.stream.CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        ExecutionException failure = assertThrows(ExecutionException.class,
+                () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        collector.awaitTerminal();
+
+        JaException error = assertInstanceOf(JaException.class, failure.getCause());
+        assertEquals(JaErrorCode.CONTEXT_LENGTH_EXCEEDED, error.errorCode());
+        assertEquals("C0212", error.code());
+        assertFalse(error.retryable());
+        collector.close();
+    }
+
+    /** Verifies numeric error codes in OpenAI-compatible SSE payloads do not mask overflow errors. */
+    @Test
+    void classifiesSseOverflowWithNumericErrorCode() throws Exception {
+        enqueueSse(200, sse("{\"error\":{\"code\":400,"
+                + "\"message\":\"This model's maximum context length is 65536 tokens.\"}}"));
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(completions(server)),
+                io.github.kongweiguang.ja.ai.domain.stream.CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        ExecutionException failure = assertThrows(ExecutionException.class,
+                () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        collector.awaitTerminal();
+
+        JaException error = assertInstanceOf(JaException.class, failure.getCause());
+        assertEquals(JaErrorCode.CONTEXT_LENGTH_EXCEEDED, error.errorCode());
+        assertFalse(error.retryable());
+        collector.close();
+    }
 }

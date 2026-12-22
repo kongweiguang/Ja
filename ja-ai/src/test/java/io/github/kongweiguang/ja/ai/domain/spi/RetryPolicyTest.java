@@ -35,6 +35,9 @@ class RetryPolicyTest {
         assertTrue(policy.shouldRetry(1, retryable, false));
         assertFalse(policy.shouldRetry(2, retryable, false));
         assertFalse(policy.shouldRetry(1, JaException.protocolError("bad"), false));
+        assertFalse(policy.shouldRetry(1, JaException.contextLengthExceeded("too long", 400, null), false));
+        assertFalse(policy.shouldRetry(1, JaException.requestTooLarge("too large", 413, null), false));
+        assertFalse(policy.shouldRetry(1, JaException.contextBudgetExceeded("budget exceeded"), false));
         assertFalse(policy.shouldRetry(1, new IllegalStateException("unknown"), false));
         assertFalse(RetryPolicy.none().shouldRetry(1, retryable, false));
     }

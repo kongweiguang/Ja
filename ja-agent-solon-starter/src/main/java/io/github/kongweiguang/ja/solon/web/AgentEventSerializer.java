@@ -35,8 +35,11 @@ import io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchView;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalRequest;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalResolution;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalView;
+import io.github.kongweiguang.ja.agent.domain.context.ContextUsage;
 import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
+import io.github.kongweiguang.ja.agent.domain.session.CompactionDetails;
+import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -229,12 +232,24 @@ public final class AgentEventSerializer {
                 node.put("toolName", ended.toolName());
                 putToolResult(node, ended.result());
             }
+            case AgentEvent.ContextUsageUpdated updated -> {
+                node = base(event, updated.sessionId(), updated.runId());
+                putContextUsage(node, updated.usage());
+            }
+            case AgentEvent.ContextCompactionStarted started -> {
+                node = base(event, started.sessionId(), started.runId());
+                node.put("trigger", started.trigger().name());
+                node.put("tokensBefore", started.tokensBefore());
+            }
             case AgentEvent.ContextCompacted compacted -> {
                 node = base(event, compacted.sessionId(), compacted.runId());
-                node.put("firstKeptEntryId", compacted.compaction().firstKeptEntryId());
-                node.put("summary", sanitize(compacted.compaction().summary()));
-                node.put("tokensBefore", compacted.compaction().tokensBefore());
-                node.put("tokensAfter", compacted.compaction().tokensAfter());
+                putContextCompacted(node, compacted.compaction());
+            }
+            case AgentEvent.ContextCompactionFailed failed -> {
+                node = base(event, failed.sessionId(), failed.runId());
+                node.put("trigger", failed.trigger().name());
+                node.put("reason", sanitize(failed.reason()));
+                node.put("recoverable", failed.recoverable());
             }
             case AgentEvent.TurnEnd ended -> {
                 node = base(event, ended.sessionId(), ended.runId());
@@ -416,8 +431,17 @@ public final class AgentEventSerializer {
         if (event instanceof AgentEvent.ToolExecutionEnd) {
             return "tool_end";
         }
+        if (event instanceof AgentEvent.ContextUsageUpdated) {
+            return "context_usage_updated";
+        }
+        if (event instanceof AgentEvent.ContextCompactionStarted) {
+            return "context_compaction_started";
+        }
         if (event instanceof AgentEvent.ContextCompacted) {
             return "context_compacted";
+        }
+        if (event instanceof AgentEvent.ContextCompactionFailed) {
+            return "context_compaction_failed";
         }
         if (event instanceof AgentEvent.TurnEnd) {
             return "turn_end";
@@ -508,6 +532,61 @@ public final class AgentEventSerializer {
             node.put("errorMessage", sanitize(message.errorMessage()));
         }
         putUsage(node, message.usage());
+    }
+
+    /** Adds context accounting breakdown fields and policy thresholds for live usage gauges. */
+    private static void putContextUsage(ObjectNode node, ContextUsage usage) {
+        node.put("systemTokens", usage.systemTokens());
+        node.put("toolSchemaTokens", usage.toolSchemaTokens());
+        node.put("responseSchemaTokens", usage.responseSchemaTokens());
+        node.put("conversationTokens", usage.conversationTokens());
+        node.put("toolObservationTokens", usage.toolObservationTokens());
+        node.put("attachmentTokens", usage.attachmentTokens());
+        node.put("estimatedInputTokens", usage.estimatedInputTokens());
+        node.put("effectiveInputTokens", usage.effectiveInputTokens());
+        node.put("inputLimitTokens", usage.inputLimitTokens());
+        node.put("triggerTokens", usage.triggerTokens());
+        node.put("targetTokens", usage.targetTokens());
+        node.put("contextWindowTokens", usage.contextWindowTokens());
+        node.put("outputReserveTokens", usage.outputReserveTokens());
+        node.put("utilizationRatio", usage.utilizationRatio());
+        node.put("estimateSource", usage.source().name());
+        if (usage.latestCompactionEntryId() != null) {
+            node.put("latestCompactionEntryId", usage.latestCompactionEntryId());
+        } else {
+            node.putNull("latestCompactionEntryId");
+        }
+        node.put("compactionCount", usage.compactionCount());
+    }
+
+    /** Adds backward-compatible compaction fields plus saved token count and optional sanitized details. */
+    private static void putContextCompacted(ObjectNode node, CompactionPayload compaction) {
+        node.put("firstKeptEntryId", compaction.firstKeptEntryId());
+        node.put("summary", sanitize(compaction.summary()));
+        node.put("tokensBefore", compaction.tokensBefore());
+        node.put("tokensAfter", compaction.tokensAfter());
+        node.put("savedTokens", Math.max(0L, compaction.tokensBefore() - compaction.tokensAfter()));
+        CompactionDetails details = compaction.details();
+        if (details == null) {
+            return;
+        }
+        ObjectNode detailsNode = node.putObject("details");
+        if (details.trigger() != null) {
+            detailsNode.put("trigger", details.trigger());
+        }
+        if (details.strategy() != null) {
+            detailsNode.put("strategy", details.strategy());
+        }
+        detailsNode.put("splitTurn", details.splitTurn());
+        detailsNode.put("removedMessages", details.removedMessages());
+        detailsNode.put("retainedMessages", details.retainedMessages());
+        detailsNode.put("durationMillis", details.durationMillis());
+        if (details.estimateSource() != null) {
+            detailsNode.put("estimateSource", details.estimateSource());
+        }
+        if (details.customInstructions() != null) {
+            detailsNode.put("customInstructions", sanitize(details.customInstructions()));
+        }
     }
 
     /** Adds token accounting as top-level fields rather than leaking the complete message object. */

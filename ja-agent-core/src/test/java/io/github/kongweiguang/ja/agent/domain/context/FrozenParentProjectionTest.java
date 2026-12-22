@@ -14,7 +14,6 @@ import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
 import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.StopReason;
-import io.github.kongweiguang.ja.ai.domain.model.SystemMessage;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
 import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
@@ -109,8 +108,8 @@ class FrozenParentProjectionTest {
                 .projectBeforeEntry(tree, null, forbiddenResolver, false);
 
         assertEquals(byEntryId, byTrailingBatch);
-        SystemMessage summary = assertInstanceOf(SystemMessage.class, byEntryId.getFirst());
-        assertTrue(summary.content().contains("frozen summary"));
+        UserMessage summary = assertInstanceOf(UserMessage.class, byEntryId.getFirst());
+        assertTrue(((TextContent) summary.content().getFirst()).text().contains("frozen summary"));
         assertEquals(2, byEntryId.size());
         assertTrue(byEntryId.stream().noneMatch(ToolResultMessage.class::isInstance));
         assertTrue(byEntryId.stream().noneMatch(message -> message instanceof AssistantMessage assistant

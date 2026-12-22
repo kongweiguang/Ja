@@ -51,6 +51,17 @@ class DomainModelTest {
         assertTrue(message.hasToolCalls());
     }
 
+    /** Verifies effective prompt-token helpers account for Anthropic's separate cache counters. */
+    @Test
+    void computesPromptTokensByCacheAccountingConvention() {
+        Usage usage = new Usage(10, 5, 2, 3, 0, 15);
+        assertEquals(10, usage.promptTokens(true));
+        assertEquals(15, usage.promptTokens(false));
+        assertEquals(10, usage.promptTokensForApi(ModelApi.OPENAI_COMPLETIONS));
+        assertEquals(10, usage.promptTokensForApi(ModelApi.OPENAI_RESPONSES));
+        assertEquals(15, usage.promptTokensForApi(ModelApi.ANTHROPIC_MESSAGES));
+    }
+
     /** Verifies invalid tool calls cannot retain arguments which appear valid. */
     @Test
     void invalidToolCallAlwaysClearsArguments() {

@@ -31,6 +31,8 @@ public final class LowCardinalityTags {
     public static final String DENIED = "denied";
     /** Outcome tag value used for expired operations. */
     public static final String EXPIRED = "expired";
+    /** Tag value used when optional metadata such as legacy compaction details is absent. */
+    public static final String UNKNOWN = "unknown";
 
     private static final Set<String> KNOWN_APIS = Set.of(
             "openai-completions",
@@ -53,6 +55,22 @@ public final class LowCardinalityTags {
             "json_syntax",
             "decode_error",
             "empty");
+    private static final Set<String> KNOWN_COMPACTION_TRIGGERS = Set.of(
+            "manual",
+            "threshold",
+            "overflow");
+    private static final Set<String> KNOWN_COMPACTION_STRATEGIES = Set.of(
+            "default",
+            "deterministic",
+            "model",
+            "summary",
+            "sliding_window",
+            "truncate",
+            "custom");
+    private static final Set<String> KNOWN_ESTIMATE_SOURCES = Set.of(
+            "heuristic",
+            "calibrated",
+            "provider_plus_delta");
 
     private final Set<String> allowedProviders;
     private final Set<String> allowedModels;
@@ -188,6 +206,52 @@ public final class LowCardinalityTags {
             default -> canonical;
         };
         return KNOWN_STRATEGIES.contains(mapped) ? mapped : OTHER;
+    }
+
+    /**
+     * Normalizes a compaction trigger into the bounded enum vocabulary, reserving {@code unknown}
+     * for absent legacy metadata and collapsing unrecognized strings to {@code other}.
+     */
+    public String compactionTrigger(String raw) {
+        String cleaned = clean(raw);
+        if (cleaned.isEmpty()) {
+            return UNKNOWN;
+        }
+        String canonical = cleaned.replace('-', '_').replace(' ', '_');
+        return KNOWN_COMPACTION_TRIGGERS.contains(canonical) ? canonical : OTHER;
+    }
+
+    /**
+     * Normalizes a compaction strategy identifier into a bounded vocabulary so arbitrary names or
+     * instructions cannot inflate metric cardinality.
+     */
+    public String compactionStrategy(String raw) {
+        String cleaned = clean(raw);
+        if (cleaned.isEmpty()) {
+            return UNKNOWN;
+        }
+        String canonical = cleaned.replace('-', '_').replace(' ', '_');
+        String mapped = switch (canonical) {
+            case "default", "default_compaction", "defaultcompactionstrategy" -> "default";
+            case "deterministic", "heuristic" -> "deterministic";
+            case "model", "model_summary", "llm", "llm_summary", "summarizer" -> "model";
+            case "summary" -> "summary";
+            case "sliding_window", "slidingwindow" -> "sliding_window";
+            case "truncate", "truncation" -> "truncate";
+            case "custom" -> "custom";
+            default -> canonical;
+        };
+        return KNOWN_COMPACTION_STRATEGIES.contains(mapped) ? mapped : OTHER;
+    }
+
+    /** Normalizes a context token estimate provenance name into the fixed enum vocabulary. */
+    public String estimateSource(String raw) {
+        String cleaned = clean(raw);
+        if (cleaned.isEmpty()) {
+            return UNKNOWN;
+        }
+        String canonical = cleaned.replace('-', '_').replace(' ', '_');
+        return KNOWN_ESTIMATE_SOURCES.contains(canonical) ? canonical : OTHER;
     }
 
     /** Buckets a free-form validation reason so arbitrary provider text never becomes a tag. */

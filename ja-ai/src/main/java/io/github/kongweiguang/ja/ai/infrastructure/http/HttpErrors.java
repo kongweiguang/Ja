@@ -20,6 +20,7 @@ import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
 
 /**
  * Central HTTP status, timeout, cancellation, and Retry-After classification.
@@ -89,12 +90,24 @@ final class HttpErrors {
                     "HTTP " + status + " authentication failed", status, null);
         }
         String message = describe(response);
-        if (indicatesUnsupportedResponseFormat(response)) {
+        StructuredError structured = parseStructuredError(response.body());
+        if (indicatesUnsupportedResponseFormat(status, structured)) {
             return JaException.unsupportedResponseFormat(status, message);
         }
         if (status == 429) {
             return JaException.rateLimited(
                     message, status, parseRetryAfter(response.header("Retry-After"), Instant.now()));
+        }
+        Optional<JaException> overflow = ContextOverflowClassifier.classify(
+                status,
+                structured == null ? null : structured.code(),
+                structured == null ? null : structured.type(),
+                structured == null ? null : structured.message(),
+                null);
+        if (overflow.isPresent()) {
+            JaException classified = overflow.get();
+            String diagnostic = formatDiagnostic(status, structured, message);
+            return JaException.of(classified.errorCode(), false, status, null, diagnostic, null);
         }
         if (status == 408 || status >= 500 && status <= 599) {
             return JaException.providerError(message, true, status, null);
@@ -169,17 +182,8 @@ final class HttpErrors {
      * {@code response_format}. Without a parameter path, the rejection must share a sentence or
      * clause with the structured-format feature so unrelated errors cannot be classified as C0211.
      */
-    private static boolean indicatesUnsupportedResponseFormat(HttpResponseSpec response) {
-        int status = response.statusCode();
-        if (status != 400 && status != 422) {
-            return false;
-        }
-        String body = response.body();
-        if (body == null || body.isBlank()) {
-            return false;
-        }
-        StructuredError error = parseStructuredError(body);
-        if (error == null) {
+    private static boolean indicatesUnsupportedResponseFormat(int status, StructuredError error) {
+        if (status != 400 && status != 422 || error == null) {
             return false;
         }
         String param = error.param();
@@ -195,6 +199,9 @@ final class HttpErrors {
 
     /** Parses a bounded JSON error body, falling back to plain text only for non-JSON payloads. */
     private static StructuredError parseStructuredError(String body) {
+        if (body == null || body.isBlank()) {
+            return null;
+        }
         String trimmed = body.strip();
         if (trimmed.length() > MAX_STRUCTURED_ERROR_BODY_CHARS) {
             return null;
@@ -205,14 +212,26 @@ final class HttpErrors {
                 if (root == null || !root.isObject()) {
                     return null;
                 }
+                String errorCode = null;
+                String errorType = null;
                 String errorMessage = null;
                 String errorParam = null;
                 JsonNode errorNode = root.get("error");
                 if (errorNode != null && errorNode.isObject()) {
+                    errorCode = textField(errorNode, "code");
+                    errorType = textField(errorNode, "type");
                     errorMessage = textField(errorNode, "message");
                     errorParam = textField(errorNode, "param");
                 } else if (errorNode != null && errorNode.isTextual()) {
                     errorMessage = errorNode.textValue();
+                }
+                String code = nonBlankOrNull(errorCode);
+                if (code == null) {
+                    code = nonBlankOrNull(textField(root, "code"));
+                }
+                String type = nonBlankOrNull(errorType);
+                if (type == null) {
+                    type = nonBlankOrNull(textField(root, "type"));
                 }
                 String param = nonBlankOrNull(errorParam);
                 if (param == null) {
@@ -225,7 +244,7 @@ final class HttpErrors {
                 if (message == null) {
                     message = nonBlankOrNull(textField(root, "detail"));
                 }
-                return new StructuredError(param, message);
+                return new StructuredError(code, type, param, message);
             } catch (JacksonException | RuntimeException ignored) {
                 return null;
             }
@@ -233,7 +252,7 @@ final class HttpErrors {
         String bounded = body.length() > MAX_FORMAT_ERROR_SCAN_CHARS
                 ? body.substring(0, MAX_FORMAT_ERROR_SCAN_CHARS)
                 : body;
-        return new StructuredError(null, bounded);
+        return new StructuredError(null, null, null, bounded);
     }
 
     /**
@@ -327,8 +346,21 @@ final class HttpErrors {
         return mapper;
     }
 
-    /** Structured provider error fields relevant to response-format classification. */
-    private record StructuredError(String param, String message) {
+    /** Structured provider error fields relevant to format and context-overflow classification. */
+    private record StructuredError(String code, String type, String param, String message) {
+    }
+
+    /**
+     * Prefers the extracted structured message for classified errors so large JSON envelopes with
+     * leading metadata do not truncate the actionable reason before {@link #MAX_ERROR_BODY_CHARS}.
+     */
+    private static String formatDiagnostic(int status, StructuredError structured, String fallback) {
+        if (structured != null && structured.message() != null && !structured.message().isBlank()) {
+            String bounded = SensitiveDataSanitizer.sanitizeDiagnostic(
+                    structured.message(), MAX_ERROR_BODY_CHARS);
+            return "HTTP " + status + ": " + bounded;
+        }
+        return fallback;
     }
 
     /** Builds a bounded, redacted diagnostic without dumping an unbounded upstream body. */

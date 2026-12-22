@@ -15,8 +15,11 @@ import io.github.kongweiguang.ja.agent.application.subrun.GetSubtaskResultTool;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalPolicy;
 import io.github.kongweiguang.ja.agent.domain.context.CompactionStrategy;
 import io.github.kongweiguang.ja.agent.domain.context.ContextBudget;
+import io.github.kongweiguang.ja.agent.domain.context.ContextPolicy;
 import io.github.kongweiguang.ja.agent.domain.context.DefaultCompactionStrategy;
+import io.github.kongweiguang.ja.agent.domain.context.DefaultTokenEstimator;
 import io.github.kongweiguang.ja.agent.domain.context.PromptSection;
+import io.github.kongweiguang.ja.agent.domain.context.TokenEstimator;
 import io.github.kongweiguang.ja.agent.domain.extension.AgentExtension;
 import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
 import io.github.kongweiguang.ja.agent.domain.middleware.ToolGuardrail;
@@ -85,6 +88,9 @@ public final class AgentRuntime implements AutoCloseable {
     private final List<AgentExtension> extensions;
     private final SessionStore sessionStore;
     private final ContextBudget contextBudget;
+    private final ContextPolicy contextPolicy;
+    private final TokenEstimator tokenEstimator;
+    private final Integer maxTokens;
     private final CompactionStrategy compactionStrategy;
     private final ToolExecutionMode toolExecutionMode;
     private final QueueDrainMode steeringMode;
@@ -134,6 +140,11 @@ public final class AgentRuntime implements AutoCloseable {
         extensions = List.copyOf(builder.extensions);
         sessionStore = builder.sessionStore;
         contextBudget = builder.contextBudget;
+        contextPolicy = builder.contextPolicy == null
+                ? ContextPolicy.fromBudget(builder.contextBudget)
+                : builder.contextPolicy;
+        tokenEstimator = builder.tokenEstimator;
+        maxTokens = builder.maxTokens;
         compactionStrategy = builder.compactionStrategy;
         toolExecutionMode = builder.toolExecutionMode;
         steeringMode = builder.steeringMode;
@@ -370,6 +381,21 @@ public final class AgentRuntime implements AutoCloseable {
     /** Returns the context budget. */
     public ContextBudget contextBudget() {
         return contextBudget;
+    }
+
+    /** Returns the unified context-management policy derived from or replacing the budget. */
+    public ContextPolicy contextPolicy() {
+        return contextPolicy;
+    }
+
+    /** Returns the configured token estimator used for context budgeting and compaction. */
+    public TokenEstimator tokenEstimator() {
+        return tokenEstimator;
+    }
+
+    /** Returns the optional explicit model output token cap, or null when left to the provider. */
+    public Integer maxTokens() {
+        return maxTokens;
     }
 
     /** Returns the compaction strategy. */
@@ -672,6 +698,9 @@ public final class AgentRuntime implements AutoCloseable {
         private final Set<String> extensionIds = new HashSet<>();
         private SessionStore sessionStore = new InMemorySessionStore();
         private ContextBudget contextBudget = ContextBudget.defaults();
+        private ContextPolicy contextPolicy;
+        private TokenEstimator tokenEstimator = new DefaultTokenEstimator();
+        private Integer maxTokens;
         private CompactionStrategy compactionStrategy = new DefaultCompactionStrategy();
         private ToolExecutionMode toolExecutionMode = ToolExecutionMode.PARALLEL;
         private QueueDrainMode steeringMode = QueueDrainMode.ONE_AT_A_TIME;
@@ -775,10 +804,37 @@ public final class AgentRuntime implements AutoCloseable {
             return this;
         }
 
-        /** Sets the complete compaction policy. */
+        /** Sets the complete compaction policy derived from the supplied budget. */
         public Builder compaction(ContextBudget budget, CompactionStrategy strategy) {
             contextBudget = Objects.requireNonNull(budget, "contextBudget");
+            contextPolicy = ContextPolicy.fromBudget(contextBudget);
             compactionStrategy = Objects.requireNonNull(strategy, "compactionStrategy");
+            return this;
+        }
+
+        /** Sets an explicit context policy and compaction strategy. */
+        public Builder compaction(ContextPolicy policy, CompactionStrategy strategy) {
+            contextPolicy = Objects.requireNonNull(policy, "contextPolicy");
+            contextBudget = policy.budget();
+            compactionStrategy = Objects.requireNonNull(strategy, "compactionStrategy");
+            return this;
+        }
+
+        /** Sets the token estimator used for request budgeting and compaction decisions. */
+        public Builder tokenEstimator(TokenEstimator value) {
+            tokenEstimator = Objects.requireNonNull(value, "tokenEstimator");
+            return this;
+        }
+
+        /**
+         * Sets an explicit model output token cap forwarded to providers; distinct from
+         * {@link ContextBudget#outputReserveTokens()}, which only reserves context budget.
+         */
+        public Builder maxTokens(Integer value) {
+            if (value != null && value <= 0) {
+                throw JaException.invalidArgument("maxTokens must be positive");
+            }
+            maxTokens = value;
             return this;
         }
 

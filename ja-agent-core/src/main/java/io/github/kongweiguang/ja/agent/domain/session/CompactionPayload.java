@@ -16,9 +16,20 @@ import java.util.Objects;
  * @param summary replacement background text
  * @param tokensBefore estimated tokens before compaction
  * @param tokensAfter estimated tokens after compaction
+ * @param details optional versioned compaction metadata, null for legacy boundaries
  */
 public record CompactionPayload(
-        String firstKeptEntryId, String summary, long tokensBefore, long tokensAfter) {
+        String firstKeptEntryId,
+        String summary,
+        long tokensBefore,
+        long tokensAfter,
+        CompactionDetails details) {
+    /** Creates a legacy compaction payload without extended metadata. */
+    public CompactionPayload(
+            String firstKeptEntryId, String summary, long tokensBefore, long tokensAfter) {
+        this(firstKeptEntryId, summary, tokensBefore, tokensAfter, null);
+    }
+
     /** Rejects incomplete boundaries and negative token accounting. */
     public CompactionPayload {
         Objects.requireNonNull(firstKeptEntryId, "firstKeptEntryId");
@@ -30,25 +41,33 @@ public record CompactionPayload(
 
     /** Encodes this boundary without introducing a storage codec dependency. */
     public JsonObject toJson() {
-        return JsonObject.builder()
+        JsonObject.Builder builder = JsonObject.builder()
                 .put("firstKeptEntryId", firstKeptEntryId)
                 .put("summary", summary)
                 .put("tokensBefore", tokensBefore)
-                .put("tokensAfter", tokensAfter)
-                .build();
+                .put("tokensAfter", tokensAfter);
+        if (details != null) {
+            builder.put("details", details.toJson());
+        }
+        return builder.build();
     }
 
-    /** Decodes and validates a persisted compaction boundary. */
+    /** Decodes and validates a persisted compaction boundary, tolerating legacy rows without details. */
     public static CompactionPayload fromJson(JsonValue value) {
         if (!(value instanceof JsonObject object)) {
             throw JaException.protocolError("Compaction payload must be a JSON object");
         }
         try {
+            JsonValue detailsValue = object.get("details");
+            CompactionDetails details = detailsValue instanceof JsonObject
+                    ? CompactionDetails.fromJson(detailsValue)
+                    : null;
             return new CompactionPayload(
                     requiredString(object, "firstKeptEntryId"),
                     requiredString(object, "summary"),
                     requiredLong(object, "tokensBefore"),
-                    requiredLong(object, "tokensAfter"));
+                    requiredLong(object, "tokensAfter"),
+                    details);
         } catch (IllegalArgumentException error) {
             throw JaException.protocolError("Invalid compaction payload: " + error.getMessage(), error);
         }

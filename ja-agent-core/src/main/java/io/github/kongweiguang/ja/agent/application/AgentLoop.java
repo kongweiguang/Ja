@@ -15,6 +15,7 @@ import io.github.kongweiguang.ja.ai.domain.model.StopReason;
 import io.github.kongweiguang.ja.ai.domain.model.SystemMessage;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
+import io.github.kongweiguang.ja.ai.domain.model.ToolDefinition;
 import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
@@ -33,7 +34,12 @@ import io.github.kongweiguang.ja.agent.application.output.ValidationOutcome;
 import io.github.kongweiguang.ja.agent.domain.approval.FrozenCallDisposition;
 import io.github.kongweiguang.ja.agent.domain.approval.FrozenToolCall;
 import io.github.kongweiguang.ja.agent.domain.approval.RunContinuation;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionRequest;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionResult;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionTrigger;
+import io.github.kongweiguang.ja.agent.domain.context.ContextPolicy;
 import io.github.kongweiguang.ja.agent.domain.context.ContextProjection;
+import io.github.kongweiguang.ja.agent.domain.context.ContextUsage;
 import io.github.kongweiguang.ja.agent.domain.context.PromptSection;
 import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
@@ -496,22 +502,88 @@ public final class AgentLoop {
                         "Configured maxTurns circuit breaker reached: " + runtime.maxTurns(), null);
             }
             int turnIndex = execution.turns() + 1;
-            compactIfNeeded(execution);
-            run.cancellation().throwIfCancelled();
-
-            RunContext runContext = execution.context(turnIndex, runtime.model());
-            // P1-10: Preflight historical attachment references before loading any bytes.
+            long responseSchemaTokens = contract == null
+                    ? 0L
+                    : runtime.tokenEstimator().estimateText(contract.schema().toString());
+            ContextPolicy contextPolicy = runtime.contextPolicy();
+            ContextManager contextManager = run.session().contextManager();
+            List<ToolDefinition> effectiveTools = runtime.effectiveToolDefinitions(run.depth());
             ModelRef preModel = runtime.model();
+            long fixedRequestTokens = contextManager.fixedRequestTokens(
+                    runtime.systemPrompt(), runtime.promptSections(), effectiveTools, responseSchemaTokens);
+            SessionTree preTree = run.session().tree();
+            ContextUsage preUsage = contextManager.measure(
+                    preTree,
+                    contextPolicy,
+                    preModel,
+                    runtime.systemPrompt(),
+                    runtime.promptSections(),
+                    effectiveTools,
+                    responseSchemaTokens,
+                    null);
+            contextManager.assertFixedOverheadWithinBudget(preUsage, contextPolicy);
+            run.emit(new AgentEvent.ContextUsageUpdated(run.sessionId(), run.runId(), preUsage));
+
+            RunContext runContext = execution.context(turnIndex, preModel);
+            // P1-10: Preflight historical attachment references before loading any bytes.
             ModelCapabilities preCapabilities = runtime.providerRegistry()
                     .resolve(preModel)
                     .capabilities(preModel);
-            run.session().preflightHistoricalAttachments(run.session().tree(), preCapabilities);
+            run.session().preflightHistoricalAttachments(preTree, preCapabilities);
             List<Message> messages = contextProjection.project(
-                    run.session().tree(), run.session().attachmentResolver());
+                    preTree, run.session().attachmentResolver());
             for (AgentMiddleware middleware : runtime.middlewares()) {
                 messages = List.copyOf(Objects.requireNonNull(
                         middleware.transformContext(runContext, messages),
                         "transformContext result"));
+            }
+
+            ContextUsage currentUsage = preUsage;
+            boolean compacted = false;
+            if (currentUsage.exceedsTrigger() && contextPolicy.autoEnabled()) {
+                // Tier 1: request-local observation pruning before spending tokens on summarization.
+                ContextManager.PruneStep pruned =
+                        contextManager.pruneObservationsIfNeeded(messages, currentUsage, contextPolicy);
+                if (pruned.prunedCount() > 0) {
+                    messages = pruned.messages();
+                    currentUsage = pruned.usage();
+                    run.emit(new AgentEvent.ContextUsageUpdated(
+                            run.sessionId(), run.runId(), currentUsage));
+                }
+                // Tier 2: durable compaction boundary only when still over the trigger.
+                if (currentUsage.exceedsTrigger()) {
+                    CompactionResult result = compactIfNeeded(
+                            execution,
+                            CompactionRequest.threshold(),
+                            fixedRequestTokens,
+                            currentUsage);
+                    compacted = result instanceof CompactionResult.Applied;
+                }
+            }
+            run.cancellation().throwIfCancelled();
+
+            if (compacted) {
+                SessionTree refreshedTree = run.session().tree();
+                run.session().preflightHistoricalAttachments(refreshedTree, preCapabilities);
+                messages = contextProjection.project(
+                        refreshedTree, run.session().attachmentResolver());
+                for (AgentMiddleware middleware : runtime.middlewares()) {
+                    messages = List.copyOf(Objects.requireNonNull(
+                            middleware.transformContext(runContext, messages),
+                            "transformContext result"));
+                }
+                preTree = refreshedTree;
+                currentUsage = contextManager.measure(
+                        preTree,
+                        contextPolicy,
+                        preModel,
+                        runtime.systemPrompt(),
+                        runtime.promptSections(),
+                        effectiveTools,
+                        responseSchemaTokens,
+                        messages);
+                run.emit(new AgentEvent.ContextUsageUpdated(
+                        run.sessionId(), run.runId(), currentUsage));
             }
             CompletionRequest baseRequest = assembleRequest(runContext, messages, run.depth());
             ModelRef effectiveModel = baseRequest.model();
@@ -539,6 +611,7 @@ public final class AgentLoop {
 
             AssistantMessage assistant;
             int modelAttempt = 1;
+            int overflowRecoveryAttempts = 0;
             while (true) {
                 CompletionRequest attemptRequest = baseRequest;
                 if (contract != null) {
@@ -550,16 +623,98 @@ public final class AgentLoop {
                             middleware.prepareRequest(runContext, attemptRequest),
                             "prepareRequest result");
                 }
+                ContextManager.AnchorBasis anchorBasis = contextManager.captureAnchorBasis(
+                        preTree,
+                        attemptRequest.systemPrompt(),
+                        runtime.promptSections(),
+                        attemptRequest.tools(),
+                        responseSchemaTokens,
+                        currentUsage.estimatedInputTokens());
+                AtomicBoolean visibleDeltaEmitted = new AtomicBoolean();
                 try {
                     assistant = streamAssistant(
                             execution,
                             attemptRequest,
                             turnIndex,
                             modelAttempt,
-                            contract != null);
+                            contract != null,
+                            visibleDeltaEmitted);
+                    if (assistant.stopReason() != StopReason.ERROR
+                            && assistant.stopReason() != StopReason.ABORTED
+                            && !run.cancellation().isCancelled()
+                            && assistant.usage().promptTokensForApi(effectiveModel.api()) > 0L) {
+                        contextManager.recordProviderUsage(
+                                anchorBasis, effectiveModel, effectiveModel.api(), assistant.usage());
+                        ContextUsage anchored = contextManager.measure(
+                                preTree,
+                                contextPolicy,
+                                effectiveModel,
+                                attemptRequest.systemPrompt(),
+                                runtime.promptSections(),
+                                attemptRequest.tools(),
+                                responseSchemaTokens,
+                                messages);
+                        run.emit(new AgentEvent.ContextUsageUpdated(
+                                run.sessionId(), run.runId(), anchored));
+                    }
                     break;
                 } catch (RuntimeException error) {
                     JaException failure = asJaException(error);
+                    if (failure.errorCode() == JaErrorCode.CONTEXT_LENGTH_EXCEEDED
+                            && contextPolicy.overflowRecoveryEnabled()
+                            && overflowRecoveryAttempts < contextPolicy.maxOverflowRecoveryAttempts()
+                            && !visibleDeltaEmitted.get()) {
+                        overflowRecoveryAttempts++;
+                        CompactionResult recovery = compactIfNeeded(
+                                execution,
+                                CompactionRequest.overflow(),
+                                fixedRequestTokens,
+                                currentUsage);
+                        if (!(recovery instanceof CompactionResult.Applied)) {
+                            run.emit(new AgentEvent.ContextCompactionFailed(
+                                    run.sessionId(),
+                                    run.runId(),
+                                    CompactionTrigger.OVERFLOW,
+                                    "Overflow compaction did not produce a new boundary",
+                                    false));
+                            throw failure;
+                        }
+                        SessionTree recoveredTree = run.session().tree();
+                        run.session().preflightHistoricalAttachments(recoveredTree, capabilities);
+                        List<Message> recoveredMessages = contextProjection.project(
+                                recoveredTree, run.session().attachmentResolver());
+                        for (AgentMiddleware middleware : runtime.middlewares()) {
+                            recoveredMessages = List.copyOf(Objects.requireNonNull(
+                                    middleware.transformContext(runContext, recoveredMessages),
+                                    "transformContext result"));
+                        }
+                        ContextUsage recoveredUsage = contextManager.measure(
+                                recoveredTree,
+                                contextPolicy,
+                                effectiveModel,
+                                runtime.systemPrompt(),
+                                runtime.promptSections(),
+                                effectiveTools,
+                                responseSchemaTokens,
+                                recoveredMessages);
+                        if (recoveredUsage.exceedsTrigger() && contextPolicy.observationPruningEnabled()) {
+                            ContextManager.PruneStep aggressivePrune =
+                                    contextManager.pruneObservationsIfNeeded(
+                                            recoveredMessages, recoveredUsage, contextPolicy, 0, 1_200);
+                            if (aggressivePrune.prunedCount() > 0) {
+                                recoveredMessages = aggressivePrune.messages();
+                                recoveredUsage = aggressivePrune.usage();
+                            }
+                        }
+                        preTree = recoveredTree;
+                        messages = recoveredMessages;
+                        currentUsage = recoveredUsage;
+                        baseRequest = assembleRequest(runContext, recoveredMessages, run.depth());
+                        run.emit(new AgentEvent.ContextUsageUpdated(
+                                run.sessionId(), run.runId(), currentUsage));
+                        modelAttempt++;
+                        continue;
+                    }
                     if (contract != null
                             && structuredStrategy.mode() == OutputStrategyMode.NATIVE_JSON_SCHEMA
                             && !execution.nativeFallbackUsed()
@@ -1454,16 +1609,38 @@ public final class AgentLoop {
         return null;
     }
 
-    /** Compacts at the configured boundary and always restores RUNNING unless cancellation won the race. */
-    private void compactIfNeeded(RunExecution execution) {
+    /**
+     * Compacts at the configured boundary using race-safe state CAS so concurrent {@code abort()}
+     * never causes an illegal transition exception while unwinding from summarization.
+     */
+    private CompactionResult compactIfNeeded(
+            RunExecution execution,
+            CompactionRequest request,
+            long fixedRequestTokens,
+            ContextUsage usage) {
         DefaultAgentRun run = execution.run;
-        run.transition(RunState.COMPACTING);
+        if (!run.compareAndSetState(RunState.RUNNING, RunState.COMPACTING)) {
+            run.cancellation().throwIfCancelled();
+            return new CompactionResult.Skipped(CompactionResult.SkipReason.DISABLED, usage);
+        }
+        run.emit(new AgentEvent.ContextCompactionStarted(
+                run.sessionId(), run.runId(), request.trigger(), usage.effectiveInputTokens()));
         try {
-            run.session().compactForRun(run, false);
-        } finally {
-            if (run.state() == RunState.COMPACTING) {
-                run.transition(RunState.RUNNING);
+            return run.session().compactForRun(run, request, fixedRequestTokens, usage);
+        } catch (RuntimeException error) {
+            if (!run.cancellation().isCancelled()
+                    && !(error instanceof JaException ja && ja.errorCode() == JaErrorCode.CANCELLED)) {
+                String reason = SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(error), 256);
+                run.emit(new AgentEvent.ContextCompactionFailed(
+                        run.sessionId(),
+                        run.runId(),
+                        request.trigger(),
+                        reason == null || reason.isBlank() ? "Compaction failed" : reason,
+                        request.trigger() != CompactionTrigger.OVERFLOW));
             }
+            throw error;
+        } finally {
+            run.compareAndSetState(RunState.COMPACTING, RunState.RUNNING);
         }
     }
 
@@ -1487,8 +1664,10 @@ public final class AgentLoop {
                 .metadata("sessionId", context.sessionId())
                 .metadata("runId", context.runId())
                 .metadata("turnIndex", context.turnIndex());
-        if (runtime.contextBudget().outputReserveTokens() > 0) {
-            builder.maxTokens(runtime.contextBudget().outputReserveTokens());
+        // Bug 3: Only explicit maxTokens caps provider output; outputReserveTokens is budget-only.
+        Integer explicitMaxTokens = runtime.maxTokens();
+        if (explicitMaxTokens != null && explicitMaxTokens > 0) {
+            builder.maxTokens(explicitMaxTokens);
         }
         return builder.build();
     }
@@ -1517,7 +1696,8 @@ public final class AgentLoop {
             CompletionRequest request,
             int turnIndex,
             int attempt,
-            boolean bufferEvents) {
+            boolean bufferEvents,
+            AtomicBoolean visibleDeltaEmitted) {
         DefaultAgentRun run = execution.run;
         ModelRef model = request.model();
         ModelProvider provider = runtime.providerRegistry().resolve(model);
@@ -1566,7 +1746,7 @@ public final class AgentLoop {
                 @Override
                 public void onEvent(SequencedEvent<AssistantMessageEvent> event) {
                     if (!bufferEvents) {
-                        forwardProviderEvent(run, event, messageStarted);
+                        forwardProviderEvent(run, event, messageStarted, visibleDeltaEmitted);
                     }
                     forwardedSequence.set(event.sequence());
                 }
@@ -1602,7 +1782,7 @@ public final class AgentLoop {
             }
             awaitTermination(terminated);
             if (!bufferEvents) {
-                reconcileProviderEvents(run, stream, forwardedSequence, messageStarted);
+                reconcileProviderEvents(run, stream, forwardedSequence, messageStarted, visibleDeltaEmitted);
             }
             Duration duration = elapsedSince(callStartedAt);
             if (failure != null) {
@@ -1691,7 +1871,8 @@ public final class AgentLoop {
     private static void forwardProviderEvent(
             DefaultAgentRun run,
             SequencedEvent<AssistantMessageEvent> sequenced,
-            AtomicBoolean messageStarted) {
+            AtomicBoolean messageStarted,
+            AtomicBoolean visibleDeltaEmitted) {
         AssistantMessageEvent event = sequenced.event();
         if (event instanceof AssistantMessageEvent.Start start) {
             if (messageStarted.compareAndSet(false, true)) {
@@ -1704,6 +1885,7 @@ public final class AgentLoop {
                 || event instanceof AssistantMessageEvent.Error) {
             return;
         }
+        visibleDeltaEmitted.set(true);
         run.emit(new AgentEvent.MessageDelta(run.sessionId(), run.runId(), event));
     }
 
@@ -1712,10 +1894,11 @@ public final class AgentLoop {
             DefaultAgentRun run,
             EventStream<AssistantMessageEvent, AssistantMessage> stream,
             AtomicLong forwardedSequence,
-            AtomicBoolean messageStarted) {
+            AtomicBoolean messageStarted,
+            AtomicBoolean visibleDeltaEmitted) {
         for (SequencedEvent<AssistantMessageEvent> event
                 : stream.historySince(forwardedSequence.get())) {
-            forwardProviderEvent(run, event, messageStarted);
+            forwardProviderEvent(run, event, messageStarted, visibleDeltaEmitted);
             forwardedSequence.set(event.sequence());
         }
     }

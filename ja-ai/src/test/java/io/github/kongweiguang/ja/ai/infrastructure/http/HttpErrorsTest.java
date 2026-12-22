@@ -40,7 +40,7 @@ class HttpErrorsTest {
         assertCode(400, "response_format is required", JaErrorCode.CLIENT_ERROR);
         assertCode(402, "payment required", JaErrorCode.CLIENT_ERROR);
         assertCode(404, "not found", JaErrorCode.CLIENT_ERROR);
-        assertCode(413, "payload too large", JaErrorCode.CLIENT_ERROR);
+        assertCode(413, "payload too large", JaErrorCode.REQUEST_TOO_LARGE);
         assertCode(422, "unprocessable entity", JaErrorCode.CLIENT_ERROR);
         assertCode(401, "bad credential", JaErrorCode.UNAUTHORIZED);
         assertCode(403, "forbidden", JaErrorCode.UNAUTHORIZED);
@@ -101,6 +101,84 @@ class HttpErrorsTest {
                 400,
                 "{\"error\":{\"type\":\"invalid_request_error\","
                         + "\"message\":\"output_config.format is not supported by this model\"}}");
+    }
+
+    /** Verifies HTTP 400/413 overflow envelopes map to C0212/A0413 with non-retryable metadata. */
+    @Test
+    void classifiesContextOverflowAndRequestTooLargeResponses() {
+        JaException openAi = HttpErrors.fromResponse(response(
+                400,
+                "{\"error\":{\"message\":\"This model's maximum context length is 128000 tokens. "
+                        + "However, your messages resulted in 135000 tokens.\","
+                        + "\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}"));
+        assertEquals(JaErrorCode.CONTEXT_LENGTH_EXCEEDED, openAi.errorCode());
+        assertEquals("C0212", openAi.code());
+        assertEquals(400, openAi.httpStatus());
+        assertFalse(openAi.retryable());
+
+        JaException anthropic = HttpErrors.fromResponse(response(
+                400,
+                "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\","
+                        + "\"message\":\"prompt is too long: 210000 tokens > 200000 maximum\"}}"));
+        assertEquals(JaErrorCode.CONTEXT_LENGTH_EXCEEDED, anthropic.errorCode());
+        assertEquals(400, anthropic.httpStatus());
+        assertFalse(anthropic.retryable());
+
+        JaException deepSeek = HttpErrors.fromResponse(response(
+                400,
+                "{\"error\":{\"message\":\"maximum context length is 65536 tokens\"}}"));
+        assertEquals(JaErrorCode.CONTEXT_LENGTH_EXCEEDED, deepSeek.errorCode());
+
+        JaException tooLarge = HttpErrors.fromResponse(response(
+                413,
+                "{\"error\":{\"type\":\"request_too_large\","
+                        + "\"message\":\"Request exceeds the maximum size\"}}"));
+        assertEquals(JaErrorCode.REQUEST_TOO_LARGE, tooLarge.errorCode());
+        assertEquals("A0413", tooLarge.code());
+        assertEquals(413, tooLarge.httpStatus());
+        assertFalse(tooLarge.retryable());
+
+        JaException tooLargeTokens = HttpErrors.fromResponse(response(
+                413,
+                "{\"error\":{\"type\":\"request_too_large\","
+                        + "\"message\":\"Prompt exceeds the maximum token limit\"}}"));
+        assertEquals(JaErrorCode.CONTEXT_LENGTH_EXCEEDED, tooLargeTokens.errorCode());
+        assertEquals(413, tooLargeTokens.httpStatus());
+
+        JaException bedrockThrottle = HttpErrors.fromResponse(response(
+                400,
+                "{\"error\":{\"type\":\"ThrottlingException\","
+                        + "\"message\":\"Too many tokens, please wait before trying again.\"}}"));
+        assertEquals(JaErrorCode.CLIENT_ERROR, bedrockThrottle.errorCode());
+
+        JaException largeEnvelope = HttpErrors.fromResponse(response(
+                400,
+                "{\"meta\":\"" + "x".repeat(400) + "\","
+                        + "\"error\":{\"code\":\"context_length_exceeded\","
+                        + "\"message\":\"prompt is too long for model\"}}"));
+        assertEquals(JaErrorCode.CONTEXT_LENGTH_EXCEEDED, largeEnvelope.errorCode());
+        assertEquals("HTTP 400: prompt is too long for model", largeEnvelope.getMessage());
+    }
+
+    /** Verifies overflow and budget factories expose stable codes and stay non-retryable. */
+    @Test
+    void exposesOverflowAndBudgetFactories() {
+        JaException overflow = JaException.contextLengthExceeded("too long", 400, null);
+        assertEquals(JaErrorCode.CONTEXT_LENGTH_EXCEEDED, overflow.errorCode());
+        assertEquals("C0212", overflow.code());
+        assertEquals(400, overflow.httpStatus());
+        assertFalse(overflow.retryable());
+
+        JaException tooLarge = JaException.requestTooLarge("body too large", 413, null);
+        assertEquals(JaErrorCode.REQUEST_TOO_LARGE, tooLarge.errorCode());
+        assertEquals("A0413", tooLarge.code());
+        assertEquals(413, tooLarge.httpStatus());
+        assertFalse(tooLarge.retryable());
+
+        JaException budget = JaException.contextBudgetExceeded("budget exceeded");
+        assertEquals(JaErrorCode.CONTEXT_BUDGET_EXCEEDED, budget.errorCode());
+        assertEquals("A0703", budget.code());
+        assertFalse(budget.retryable());
     }
 
     /** Verifies the public error factories preserve C0211 and their HTTP metadata. */

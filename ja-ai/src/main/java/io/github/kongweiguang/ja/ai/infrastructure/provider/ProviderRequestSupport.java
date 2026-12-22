@@ -148,6 +148,17 @@ final class ProviderRequestSupport {
         throw wrongType(key, "string");
     }
 
+    /**
+     * Returns a textual field when present as a JSON string, ignoring non-string vendor values.
+     *
+     * <p>Error-event classification uses this helper so numeric gateway codes such as
+     * {@code "code": 400} never mask an upstream overflow failure with a {@code PROTOCOL_ERROR}.
+     */
+    static String optionalString(JsonObject object, String key) {
+        JsonValue value = object.get(key);
+        return value instanceof JsonString string ? string.value() : null;
+    }
+
     /** Returns a nullable object field or rejects an upstream type mismatch. */
     static JsonObject object(JsonObject object, String key) {
         JsonValue value = object.get(key);

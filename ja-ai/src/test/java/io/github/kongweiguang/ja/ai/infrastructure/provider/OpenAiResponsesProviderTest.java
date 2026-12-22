@@ -396,4 +396,25 @@ class OpenAiResponsesProviderTest {
                 "Error must mention the conflict: " + error.getMessage());
         collector.close();
     }
+
+    /** Verifies response.failed overflow events emit non-retryable C0212 instead of PROVIDER_ERROR. */
+    @Test
+    void classifiesFailedResponseContextOverflow() throws Exception {
+        enqueueSse(sse("{\"type\":\"response.failed\",\"response\":{\"id\":\"resp-overflow\","
+                + "\"error\":{\"code\":\"context_length_exceeded\","
+                + "\"message\":\"Your input exceeds the context window of this model.\"}}}"));
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(responses(server)), CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        ExecutionException failure = assertThrows(ExecutionException.class,
+                () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+        collector.awaitTerminal();
+
+        JaException error = assertInstanceOf(JaException.class, failure.getCause());
+        assertEquals(JaErrorCode.CONTEXT_LENGTH_EXCEEDED, error.errorCode());
+        assertEquals("C0212", error.code());
+        assertTrue(!error.retryable());
+        collector.close();
+    }
 }

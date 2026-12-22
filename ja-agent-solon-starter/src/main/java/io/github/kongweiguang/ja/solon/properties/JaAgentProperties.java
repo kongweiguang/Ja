@@ -130,6 +130,7 @@ public class JaAgentProperties {
         if (props == null || props.isEmpty()) {
             return;
         }
+        target.setEnabled(readBoolean(props, target.isEnabled(), "enabled"));
         target.setContextWindowTokens(readInt(props, target.getContextWindowTokens(),
                 "contextWindowTokens", "context-window-tokens"));
         target.setOutputReserveTokens(readInt(props, target.getOutputReserveTokens(),
@@ -138,6 +139,66 @@ public class JaAgentProperties {
                 "autoCompactThreshold", "auto-compact-threshold"));
         target.setKeepRecentTurns(readInt(props, target.getKeepRecentTurns(),
                 "keepRecentTurns", "keep-recent-turns"));
+        target.setKeepRecentTokens(readInt(props, target.getKeepRecentTokens(),
+                "keepRecentTokens", "keep-recent-tokens"));
+        target.setTargetUtilization(readDouble(props, target.getTargetUtilization(),
+                "targetUtilization", "target-utilization"));
+        target.setSafetyMarginTokens(readInt(props, target.getSafetyMarginTokens(),
+                "safetyMarginTokens", "safety-margin-tokens"));
+        bindCompactionPruning(props.getProp("pruning"), target.getPruning());
+        bindCompactionSummary(props.getProp("summary"), target.getSummary());
+        bindCompactionOverflowRecovery(props.getProp("overflow-recovery"), target.getOverflowRecovery());
+        bindCompactionOverflowRecovery(props.getProp("overflowRecovery"), target.getOverflowRecovery());
+    }
+
+    /** Binds {@code ja.agent.compaction.pruning.*} settings. */
+    private static void bindCompactionPruning(
+            Props props, CompactionProperties.PruningProperties target) {
+        if (props == null || props.isEmpty()) {
+            return;
+        }
+        target.setEnabled(readBoolean(props, target.isEnabled(), "enabled"));
+        target.setProtectRecentTokens(readInt(props, target.getProtectRecentTokens(),
+                "protectRecentTokens", "protect-recent-tokens"));
+        target.setMaxPreviewChars(readInt(props, target.getMaxPreviewChars(),
+                "maxPreviewChars", "max-preview-chars"));
+    }
+
+    /** Binds {@code ja.agent.compaction.summary.*} settings. */
+    private static void bindCompactionSummary(
+            Props props, CompactionProperties.SummaryProperties target) {
+        if (props == null || props.isEmpty()) {
+            return;
+        }
+        target.setMode(readEnum(props, CompactionProperties.SummaryMode.class,
+                target.getMode(), "mode"));
+        target.setMaxTokens(readInt(props, target.getMaxTokens(),
+                "maxTokens", "max-tokens"));
+        target.setMaxCalls(readInt(props, target.getMaxCalls(),
+                "maxCalls", "max-calls"));
+        target.setModelProvider(readString(props, target.getModelProvider(),
+                "modelProvider", "model-provider"));
+        target.setModelName(readString(props, target.getModelName(),
+                "modelName", "model-name"));
+        target.setModelApi(readString(props, target.getModelApi(),
+                "modelApi", "model-api"));
+        String endpoint = readRaw(props, "modelEndpoint", "model-endpoint");
+        if (endpoint != null && !endpoint.isBlank()) {
+            target.setModelEndpoint(URI.create(endpoint.trim()));
+        }
+        target.setModelCredentialId(readString(props, target.getModelCredentialId(),
+                "modelCredentialId", "model-credential-id"));
+    }
+
+    /** Binds {@code ja.agent.compaction.overflow-recovery.*} settings. */
+    private static void bindCompactionOverflowRecovery(
+            Props props, CompactionProperties.OverflowRecoveryProperties target) {
+        if (props == null || props.isEmpty()) {
+            return;
+        }
+        target.setEnabled(readBoolean(props, target.isEnabled(), "enabled"));
+        target.setMaxAttempts(readInt(props, target.getMaxAttempts(),
+                "maxAttempts", "max-attempts"));
     }
 
     /** Binds {@code ja.agent.retry.*} settings. */
@@ -667,10 +728,27 @@ public class JaAgentProperties {
      * @author kongweiguang
      */
     public static class CompactionProperties {
+        private boolean enabled = true;
         private int contextWindowTokens = 128_000;
         private int outputReserveTokens = 8_192;
         private double autoCompactThreshold = 0.80;
         private int keepRecentTurns = 4;
+        private int keepRecentTokens = 16_384;
+        private double targetUtilization = 0.55;
+        private int safetyMarginTokens = 2_048;
+        private final PruningProperties pruning = new PruningProperties();
+        private final SummaryProperties summary = new SummaryProperties();
+        private final OverflowRecoveryProperties overflowRecovery = new OverflowRecoveryProperties();
+
+        /** Returns whether automatic threshold compaction is enabled. */
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        /** Sets whether automatic threshold compaction is enabled. */
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
 
         /** Returns the total context window in tokens. */
         public int getContextWindowTokens() {
@@ -710,6 +788,228 @@ public class JaAgentProperties {
         /** Sets the number of recent turns retained during compaction. */
         public void setKeepRecentTurns(int keepRecentTurns) {
             this.keepRecentTurns = keepRecentTurns;
+        }
+
+        /** Returns the target token budget of recent history retained verbatim. */
+        public int getKeepRecentTokens() {
+            return keepRecentTokens;
+        }
+
+        /** Sets the target token budget of recent history retained verbatim. */
+        public void setKeepRecentTokens(int keepRecentTokens) {
+            this.keepRecentTokens = keepRecentTokens;
+        }
+
+        /** Returns the fraction of effective input limit targeted after compaction. */
+        public double getTargetUtilization() {
+            return targetUtilization;
+        }
+
+        /** Sets the fraction of effective input limit targeted after compaction. */
+        public void setTargetUtilization(double targetUtilization) {
+            this.targetUtilization = targetUtilization;
+        }
+
+        /** Returns the safety margin subtracted from usable input to absorb estimator drift. */
+        public int getSafetyMarginTokens() {
+            return safetyMarginTokens;
+        }
+
+        /** Sets the safety margin subtracted from usable input to absorb estimator drift. */
+        public void setSafetyMarginTokens(int safetyMarginTokens) {
+            this.safetyMarginTokens = safetyMarginTokens;
+        }
+
+        /** Returns stale tool observation pruning settings. */
+        public PruningProperties getPruning() {
+            return pruning;
+        }
+
+        /** Returns compaction summary generation settings. */
+        public SummaryProperties getSummary() {
+            return summary;
+        }
+
+        /** Returns reactive provider overflow recovery settings. */
+        public OverflowRecoveryProperties getOverflowRecovery() {
+            return overflowRecovery;
+        }
+
+        /** Summarization mode used when building the default summary generator. */
+        public enum SummaryMode {
+            /** Always use the offline deterministic summary generator. */
+            DETERMINISTIC,
+            /** Always call the resolved model provider for rolling summaries with deterministic fallback. */
+            MODEL,
+            /** Use model summarization on non-mock routes and deterministic summarization on mock routes. */
+            AUTO
+        }
+
+        /**
+         * Settings for pruning stale large tool observations before summarization.
+         *
+         * @author kongweiguang
+         */
+        public static class PruningProperties {
+            private boolean enabled = true;
+            private int protectRecentTokens = 8_192;
+            private int maxPreviewChars = 1_200;
+
+            /** Returns whether stale tool observation pruning is enabled. */
+            public boolean isEnabled() {
+                return enabled;
+            }
+
+            /** Sets whether stale tool observation pruning is enabled. */
+            public void setEnabled(boolean enabled) {
+                this.enabled = enabled;
+            }
+
+            /** Returns the token budget protecting recent tool observations from pruning. */
+            public int getProtectRecentTokens() {
+                return protectRecentTokens;
+            }
+
+            /** Sets the token budget protecting recent tool observations from pruning. */
+            public void setProtectRecentTokens(int protectRecentTokens) {
+                this.protectRecentTokens = protectRecentTokens;
+            }
+
+            /** Returns the maximum preview characters retained when pruning a tool observation. */
+            public int getMaxPreviewChars() {
+                return maxPreviewChars;
+            }
+
+            /** Sets the maximum preview characters retained when pruning a tool observation. */
+            public void setMaxPreviewChars(int maxPreviewChars) {
+                this.maxPreviewChars = maxPreviewChars;
+            }
+        }
+
+        /**
+         * Summary generation mode, bounds, and optional dedicated model route override.
+         *
+         * @author kongweiguang
+         */
+        public static class SummaryProperties {
+            private SummaryMode mode = SummaryMode.DETERMINISTIC;
+            private int maxTokens = 3_072;
+            private int maxCalls = 4;
+            private String modelProvider;
+            private String modelName;
+            private String modelApi;
+            private URI modelEndpoint;
+            private String modelCredentialId;
+
+            /** Returns the summarization mode. */
+            public SummaryMode getMode() {
+                return mode;
+            }
+
+            /** Sets the summarization mode. */
+            public void setMode(SummaryMode mode) {
+                this.mode = mode;
+            }
+
+            /** Returns the maximum output tokens requested for each summarization call. */
+            public int getMaxTokens() {
+                return maxTokens;
+            }
+
+            /** Sets the maximum output tokens requested for each summarization call. */
+            public void setMaxTokens(int maxTokens) {
+                this.maxTokens = maxTokens;
+            }
+
+            /** Returns the maximum sequential summarization calls allowed per compaction. */
+            public int getMaxCalls() {
+                return maxCalls;
+            }
+
+            /** Sets the maximum sequential summarization calls allowed per compaction. */
+            public void setMaxCalls(int maxCalls) {
+                this.maxCalls = maxCalls;
+            }
+
+            /** Returns the optional dedicated summary provider identifier. */
+            public String getModelProvider() {
+                return modelProvider;
+            }
+
+            /** Sets the optional dedicated summary provider identifier. */
+            public void setModelProvider(String modelProvider) {
+                this.modelProvider = modelProvider;
+            }
+
+            /** Returns the optional dedicated summary model name. */
+            public String getModelName() {
+                return modelName;
+            }
+
+            /** Sets the optional dedicated summary model name. */
+            public void setModelName(String modelName) {
+                this.modelName = modelName;
+            }
+
+            /** Returns the optional dedicated summary protocol identifier. */
+            public String getModelApi() {
+                return modelApi;
+            }
+
+            /** Sets the optional dedicated summary protocol identifier. */
+            public void setModelApi(String modelApi) {
+                this.modelApi = modelApi;
+            }
+
+            /** Returns the optional dedicated summary protocol endpoint. */
+            public URI getModelEndpoint() {
+                return modelEndpoint;
+            }
+
+            /** Sets the optional dedicated summary protocol endpoint. */
+            public void setModelEndpoint(URI modelEndpoint) {
+                this.modelEndpoint = modelEndpoint;
+            }
+
+            /** Returns the optional dedicated summary credential lookup id. */
+            public String getModelCredentialId() {
+                return modelCredentialId;
+            }
+
+            /** Sets the optional dedicated summary credential lookup id. */
+            public void setModelCredentialId(String modelCredentialId) {
+                this.modelCredentialId = modelCredentialId;
+            }
+        }
+
+        /**
+         * Settings for reactive compaction triggered by provider context-length overflow.
+         *
+         * @author kongweiguang
+         */
+        public static class OverflowRecoveryProperties {
+            private boolean enabled = true;
+            private int maxAttempts = 1;
+
+            /** Returns whether reactive overflow recovery compaction is enabled. */
+            public boolean isEnabled() {
+                return enabled;
+            }
+
+            /** Sets whether reactive overflow recovery compaction is enabled. */
+            public void setEnabled(boolean enabled) {
+                this.enabled = enabled;
+            }
+
+            /** Returns the maximum reactive overflow recovery attempts per request. */
+            public int getMaxAttempts() {
+                return maxAttempts;
+            }
+
+            /** Sets the maximum reactive overflow recovery attempts per request. */
+            public void setMaxAttempts(int maxAttempts) {
+                this.maxAttempts = maxAttempts;
+            }
         }
     }
 

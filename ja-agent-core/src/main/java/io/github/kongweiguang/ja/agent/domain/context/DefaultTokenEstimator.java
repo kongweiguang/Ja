@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.domain.context;
 
+import io.github.kongweiguang.ja.agent.domain.session.AttachmentRef;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
 import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
@@ -103,6 +104,21 @@ public final class DefaultTokenEstimator implements TokenEstimator {
     }
 
     /**
+     * Estimates a persisted attachment reference from modality and byte size without loading bytes.
+     *
+     * <p>Shares the same cost model as inline {@link ImageContent} and {@link DocumentContent}
+     * blocks so pre-resolution context accounting matches projected request usage.
+     */
+    @Override
+    public long estimateAttachmentRef(AttachmentRef reference) {
+        Objects.requireNonNull(reference, "reference");
+        if (reference.modality() == MediaModality.IMAGE) {
+            return IMAGE_TOKEN_COST;
+        }
+        return estimateDocumentBytes(reference.modality(), reference.sizeBytes(), reference.fileName());
+    }
+
+    /**
      * Estimates a document from payload length and modality without decoding its base64 body.
      *
      * <p>PDFs receive a bounded page-like budget while text documents approximate decoded UTF-8
@@ -111,11 +127,17 @@ public final class DefaultTokenEstimator implements TokenEstimator {
      */
     private long estimateDocument(DocumentContent document) {
         long decodedBytes = document.base64Data().length() * 3L / 4L;
-        if (document.modality() == MediaModality.PDF) {
-            long pdfTokens = Math.max(MIN_PDF_TOKENS, decodedBytes / PDF_BYTES_PER_TOKEN);
+        return estimateDocumentBytes(document.modality(), decodedBytes, document.fileName());
+    }
+
+    /** Applies the shared modality-aware byte-to-token budget formula for documents. */
+    private long estimateDocumentBytes(MediaModality modality, long sizeBytes, String fileName) {
+        if (modality == MediaModality.PDF) {
+            long pdfTokens = Math.max(MIN_PDF_TOKENS, sizeBytes / PDF_BYTES_PER_TOKEN);
             return Math.min(MAX_PDF_TOKENS, pdfTokens);
         }
-        long bodyTokens = Math.max(MIN_TEXT_DOCUMENT_TOKENS, decodedBytes / TEXT_DOCUMENT_BYTES_PER_TOKEN);
-        return Math.addExact(bodyTokens, estimateText(document.fileName()));
+        long bodyTokens = Math.max(MIN_TEXT_DOCUMENT_TOKENS, sizeBytes / TEXT_DOCUMENT_BYTES_PER_TOKEN);
+        long fileNameTokens = fileName == null ? 0L : estimateText(fileName);
+        return Math.addExact(bodyTokens, fileNameTokens);
     }
 }

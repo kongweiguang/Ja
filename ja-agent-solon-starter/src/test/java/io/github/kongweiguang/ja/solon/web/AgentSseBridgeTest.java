@@ -9,10 +9,15 @@ import io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchView;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalRequest;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalStatus;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalView;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionTrigger;
+import io.github.kongweiguang.ja.agent.domain.context.ContextUsage;
+import io.github.kongweiguang.ja.agent.domain.context.EstimateSource;
 import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
 import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
+import io.github.kongweiguang.ja.agent.domain.session.CompactionDetails;
+import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
 import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
@@ -266,6 +271,96 @@ class AgentSseBridgeTest {
         String errorJson = serializer.serialize(
                 new AgentEvent.RunFailed("s1", "r1", failure, RunState.FAILED));
         assertThat(errorJson).doesNotContain("sk-xyz");
+    }
+
+    /** Serializes all compaction lifecycle events, preserving legacy fields and sanitizing text. */
+    @Test
+    void serializesCompactionLifecycleEvents() {
+        AgentEventSerializer serializer = new AgentEventSerializer(MAPPER);
+
+        ContextUsage usage = new ContextUsage(
+                100L, 200L, 50L, 1000L, 300L, 40L,
+                1690L, 1800L, 10_000L, 8_000L, 5_500L,
+                12_000L, 2_000L, EstimateSource.CALIBRATED, "cmp-1", 2L);
+        JsonNode usageNode = serializer.toJsonNode(
+                new AgentEvent.ContextUsageUpdated("s1", "r1", usage));
+        assertThat(usageNode.get("type").asText()).isEqualTo("context_usage_updated");
+        assertThat(usageNode.get("systemTokens").asLong()).isEqualTo(100L);
+        assertThat(usageNode.get("toolSchemaTokens").asLong()).isEqualTo(200L);
+        assertThat(usageNode.get("responseSchemaTokens").asLong()).isEqualTo(50L);
+        assertThat(usageNode.get("conversationTokens").asLong()).isEqualTo(1000L);
+        assertThat(usageNode.get("toolObservationTokens").asLong()).isEqualTo(300L);
+        assertThat(usageNode.get("attachmentTokens").asLong()).isEqualTo(40L);
+        assertThat(usageNode.get("estimatedInputTokens").asLong()).isEqualTo(1690L);
+        assertThat(usageNode.get("effectiveInputTokens").asLong()).isEqualTo(1800L);
+        assertThat(usageNode.get("inputLimitTokens").asLong()).isEqualTo(10_000L);
+        assertThat(usageNode.get("triggerTokens").asLong()).isEqualTo(8_000L);
+        assertThat(usageNode.get("targetTokens").asLong()).isEqualTo(5_500L);
+        assertThat(usageNode.get("contextWindowTokens").asLong()).isEqualTo(12_000L);
+        assertThat(usageNode.get("outputReserveTokens").asLong()).isEqualTo(2_000L);
+        assertThat(usageNode.get("utilizationRatio").asDouble()).isEqualTo(0.18);
+        assertThat(usageNode.get("estimateSource").asText()).isEqualTo("CALIBRATED");
+        assertThat(usageNode.get("latestCompactionEntryId").asText()).isEqualTo("cmp-1");
+        assertThat(usageNode.get("compactionCount").asLong()).isEqualTo(2L);
+
+        ContextUsage noCompactionUsage = new ContextUsage(
+                0L, 0L, 0L, 10L, 0L, 0L,
+                10L, 10L, 100L, 80L, 55L,
+                120L, 20L, EstimateSource.HEURISTIC, null, 0L);
+        JsonNode nullEntryNode = serializer.toJsonNode(
+                new AgentEvent.ContextUsageUpdated("s1", "r1", noCompactionUsage));
+        assertThat(nullEntryNode.has("latestCompactionEntryId")).isTrue();
+        assertThat(nullEntryNode.get("latestCompactionEntryId").isNull()).isTrue();
+
+        JsonNode startedNode = serializer.toJsonNode(
+                new AgentEvent.ContextCompactionStarted("s1", "r1", CompactionTrigger.THRESHOLD, 8500L));
+        assertThat(startedNode.get("type").asText()).isEqualTo("context_compaction_started");
+        assertThat(startedNode.get("trigger").asText()).isEqualTo("THRESHOLD");
+        assertThat(startedNode.get("tokensBefore").asLong()).isEqualTo(8500L);
+
+        CompactionDetails details = new CompactionDetails(
+                CompactionDetails.CURRENT_VERSION,
+                "THRESHOLD",
+                "model",
+                "cmp-0",
+                true,
+                6,
+                4,
+                "CALIBRATED",
+                42L,
+                "keep Authorization: Bearer sk-custom-secret",
+                Usage.ZERO);
+        CompactionPayload payload = new CompactionPayload(
+                "entry-9", "summary Bearer sk-summary-secret", 8500L, 3200L, details);
+        JsonNode compactedNode = serializer.toJsonNode(
+                new AgentEvent.ContextCompacted("s1", "r1", payload));
+        assertThat(compactedNode.get("type").asText()).isEqualTo("context_compacted");
+        assertThat(compactedNode.get("firstKeptEntryId").asText()).isEqualTo("entry-9");
+        assertThat(compactedNode.get("summary").asText()).doesNotContain("sk-summary-secret");
+        assertThat(compactedNode.get("tokensBefore").asLong()).isEqualTo(8500L);
+        assertThat(compactedNode.get("tokensAfter").asLong()).isEqualTo(3200L);
+        assertThat(compactedNode.get("savedTokens").asLong()).isEqualTo(5300L);
+        JsonNode detailsNode = compactedNode.get("details");
+        assertThat(detailsNode.get("trigger").asText()).isEqualTo("THRESHOLD");
+        assertThat(detailsNode.get("strategy").asText()).isEqualTo("model");
+        assertThat(detailsNode.get("splitTurn").asBoolean()).isTrue();
+        assertThat(detailsNode.get("removedMessages").asInt()).isEqualTo(6);
+        assertThat(detailsNode.get("retainedMessages").asInt()).isEqualTo(4);
+        assertThat(detailsNode.get("durationMillis").asLong()).isEqualTo(42L);
+        assertThat(detailsNode.get("estimateSource").asText()).isEqualTo("CALIBRATED");
+        assertThat(detailsNode.get("customInstructions").asText()).doesNotContain("sk-custom-secret");
+
+        JsonNode legacyCompacted = serializer.toJsonNode(new AgentEvent.ContextCompacted(
+                "s1", "r1", new CompactionPayload("entry-1", "legacy", 500L, 700L)));
+        assertThat(legacyCompacted.get("savedTokens").asLong()).isZero();
+        assertThat(legacyCompacted.has("details")).isFalse();
+
+        JsonNode failedNode = serializer.toJsonNode(new AgentEvent.ContextCompactionFailed(
+                "s1", "r1", CompactionTrigger.OVERFLOW, "failed Authorization: Bearer sk-fail", true));
+        assertThat(failedNode.get("type").asText()).isEqualTo("context_compaction_failed");
+        assertThat(failedNode.get("trigger").asText()).isEqualTo("OVERFLOW");
+        assertThat(failedNode.get("reason").asText()).doesNotContain("sk-fail");
+        assertThat(failedNode.get("recoverable").asBoolean()).isTrue();
     }
 
     private static void awaitWorkersDrained(AgentSseBridge bridge) throws InterruptedException {

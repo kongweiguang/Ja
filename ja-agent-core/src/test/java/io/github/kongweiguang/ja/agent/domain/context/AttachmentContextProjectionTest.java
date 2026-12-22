@@ -10,7 +10,6 @@ import io.github.kongweiguang.ja.ai.domain.model.AttachmentContent;
 import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
 import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
-import io.github.kongweiguang.ja.ai.domain.model.SystemMessage;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
 import io.github.kongweiguang.ja.agent.domain.session.AttachmentRef;
@@ -100,8 +99,8 @@ class AttachmentContextProjectionTest {
 
         assertEquals(List.of(written.get(1), written.get(2)), resolvedReferences);
         assertEquals(2, projected.size());
-        SystemMessage summary = assertInstanceOf(SystemMessage.class, projected.getFirst());
-        assertTrue(summary.content().contains("retained summary"));
+        UserMessage summary = assertInstanceOf(UserMessage.class, projected.getFirst());
+        assertTrue(((TextContent) summary.content().getFirst()).text().contains("retained summary"));
         UserMessage latest = assertInstanceOf(UserMessage.class, projected.get(1));
         assertEquals(3, latest.content().size());
         assertEquals(TextContent.of("latest"), latest.content().get(0));

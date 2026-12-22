@@ -33,6 +33,8 @@ public final class MicrometerAgentObservation {
     public static final String TOOL = "ja.agent.tool";
     /** Observation name for one approval request batch. */
     public static final String APPROVAL = "ja.agent.approval";
+    /** Observation name for one context compaction attempt. */
+    public static final String COMPACTION = "ja.agent.compaction";
 
     private final ObservationRegistry registry;
     private final LowCardinalityTags tags;
@@ -161,6 +163,7 @@ public final class MicrometerAgentObservation {
         private Observation turnObservation;
         private Integer activeTurnIndex;
         private Observation approvalObservation;
+        private Observation compactionObservation;
         private final Map<String, Observation> modelObservations = new HashMap<>();
         private final Map<String, Observation> toolObservations = new HashMap<>();
 
@@ -306,6 +309,53 @@ public final class MicrometerAgentObservation {
             }
         }
 
+        /** Starts a compaction observation under the active turn (or run fallback). */
+        public void onCompactionStarted(String trigger) {
+            try {
+                synchronized (lock) {
+                    if (compactionObservation != null) {
+                        stopObservation(compactionObservation, null);
+                    }
+                    Observation parent = turnObservation != null ? turnObservation : runObservation;
+                    Map<String, String> values = new HashMap<>();
+                    values.put("trigger", tags.compactionTrigger(trigger));
+                    compactionObservation = startObservation(COMPACTION, parent, values);
+                }
+            } catch (Throwable failure) {
+                LOGGER.debug("Failed to start Ja compaction observation", failure);
+            }
+        }
+
+        /**
+         * Closes the active compaction observation with bounded trigger, strategy, outcome, and
+         * optional recoverability attributes. Standalone completion events without a start are
+         * ignored safely.
+         */
+        public void onCompactionEnded(
+                String trigger, String strategy, String outcome, Boolean recoverable) {
+            try {
+                synchronized (lock) {
+                    Observation observation = compactionObservation;
+                    compactionObservation = null;
+                    if (observation == null || observation == Observation.NOOP) {
+                        return;
+                    }
+                    observation.lowCardinalityKeyValue("trigger", tags.compactionTrigger(trigger));
+                    observation.lowCardinalityKeyValue(
+                            "strategy", tags.compactionStrategy(strategy));
+                    observation.lowCardinalityKeyValue(
+                            "outcome", "failed".equals(outcome) ? "failed" : "applied");
+                    if (recoverable != null) {
+                        observation.lowCardinalityKeyValue(
+                                "recoverable", Boolean.toString(recoverable));
+                    }
+                    observation.stop();
+                }
+            } catch (Throwable failure) {
+                LOGGER.debug("Failed to finish Ja compaction observation", failure);
+            }
+        }
+
         /**
          * Stops every active observation belonging to this segment on suspension and remembers the
          * stopped run segment as the parent for the resumed segment.
@@ -368,8 +418,12 @@ public final class MicrometerAgentObservation {
             }
         }
 
-        /** Stops and clears all open model, tool, approval, and turn child observations. */
+        /** Stops and clears all open model, tool, approval, compaction, and turn child observations. */
         private void stopOpenChildren(String outcome) {
+            if (compactionObservation != null) {
+                stopObservation(compactionObservation, outcome);
+                compactionObservation = null;
+            }
             if (approvalObservation != null) {
                 stopObservation(approvalObservation, outcome);
                 approvalObservation = null;
