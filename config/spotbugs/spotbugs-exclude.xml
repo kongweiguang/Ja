@@ -212,4 +212,74 @@
         <Method name="&lt;init&gt;"/>
         <Bug pattern="CT_CONSTRUCTOR_THROW"/>
     </Match>
+
+    <!-- Solon properties expose live nested objects for binding parity with Spring properties. -->
+    <Match>
+        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties"/>
+        <Field name="approval"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties"/>
+        <Field name="attachments"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties"/>
+        <Field name="compaction"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties"/>
+        <Field name="model"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties"/>
+        <Field name="observability"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties"/>
+        <Field name="retry"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties"/>
+        <Field name="store"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties"/>
+        <Field name="subrun"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <!-- These property setters enforce Set.copyOf, so the exposed sets are immutable snapshots. -->
+    <Match>
+        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties$ObservabilityProperties"/>
+        <Field name="allowedModels"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties$ObservabilityProperties"/>
+        <Field name="allowedProviders"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties$ObservabilityProperties"/>
+        <Field name="allowedToolNames"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.kongweiguang.ja.solon.properties.JaAgentProperties$SubrunProperties"/>
+        <Field name="allowedTools"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+
+    <!-- Constructors only reject invalid arguments before publication; no this-reference escapes. -->
+    <Match>
+        <Class name="io.github.kongweiguang.ja.solon.web.AgentSseBridge"/>
+        <Method name="&lt;init&gt;"/>
+        <Bug pattern="CT_CONSTRUCTOR_THROW"/>
+    </Match>
 </FindBugsFilter>

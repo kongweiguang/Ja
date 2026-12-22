@@ -11,14 +11,14 @@
 [![Docs](https://img.shields.io/badge/Docs-ja--docs-6366f1.svg)](https://kongweiguang.github.io/ja-docs/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![JDK](https://img.shields.io/badge/JDK-21%2B-blue.svg)](#环境要求)
-[![Modules](https://img.shields.io/badge/Modules-7-blue.svg)](#模块总览)
+[![Modules](https://img.shields.io/badge/Modules-8-blue.svg)](#模块总览)
 [![Release](https://img.shields.io/github/v/release/kongweiguang/Ja)](https://github.com/kongweiguang/Ja/releases/latest)
 
 **极简、纯 Java 21 的后端 AI Agent 运行时框架，汲取 Pi 双层循环与树形会话设计精髓。**
 
 **Ja** 将 Pi 的极简运行时哲学——双层 Agent 循环、只追加树形会话（Tree Session）、Steering / Follow-up 双队列与 `SKILL.md` 懒加载——带入纯 Java 21 服务端生态：**零 Rust、零 Node.js、零厂商 SDK 绑定**。模型协议、会话存储、工具守卫、人工审批（HITL）、强类型结构化输出、子任务委派、MCP 服务与可观测性均以清晰的 DDD 端口按需组合。
 
-核心库（`ja-ai`、`ja-agent-core`）**不依赖 Spring 或 Micrometer**；可选扩展模块提供 PostgreSQL / MySQL / H2 多租户 JDBC 持久化、Streamable HTTP MCP 客户端、懒加载 `SKILL.md` 目录、Micrometer 可观测性以及支持断线重连 SSE 的 Spring Boot 3.5 Starter。
+核心库（`ja-ai`、`ja-agent-core`）**不依赖 Spring、Solon 或 Micrometer**；可选扩展模块提供 PostgreSQL / MySQL / H2 多租户 JDBC 持久化、Streamable HTTP MCP 客户端、懒加载 `SKILL.md` 目录、Micrometer 可观测性，以及支持断线重连 SSE 的 Spring Boot 3.5 与 Solon 4.1 Starter。
 
 [为什么选择 Ja？](#为什么选择-ja) · [整体架构](#整体架构) · [模块总览](#模块总览) · [安装依赖](#安装依赖) · [快速开始](#快速开始) · [进阶示例](#进阶示例) · [核心不变量](#运行时与并发不变量) · [构建与测试](#构建与测试) · [在线文档](https://kongweiguang.github.io/ja-docs/)
 
@@ -40,6 +40,7 @@ flowchart TB
     subgraph App["应用接入层"]
         Direct["纯 Java API（Ja.agent() / AgentRuntime）"]
         Starter["ja-agent-spring-boot-starter（@JaTool · AgentSseBridge · 自动装配）"]
+        SolonStarter["ja-agent-solon-starter（SPI 插件 · @JaTool · Solon SseEmitter 桥）"]
     end
 
     subgraph Core["ja-agent-core（DDD Agent 核心运行时）"]
@@ -66,6 +67,7 @@ flowchart TB
 
     Direct --> Core
     Starter --> Core
+    SolonStarter --> Core
     Core --> AI
     Core <--> JDBC
     Core <--> MCP
@@ -94,8 +96,9 @@ flowchart TB
 | `ja-agent-skills` | `io.github.kongweiguang:ja-agent-skills:0.3.0` | 可插拔 `SKILL.md` 源（文件系统 / Classpath / 内存），目录级懒注入提示词并通过 `read_skill` 按需读取全文。 |
 | `ja-agent-observability` | `io.github.kongweiguang:ja-agent-observability:0.3.0` | 可选 Micrometer 指标与 `Observation` 中间件，低基数标签与活跃/待审批 Gauge 统计。 |
 | `ja-agent-spring-boot-starter` | `io.github.kongweiguang:ja-agent-spring-boot-starter:0.3.0` | Spring Boot `3.5.14` 自动装配、`@JaTool` Bean 扫描、JDBC/Skills/可观测性自动装配，以及支持断线重连与密钥递归脱敏的 `AgentSseBridge`。 |
+| `ja-agent-solon-starter` | `io.github.kongweiguang:ja-agent-solon-starter:0.3.0` | Solon `4.1.1` SPI 插件自动装配、显式 `ja.agent.*` `Props` 绑定、`@JaTool` Bean 扫描、可选可观测性装配，以及支持断线重连与密钥递归脱敏的 `solon-web-sse` `AgentSseBridge`。 |
 
-> 父 POM（`io.github.kongweiguang:ja-parent:0.3.0`）加上以上 7 个库模块构成完整 Reactor，业务按需引入即可。
+> 父 POM（`io.github.kongweiguang:ja-parent:0.3.0`）加上以上 8 个库模块构成完整 Reactor，业务按需引入即可。
 
 ## 安装依赖
 
@@ -113,6 +116,13 @@ flowchart TB
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>ja-agent-spring-boot-starter</artifactId>
+  <version>0.3.0</version>
+</dependency>
+
+<!-- 或接入 Solon 4.1 Starter（自动引入 ja-ai + ja-agent-core + SPI 插件自动装配） -->
+<dependency>
+  <groupId>io.github.kongweiguang</groupId>
+  <artifactId>ja-agent-solon-starter</artifactId>
   <version>0.3.0</version>
 </dependency>
 
@@ -146,6 +156,7 @@ dependencies {
     implementation("io.github.kongweiguang:ja-agent-core:0.3.0")
     // 可选扩展模块：
     // implementation("io.github.kongweiguang:ja-agent-spring-boot-starter:0.3.0")
+    // implementation("io.github.kongweiguang:ja-agent-solon-starter:0.3.0")
     // implementation("io.github.kongweiguang:ja-agent-store-jdbc:0.3.0")
     // implementation("io.github.kongweiguang:ja-agent-mcp:0.3.0")
     // implementation("io.github.kongweiguang:ja-agent-skills:0.3.0")
@@ -160,6 +171,7 @@ dependencies {
     implementation 'io.github.kongweiguang:ja-agent-core:0.3.0'
     // 可选扩展模块：
     // implementation 'io.github.kongweiguang:ja-agent-spring-boot-starter:0.3.0'
+    // implementation 'io.github.kongweiguang:ja-agent-solon-starter:0.3.0'
     // implementation 'io.github.kongweiguang:ja-agent-store-jdbc:0.3.0'
     // implementation 'io.github.kongweiguang:ja-agent-mcp:0.3.0'
     // implementation 'io.github.kongweiguang:ja-agent-skills:0.3.0'
@@ -170,7 +182,7 @@ dependencies {
 ## 环境要求
 
 - **JDK 21+**：使用 `--release 21` 编译，**无需开启 `--enable-preview`**。
-- **托管依赖基线**：OkHttp `4.12.0`、Jackson `2.19.4`、NetworkNT JSON Schema `1.5.9`、SLF4J `2.0.17`、Spring Boot `3.5.14`（仅 Starter）与 Micrometer（仅可观测性模块）。
+- **托管依赖基线**：OkHttp `4.12.0`、Jackson `2.19.4`、NetworkNT JSON Schema `1.5.9`、SLF4J `2.0.17`、Spring Boot `3.5.14`（仅 Spring Boot Starter）、Solon `4.1.1`（仅 Solon Starter，`solon-web-sse` 为可选）与 Micrometer（仅可观测性模块）。
 - **日志绑定**：核心库仅依赖 `slf4j-api`，应用按需引入日志实现（如 `logback-classic`）。
 
 ## 快速开始
@@ -242,6 +254,52 @@ public class ChatController {
 ```
 
 客户端断线重连时，保留同一 `AgentRun` 并传入上次收到的 `afterSequence` 即可无缝续传。SSE 连接断开或超时只会释放当前连接，**绝不会中止后台运行中的 `AgentRun`**。
+
+### 3. Solon Starter（`@JaTool` + 可重连 SSE）
+
+引入 `ja-agent-solon-starter`（如需 SSE 端点再引入可选 `org.noear:solon-web-sse`）后，Solon 通过 `META-INF/solon/` 自动加载 `JaAgentSolonPlugin`，绑定 `ja.agent.*` 配置、扫描 `@Component` 中的 `@JaTool` 方法并装配 `AgentSseBridge`：
+
+```java
+import io.github.kongweiguang.ja.agent.domain.tool.JaTool;
+import java.time.Instant;
+import org.noear.solon.annotation.Component;
+
+@Component
+public class TimeTools {
+    @JaTool(name = "current_time", description = "获取当前 UTC 时间", readOnly = true)
+    public String currentTime() {
+        return Instant.now().toString();
+    }
+}
+```
+
+```java
+import io.github.kongweiguang.ja.agent.application.AgentRuntime;
+import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
+import io.github.kongweiguang.ja.solon.web.AgentSseBridge;
+import java.time.Duration;
+import org.noear.solon.annotation.Controller;
+import org.noear.solon.annotation.Inject;
+import org.noear.solon.annotation.Mapping;
+import org.noear.solon.annotation.Post;
+import org.noear.solon.web.sse.SseEmitter;
+
+@Controller
+public class ChatController {
+    @Inject
+    private AgentRuntime runtime;
+
+    @Inject
+    private AgentSseBridge sseBridge;
+
+    @Post
+    @Mapping("/chat")
+    public SseEmitter chat(String prompt) {
+        AgentRun run = runtime.openSession().prompt(prompt);
+        return sseBridge.bridge(run, 0L, Duration.ofMinutes(5));
+    }
+}
+```
 
 > 更多完整指南（HITL 审批、结构化输出、多模态附件、子任务协作、PostgreSQL/MySQL 持久化、MCP、Skills、可观测性与上生产最佳实践），请访问 **[Ja 官方使用文档](https://kongweiguang.github.io/ja-docs/)**。
 
@@ -383,7 +441,7 @@ try (McpExtension mcp = new McpExtension(
 .\mvnw.cmd --batch-mode clean verify
 ```
 
-`verify` 将编译全部 8 个 Reactor 工程（`--release 21`），运行 830+ 单元测试，执行 **Checkstyle** 与 **SpotBugs** 静态质量门禁与 **Maven Enforcer** 依赖边界检查，并产出主 JAR、`-sources.jar` 与 `-javadoc.jar`。
+`verify` 将编译全部 9 个 Reactor 工程（`--release 21`），运行 845+ 单元测试，执行 **Checkstyle** 与 **SpotBugs** 静态质量门禁与 **Maven Enforcer** 依赖边界检查，并产出主 JAR、`-sources.jar` 与 `-javadoc.jar`。
 
 ### 外部 PostgreSQL / MySQL 集成测试（DB03 / DB04）
 
@@ -409,7 +467,7 @@ MySQL 8.4 将 `-Dja.jdbc.it.dialect=MYSQL` 且 `-Dja.jdbc.it.url='jdbc:mysql://1
 ## CI 与发版
 
 - **CI**（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）：在 **Ubuntu、Windows、macOS** 三系统以 Temurin JDK 21 运行全量 `verify`，并在独立服务容器上真实执行 **PostgreSQL 16（DB03）** 与 **MySQL 8.4（DB04）** 集成测试。
-- **发版**（[`.github/workflows/publish.yml`](.github/workflows/publish.yml)）：推送 `v*` 标签（或手动触发 `dry_run` 预演）后，先通过真实 PostgreSQL 16 / MySQL 8.4 门禁，校验标签与 POM 版本一致及全部 29 个 PGP `.asc` 签名，再通过 `-Possrh` 自动发布至 Maven Central 并创建 GitHub Release。
+- **发版**（[`.github/workflows/publish.yml`](.github/workflows/publish.yml)）：推送 `v*` 标签（或手动触发 `dry_run` 预演）后，先通过真实 PostgreSQL 16 / MySQL 8.4 门禁，校验标签与 POM 版本一致及全部 33 个 PGP `.asc` 签名，再通过 `-Possrh` 自动发布至 Maven Central 并创建 GitHub Release。
 
 ## 参考应用与历史分支
 

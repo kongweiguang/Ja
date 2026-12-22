@@ -10,6 +10,7 @@
     <module name="FileTabCharacter"/>
     <!-- NewlineAtEndOfFile is intentionally omitted so Windows CRLF and Linux LF are equivalent. -->
     <module name="RegexpHeader">
+        <property name="fileExtensions" value="java"/>
         <property name="header" value="^/\* SPDX-License-Identifier: Apache-2\.0 \*/$"/>
     </module>
 

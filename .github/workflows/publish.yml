@@ -177,8 +177,8 @@ jobs:
           set -euo pipefail
           ./mvnw --batch-mode --no-transfer-progress clean verify -Possrh
           asc_count="$(find . -path '*/target/*.asc' | wc -l | tr -d ' ')"
-          if [[ "${asc_count}" -ne 29 ]]; then
-            echo "Expected 29 signed artifacts, found ${asc_count}" >&2
+          if [[ "${asc_count}" -ne 33 ]]; then
+            echo "Expected 33 signed artifacts, found ${asc_count}" >&2
             exit 1
           fi
           echo "Verified ${asc_count} PGP signatures."

@@ -48,6 +48,7 @@
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
 
         <spring-boot.version>3.5.14</spring-boot.version>
+        <solon.version>4.1.1</solon.version>
         <jackson.version>2.19.4</jackson.version>
         <junit.version>5.12.2</junit.version>
         <slf4j.version>2.0.17</slf4j.version>
@@ -120,6 +121,17 @@
             </dependency>
 
             <dependency>
+                <groupId>org.noear</groupId>
+                <artifactId>solon</artifactId>
+                <version>${solon.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.noear</groupId>
+                <artifactId>solon-web-sse</artifactId>
+                <version>${solon.version}</version>
+            </dependency>
+
+            <dependency>
                 <groupId>io.github.kongweiguang</groupId>
                 <artifactId>ja-ai</artifactId>
                 <version>${project.version}</version>
@@ -152,6 +164,11 @@
             <dependency>
                 <groupId>io.github.kongweiguang</groupId>
                 <artifactId>ja-agent-spring-boot-starter</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.github.kongweiguang</groupId>
+                <artifactId>ja-agent-solon-starter</artifactId>
                 <version>${project.version}</version>
             </dependency>
         </dependencies>
@@ -361,6 +378,7 @@
         <module>ja-agent-skills</module>
         <module>ja-agent-observability</module>
         <module>ja-agent-spring-boot-starter</module>
+        <module>ja-agent-solon-starter</module>
     </modules>
 
     <profiles>

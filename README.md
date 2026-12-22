@@ -11,7 +11,7 @@
 [![Docs](https://img.shields.io/badge/Docs-ja--docs-6366f1.svg)](https://kongweiguang.github.io/ja-docs/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![JDK](https://img.shields.io/badge/JDK-21%2B-blue.svg)](#requirements)
-[![Modules](https://img.shields.io/badge/Modules-7-blue.svg)](#modules)
+[![Modules](https://img.shields.io/badge/Modules-8-blue.svg)](#modules)
 [![Release](https://img.shields.io/github/v/release/kongweiguang/Ja)](https://github.com/kongweiguang/Ja/releases/latest)
 
 **A minimal, pure Java 21 backend AI Agent framework inspired by Pi's dual-loop runtime.**
@@ -22,9 +22,9 @@ Rust, Node.js, or vendor SDK lock-in. Model providers, session storage, tool gua
 structured outputs, sub-runs, MCP servers, and observability compose through explicit, replaceable
 DDD ports.
 
-Core libraries (`ja-ai`, `ja-agent-core`) have **zero Spring or Micrometer dependencies**. Optional
+Core libraries (`ja-ai`, `ja-agent-core`) have **zero Spring, Solon, or Micrometer dependencies**. Optional
 companion modules add PostgreSQL/MySQL/H2 JDBC persistence, Streamable HTTP MCP, lazy `SKILL.md`
-catalogs, Micrometer observability, and a Spring Boot 3.5 starter with reconnectable SSE.
+catalogs, Micrometer observability, a Spring Boot 3.5 starter, and a Solon 4.1 starter with reconnectable SSE.
 
 [Why Ja?](#why-ja) · [Architecture](#architecture) · [Modules](#modules) · [Installation](#installation) · [Quick Start](#quick-start) · [Recipes](#recipes) · [Runtime Invariants](#runtime--concurrency-invariants) · [Building & Testing](#building--testing) · [CI & Release](#continuous-integration--release)
 
@@ -46,6 +46,7 @@ flowchart TB
     subgraph App["Application Layer"]
         Direct["Direct Java API (Ja.agent() / AgentRuntime)"]
         Starter["ja-agent-spring-boot-starter (@JaTool · AgentSseBridge · Auto-Config)"]
+        SolonStarter["ja-agent-solon-starter (SPI Plugin · @JaTool · Solon SseEmitter Bridge)"]
     end
 
     subgraph Core["ja-agent-core (DDD Agent Runtime)"]
@@ -72,6 +73,7 @@ flowchart TB
 
     Direct --> Core
     Starter --> Core
+    SolonStarter --> Core
     Core --> AI
     Core <--> JDBC
     Core <--> MCP
@@ -113,8 +115,9 @@ flowchart TB
 | `ja-agent-skills` | `io.github.kongweiguang:ja-agent-skills:0.3.0` | Pluggable `SKILL.md` sources (filesystem, classpath, in-memory) with lazy directory prompt injection and on-demand `read_skill` loading. |
 | `ja-agent-observability` | `io.github.kongweiguang:ja-agent-observability:0.3.0` | Optional Micrometer Metrics and `Observation` middleware with low-cardinality tags and active/waiting run gauges. |
 | `ja-agent-spring-boot-starter` | `io.github.kongweiguang:ja-agent-spring-boot-starter:0.3.0` | Spring Boot `3.5.14` auto-configuration, `@JaTool` bean scanning, optional JDBC/Skills/Observability wiring, and reconnectable `AgentSseBridge` with recursive secret redaction. |
+| `ja-agent-solon-starter` | `io.github.kongweiguang:ja-agent-solon-starter:0.3.0` | Solon `4.1.1` SPI plugin auto-configuration, explicit `ja.agent.*` `Props` binding, `@JaTool` bean scanning, optional observability wiring, and reconnectable `solon-web-sse` `AgentSseBridge` with recursive secret redaction. |
 
-> The parent POM (`io.github.kongweiguang:ja-parent:0.3.0`) plus these seven libraries is the
+> The parent POM (`io.github.kongweiguang:ja-parent:0.3.0`) plus these eight libraries is the
 > complete reactor. Add only the modules your service needs.
 
 ## Installation
@@ -133,6 +136,13 @@ flowchart TB
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>ja-agent-spring-boot-starter</artifactId>
+  <version>0.3.0</version>
+</dependency>
+
+<!-- Or Solon 4.1 starter (pulls ja-ai + ja-agent-core + SPI plugin auto-configuration) -->
+<dependency>
+  <groupId>io.github.kongweiguang</groupId>
+  <artifactId>ja-agent-solon-starter</artifactId>
   <version>0.3.0</version>
 </dependency>
 
@@ -166,6 +176,7 @@ dependencies {
     implementation("io.github.kongweiguang:ja-agent-core:0.3.0")
     // Optional modules:
     // implementation("io.github.kongweiguang:ja-agent-spring-boot-starter:0.3.0")
+    // implementation("io.github.kongweiguang:ja-agent-solon-starter:0.3.0")
     // implementation("io.github.kongweiguang:ja-agent-store-jdbc:0.3.0")
     // implementation("io.github.kongweiguang:ja-agent-mcp:0.3.0")
     // implementation("io.github.kongweiguang:ja-agent-skills:0.3.0")
@@ -180,6 +191,7 @@ dependencies {
     implementation 'io.github.kongweiguang:ja-agent-core:0.3.0'
     // Optional modules:
     // implementation 'io.github.kongweiguang:ja-agent-spring-boot-starter:0.3.0'
+    // implementation 'io.github.kongweiguang:ja-agent-solon-starter:0.3.0'
     // implementation 'io.github.kongweiguang:ja-agent-store-jdbc:0.3.0'
     // implementation 'io.github.kongweiguang:ja-agent-mcp:0.3.0'
     // implementation 'io.github.kongweiguang:ja-agent-skills:0.3.0'
@@ -191,7 +203,8 @@ dependencies {
 
 - **JDK 21+** — compiled with `--release 21`; **no `--enable-preview`** flags are required.
 - **Managed stack** — OkHttp `4.12.0`, Jackson `2.19.4`, NetworkNT JSON Schema `1.5.9`, SLF4J
-  `2.0.17`, Spring Boot `3.5.14` (starter only), and Micrometer (observability module only).
+  `2.0.17`, Spring Boot `3.5.14` (Spring Boot starter only), Solon `4.1.1` (Solon starter only,
+  with optional `solon-web-sse`), and Micrometer (observability module only).
 - **SLF4J binding** — core libraries depend only on `slf4j-api`; supply your preferred logging
   binding (for example `logback-classic`) in the application.
 
@@ -271,6 +284,54 @@ public class ChatController {
 To reconnect, retain the `AgentRun` and pass the client's last received `afterSequence` to
 `bridge(run, afterSequence, timeout)`. Disconnecting or timing out an SSE connection releases only
 that emitter and **never aborts the background run**.
+
+### 3. Solon Starter (`@JaTool` + Reconnectable SSE)
+
+Add `ja-agent-solon-starter` (and optional `org.noear:solon-web-sse` for SSE endpoints). Solon
+discovers `JaAgentSolonPlugin` automatically via `META-INF/solon/`, binds `ja.agent.*` from `Props`,
+scans `@Component` beans for `@JaTool` methods, and registers `AgentSseBridge`:
+
+```java
+import io.github.kongweiguang.ja.agent.domain.tool.JaTool;
+import java.time.Instant;
+import org.noear.solon.annotation.Component;
+
+@Component
+public class TimeTools {
+    @JaTool(name = "current_time", description = "Get the current UTC time", readOnly = true)
+    public String currentTime() {
+        return Instant.now().toString();
+    }
+}
+```
+
+```java
+import io.github.kongweiguang.ja.agent.application.AgentRuntime;
+import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
+import io.github.kongweiguang.ja.solon.web.AgentSseBridge;
+import java.time.Duration;
+import org.noear.solon.annotation.Controller;
+import org.noear.solon.annotation.Inject;
+import org.noear.solon.annotation.Mapping;
+import org.noear.solon.annotation.Post;
+import org.noear.solon.web.sse.SseEmitter;
+
+@Controller
+public class ChatController {
+    @Inject
+    private AgentRuntime runtime;
+
+    @Inject
+    private AgentSseBridge sseBridge;
+
+    @Post
+    @Mapping("/chat")
+    public SseEmitter chat(String prompt) {
+        AgentRun run = runtime.openSession().prompt(prompt);
+        return sseBridge.bridge(run, 0L, Duration.ofMinutes(5));
+    }
+}
+```
 
 ## Recipes
 
@@ -423,7 +484,7 @@ JDK 21 and the bundled Maven Wrapper are all that is required for full offline v
 .\mvnw.cmd --batch-mode clean verify
 ```
 
-`verify` compiles all eight reactor projects (`--release 21`), executes 830+ unit tests, runs
+`verify` compiles all nine reactor projects (`--release 21`), executes 845+ unit tests, runs
 **Checkstyle** and **SpotBugs** quality gates, enforces dependency boundaries via **Maven
 Enforcer**, and attaches binary, `-sources.jar`, and `-javadoc.jar` artifacts.
 
@@ -459,7 +520,7 @@ For MySQL 8.4, set `-Dja.jdbc.it.dialect=MYSQL` and
   **MySQL 8.4 (DB04)**.
 - **Release** ([`.github/workflows/publish.yml`](.github/workflows/publish.yml)) triggers on `v*`
   tags (or manual `workflow_dispatch` dry-run), gates on PostgreSQL 16 and MySQL 8.4 integration
-  tests, verifies tag/POM alignment and all 29 PGP `.asc` signatures, publishes to Maven Central
+  tests, verifies tag/POM alignment and all 33 PGP `.asc` signatures, publishes to Maven Central
   via `-Possrh`, and creates a GitHub Release.
 
 ## Reference Application
