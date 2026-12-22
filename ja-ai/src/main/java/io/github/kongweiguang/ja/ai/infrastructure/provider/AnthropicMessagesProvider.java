@@ -19,6 +19,7 @@ import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
 import io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities;
 import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
+import io.github.kongweiguang.ja.ai.domain.model.PromptCachePolicy;
 import io.github.kongweiguang.ja.ai.domain.model.ResponseFormat;
 import io.github.kongweiguang.ja.ai.domain.model.StopReason;
 import io.github.kongweiguang.ja.ai.domain.model.SystemMessage;
@@ -106,38 +107,57 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
             throw JaException.invalidArgument("Anthropic maxTokens must exceed the thinking budget");
         }
 
-        List<String> systemParts = new ArrayList<>();
+        PromptCachePolicy cachePolicy = ProviderRequestSupport.cachePolicy(request);
+        JsonObject cacheControl = cachePolicy.isEnabled() ? cacheControl(cachePolicy) : null;
+
+        List<String> stableSystemParts = new ArrayList<>();
         if (request.systemPrompt() != null && !request.systemPrompt().isBlank()) {
-            systemParts.add(request.systemPrompt());
+            stableSystemParts.add(request.systemPrompt());
         }
-        List<JsonValue> messages = new ArrayList<>();
+        List<Message> nonSystemMessages = new ArrayList<>();
+        List<JsonObject> messageObjects = new ArrayList<>();
         for (Message message : request.messages()) {
             if (message instanceof SystemMessage system) {
-                systemParts.add(ProviderRequestSupport.renderSystem(system));
+                String rendered = ProviderRequestSupport.renderSystem(system);
+                if (!rendered.isBlank()) {
+                    stableSystemParts.add(rendered);
+                }
             } else {
-                messages.add(toMessage(message));
+                nonSystemMessages.add(message);
+                messageObjects.add(toMessage(message));
             }
         }
-        if (messages.isEmpty()) {
+        if (messageObjects.isEmpty()) {
             throw JaException.invalidArgument("Anthropic requires at least one non-system message");
+        }
+        if (cachePolicy.isEnabled() && cachePolicy.cacheHistoryBreakpoint()) {
+            applyHistoryCacheBreakpoint(nonSystemMessages, messageObjects, cacheControl);
         }
 
         JsonObject.Builder body = JsonObject.builder()
                 .put("model", request.model().model())
                 .put("max_tokens", maxTokens)
                 .put("stream", true)
-                .put("messages", new JsonArray(messages));
-        if (!systemParts.isEmpty()) {
-            body.put("system", String.join("\n\n", systemParts));
+                .put("messages", new JsonArray(new ArrayList<JsonValue>(messageObjects)));
+        JsonValue systemValue = encodeSystem(
+                stableSystemParts, request.dynamicContextPrompt(), cachePolicy, cacheControl);
+        if (systemValue != null) {
+            body.put("system", systemValue);
         }
         if (!request.tools().isEmpty()) {
             List<JsonValue> tools = new ArrayList<>();
-            for (ToolDefinition tool : request.tools()) {
-                tools.add(JsonObject.builder()
+            boolean cacheTools = cachePolicy.isEnabled() && cachePolicy.cacheTools();
+            int lastToolIndex = request.tools().size() - 1;
+            for (int index = 0; index < request.tools().size(); index++) {
+                ToolDefinition tool = request.tools().get(index);
+                JsonObject.Builder toolBuilder = JsonObject.builder()
                         .put("name", tool.name())
                         .put("description", tool.description())
-                        .put("input_schema", tool.parameters())
-                        .build());
+                        .put("input_schema", tool.parameters());
+                if (cacheTools && index == lastToolIndex) {
+                    toolBuilder.put("cache_control", cacheControl);
+                }
+                tools.add(toolBuilder.build());
             }
             body.put("tools", new JsonArray(tools));
         }
@@ -247,6 +267,136 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
                     .build();
         }
         throw JaException.internalError("Unsupported Anthropic message type", null);
+    }
+
+    /**
+     * Builds an Anthropic {@code cache_control} object from the request's caching policy.
+     *
+     * <p>Extended retention only attaches {@code ttl: "1h"} when explicitly requested so standard
+     * ephemeral breakpoints stay minimal and compatible with default Anthropic caching behavior.
+     */
+    private static JsonObject cacheControl(PromptCachePolicy policy) {
+        JsonObject.Builder control = JsonObject.builder().put("type", "ephemeral");
+        if (policy.mode() == PromptCachePolicy.Mode.EXTENDED
+                && "1h".equals(policy.retention())) {
+            control.put("ttl", "1h");
+        }
+        return control.build();
+    }
+
+    /**
+     * Encodes the stable system prefix and optional dynamic context suffix for Anthropic Messages.
+     *
+     * <p>When caching is disabled and no dynamic suffix is present, a plain string keeps requests
+     * minimal. When caching is enabled with either system caching or a dynamic suffix, emitting
+     * separate text blocks lets Anthropic cache only the stable prefix so per-turn context never
+     * busts the cache.
+     */
+    private static JsonValue encodeSystem(
+            List<String> stableParts,
+            String dynamicContextPrompt,
+            PromptCachePolicy cachePolicy,
+            JsonObject cacheControl) {
+        boolean hasStable = !stableParts.isEmpty();
+        boolean hasDynamic = dynamicContextPrompt != null && !dynamicContextPrompt.isBlank();
+        if (!hasStable && !hasDynamic) {
+            return null;
+        }
+        String stableText = hasStable ? String.join("\n\n", stableParts) : null;
+        if (cachePolicy.isEnabled() && (cachePolicy.cacheSystemPrompt() || hasDynamic)) {
+            List<JsonValue> blocks = new ArrayList<>();
+            if (hasStable) {
+                JsonObject.Builder stableBlock = JsonObject.builder()
+                        .put("type", "text")
+                        .put("text", stableText);
+                if (cachePolicy.cacheSystemPrompt()) {
+                    stableBlock.put("cache_control", cacheControl);
+                }
+                blocks.add(stableBlock.build());
+            }
+            if (hasDynamic) {
+                blocks.add(JsonObject.builder()
+                        .put("type", "text")
+                        .put("text", dynamicContextPrompt)
+                        .build());
+            }
+            return new JsonArray(blocks);
+        }
+        if (hasStable && hasDynamic) {
+            return new JsonString(stableText + "\n\n" + dynamicContextPrompt);
+        }
+        return new JsonString(hasStable ? stableText : dynamicContextPrompt);
+    }
+
+    /**
+     * Marks the last cacheable content block of the last non-final user or tool-result message.
+     *
+     * <p>Placing a single breakpoint before the active final message bounds Anthropic cache
+     * breakpoints to at most three (system + tools + history), staying within the four-breakpoint
+     * protocol ceiling while preserving reuse across multi-turn conversations.
+     */
+    private static void applyHistoryCacheBreakpoint(
+            List<Message> sourceMessages, List<JsonObject> encodedMessages, JsonObject cacheControl) {
+        if (encodedMessages.size() < 2) {
+            return;
+        }
+        for (int index = encodedMessages.size() - 2; index >= 0; index--) {
+            Message source = sourceMessages.get(index);
+            if (!(source instanceof UserMessage) && !(source instanceof ToolResultMessage)) {
+                continue;
+            }
+            JsonObject updated = attachCacheControlToLastBlock(
+                    encodedMessages.get(index), cacheControl);
+            if (updated != null) {
+                encodedMessages.set(index, updated);
+                return;
+            }
+        }
+    }
+
+    /**
+     * Attaches {@code cache_control} to the last cacheable block of a serialized message,
+     * promoting plain-string user text into a single text content block when required.
+     */
+    private static JsonObject attachCacheControlToLastBlock(
+            JsonObject message, JsonObject cacheControl) {
+        JsonValue content = message.get("content");
+        if (content instanceof JsonString text) {
+            if (text.value().isBlank()) {
+                return null;
+            }
+            JsonObject block = JsonObject.builder()
+                    .put("type", "text")
+                    .put("text", text.value())
+                    .put("cache_control", cacheControl)
+                    .build();
+            return withField(message, "content", new JsonArray(List.of(block)));
+        }
+        if (content instanceof JsonArray array && array.size() > 0) {
+            for (int targetIndex = array.size() - 1; targetIndex >= 0; targetIndex--) {
+                if (!(array.get(targetIndex) instanceof JsonObject block)) {
+                    continue;
+                }
+                if ("text".equals(block.getString("type"))) {
+                    String text = block.getString("text");
+                    if (text == null || text.isBlank()) {
+                        continue;
+                    }
+                }
+                List<JsonValue> updatedBlocks = new ArrayList<>(array.values());
+                updatedBlocks.set(targetIndex, withField(block, "cache_control", cacheControl));
+                return withField(message, "content", new JsonArray(updatedBlocks));
+            }
+        }
+        return null;
+    }
+
+    /** Returns a copy of {@code object} with {@code key} inserted or replaced in field order. */
+    private static JsonObject withField(JsonObject object, String key, JsonValue value) {
+        JsonObject.Builder copy = JsonObject.builder();
+        object.fields().forEach((fieldKey, fieldValue) -> copy.put(fieldKey, fieldValue));
+        copy.put(key, value);
+        return copy.build();
     }
 
     /**

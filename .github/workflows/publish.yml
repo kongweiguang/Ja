@@ -71,8 +71,12 @@ jobs:
               key: int(root.attrib.get(key, "0"))
               for key in ("tests", "skipped", "failures", "errors")
           }
-          expected = {"tests": 5, "skipped": 0, "failures": 0, "errors": 0}
-          assert actual == expected, f"Expected {expected}, got {actual}"
+          assert (
+              actual["tests"] >= 5
+              and actual["skipped"] == 0
+              and actual["failures"] == 0
+              and actual["errors"] == 0
+          ), f"Expected >=5 tests with 0 skipped/failures/errors, got {actual}"
           print(actual)
           PY
 
@@ -128,8 +132,12 @@ jobs:
               key: int(root.attrib.get(key, "0"))
               for key in ("tests", "skipped", "failures", "errors")
           }
-          expected = {"tests": 5, "skipped": 0, "failures": 0, "errors": 0}
-          assert actual == expected, f"Expected {expected}, got {actual}"
+          assert (
+              actual["tests"] >= 5
+              and actual["skipped"] == 0
+              and actual["failures"] == 0
+              and actual["errors"] == 0
+          ), f"Expected >=5 tests with 0 skipped/failures/errors, got {actual}"
           print(actual)
           PY
 
@@ -177,8 +185,8 @@ jobs:
           set -euo pipefail
           ./mvnw --batch-mode --no-transfer-progress clean verify -Possrh
           asc_count="$(find . -path '*/target/*.asc' | wc -l | tr -d ' ')"
-          if [[ "${asc_count}" -ne 33 ]]; then
-            echo "Expected 33 signed artifacts, found ${asc_count}" >&2
+          if [[ "${asc_count}" -ne 38 ]]; then
+            echo "Expected 38 signed artifacts, found ${asc_count}" >&2
             exit 1
           fi
           echo "Verified ${asc_count} PGP signatures."

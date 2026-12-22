@@ -17,6 +17,10 @@ import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.spi.HttpResponseSpec;
 import io.github.kongweiguang.ja.mcp.domain.McpCallResult;
+import io.github.kongweiguang.ja.mcp.domain.McpPromptDescriptor;
+import io.github.kongweiguang.ja.mcp.domain.McpPromptResult;
+import io.github.kongweiguang.ja.mcp.domain.McpResourceContent;
+import io.github.kongweiguang.ja.mcp.domain.McpResourceDescriptor;
 import io.github.kongweiguang.ja.mcp.domain.McpToolDescriptor;
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -30,6 +34,7 @@ import java.util.Objects;
  * @author kongweiguang
  */
 final class McpResponseDecoder {
+    static final String TOOLS_LIST_CHANGED_METHOD = "notifications/tools/list_changed";
     private static final int MAX_ERROR_DIAGNOSTIC_CHARS = 256;
 
     private final JsonCodec codec;
@@ -125,6 +130,170 @@ final class McpResponseDecoder {
     /** Compatibility helper that projects metadata with empty server and tool identity. */
     McpCallResult callResult(JsonObject result) {
         return callResult(result, "", "");
+    }
+
+    /** Converts one advertised resource into the domain descriptor. */
+    McpResourceDescriptor resourceDescriptor(JsonValue value) {
+        if (!(value instanceof JsonObject object)) {
+            throw JaException.protocolError("MCP resources/list contains a non-object resource");
+        }
+        String uri = requiredString(object, "uri");
+        if (uri.isBlank()) {
+            throw JaException.protocolError("MCP resources/list contains a blank resource uri");
+        }
+        String name = optionalString(object, "name");
+        String description = optionalString(object, "description");
+        String mimeType = optionalString(object, "mimeType");
+        return new McpResourceDescriptor(uri, name, description, mimeType);
+    }
+
+    /** Extracts the primary resource entry returned by {@code resources/read}. */
+    McpResourceContent resourceContent(JsonObject result, String requestedUri) {
+        JsonValue value = result.get("contents");
+        if (!(value instanceof JsonArray array) || array.values().isEmpty()) {
+            throw JaException.protocolError("MCP resources/read result is missing a non-empty contents array");
+        }
+        JsonValue first = array.values().getFirst();
+        if (!(first instanceof JsonObject item)) {
+            throw JaException.protocolError("MCP resources/read content entry must be an object");
+        }
+        String uri = optionalString(item, "uri");
+        if (uri == null || uri.isBlank()) {
+            uri = requestedUri;
+        }
+        String mimeType = optionalString(item, "mimeType");
+        String text = optionalString(item, "text");
+        String blob = optionalString(item, "blob");
+        if (text == null && blob == null) {
+            throw JaException.protocolError("MCP resource content contains neither text nor blob");
+        }
+        return new McpResourceContent(uri, mimeType, text, blob);
+    }
+
+    /** Converts one advertised prompt into the domain descriptor. */
+    McpPromptDescriptor promptDescriptor(JsonValue value) {
+        if (!(value instanceof JsonObject object)) {
+            throw JaException.protocolError("MCP prompts/list contains a non-object prompt");
+        }
+        String name = requiredString(object, "name");
+        if (name.isBlank()) {
+            throw JaException.protocolError("MCP prompts/list contains a blank prompt name");
+        }
+        String description = optionalString(object, "description");
+        List<McpPromptDescriptor.Argument> arguments = new ArrayList<>();
+        JsonValue argsValue = object.get("arguments");
+        if (argsValue != null && !(argsValue instanceof JsonNull)) {
+            if (!(argsValue instanceof JsonArray array)) {
+                throw JaException.protocolError("MCP prompt arguments must be an array");
+            }
+            for (JsonValue item : array.values()) {
+                if (!(item instanceof JsonObject argObject)) {
+                    throw JaException.protocolError("MCP prompt argument must be an object");
+                }
+                String argName = requiredString(argObject, "name");
+                String argDesc = optionalString(argObject, "description");
+                boolean required = optionalBoolean(argObject, "required");
+                arguments.add(new McpPromptDescriptor.Argument(argName, argDesc, required));
+            }
+        }
+        return new McpPromptDescriptor(name, description, arguments);
+    }
+
+    /** Converts a {@code prompts/get} result into immutable role-annotated prompt messages. */
+    McpPromptResult promptResult(JsonObject result) {
+        String description = optionalString(result, "description");
+        JsonValue messagesValue = result.get("messages");
+        if (!(messagesValue instanceof JsonArray array)) {
+            throw JaException.protocolError("MCP prompts/get result is missing a messages array");
+        }
+        List<McpPromptResult.PromptMessage> messages = new ArrayList<>(array.values().size());
+        for (JsonValue item : array.values()) {
+            if (!(item instanceof JsonObject messageObject)) {
+                throw JaException.protocolError("MCP prompts/get message must be an object");
+            }
+            String role = requiredString(messageObject, "role");
+            JsonValue contentValue = messageObject.get("content");
+            List<ContentBlock> blocks = new ArrayList<>();
+            if (contentValue instanceof JsonArray contentArray) {
+                for (JsonValue block : contentArray.values()) {
+                    blocks.add(contentBlock(block));
+                }
+            } else if (contentValue instanceof JsonObject singleBlock) {
+                blocks.add(contentBlock(singleBlock));
+            } else {
+                throw JaException.protocolError("MCP prompts/get message content must be an object or array");
+            }
+            messages.add(new McpPromptResult.PromptMessage(role, blocks));
+        }
+        return new McpPromptResult(description, messages);
+    }
+
+    /**
+     * Scans a buffered SSE response body for {@code notifications/tools/list_changed} events.
+     *
+     * <p>Used when an injected {@link io.github.kongweiguang.ja.ai.domain.spi.HttpTransport}
+     * buffers SSE responses rather than streaming them through {@link OkHttpStreamableTransport}.
+     */
+    int countToolsListChanged(HttpResponseSpec response) {
+        if (response == null) {
+            return 0;
+        }
+        String contentType = response.header("Content-Type");
+        String mimeType = mimeType(contentType);
+        String body = response.body();
+        if (body == null || body.isBlank()) {
+            return 0;
+        }
+        if (!"text/event-stream".equals(mimeType)
+                && !(contentType == null && looksLikeSse(body))) {
+            return 0;
+        }
+        McpSseParser parser = new McpSseParser();
+        int count = 0;
+        String[] lines = body.split("\\r\\n|\\r|\\n", -1);
+        for (String line : lines) {
+            McpSseParser.Event event = parser.accept(line);
+            if (event != null && isToolsListChangedEvent(event.data(), event.eventType())) {
+                count++;
+            }
+        }
+        McpSseParser.Event tail = parser.finish();
+        if (tail != null && isToolsListChangedEvent(tail.data(), tail.eventType())) {
+            count++;
+        }
+        return count;
+    }
+
+    /** Returns whether one parsed SSE message event carries {@code notifications/tools/list_changed}. */
+    boolean isToolsListChangedEvent(String data, String eventType) {
+        if (!eventType.isEmpty() && !"message".equals(eventType)) {
+            return false;
+        }
+        if (data == null || data.isBlank()) {
+            return false;
+        }
+        return containsToolsListChanged(codec.parse(data));
+    }
+
+    /** Recognizes {@code notifications/tools/list_changed} in a single object or JSON-RPC batch. */
+    static boolean containsToolsListChanged(JsonValue payload) {
+        if (payload instanceof JsonArray array) {
+            for (JsonValue item : array.values()) {
+                if (containsToolsListChanged(item)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (!(payload instanceof JsonObject object)) {
+            return false;
+        }
+        JsonValue id = object.get("id");
+        if (id != null && !(id instanceof JsonNull)) {
+            return false;
+        }
+        return object.get("method") instanceof JsonString method
+                && TOOLS_LIST_CHANGED_METHOD.equals(method.value());
     }
 
     /** Returns a MIME type without parameters, normalized for case-insensitive comparison. */

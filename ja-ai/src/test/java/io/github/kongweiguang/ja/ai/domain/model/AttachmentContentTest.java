@@ -149,9 +149,14 @@ class AttachmentContentTest {
         assertEquals("A0702", JaErrorCode.ATTACHMENT_TOO_LARGE.code());
         assertEquals("A0701", JaErrorCode.INVALID_ATTACHMENT.code());
         assertEquals("C0210", JaErrorCode.OUTPUT_VALIDATION_FAILED.code());
-        assertEquals("A0409", JaErrorCode.APPROVAL_CONFLICT.code());
-        assertEquals("A0410", JaErrorCode.APPROVAL_EXPIRED.code());
+        assertEquals("A0409", JaErrorCode.SUSPENSION_CONFLICT.code());
+        assertEquals("A0410", JaErrorCode.SUSPENSION_EXPIRED.code());
         assertEquals("B0400", JaErrorCode.RUN_OUTCOME_UNKNOWN.code());
+        assertEquals("A0101", JaErrorCode.DIAGNOSTIC_INVALID.code());
+        assertEquals("A0403", JaErrorCode.EXECUTION_REJECTED.code());
+        assertEquals("A0704", JaErrorCode.BUDGET_EXCEEDED.code());
+        assertEquals("B0401", JaErrorCode.LOOP_DETECTED.code());
+        assertEquals("C0101", JaErrorCode.TOOL_TIMEOUT.code());
 
         JaException unsupported = JaException.unsupportedMedia("modality not supported");
         assertError(unsupported, JaErrorCode.UNSUPPORTED_MEDIA, "A0415", 415, "modality not supported");
@@ -179,12 +184,28 @@ class AttachmentContentTest {
                 "validation with cause");
         assertSame(validationCause, validationWithCause.getCause());
 
-        JaException conflict = JaException.approvalConflict("conflict");
-        assertError(conflict, JaErrorCode.APPROVAL_CONFLICT, "A0409", 409, "conflict");
-        JaException expired = JaException.approvalExpired("expired");
-        assertError(expired, JaErrorCode.APPROVAL_EXPIRED, "A0410", 410, "expired");
+        JaException conflict = JaException.suspensionConflict("conflict");
+        assertError(conflict, JaErrorCode.SUSPENSION_CONFLICT, "A0409", 409, "conflict");
+        JaException expired = JaException.suspensionExpired("expired");
+        assertError(expired, JaErrorCode.SUSPENSION_EXPIRED, "A0410", 410, "expired");
         JaException unknown = JaException.runOutcomeUnknown("outcome unknown");
         assertError(unknown, JaErrorCode.RUN_OUTCOME_UNKNOWN, "B0400", 409, "outcome unknown");
+        JaException diagnostic = JaException.diagnosticInvalid("bad diagnostic");
+        assertError(diagnostic, JaErrorCode.DIAGNOSTIC_INVALID, "A0101", 400, "bad diagnostic");
+        JaException rejected = JaException.executionRejected("policy rejected");
+        assertError(rejected, JaErrorCode.EXECUTION_REJECTED, "A0403", 403, "policy rejected");
+        JaException budget = JaException.budgetExceeded("budget exceeded");
+        assertEquals(JaErrorCode.BUDGET_EXCEEDED, budget.errorCode());
+        assertEquals("A0704", budget.code());
+        assertFalse(budget.retryable());
+        JaException loop = JaException.loopDetected("loop detected");
+        assertEquals(JaErrorCode.LOOP_DETECTED, loop.errorCode());
+        assertEquals("B0401", loop.code());
+        assertFalse(loop.retryable());
+        JaException toolTimeout = JaException.toolTimeout("tool timed out");
+        assertEquals(JaErrorCode.TOOL_TIMEOUT, toolTimeout.errorCode());
+        assertEquals("C0101", toolTimeout.code());
+        assertFalse(toolTimeout.retryable());
     }
 
     /** Asserts code, HTTP status, non-retryability, and safe message for one factory result. */

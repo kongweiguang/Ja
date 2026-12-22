@@ -2,10 +2,13 @@
 package io.github.kongweiguang.ja.mcp.domain;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
+import io.github.kongweiguang.ja.agent.domain.trace.TraceContext;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
@@ -13,6 +16,7 @@ import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.mcp.application.McpToolAdapter;
 import java.net.URI;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -83,5 +87,56 @@ class McpDomainModelTest {
         assertEquals(1, result.content().size());
         assertEquals("before", ((TextContent) result.content().getFirst()).text());
         assertThrows(UnsupportedOperationException.class, () -> result.content().add(TextContent.of("after")));
+    }
+
+    /** Verifies 1.0 request context, credential resolver, catalog snapshot, resource, and prompt contracts. */
+    @Test
+    void v1DomainContractsValidateAndSnapshotDefensively() {
+        McpRequestContext systemCtx = McpRequestContext.of("srv");
+        assertEquals("srv", systemCtx.serverId());
+        assertNull(systemCtx.sessionKey());
+        assertTrue(systemCtx.effectiveTraceContext().isEmpty());
+        assertThrows(JaException.class, () -> McpRequestContext.of(" "));
+
+        SessionKey key = new SessionKey("t1", "u1", "s1");
+        TraceContext trace = new TraceContext(
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", null, Map.of());
+        McpRequestContext fullCtx = new McpRequestContext("srv", key, trace);
+        assertEquals(key, fullCtx.sessionKey());
+        assertEquals(trace, fullCtx.effectiveTraceContext());
+
+        assertTrue(McpCredentialResolver.empty().resolveHeaders(fullCtx).isEmpty());
+        Map<String, String> mutableHeaders = new LinkedHashMap<>();
+        mutableHeaders.put("Authorization", "Bearer a");
+        McpCredentialResolver resolver = McpCredentialResolver.staticHeaders(mutableHeaders);
+        mutableHeaders.put("Authorization", "Bearer mutated");
+        assertEquals("Bearer a", resolver.resolveHeaders(fullCtx).get("Authorization"));
+
+        List<McpToolDescriptor> mutableTools = new ArrayList<>();
+        mutableTools.add(new McpToolDescriptor("echo", null, JsonObject.empty()));
+        McpCatalogSnapshot snapshot = new McpCatalogSnapshot("srv", 1L, mutableTools, Instant.now());
+        mutableTools.clear();
+        assertEquals(1, snapshot.tools().size());
+        assertThrows(
+                JaException.class,
+                () -> new McpCatalogSnapshot("srv", -1L, List.of(), Instant.now()));
+
+        McpResourceDescriptor resource = new McpResourceDescriptor("file:///a.txt", null, null, "text/plain");
+        assertEquals("file:///a.txt", resource.name());
+        assertEquals("", resource.description());
+        McpResourceContent textResource = new McpResourceContent("file:///a.txt", "text/plain", "hi", null);
+        assertTrue(textResource.isText());
+        assertFalse(textResource.isBinary());
+        assertThrows(
+                JaException.class,
+                () -> new McpResourceContent("file:///a.txt", "text/plain", null, null));
+
+        McpPromptDescriptor prompt = new McpPromptDescriptor(
+                "sum", null, List.of(new McpPromptDescriptor.Argument("topic", null, true)));
+        assertEquals(1, prompt.arguments().size());
+        McpPromptResult promptResult = new McpPromptResult(
+                null, List.of(new McpPromptResult.PromptMessage("user", List.of(TextContent.of("hi")))));
+        assertEquals("", promptResult.description());
+        assertEquals(1, promptResult.messages().size());
     }
 }

@@ -212,14 +212,44 @@ public class JaException extends RuntimeException {
                 JaErrorCode.CONTEXT_BUDGET_EXCEEDED, false, null, null, message, null);
     }
 
-    /** Creates an approval state conflict failure mapped to HTTP 409. */
-    public static JaException approvalConflict(String message) {
-        return new JaException(JaErrorCode.APPROVAL_CONFLICT, false, 409, null, message, null);
+    /** Creates an invalid diagnostic input failure mapped to HTTP 400. */
+    public static JaException diagnosticInvalid(String message) {
+        return new JaException(JaErrorCode.DIAGNOSTIC_INVALID, false, 400, null, message, null);
     }
 
-    /** Creates an expired approval failure mapped to HTTP 410. */
-    public static JaException approvalExpired(String message) {
-        return new JaException(JaErrorCode.APPROVAL_EXPIRED, false, 410, null, message, null);
+    /** Creates an execution-policy rejection failure mapped to HTTP 403. */
+    public static JaException executionRejected(String message) {
+        return new JaException(JaErrorCode.EXECUTION_REJECTED, false, 403, null, message, null);
+    }
+
+    /** Creates a non-retryable local budget failure covering run token, cost, or step limits. */
+    public static JaException budgetExceeded(String message) {
+        return new JaException(JaErrorCode.BUDGET_EXCEEDED, false, null, null, message, null);
+    }
+
+    /** Creates a non-retryable loop-detection failure when repeated calls stop making progress. */
+    public static JaException loopDetected(String message) {
+        return new JaException(JaErrorCode.LOOP_DETECTED, false, null, null, message, null);
+    }
+
+    /** Creates a non-retryable tool execution timeout failure. */
+    public static JaException toolTimeout(String message) {
+        return toolTimeout(message, null);
+    }
+
+    /** Creates a non-retryable tool execution timeout failure while retaining its cause. */
+    public static JaException toolTimeout(String message, Throwable cause) {
+        return new JaException(JaErrorCode.TOOL_TIMEOUT, false, null, null, message, cause);
+    }
+
+    /** Creates a suspension state conflict failure mapped to HTTP 409. */
+    public static JaException suspensionConflict(String message) {
+        return new JaException(JaErrorCode.SUSPENSION_CONFLICT, false, 409, null, message, null);
+    }
+
+    /** Creates an expired suspension failure mapped to HTTP 410. */
+    public static JaException suspensionExpired(String message) {
+        return new JaException(JaErrorCode.SUSPENSION_EXPIRED, false, 410, null, message, null);
     }
 
     /** Creates an ambiguous run-outcome failure mapped to HTTP 409 and never retried automatically. */

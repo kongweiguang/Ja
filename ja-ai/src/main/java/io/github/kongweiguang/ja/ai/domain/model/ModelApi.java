@@ -13,6 +13,8 @@ public final class ModelApi {
     public static final String OPENAI_RESPONSES = "openai-responses";
     /** Anthropic messages protocol. */
     public static final String ANTHROPIC_MESSAGES = "anthropic-messages";
+    /** Google Gemini native generative language protocol. */
+    public static final String GOOGLE_GEMINI = "google-gemini";
     /** Programmatic local mock protocol. */
     public static final String MOCK = "mock";
 

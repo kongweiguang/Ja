@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.observability;
 
-import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.RUN_ID;
+import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.OPENAI_COMPLETIONS;
+import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.RUN_KEY;
 import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.SESSION_ID;
 import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.completedResult;
 import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.feed;
@@ -12,16 +13,18 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.kongweiguang.ja.agent.domain.context.CompactionOutcome;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionStatus;
 import io.github.kongweiguang.ja.agent.domain.context.CompactionTrigger;
 import io.github.kongweiguang.ja.agent.domain.context.ContextUsage;
 import io.github.kongweiguang.ja.agent.domain.context.EstimateSource;
 import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.domain.session.CompactionDetails;
 import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.ai.domain.stream.EventSubscriber;
 import io.github.kongweiguang.ja.observability.application.ObservabilityMiddleware;
+import io.github.kongweiguang.ja.observability.infrastructure.LowCardinalityTags;
 import io.github.kongweiguang.ja.observability.infrastructure.MicrometerAgentMetrics;
 import io.github.kongweiguang.ja.observability.infrastructure.MicrometerAgentObservation;
 import io.micrometer.core.instrument.Meter;
@@ -33,6 +36,7 @@ import io.micrometer.observation.ObservationHandler;
 import io.micrometer.observation.ObservationRegistry;
 import io.micrometer.observation.ObservationView;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -41,14 +45,15 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
 /**
- * Verifies compaction metrics, legacy null-detail fallback, summary token isolation, context usage
- * snapshots, and bounded Observation spans for compaction lifecycle events.
+ * Verifies compaction metrics, summary token isolation, context usage snapshots, and Observation
+ * closure across all four {@link CompactionStatus} outcomes ({@code APPLIED}, {@code SKIPPED},
+ * {@code FAILED}, {@code CANCELLED}).
  *
  * @author kongweiguang
  */
 class CompactionObservabilityTest {
 
-    /** Verifies applied compaction with full details records all counters, timer, and separate summary usage. */
+    /** Verifies applied compaction with full details records counters, timer, and separate summary usage. */
     @Test
     void recordsAppliedCompactionWithDetailsWithoutDoubleCountingModelTokens() {
         SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
@@ -57,9 +62,7 @@ class CompactionObservabilityTest {
         observationRegistry.observationConfig().observationHandler(handler);
         ObservabilityMiddleware middleware = newMiddleware(meterRegistry, observationRegistry);
 
-        EventSubscriber<AgentEvent> subscriber = middleware
-                .observeRun(SessionKey.of(SESSION_ID), RUN_ID)
-                .orElseThrow();
+        EventSubscriber<AgentEvent> subscriber = middleware.observeRun(RUN_KEY).orElseThrow();
 
         CompactionDetails details = new CompactionDetails(
                 CompactionDetails.CURRENT_VERSION,
@@ -75,15 +78,18 @@ class CompactionObservabilityTest {
                 new Usage(400, 120, 50, 0, 20, 520));
         CompactionPayload payload = new CompactionPayload(
                 "entry-7", "summary text", 12_000L, 4_500L, details);
+        CompactionOutcome outcome = CompactionOutcome.applied(
+                payload, new Usage(400, 120, 50, 0, 20, 520), Duration.ofMillis(145));
 
         feed(
                 subscriber,
-                new AgentEvent.RunStarted(SESSION_ID, RUN_ID),
-                new AgentEvent.TurnStarted(SESSION_ID, RUN_ID, 1),
+                new AgentEvent.RunStarted(RUN_KEY, "default"),
+                new AgentEvent.TurnStarted(RUN_KEY, 1, OPENAI_COMPLETIONS),
                 new AgentEvent.ContextCompactionStarted(
-                        SESSION_ID, RUN_ID, CompactionTrigger.THRESHOLD, 12_000L),
-                new AgentEvent.ContextCompacted(SESSION_ID, RUN_ID, payload),
-                new AgentEvent.RunCompleted(SESSION_ID, RUN_ID, completedResult()));
+                        RUN_KEY, CompactionTrigger.THRESHOLD, 12_000L),
+                new AgentEvent.ContextCompactionEnded(
+                        RUN_KEY, CompactionTrigger.THRESHOLD, outcome),
+                new AgentEvent.RunCompleted(RUN_KEY, completedResult()));
 
         assertEquals(
                 1.0,
@@ -122,69 +128,84 @@ class CompactionObservabilityTest {
         assertEquals("threshold", keyValue(compactionStart.context(), "trigger"));
         assertEquals("model", keyValue(compactionStart.context(), "strategy"));
         assertEquals("applied", keyValue(compactionStart.context(), "outcome"));
+        assertEquals(
+                "compaction",
+                keyValue(compactionStart.context(), LowCardinalityTags.GEN_AI_OPERATION_NAME));
         assertNull(compactionStart.context().getLowCardinalityKeyValue("customInstructions"));
     }
 
-    /** Verifies legacy payloads without details fall back to unknown tags and skip the duration timer. */
+    /** Verifies SKIPPED compaction closes the Observation and records duration and summary tokens. */
     @Test
-    void recordsLegacyCompactionWithoutDetailsUsingUnknownTags() {
-        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
-        ObservabilityMiddleware middleware = newMiddleware(meterRegistry, null);
-        EventSubscriber<AgentEvent> subscriber = middleware
-                .observeRun(SessionKey.of(SESSION_ID), RUN_ID)
-                .orElseThrow();
-
-        CompactionPayload legacy = new CompactionPayload("entry-3", "old summary", 8_000L, 9_000L);
-        CompactionPayload shrinking = new CompactionPayload("entry-5", "shorter", 10_000L, 4_000L);
-
-        feed(
-                subscriber,
-                new AgentEvent.RunStarted(SESSION_ID, RUN_ID),
-                new AgentEvent.ContextCompacted(SESSION_ID, RUN_ID, legacy),
-                new AgentEvent.ContextCompacted(SESSION_ID, RUN_ID, shrinking),
-                new AgentEvent.RunCompleted(SESSION_ID, RUN_ID, completedResult()));
-
-        assertEquals(
-                2.0,
-                meterRegistry.get(MicrometerAgentMetrics.COMPACTIONS_TOTAL)
-                        .tags("trigger", "unknown", "strategy", "unknown", "outcome", "applied")
-                        .counter()
-                        .count());
-        assertEquals(
-                6_000.0,
-                meterRegistry.get(MicrometerAgentMetrics.COMPACTIONS_TOKENS_SAVED)
-                        .tags("trigger", "unknown", "strategy", "unknown")
-                        .counter()
-                        .count());
-        assertNull(meterRegistry.find(MicrometerAgentMetrics.COMPACTIONS_DURATION).timer());
-        assertNull(meterRegistry.find(MicrometerAgentMetrics.COMPACTIONS_SUMMARY_TOKENS).counter());
-    }
-
-    /** Verifies failed compaction increments the failed counter and closes the span with recoverability. */
-    @Test
-    void recordsFailedCompactionAndClosesSpanWithRecoverability() {
+    void recordsSkippedCompactionWithSummaryUsageAndDurationAndClosesSpan() {
         SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
         ObservationRegistry observationRegistry = ObservationRegistry.create();
         RecordingHandler handler = new RecordingHandler();
         observationRegistry.observationConfig().observationHandler(handler);
         ObservabilityMiddleware middleware = newMiddleware(meterRegistry, observationRegistry);
 
-        EventSubscriber<AgentEvent> subscriber = middleware
-                .observeRun(SessionKey.of(SESSION_ID), RUN_ID)
-                .orElseThrow();
+        EventSubscriber<AgentEvent> subscriber = middleware.observeRun(RUN_KEY).orElseThrow();
+        CompactionOutcome skipped = CompactionOutcome.skipped(
+                CompactionOutcome.SkipReason.NO_TOKEN_GAIN,
+                new Usage(300, 90, 0, 0, 0, 390),
+                Duration.ofMillis(75));
 
         feed(
                 subscriber,
-                new AgentEvent.RunStarted(SESSION_ID, RUN_ID),
+                new AgentEvent.RunStarted(RUN_KEY, null),
                 new AgentEvent.ContextCompactionStarted(
-                        SESSION_ID, RUN_ID, CompactionTrigger.OVERFLOW, 95_000L),
-                new AgentEvent.ContextCompactionFailed(
-                        SESSION_ID,
-                        RUN_ID,
-                        CompactionTrigger.OVERFLOW,
-                        "provider timeout secret-token-123",
-                        true),
-                new AgentEvent.RunCompleted(SESSION_ID, RUN_ID, completedResult()));
+                        RUN_KEY, CompactionTrigger.THRESHOLD, 9_000L),
+                new AgentEvent.ContextCompactionEnded(
+                        RUN_KEY, CompactionTrigger.THRESHOLD, skipped),
+                new AgentEvent.RunCompleted(RUN_KEY, completedResult()));
+
+        assertEquals(
+                1.0,
+                meterRegistry.get(MicrometerAgentMetrics.COMPACTIONS_TOTAL)
+                        .tags("trigger", "threshold", "strategy", "unknown", "outcome", "skipped")
+                        .counter()
+                        .count());
+        assertNull(meterRegistry.find(MicrometerAgentMetrics.COMPACTIONS_TOKENS_SAVED).counter());
+        Timer duration = meterRegistry.get(MicrometerAgentMetrics.COMPACTIONS_DURATION)
+                .tags("trigger", "threshold", "strategy", "unknown")
+                .timer();
+        assertEquals(1L, duration.count());
+        assertEquals(75.0, duration.totalTime(TimeUnit.MILLISECONDS), 0.01);
+        assertEquals(300.0, summaryToken(meterRegistry, "threshold", "unknown", "input"));
+        assertEquals(90.0, summaryToken(meterRegistry, "threshold", "unknown", "output"));
+        assertEquals(390.0, summaryToken(meterRegistry, "threshold", "unknown", "total"));
+
+        assertTrue(handler.openMap.isEmpty());
+        Observation.Context compaction =
+                handler.starts(MicrometerAgentObservation.COMPACTION).get(0).context();
+        assertEquals("threshold", keyValue(compaction, "trigger"));
+        assertEquals("unknown", keyValue(compaction, "strategy"));
+        assertEquals("skipped", keyValue(compaction, "outcome"));
+        assertEquals("no_token_gain", keyValue(compaction, "reason"));
+    }
+
+    /** Verifies FAILED compaction records duration, summary usage, and closes Observation cleanly. */
+    @Test
+    void recordsFailedCompactionAndClosesSpan() {
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        ObservationRegistry observationRegistry = ObservationRegistry.create();
+        RecordingHandler handler = new RecordingHandler();
+        observationRegistry.observationConfig().observationHandler(handler);
+        ObservabilityMiddleware middleware = newMiddleware(meterRegistry, observationRegistry);
+
+        EventSubscriber<AgentEvent> subscriber = middleware.observeRun(RUN_KEY).orElseThrow();
+        CompactionOutcome failed = CompactionOutcome.failed(
+                "provider timeout secret-token-123",
+                new Usage(120, 0, 0, 0, 0, 120),
+                Duration.ofMillis(210));
+
+        feed(
+                subscriber,
+                new AgentEvent.RunStarted(RUN_KEY, null),
+                new AgentEvent.ContextCompactionStarted(
+                        RUN_KEY, CompactionTrigger.OVERFLOW, 95_000L),
+                new AgentEvent.ContextCompactionEnded(
+                        RUN_KEY, CompactionTrigger.OVERFLOW, failed),
+                new AgentEvent.RunCompleted(RUN_KEY, completedResult()));
 
         assertEquals(
                 1.0,
@@ -192,12 +213,20 @@ class CompactionObservabilityTest {
                         .tags("trigger", "overflow", "strategy", "unknown", "outcome", "failed")
                         .counter()
                         .count());
+        Timer duration = meterRegistry.get(MicrometerAgentMetrics.COMPACTIONS_DURATION)
+                .tags("trigger", "overflow", "strategy", "unknown")
+                .timer();
+        assertEquals(1L, duration.count());
+        assertEquals(210.0, duration.totalTime(TimeUnit.MILLISECONDS), 0.01);
+        assertEquals(120.0, summaryToken(meterRegistry, "overflow", "unknown", "input"));
+        assertEquals(120.0, summaryToken(meterRegistry, "overflow", "unknown", "total"));
+
         assertTrue(handler.openMap.isEmpty());
-        Observation.Context compaction = handler.starts(MicrometerAgentObservation.COMPACTION).get(0).context();
+        Observation.Context compaction =
+                handler.starts(MicrometerAgentObservation.COMPACTION).get(0).context();
         assertEquals("overflow", keyValue(compaction, "trigger"));
         assertEquals("unknown", keyValue(compaction, "strategy"));
         assertEquals("failed", keyValue(compaction, "outcome"));
-        assertEquals("true", keyValue(compaction, "recoverable"));
 
         for (Meter meter : meterRegistry.getMeters()) {
             for (Tag tag : meter.getId().getTags()) {
@@ -206,14 +235,58 @@ class CompactionObservabilityTest {
         }
     }
 
+    /** Verifies CANCELLED compaction records duration, summary usage, and closes Observation cleanly. */
+    @Test
+    void recordsCancelledCompactionAndClosesSpan() {
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        ObservationRegistry observationRegistry = ObservationRegistry.create();
+        RecordingHandler handler = new RecordingHandler();
+        observationRegistry.observationConfig().observationHandler(handler);
+        ObservabilityMiddleware middleware = newMiddleware(meterRegistry, observationRegistry);
+
+        EventSubscriber<AgentEvent> subscriber = middleware.observeRun(RUN_KEY).orElseThrow();
+        CompactionOutcome cancelled = CompactionOutcome.cancelled(
+                "user cancelled",
+                new Usage(50, 15, 0, 0, 0, 65),
+                Duration.ofMillis(35));
+
+        feed(
+                subscriber,
+                new AgentEvent.RunStarted(RUN_KEY, null),
+                new AgentEvent.ContextCompactionStarted(
+                        RUN_KEY, CompactionTrigger.MANUAL, 20_000L),
+                new AgentEvent.ContextCompactionEnded(
+                        RUN_KEY, CompactionTrigger.MANUAL, cancelled),
+                new AgentEvent.RunCompleted(RUN_KEY, completedResult()));
+
+        assertEquals(
+                1.0,
+                meterRegistry.get(MicrometerAgentMetrics.COMPACTIONS_TOTAL)
+                        .tags("trigger", "manual", "strategy", "unknown", "outcome", "cancelled")
+                        .counter()
+                        .count());
+        Timer duration = meterRegistry.get(MicrometerAgentMetrics.COMPACTIONS_DURATION)
+                .tags("trigger", "manual", "strategy", "unknown")
+                .timer();
+        assertEquals(1L, duration.count());
+        assertEquals(35.0, duration.totalTime(TimeUnit.MILLISECONDS), 0.01);
+        assertEquals(50.0, summaryToken(meterRegistry, "manual", "unknown", "input"));
+        assertEquals(15.0, summaryToken(meterRegistry, "manual", "unknown", "output"));
+        assertEquals(65.0, summaryToken(meterRegistry, "manual", "unknown", "total"));
+
+        assertTrue(handler.openMap.isEmpty());
+        Observation.Context compaction =
+                handler.starts(MicrometerAgentObservation.COMPACTION).get(0).context();
+        assertEquals("manual", keyValue(compaction, "trigger"));
+        assertEquals("cancelled", keyValue(compaction, "outcome"));
+    }
+
     /** Verifies context usage updates record bounded utilization ratios and never leak arbitrary ids. */
     @Test
     void recordsContextUsageUpdatesWithBoundedSourceTag() {
         SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
         ObservabilityMiddleware middleware = newMiddleware(meterRegistry, null);
-        EventSubscriber<AgentEvent> subscriber = middleware
-                .observeRun(SessionKey.of(SESSION_ID), RUN_ID)
-                .orElseThrow();
+        EventSubscriber<AgentEvent> subscriber = middleware.observeRun(RUN_KEY).orElseThrow();
 
         ContextUsage usage = new ContextUsage(
                 100L,
@@ -235,9 +308,9 @@ class CompactionObservabilityTest {
 
         feed(
                 subscriber,
-                new AgentEvent.RunStarted(SESSION_ID, RUN_ID),
-                new AgentEvent.ContextUsageUpdated(SESSION_ID, RUN_ID, usage),
-                new AgentEvent.RunCompleted(SESSION_ID, RUN_ID, completedResult()));
+                new AgentEvent.RunStarted(RUN_KEY, null),
+                new AgentEvent.ContextUsageUpdated(RUN_KEY, usage),
+                new AgentEvent.RunCompleted(RUN_KEY, completedResult()));
 
         var summary = meterRegistry.get(MicrometerAgentMetrics.CONTEXT_UTILIZATION)
                 .tag("source", "calibrated")
@@ -262,9 +335,7 @@ class CompactionObservabilityTest {
         observationRegistry.observationConfig().observationHandler(handler);
         ObservabilityMiddleware middleware = newMiddleware(meterRegistry, observationRegistry);
 
-        EventSubscriber<AgentEvent> subscriber = middleware
-                .observeRun(SessionKey.of(SESSION_ID), RUN_ID)
-                .orElseThrow();
+        EventSubscriber<AgentEvent> subscriber = middleware.observeRun(RUN_KEY).orElseThrow();
 
         CompactionDetails customDetails = new CompactionDetails(
                 CompactionDetails.CURRENT_VERSION,
@@ -278,18 +349,20 @@ class CompactionObservabilityTest {
                 10L,
                 null,
                 Usage.ZERO);
+        CompactionOutcome applied = CompactionOutcome.applied(
+                new CompactionPayload("e1", "s", 500L, 200L, customDetails),
+                Usage.ZERO,
+                Duration.ofMillis(10));
         feed(
                 subscriber,
-                new AgentEvent.RunStarted(SESSION_ID, RUN_ID),
+                new AgentEvent.RunStarted(RUN_KEY, null),
                 new AgentEvent.ContextCompactionStarted(
-                        SESSION_ID, RUN_ID, CompactionTrigger.MANUAL, 500L),
-                new AgentEvent.RunSuspended(SESSION_ID, RUN_ID, "batch-1", 1),
-                new AgentEvent.RunResumed(SESSION_ID, RUN_ID, "batch-1", 1),
-                new AgentEvent.ContextCompacted(
-                        SESSION_ID,
-                        RUN_ID,
-                        new CompactionPayload("e1", "s", 500L, 200L, customDetails)),
-                new AgentEvent.RunCompleted(SESSION_ID, RUN_ID, completedResult()));
+                        RUN_KEY, CompactionTrigger.MANUAL, 500L),
+                new AgentEvent.RunSuspended(RUN_KEY, "batch-1", 1),
+                new AgentEvent.RunResumed(RUN_KEY, "resumed", 1),
+                new AgentEvent.ContextCompactionEnded(
+                        RUN_KEY, CompactionTrigger.MANUAL, applied),
+                new AgentEvent.RunCompleted(RUN_KEY, completedResult()));
 
         assertTrue(handler.openMap.isEmpty());
         assertEquals(

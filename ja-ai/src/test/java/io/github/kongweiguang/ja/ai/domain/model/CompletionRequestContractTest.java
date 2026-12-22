@@ -21,38 +21,29 @@ import org.junit.jupiter.api.Test;
  * @author kongweiguang
  */
 class CompletionRequestContractTest {
-    /** Verifies default structured-output fields and the legacy nine-argument constructor. */
+    /** Verifies default structured-output, dynamic-context, and prompt-cache fields. */
     @Test
-    void builderAndLegacyConstructorDefaultStructuredOutputFields() {
+    void builderAndCanonicalConstructorDefaultOptionalFields() {
         CompletionRequest built = CompletionRequest.builder()
                 .model(ModelRef.mock("model"))
                 .addMessage(UserMessage.text("hello"))
                 .build();
+        assertNull(built.dynamicContextPrompt());
         assertNull(built.responseFormat());
         assertEquals(ToolChoice.auto(), built.toolChoice());
         assertInstanceOf(ToolChoice.Auto.class, built.toolChoice());
+        assertEquals(PromptCachePolicy.off(), built.cachePolicy());
 
-        CompletionRequest nullToolChoice = CompletionRequest.builder()
+        CompletionRequest nullDefaults = CompletionRequest.builder()
                 .model(ModelRef.mock("model"))
                 .addMessage(UserMessage.text("hello"))
                 .responseFormat(null)
                 .toolChoice(null)
+                .cachePolicy(null)
                 .build();
-        assertNull(nullToolChoice.responseFormat());
-        assertEquals(ToolChoice.auto(), nullToolChoice.toolChoice());
-
-        CompletionRequest legacy = new CompletionRequest(
-                ModelRef.mock("model"),
-                "system",
-                List.<Message>of(UserMessage.text("hello")),
-                List.of(),
-                ThinkingLevel.OFF,
-                null,
-                null,
-                Map.of("X-Test", "one"),
-                Map.of("trace", "abc"));
-        assertNull(legacy.responseFormat());
-        assertEquals(ToolChoice.auto(), legacy.toolChoice());
+        assertNull(nullDefaults.responseFormat());
+        assertEquals(ToolChoice.auto(), nullDefaults.toolChoice());
+        assertEquals(PromptCachePolicy.off(), nullDefaults.cachePolicy());
 
         ResponseFormat format = new ResponseFormat(
                 "answer",
@@ -60,7 +51,8 @@ class CompletionRequestContractTest {
                 true);
         CompletionRequest canonical = new CompletionRequest(
                 ModelRef.mock("model"),
-                null,
+                "stable",
+                "dynamic",
                 List.<Message>of(UserMessage.text("hello")),
                 List.of(),
                 ThinkingLevel.LOW,
@@ -69,14 +61,18 @@ class CompletionRequestContractTest {
                 Map.of(),
                 Map.of(),
                 format,
+                null,
                 null);
+        assertEquals("stable", canonical.systemPrompt());
+        assertEquals("dynamic", canonical.dynamicContextPrompt());
         assertEquals(format, canonical.responseFormat());
         assertEquals(ToolChoice.auto(), canonical.toolChoice());
+        assertEquals(PromptCachePolicy.off(), canonical.cachePolicy());
     }
 
-    /** Verifies Builder.from copies all eleven fields and keeps the rebuilt request independent. */
+    /** Verifies Builder.from copies all thirteen fields and keeps the rebuilt request independent. */
     @Test
-    void builderFromCopiesAllElevenFields() {
+    void builderFromCopiesAllThirteenFields() {
         ModelRef model = ModelRef.anthropic("claude-test")
                 .withCapabilities(new ModelCapabilities(
                         true,
@@ -102,10 +98,12 @@ class CompletionRequestContractTest {
                 UserMessage.text("second"));
         Map<String, String> headers = Map.of("X-Header", "value");
         Map<String, Object> metadata = Map.of("tenant", "demo", "count", 2);
+        PromptCachePolicy cachePolicy = PromptCachePolicy.extended("tenant:demo:run-1", "1h");
 
         CompletionRequest original = CompletionRequest.builder()
                 .model(model)
                 .systemPrompt("Be precise")
+                .dynamicContextPrompt("Current date: 2026-12-22")
                 .messages(messages)
                 .tools(List.of(tool))
                 .thinkingLevel(ThinkingLevel.HIGH)
@@ -115,6 +113,7 @@ class CompletionRequestContractTest {
                 .metadata(metadata)
                 .responseFormat(format)
                 .toolChoice(ToolChoice.named("weather"))
+                .cachePolicy(cachePolicy)
                 .build();
 
         CompletionRequest copy = CompletionRequest.Builder.from(original).build();
@@ -122,6 +121,7 @@ class CompletionRequestContractTest {
         assertEquals(original, copy);
         assertEquals(original.model(), copy.model());
         assertEquals(original.systemPrompt(), copy.systemPrompt());
+        assertEquals(original.dynamicContextPrompt(), copy.dynamicContextPrompt());
         assertEquals(original.messages(), copy.messages());
         assertEquals(original.tools(), copy.tools());
         assertEquals(original.thinkingLevel(), copy.thinkingLevel());
@@ -131,6 +131,7 @@ class CompletionRequestContractTest {
         assertEquals(original.metadata(), copy.metadata());
         assertEquals(original.responseFormat(), copy.responseFormat());
         assertEquals(original.toolChoice(), copy.toolChoice());
+        assertEquals(original.cachePolicy(), copy.cachePolicy());
         assertEquals(ToolChoice.named("weather"), copy.toolChoice());
 
         CompletionRequest withNullFormat = CompletionRequest.builder()
@@ -138,8 +139,10 @@ class CompletionRequestContractTest {
                 .addMessage(UserMessage.text("hello"))
                 .build();
         CompletionRequest nullFormatCopy = CompletionRequest.Builder.from(withNullFormat).build();
+        assertNull(nullFormatCopy.dynamicContextPrompt());
         assertNull(nullFormatCopy.responseFormat());
         assertEquals(ToolChoice.auto(), nullFormatCopy.toolChoice());
+        assertEquals(PromptCachePolicy.off(), nullFormatCopy.cachePolicy());
         assertEquals(withNullFormat, nullFormatCopy);
 
         CompletionRequest extended = CompletionRequest.Builder.from(original)

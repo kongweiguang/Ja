@@ -9,31 +9,40 @@ import java.util.Set;
 /**
  * Explicit run lifecycle with legal transitions encoded in the domain entity itself.
  *
+ * <p>Compaction is modeled as an in-turn activity rather than a top-level run state, and all
+ * durable wait reasons (approval, user input, child wait) converge into {@link #SUSPENDED}.
+ *
  * @author kongweiguang
  */
 public enum RunState {
     /** Input has been accepted and persisted but execution has not started. */
     ACCEPTED,
-    /** A model or tool turn is actively executing. */
+    /** A model or tool phase is actively executing under an execution fence. */
     RUNNING,
-    /** A safe compaction boundary is being generated and appended. */
-    COMPACTING,
-    /** A frozen tool batch is persisted and awaiting human approval; execution resources are released. */
-    WAITING_APPROVAL,
-    /** Cancellation has been requested and open tool calls are being closed. */
+    /** A suspension batch is open and awaiting external resolution; thread and lease are released. */
+    SUSPENDED,
+    /** A side effect outcome could not be confirmed; automatic advancement is blocked. */
+    OUTCOME_UNKNOWN,
+    /** Cancellation has been requested and open side effects or tool calls are being closed. */
     CANCEL_REQUESTED,
-    /** The run reached a natural completed state. */
+    /** The run reached a natural completed terminal state. */
     COMPLETED,
-    /** Cancellation completed after all visible tool calls were closed. */
+    /** Cancellation completed after all visible tool calls were safely closed. */
     CANCELLED,
-    /** An unexpected failure stopped automatic advancement. */
+    /** A failure or operator termination ended automatic advancement. */
     FAILED;
 
     private static final Set<RunState> TERMINAL = EnumSet.of(COMPLETED, CANCELLED, FAILED);
+    private static final Set<RunState> BLOCKED = EnumSet.of(SUSPENDED, OUTCOME_UNKNOWN);
 
-    /** Returns whether this is a terminal state with no further transitions. */
+    /** Returns whether this is a terminal state with no further outgoing transitions. */
     public boolean isTerminal() {
         return TERMINAL.contains(this);
+    }
+
+    /** Returns whether this non-terminal state blocks automatic execution until resolved. */
+    public boolean isBlocked() {
+        return BLOCKED.contains(this);
     }
 
     /** Returns whether the requested transition is legal from this state. */
@@ -43,13 +52,23 @@ public enum RunState {
             return true;
         }
         return switch (this) {
-            case ACCEPTED -> target == RUNNING || target == CANCEL_REQUESTED
-                    || target == CANCELLED || target == FAILED;
-            case RUNNING -> target == COMPACTING || target == WAITING_APPROVAL
-                    || target == CANCEL_REQUESTED || target == COMPLETED || target == FAILED;
-            case COMPACTING -> target == RUNNING || target == CANCEL_REQUESTED || target == FAILED;
-            case WAITING_APPROVAL -> target == RUNNING || target == CANCEL_REQUESTED || target == FAILED;
-            case CANCEL_REQUESTED -> target == CANCELLED || target == FAILED;
+            case ACCEPTED -> target == RUNNING
+                    || target == CANCEL_REQUESTED
+                    || target == CANCELLED
+                    || target == FAILED;
+            case RUNNING -> target == SUSPENDED
+                    || target == OUTCOME_UNKNOWN
+                    || target == CANCEL_REQUESTED
+                    || target == COMPLETED
+                    || target == FAILED;
+            case SUSPENDED -> target == RUNNING
+                    || target == CANCEL_REQUESTED
+                    || target == CANCELLED
+                    || target == FAILED;
+            case OUTCOME_UNKNOWN -> target == RUNNING || target == FAILED;
+            case CANCEL_REQUESTED -> target == CANCELLED
+                    || target == OUTCOME_UNKNOWN
+                    || target == FAILED;
             case COMPLETED, CANCELLED, FAILED -> false;
             default -> false;
         };

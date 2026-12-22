@@ -20,6 +20,39 @@ public interface McpClient extends AutoCloseable {
     /** Invokes one remote tool with its original MCP name and JSON arguments. */
     McpCallResult callTool(String toolName, JsonObject arguments, CancellationToken cancellation);
 
+    /**
+     * Invokes one remote tool with explicit session and trace correlation context.
+     *
+     * <p>Multi-tenant clients override this method to isolate remote MCP sessions, resolve dynamic
+     * credentials, and propagate W3C trace headers per request.
+     *
+     * @param toolName original remote MCP tool name
+     * @param arguments validated JSON arguments
+     * @param context optional tenant/user/session and trace carrier
+     * @param cancellation cooperative cancellation token
+     * @return decoded MCP tool outcome
+     */
+    default McpCallResult callTool(
+            String toolName,
+            JsonObject arguments,
+            McpRequestContext context,
+            CancellationToken cancellation) {
+        return callTool(toolName, arguments, cancellation);
+    }
+
+    /**
+     * Registers an optional listener invoked when the server reports
+     * {@code notifications/tools/list_changed}.
+     *
+     * @param listener callback triggered on catalog invalidation notifications
+     * @return closeable registration handle removing {@code listener}
+     */
+    default AutoCloseable onToolsListChanged(Runnable listener) {
+        return () -> {
+            // Default no-op: clients without server notification streams emit no callbacks.
+        };
+    }
+
     /** Returns a health snapshot instead of allowing an optional server failure to escape. */
     McpServerStatus probe(CancellationToken cancellation);
 

@@ -1,214 +1,305 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.infrastructure.store;
 
+import io.github.kongweiguang.ja.agent.domain.execution.RunCheckpoint;
+import io.github.kongweiguang.ja.agent.domain.intent.ToolIntent;
+import io.github.kongweiguang.ja.agent.domain.session.AttachmentRef;
+import io.github.kongweiguang.ja.agent.domain.session.JournalEvent;
+import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
+import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
+import io.github.kongweiguang.ja.agent.domain.session.StoredRun;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionBatch;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
+import io.github.kongweiguang.ja.ai.domain.json.JsonCodec;
 import io.github.kongweiguang.ja.ai.domain.json.JsonNull;
-import io.github.kongweiguang.ja.ai.domain.json.JsonNumber;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.json.JsonString;
 import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
-import io.github.kongweiguang.ja.agent.domain.session.AttachmentRef;
-import io.github.kongweiguang.ja.agent.domain.session.EntryType;
-import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
-import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
 import io.github.kongweiguang.ja.ai.infrastructure.json.JacksonJsonCodec;
-import java.time.Instant;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
+import java.util.Objects;
 
 /**
- * Private JSONL wire codec for session headers, entries, and idempotency records.
+ * Package-private JSONL wire serializer for Ja 1.0 session log records.
+ *
+ * <p>Uses the framework-neutral {@link JsonCodec} port backed by Jackson so no Jackson types escape
+ * into store logic, and delegates every domain payload encoding to {@link StoreRecordCodec}.
  *
  * @author kongweiguang
  */
 final class SessionStoreJson {
-    private static final JacksonJsonCodec CODEC = new JacksonJsonCodec();
+    private static final JsonCodec CODEC = new JacksonJsonCodec();
 
-    /** Prevents instantiation. */
+    /** Prevents instantiation of this stateless wire utility. */
     private SessionStoreJson() {
     }
 
-    /** Serializes one complete log line. */
-    static String line(
-            String kind,
-            SessionSnapshot snapshot,
-            List<SessionEntry> entries,
-            String operationKey,
-            String runId) {
-        return line(kind, snapshot, entries, operationKey, runId, null);
-    }
-
-    /** Serializes one complete log line including optional attachment metadata references. */
-    static String line(
-            String kind,
-            SessionSnapshot snapshot,
-            List<SessionEntry> entries,
-            String operationKey,
-            String runId,
-            List<AttachmentRef> attachments) {
-        JsonObject.Builder line = JsonObject.builder().put("kind", kind);
-        if (snapshot != null) {
-            line.put("snapshot", snapshotToJson(snapshot));
-        }
-        if (entries != null) {
-            List<JsonValue> values = new ArrayList<>();
-            entries.forEach(entry -> values.add(entryToJson(entry)));
-            line.put("entries", JsonArray.of(values));
-        }
-        if (operationKey != null) {
-            line.put("operationKey", operationKey);
-        }
-        if (runId != null) {
-            line.put("runId", runId);
-        }
-        if (attachments != null && !attachments.isEmpty()) {
-            List<JsonValue> values = new ArrayList<>();
-            attachments.forEach(reference -> values.add(StoreRecordCodec.attachmentRefToJson(reference)));
-            line.put("attachments", JsonArray.of(values));
-        }
-        return CODEC.toJson(line.build());
-    }
-
-    /** Serializes one already constructed JSON record line. */
+    /** Serializes a single JSON object into one JSONL line. */
     static String toJson(JsonObject object) {
-        return CODEC.toJson(object);
+        return CODEC.toJson(Objects.requireNonNull(object, "object"));
     }
 
-    /** Builds the canonical JSON array for a list of session entries. */
-    static JsonArray entriesToJson(List<SessionEntry> entries) {
-        List<JsonValue> values = new ArrayList<>();
-        entries.forEach(entry -> values.add(entryToJson(entry)));
-        return JsonArray.of(values);
-    }
-
-    /** Builds the canonical JSON array for attachment metadata references. */
-    static JsonArray attachmentRefsToJson(List<AttachmentRef> attachments) {
-        List<JsonValue> values = new ArrayList<>();
-        attachments.forEach(reference -> values.add(StoreRecordCodec.attachmentRefToJson(reference)));
-        return JsonArray.of(values);
-    }
-
-    /** Parses one log line at the file trust boundary. */
+    /** Parses one JSONL line at the filesystem trust boundary. */
     static JsonObject parseLine(String line) {
-        return CODEC.parseObject(line);
+        return CODEC.parseObject(Objects.requireNonNull(line, "line"));
     }
 
-    /** Encodes a session header with explicit null tip and title values. */
-    static JsonObject snapshotToJson(SessionSnapshot snapshot) {
-        JsonObject.Builder metadata = JsonObject.builder();
-        snapshot.metadata().forEach(metadata::put);
-        return JsonObject.builder()
-                .put("tenantId", snapshot.key().tenantId())
-                .put("userId", snapshot.key().userId())
-                .put("sessionId", snapshot.sessionId())
-                .put("version", snapshot.version())
-                .put("tipEntryId", nullable(snapshot.tipEntryId()))
-                .put("title", nullable(snapshot.title()))
-                .put("metadata", metadata.build())
-                .put("createdAt", snapshot.createdAt().toString())
-                .put("updatedAt", snapshot.updatedAt().toString())
-                .build();
+    /** Builds a {@code session} header creation line. */
+    static String sessionLine(SessionSnapshot snapshot) {
+        return toJson(JsonObject.builder()
+                .put("kind", "session")
+                .put("snapshot", StoreRecordCodec.sessionSnapshotToJson(snapshot))
+                .build());
     }
 
-    /** Decodes and validates a session header. */
-    static SessionSnapshot snapshotFromJson(JsonValue value) {
-        JsonObject object = requireObject(value, "snapshot");
-        Map<String, String> metadata = new LinkedHashMap<>();
-        requireObject(object.get("metadata"), "metadata")
-                .fields()
-                .forEach((name, item) -> metadata.put(name, requiredStringValue(item, "metadata value")));
-        return new SessionSnapshot(
-                new SessionKey(
-                        requiredString(object, "tenantId"),
-                        requiredString(object, "userId"),
-                        requiredString(object, "sessionId")),
-                requiredLong(object, "version"),
-                nullableString(object, "tipEntryId"),
-                nullableString(object, "title"),
-                metadata,
-                Instant.parse(requiredString(object, "createdAt")),
-                Instant.parse(requiredString(object, "updatedAt")));
+    /** Builds a {@code snapshot} header mutation line (branch, metadata update, or archive). */
+    static String snapshotLine(SessionSnapshot snapshot) {
+        return toJson(JsonObject.builder()
+                .put("kind", "snapshot")
+                .put("snapshot", StoreRecordCodec.sessionSnapshotToJson(snapshot))
+                .build());
     }
 
-    /** Encodes one append-only entry and its arbitrary JSON payload. */
-    static JsonObject entryToJson(SessionEntry entry) {
-        return JsonObject.builder()
-                .put("id", entry.id())
-                .put("sessionId", entry.sessionId())
-                .put("parentId", nullable(entry.parentId()))
-                .put("revision", entry.revision())
-                .put("type", entry.type().name())
-                .put("payload", entry.payload())
-                .put("createdAt", entry.createdAt().toString())
-                .build();
+    /** Builds an atomic {@code run-start} transaction line. */
+    static String runStartLine(
+            SessionSnapshot snapshot,
+            List<SessionEntry> entries,
+            List<AttachmentRef> attachments,
+            String operationKey,
+            String requestFingerprint,
+            StoredRun run,
+            RunCheckpoint checkpoint,
+            List<JournalEvent> journalEvents) {
+        JsonObject.Builder builder = JsonObject.builder()
+                .put("kind", "run-start")
+                .put("snapshot", StoreRecordCodec.sessionSnapshotToJson(snapshot))
+                .put("operationKey", operationKey)
+                .put("requestFingerprint", requestFingerprint)
+                .put("run", StoreRecordCodec.runToJson(run))
+                .put("checkpoint", StoreRecordCodec.runCheckpointToJson(checkpoint));
+        putEntries(builder, entries);
+        putAttachments(builder, attachments);
+        putJournalEvents(builder, journalEvents);
+        return toJson(builder.build());
     }
 
-    /** Decodes one append-only entry. */
-    static SessionEntry entryFromJson(JsonValue value) {
-        JsonObject object = requireObject(value, "entry");
-        JsonValue payload = object.get("payload");
-        if (payload == null) {
-            throw JaException.protocolError("Missing entry payload");
+    /** Builds a {@code run-lease} line persisting claim or renew updates. */
+    static String runLeaseLine(String kind, StoredRun run) {
+        return toJson(JsonObject.builder()
+                .put("kind", kind)
+                .put("run", StoreRecordCodec.runToJson(run))
+                .build());
+    }
+
+    /** Builds an atomic {@code run-commit} line capturing the exact delta of any {@code RunCommit}. */
+    static String runCommitLine(
+            SessionSnapshot snapshot,
+            List<SessionEntry> entries,
+            List<AttachmentRef> attachments,
+            StoredRun run,
+            RunCheckpoint checkpoint,
+            boolean clearCheckpoint,
+            List<ToolIntent> intents,
+            List<SuspensionBatch> suspensions,
+            List<JournalEvent> journalEvents,
+            String resolutionOperationKey,
+            String resolutionFingerprint) {
+        JsonObject.Builder builder = JsonObject.builder()
+                .put("kind", "run-commit")
+                .put("snapshot", StoreRecordCodec.sessionSnapshotToJson(snapshot))
+                .put("run", StoreRecordCodec.runToJson(run))
+                .put("clearCheckpoint", clearCheckpoint);
+        if (checkpoint != null) {
+            builder.put("checkpoint", StoreRecordCodec.runCheckpointToJson(checkpoint));
         }
-        return new SessionEntry(
-                requiredString(object, "id"),
-                requiredString(object, "sessionId"),
-                nullableString(object, "parentId"),
-                requiredLong(object, "revision"),
-                EntryType.valueOf(requiredString(object, "type")),
-                payload,
-                Instant.parse(requiredString(object, "createdAt")));
+        if (resolutionOperationKey != null) {
+            builder.put("resolutionOperationKey", resolutionOperationKey);
+        }
+        if (resolutionFingerprint != null) {
+            builder.put("resolutionFingerprint", resolutionFingerprint);
+        }
+        putEntries(builder, entries);
+        putAttachments(builder, attachments);
+        putIntents(builder, intents);
+        putSuspensions(builder, suspensions);
+        putJournalEvents(builder, journalEvents);
+        return toJson(builder.build());
     }
 
-    /** Reads a required string field. */
+    /** Builds a {@code suspension-submit} line persisting the updated suspension batch. */
+    static String suspensionSubmitLine(SuspensionBatch batch) {
+        return toJson(JsonObject.builder()
+                .put("kind", "suspension-submit")
+                .put("suspension", StoreRecordCodec.suspensionBatchToJson(batch))
+                .build());
+    }
+
+    /** Reads a required string field from a parsed JSONL object. */
     static String requiredString(JsonObject object, String name) {
-        return requiredStringValue(object.get(name), name);
-    }
-
-    /** Reads a required string value. */
-    private static String requiredStringValue(JsonValue value, String name) {
+        JsonValue value = object.get(name);
         if (!(value instanceof JsonString string)) {
             throw JaException.protocolError("Expected string field: " + name);
         }
         return string.value();
     }
 
-    /** Reads an optional nullable string field for replay metadata. */
+    /** Reads an optional nullable string field from a parsed JSONL object. */
     static String optionalString(JsonObject object, String name) {
-        return nullableString(object, name);
-    }
-
-    /** Reads a nullable string field. */
-    private static String nullableString(JsonObject object, String name) {
         JsonValue value = object.get(name);
         if (value == null || value instanceof JsonNull) {
             return null;
         }
-        return requiredStringValue(value, name);
-    }
-
-    /** Converts a nullable string to JSON. */
-    private static JsonValue nullable(String value) {
-        return value == null ? JsonNull.INSTANCE : new JsonString(value);
-    }
-
-    /** Reads an exact long field. */
-    private static long requiredLong(JsonObject object, String name) {
-        if (!(object.get(name) instanceof JsonNumber number)) {
-            throw JaException.protocolError("Expected numeric field: " + name);
+        if (!(value instanceof JsonString string)) {
+            throw JaException.protocolError("Expected nullable string field: " + name);
         }
-        return number.value().longValueExact();
+        return string.value();
     }
 
-    /** Reads an object field. */
-    private static JsonObject requireObject(JsonValue value, String name) {
-        if (!(value instanceof JsonObject object)) {
-            throw JaException.protocolError("Expected object field: " + name);
+    /** Reads an optional boolean field defaulting to {@code false} when absent. */
+    static boolean optionalBoolean(JsonObject object, String name) {
+        Boolean value = object.getBoolean(name);
+        return value != null && value;
+    }
+
+    /** Decodes an optional {@code entries} array from a log record. */
+    static List<SessionEntry> optionalEntries(JsonObject object) {
+        JsonValue value = object.get("entries");
+        if (value == null || value instanceof JsonNull) {
+            return List.of();
         }
-        return object;
+        if (!(value instanceof JsonArray array)) {
+            throw JaException.protocolError("entries must be an array");
+        }
+        List<SessionEntry> entries = new ArrayList<>(array.values().size());
+        for (JsonValue item : array.values()) {
+            entries.add(StoreRecordCodec.sessionEntryFromJson(item));
+        }
+        return List.copyOf(entries);
+    }
+
+    /** Decodes an optional {@code attachments} metadata array from a log record. */
+    static List<AttachmentRef> optionalAttachments(JsonObject object) {
+        JsonValue value = object.get("attachments");
+        if (value == null || value instanceof JsonNull) {
+            return List.of();
+        }
+        if (!(value instanceof JsonArray array)) {
+            throw JaException.protocolError("attachments must be an array");
+        }
+        List<AttachmentRef> refs = new ArrayList<>(array.values().size());
+        for (JsonValue item : array.values()) {
+            refs.add(StoreRecordCodec.attachmentRefFromJson(item));
+        }
+        return List.copyOf(refs);
+    }
+
+    /** Decodes an optional {@code intents} array from a log record. */
+    static List<ToolIntent> optionalIntents(JsonObject object) {
+        JsonValue value = object.get("intents");
+        if (value == null || value instanceof JsonNull) {
+            return List.of();
+        }
+        if (!(value instanceof JsonArray array)) {
+            throw JaException.protocolError("intents must be an array");
+        }
+        List<ToolIntent> intents = new ArrayList<>(array.values().size());
+        for (JsonValue item : array.values()) {
+            intents.add(StoreRecordCodec.toolIntentFromJson(item));
+        }
+        return List.copyOf(intents);
+    }
+
+    /** Decodes an optional {@code suspensions} array from a log record. */
+    static List<SuspensionBatch> optionalSuspensions(JsonObject object) {
+        JsonValue value = object.get("suspensions");
+        if (value == null || value instanceof JsonNull) {
+            return List.of();
+        }
+        if (!(value instanceof JsonArray array)) {
+            throw JaException.protocolError("suspensions must be an array");
+        }
+        List<SuspensionBatch> batches = new ArrayList<>(array.values().size());
+        for (JsonValue item : array.values()) {
+            batches.add(StoreRecordCodec.suspensionBatchFromJson(item));
+        }
+        return List.copyOf(batches);
+    }
+
+    /** Decodes an optional {@code journalEvents} array from a log record. */
+    static List<JournalEvent> optionalJournalEvents(JsonObject object) {
+        JsonValue value = object.get("journalEvents");
+        if (value == null || value instanceof JsonNull) {
+            return List.of();
+        }
+        if (!(value instanceof JsonArray array)) {
+            throw JaException.protocolError("journalEvents must be an array");
+        }
+        List<JournalEvent> events = new ArrayList<>(array.values().size());
+        for (JsonValue item : array.values()) {
+            events.add(StoreRecordCodec.journalEventFromJson(item));
+        }
+        return List.copyOf(events);
+    }
+
+    /** Appends an {@code entries} array only when non-empty. */
+    private static void putEntries(JsonObject.Builder builder, List<SessionEntry> entries) {
+        if (entries == null || entries.isEmpty()) {
+            return;
+        }
+        List<JsonValue> encoded = new ArrayList<>(entries.size());
+        for (SessionEntry entry : entries) {
+            encoded.add(StoreRecordCodec.sessionEntryToJson(entry));
+        }
+        builder.put("entries", JsonArray.of(encoded));
+    }
+
+    /** Appends an {@code attachments} array only when non-empty. */
+    private static void putAttachments(JsonObject.Builder builder, List<AttachmentRef> attachments) {
+        if (attachments == null || attachments.isEmpty()) {
+            return;
+        }
+        List<JsonValue> encoded = new ArrayList<>(attachments.size());
+        for (AttachmentRef ref : attachments) {
+            encoded.add(StoreRecordCodec.attachmentRefToJson(ref));
+        }
+        builder.put("attachments", JsonArray.of(encoded));
+    }
+
+    /** Appends an {@code intents} array only when non-empty. */
+    private static void putIntents(JsonObject.Builder builder, List<ToolIntent> intents) {
+        if (intents == null || intents.isEmpty()) {
+            return;
+        }
+        List<JsonValue> encoded = new ArrayList<>(intents.size());
+        for (ToolIntent intent : intents) {
+            encoded.add(StoreRecordCodec.toolIntentToJson(intent));
+        }
+        builder.put("intents", JsonArray.of(encoded));
+    }
+
+    /** Appends a {@code suspensions} array only when non-empty. */
+    private static void putSuspensions(JsonObject.Builder builder, List<SuspensionBatch> suspensions) {
+        if (suspensions == null || suspensions.isEmpty()) {
+            return;
+        }
+        List<JsonValue> encoded = new ArrayList<>(suspensions.size());
+        for (SuspensionBatch batch : suspensions) {
+            encoded.add(StoreRecordCodec.suspensionBatchToJson(batch));
+        }
+        builder.put("suspensions", JsonArray.of(encoded));
+    }
+
+    /** Appends a {@code journalEvents} array only when non-empty. */
+    private static void putJournalEvents(JsonObject.Builder builder, List<JournalEvent> events) {
+        if (events == null || events.isEmpty()) {
+            return;
+        }
+        List<JsonValue> encoded = new ArrayList<>(events.size());
+        for (JournalEvent event : events) {
+            encoded.add(StoreRecordCodec.journalEventToJson(event));
+        }
+        builder.put("journalEvents", JsonArray.of(encoded));
     }
 }

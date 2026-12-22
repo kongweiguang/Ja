@@ -1,393 +1,743 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.application;
 
+import io.github.kongweiguang.ja.agent.application.output.StructuredOutputJson;
+import io.github.kongweiguang.ja.agent.application.suspension.AskUserTool;
+import io.github.kongweiguang.ja.agent.domain.intent.ToolIntent;
+import io.github.kongweiguang.ja.agent.domain.intent.ToolIntentState;
+import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
+import io.github.kongweiguang.ja.agent.domain.middleware.GuardrailDecision;
+import io.github.kongweiguang.ja.agent.domain.middleware.ToolGuardrail;
+import io.github.kongweiguang.ja.agent.domain.profile.RunProfileSnapshot;
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
+import io.github.kongweiguang.ja.agent.domain.suspension.ApprovalPolicy;
+import io.github.kongweiguang.ja.agent.domain.suspension.ApprovalRequest;
+import io.github.kongweiguang.ja.agent.domain.suspension.ChildWaitRequest;
+import io.github.kongweiguang.ja.agent.domain.suspension.InputRequest;
+import io.github.kongweiguang.ja.agent.domain.suspension.ItemState;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionBatch;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionItem;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionRequest;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionState;
+import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
+import io.github.kongweiguang.ja.agent.domain.tool.JsonSchemaValidator;
+import io.github.kongweiguang.ja.agent.domain.tool.ReplayPolicy;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolCatalog;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolFlags;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolUpdateSink;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
-import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
-import io.github.kongweiguang.ja.ai.domain.json.JsonBoolean;
-import io.github.kongweiguang.ja.ai.domain.json.JsonNull;
-import io.github.kongweiguang.ja.ai.domain.json.JsonNumber;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
-import io.github.kongweiguang.ja.ai.domain.json.JsonString;
-import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
 import io.github.kongweiguang.ja.ai.domain.model.ToolDefinition;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalPolicy;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalRequest;
-import io.github.kongweiguang.ja.agent.domain.approval.FrozenCallDisposition;
-import io.github.kongweiguang.ja.agent.domain.approval.FrozenToolCall;
-import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
-import io.github.kongweiguang.ja.agent.domain.middleware.GuardrailDecision;
-import io.github.kongweiguang.ja.agent.domain.middleware.ToolGuardrail;
-import io.github.kongweiguang.ja.agent.domain.run.RunContext;
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
-import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolFlags;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
 
 /**
- * Side-effect-free preflight that freezes every call of an assistant tool batch before execution.
+ * Side-effect-free single-pass preflight evaluator that freezes every tool call of an assistant
+ * turn into {@link ToolIntent} ledger rows and an optional unified {@link SuspensionBatch}.
  *
- * <p>Preflight evaluates every tool call in original order, never short-circuiting on an approval
- * request, so a later explicit deny or invalid transform still wins over an earlier {@code Ask}.
- * No execution events are emitted and no tool code runs here; execution duration can therefore
- * never include approval waiting time.
+ * <p>Preflight evaluates every call in original assistant order without short-circuiting on earlier
+ * suspension requests, ensuring a later explicit deny or invalid transform always takes precedence
+ * over an earlier approval or input request. Zero tool side effects run during this phase.
  *
  * @author kongweiguang
  */
-final class ToolBatchPreflight {
-    private static final int MAX_ERROR_CHARS = 4_096;
+public final class ToolBatchPreflight {
+    /** Reserved built-in tool name recognized when the caller delegates child-wait creation. */
+    public static final String WAIT_SUBTASKS_TOOL = "wait_subtasks";
     private static final String ABORTED_MESSAGE = "Operation aborted";
+    private static final String PREFLIGHT_ACTOR = "preflight";
+    private static final int MAX_ERROR_CHARS = 4_096;
 
-    private final AgentRuntime runtime;
+    private final JsonSchemaValidator schemaValidator;
     private final ApprovalPolicy approvalPolicy;
+    private final List<ToolGuardrail> guardrails;
+    private final List<AgentMiddleware> middlewares;
     private final Clock clock;
+    private final Function<ToolCall, Optional<ChildWaitRequest>> childWaitResolver;
 
-    /** Creates a preflight evaluator using the default approval policy and system UTC clock. */
-    ToolBatchPreflight(AgentRuntime runtime) {
-        this(runtime, ApprovalPolicy.defaults(), Clock.systemUTC());
+    /**
+     * Creates a preflight evaluator with default approval policy, UTC clock, and no child-wait
+     * delegation.
+     */
+    public ToolBatchPreflight(
+            JsonSchemaValidator schemaValidator,
+            List<ToolGuardrail> guardrails,
+            List<AgentMiddleware> middlewares) {
+        this(
+                schemaValidator,
+                ApprovalPolicy.defaults(),
+                guardrails,
+                middlewares,
+                Clock.systemUTC(),
+                call -> Optional.empty());
     }
 
-    /** Creates a preflight evaluator with an explicit approval policy and deterministic clock. */
-    ToolBatchPreflight(AgentRuntime runtime, ApprovalPolicy approvalPolicy, Clock clock) {
-        this.runtime = Objects.requireNonNull(runtime, "runtime");
+    /** Creates a preflight evaluator with all policy, clock, and child-wait ports explicit. */
+    public ToolBatchPreflight(
+            JsonSchemaValidator schemaValidator,
+            ApprovalPolicy approvalPolicy,
+            List<ToolGuardrail> guardrails,
+            List<AgentMiddleware> middlewares,
+            Clock clock,
+            Function<ToolCall, Optional<ChildWaitRequest>> childWaitResolver) {
+        this.schemaValidator = Objects.requireNonNull(schemaValidator, "schemaValidator");
         this.approvalPolicy = Objects.requireNonNull(approvalPolicy, "approvalPolicy");
+        this.guardrails = List.copyOf(Objects.requireNonNull(guardrails, "guardrails"));
+        this.middlewares = List.copyOf(Objects.requireNonNull(middlewares, "middlewares"));
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.childWaitResolver = childWaitResolver == null
+                ? call -> Optional.empty()
+                : childWaitResolver;
     }
 
     /**
-     * Freezes one complete tool batch without executing tools or emitting execution events.
+     * Freezes one assistant tool batch using a newly generated batch identifier.
      *
-     * @param sessionKey owning tenant-scoped session identity
-     * @param context immutable run context
-     * @param assistant assistant message containing the calls to freeze
-     * @param expectedSessionVersion committed session version bound to new approval requests
-     * @param expectedTipEntryId committed session tip bound to new approval requests
+     * @param runKey tenant-scoped run identity
+     * @param profile frozen run profile snapshot enforcing the top-level tool access ceiling
+     * @param tools immutable tool catalog snapshot visible to this run
+     * @param assistant assistant message whose tool calls will be frozen
      * @param cancellation cooperative cancellation token
-     * @return immutable batch plan in exact original call order
+     * @return immutable preflight plan containing intents and optional suspension batch
      */
-    PreparedToolBatch prepare(
-            SessionKey sessionKey,
-            RunContext context,
+    public PreparedToolBatch prepare(
+            RunKey runKey,
+            RunProfileSnapshot profile,
+            ToolCatalog tools,
             AssistantMessage assistant,
-            long expectedSessionVersion,
-            String expectedTipEntryId,
             CancellationToken cancellation) {
-        return prepare(
-                sessionKey,
-                context,
-                assistant,
-                expectedSessionVersion,
-                expectedTipEntryId,
-                cancellation,
-                0,
-                false);
+        String batchId = "batch-" + UUID.randomUUID();
+        return prepare(runKey, profile, tools, assistant, batchId, cancellation);
     }
 
     /**
-     * Freezes one complete tool batch with the supplied sub-run depth so disallowed child tools
-     * become immediate locked errors before any approval or execution can happen.
+     * Freezes one assistant tool batch under the supplied {@code batchId} without executing any
+     * tool code.
      *
-     * @param allowSyntheticStructuredTool whether the synthetic structured-output tool is active
-     *     for this run so it is not rejected by the child allowlist before structured extraction
+     * @param runKey tenant-scoped run identity
+     * @param profile frozen run profile snapshot enforcing the top-level tool access ceiling
+     * @param tools immutable tool catalog snapshot visible to this run
+     * @param assistant assistant message whose tool calls will be frozen
+     * @param batchId stable batch identity shared by generated intents and suspensions
+     * @param cancellation cooperative cancellation token
+     * @return immutable preflight plan containing intents and optional suspension batch
      */
-    PreparedToolBatch prepare(
-            SessionKey sessionKey,
-            RunContext context,
+    public PreparedToolBatch prepare(
+            RunKey runKey,
+            RunProfileSnapshot profile,
+            ToolCatalog tools,
             AssistantMessage assistant,
-            long expectedSessionVersion,
-            String expectedTipEntryId,
-            CancellationToken cancellation,
-            int subRunDepth,
-            boolean allowSyntheticStructuredTool) {
-        Objects.requireNonNull(sessionKey, "sessionKey");
-        Objects.requireNonNull(context, "context");
+            String batchId,
+            CancellationToken cancellation) {
+        Objects.requireNonNull(runKey, "runKey");
+        Objects.requireNonNull(profile, "profile");
+        Objects.requireNonNull(tools, "tools");
         Objects.requireNonNull(assistant, "assistant");
+        Objects.requireNonNull(batchId, "batchId");
         Objects.requireNonNull(cancellation, "cancellation");
-        String batchId = "batch-" + UUID.randomUUID();
-        List<FrozenToolCall> frozenCalls = new ArrayList<>();
-        List<ApprovalRequest> approvals = new ArrayList<>();
+        if (batchId.isBlank()) {
+            throw JaException.invalidArgument("batchId cannot be blank");
+        }
+        Instant now = clock.instant();
         List<ToolCall> toolCalls = assistant.toolCalls();
+        List<ToolIntent> intents = new ArrayList<>(toolCalls.size());
+        List<SuspensionItem> suspensionItems = new ArrayList<>();
         for (int callIndex = 0; callIndex < toolCalls.size(); callIndex++) {
             ToolCall call = toolCalls.get(callIndex);
-            ToolCallContext callContext = toolCallContext(sessionKey, context, call);
-            PreparedCall preparedCall = preflightCall(
+            PreparedCall prepared = preflightCall(
+                    runKey,
+                    profile,
+                    tools,
                     batchId,
                     callIndex,
-                    callContext,
-                    context,
                     call,
-                    expectedSessionVersion,
-                    expectedTipEntryId,
-                    cancellation,
-                    subRunDepth,
-                    allowSyntheticStructuredTool);
-            frozenCalls.add(preparedCall.frozenCall());
-            if (preparedCall.approval() != null) {
-                approvals.add(preparedCall.approval());
+                    suspensionItems.size(),
+                    now,
+                    cancellation);
+            intents.add(prepared.intent());
+            if (prepared.suspensionItem() != null) {
+                suspensionItems.add(prepared.suspensionItem());
             }
         }
-        return new PreparedToolBatch(batchId, frozenCalls, approvals, approvalPolicy.policyRevision());
+        Optional<SuspensionBatch> suspensionBatch = suspensionItems.isEmpty()
+                ? Optional.empty()
+                : Optional.of(new SuspensionBatch(
+                        batchId,
+                        runKey,
+                        0L,
+                        SuspensionState.OPEN,
+                        suspensionItems,
+                        now,
+                        null));
+        return new PreparedToolBatch(batchId, intents, suspensionBatch, approvalPolicy.policyRevision());
     }
 
-    /** Runs the fixed preflight order for one call and returns its frozen plan and optional request. */
+    /**
+     * Computes the deterministic business idempotency key preserved across safe replays and owner
+     * handoffs.
+     */
+    public static String computeExecutionKey(
+            RunKey runKey, String batchId, int callIndex, String toolCallId) {
+        Objects.requireNonNull(runKey, "runKey");
+        Objects.requireNonNull(batchId, "batchId");
+        Objects.requireNonNull(toolCallId, "toolCallId");
+        String material = runKey.tenantId()
+                + "|"
+                + runKey.userId()
+                + "|"
+                + runKey.sessionId()
+                + "|"
+                + runKey.runId()
+                + "|"
+                + batchId
+                + "|"
+                + callIndex
+                + "|"
+                + toolCallId;
+        return sha256Hex(material);
+    }
+
+    /**
+     * Computes the deterministic SHA-256 fingerprint over tool name, canonical parameter schema,
+     * replay policy, read-only flag, and effective approval requirement.
+     */
+    public static String computeToolFingerprint(AgentTool tool, ApprovalPolicy policy) {
+        Objects.requireNonNull(tool, "tool");
+        Objects.requireNonNull(policy, "policy");
+        return computeToolFingerprint(tool, policy.requiresApproval(tool));
+    }
+
+    /** Computes the deterministic tool fingerprint using the tool's own approval flag. */
+    public static String computeToolFingerprint(AgentTool tool) {
+        Objects.requireNonNull(tool, "tool");
+        return computeToolFingerprint(tool, tool.flags().requiresApproval());
+    }
+
+    /** Shared canonical fingerprint calculation used by both preflight and execution checks. */
+    private static String computeToolFingerprint(AgentTool tool, boolean requiresApproval) {
+        ToolDefinition definition = Objects.requireNonNull(tool.definition(), "tool.definition");
+        ToolFlags flags = Objects.requireNonNull(tool.flags(), "tool.flags");
+        String schemaJson = StructuredOutputJson.canonical(definition.parameters());
+        String material = definition.name()
+                + "|"
+                + schemaJson
+                + "|"
+                + flags.replayPolicy().name()
+                + "|"
+                + flags.readOnly()
+                + "|"
+                + requiresApproval;
+        return sha256Hex(material);
+    }
+
+    /** Evaluates one call through ceilings, lookup, schema, guardrails, middleware, and suspension. */
     private PreparedCall preflightCall(
+            RunKey runKey,
+            RunProfileSnapshot profile,
+            ToolCatalog tools,
             String batchId,
             int callIndex,
-            ToolCallContext callContext,
-            RunContext context,
             ToolCall call,
-            long expectedSessionVersion,
-            String expectedTipEntryId,
-            CancellationToken cancellation,
-            int subRunDepth,
-            boolean allowSyntheticStructuredTool) {
+            int nextSuspensionOrdinal,
+            Instant now,
+            CancellationToken cancellation) {
+        String executionKey = computeExecutionKey(runKey, batchId, callIndex, call.id());
         if (cancellation.isCancelled()) {
-            return immediate(
+            return resolved(
+                    runKey,
+                    batchId,
                     callIndex,
                     call,
                     call.arguments(),
-                    ToolResult.error(ABORTED_MESSAGE),
-                    null,
-                    null);
+                    fallbackFingerprint(call.name()),
+                    ReplayPolicy.NEVER,
+                    executionKey,
+                    ToolIntentState.CANCELLED,
+                    ABORTED_MESSAGE,
+                    now);
         }
-        // P0-01: A child run may never execute a tool excluded by its sub-run allowlist, even if
-        // the provider hallucinates the call; mark it as a locked error before any approval check.
-        if (subRunDepth > 0
-                && !runtime.isToolAllowedForDepth(call.name(), subRunDepth)
-                && !(allowSyntheticStructuredTool
-                        && io.github.kongweiguang.ja.agent.application.output.ToolFallbackStrategy
-                                .isSyntheticTool(call.name()))) {
-            return immediate(
+        if (!profile.isToolAllowed(call.name()) || !profile.isMcpToolAllowed(call.name())) {
+            String message = safeError(
+                    "Tool '" + call.name() + "' is not allowed by profile '"
+                            + profile.profileId() + "'");
+            return resolved(
+                    runKey,
+                    batchId,
                     callIndex,
                     call,
                     call.arguments(),
-                    ToolResult.error(safeError(
-                            "Tool '" + call.name() + "' is not allowed for this sub-run")),
-                    null,
-                    null);
+                    fallbackFingerprint(call.name()),
+                    ReplayPolicy.NEVER,
+                    executionKey,
+                    ToolIntentState.REJECTED,
+                    message,
+                    now);
         }
-        Optional<AgentTool> foundTool = runtime.tools().find(call.name());
-        if (foundTool.isEmpty()) {
-            return immediate(
+        AgentTool tool = resolveTool(tools, call.name());
+        if (tool == null) {
+            if (WAIT_SUBTASKS_TOOL.equals(call.name())) {
+                Optional<ChildWaitRequest> delegated = childWaitResolver.apply(call);
+                if (delegated.isPresent()) {
+                    ChildWaitRequest waitRequest = delegated.get();
+                    ToolIntent intent = preparedIntent(
+                            runKey,
+                            batchId,
+                            callIndex,
+                            call,
+                            call.arguments(),
+                            fallbackFingerprint(call.name()),
+                            ReplayPolicy.SAFE,
+                            executionKey,
+                            now);
+                    SuspensionItem item = pendingItem(
+                            batchId,
+                            nextSuspensionOrdinal,
+                            intent.intentId(),
+                            waitRequest,
+                            waitRequest.waitUntil());
+                    return new PreparedCall(intent, item);
+                }
+            }
+            return resolved(
+                    runKey,
+                    batchId,
                     callIndex,
                     call,
                     call.arguments(),
-                    ToolResult.error(safeError("Unknown tool: " + call.name())),
-                    null,
-                    null);
+                    fallbackFingerprint(call.name()),
+                    ReplayPolicy.NEVER,
+                    executionKey,
+                    ToolIntentState.FAILED,
+                    safeError("Unknown tool: " + call.name()),
+                    now);
         }
-        AgentTool tool = foundTool.get();
+        String fingerprint = computeToolFingerprint(tool, approvalPolicy);
+        ReplayPolicy replayPolicy = tool.flags().replayPolicy();
         if (call.hasArgumentsError()) {
-            return immediate(
+            return resolved(
+                    runKey,
+                    batchId,
                     callIndex,
                     call,
                     call.arguments(),
-                    ToolResult.error(safeError("Invalid tool arguments: " + call.argumentsError())),
-                    null,
-                    null);
+                    fingerprint,
+                    replayPolicy,
+                    executionKey,
+                    ToolIntentState.FAILED,
+                    safeError("Invalid tool arguments: " + call.argumentsError()),
+                    now);
         }
         CallState state = new CallState(call.arguments());
+        ToolCallContext callContext = new ToolCallContext(
+                runKey.sessionKey(),
+                runKey,
+                call.id(),
+                executionKey,
+                0,
+                cancellation,
+                ToolUpdateSink.noop());
         try {
-            List<String> errors = validate(tool, state.arguments);
-            if (!errors.isEmpty()) {
-                return immediate(
+            List<String> initialErrors = validate(tool, state.arguments);
+            if (!initialErrors.isEmpty()) {
+                return resolved(
+                        runKey,
+                        batchId,
                         callIndex,
                         call,
                         state.arguments,
-                        ToolResult.error(safeError(
-                                "Tool arguments failed Schema validation: " + String.join("; ", errors))),
-                        null,
-                        null);
+                        fingerprint,
+                        replayPolicy,
+                        executionKey,
+                        ToolIntentState.FAILED,
+                        safeError("Tool arguments failed Schema validation: "
+                                + String.join("; ", initialErrors)),
+                        now);
             }
-            for (ToolGuardrail guardrail : runtime.guardrails()) {
+            for (ToolGuardrail guardrail : guardrails) {
                 applyDecision(tool, state, guardrail.evaluate(callContext, tool, state.arguments));
-                if (state.error != null) {
-                    return immediate(
-                            callIndex, call, state.arguments, state.error, null, null);
+                if (state.terminalState != null) {
+                    return resolved(
+                            runKey,
+                            batchId,
+                            callIndex,
+                            call,
+                            state.arguments,
+                            fingerprint,
+                            replayPolicy,
+                            executionKey,
+                            state.terminalState,
+                            state.terminalMessage,
+                            now);
                 }
             }
-            for (AgentMiddleware middleware : runtime.middlewares()) {
+            for (AgentMiddleware middleware : middlewares) {
                 applyDecision(tool, state, middleware.beforeToolCall(callContext, tool, state.arguments));
-                if (state.error != null) {
-                    return immediate(
-                            callIndex, call, state.arguments, state.error, null, null);
-                }
-            }
-            if (tool.flags().requiresApproval()) {
-                state.askRequested = true;
-                if (state.askReason == null || state.askReason.isBlank()) {
-                    state.askReason = "Tool '" + tool.definition().name() + "' requires explicit approval";
+                if (state.terminalState != null) {
+                    return resolved(
+                            runKey,
+                            batchId,
+                            callIndex,
+                            call,
+                            state.arguments,
+                            fingerprint,
+                            replayPolicy,
+                            executionKey,
+                            state.terminalState,
+                            state.terminalMessage,
+                            now);
                 }
             }
             List<String> finalErrors = validate(tool, state.arguments);
             if (!finalErrors.isEmpty()) {
-                return immediate(
-                        callIndex,
-                        call,
-                        state.arguments,
-                        ToolResult.error(safeError(
-                                "Tool arguments failed Schema validation: " + String.join("; ", finalErrors))),
-                        null,
-                        null);
-            }
-            String fingerprint = computeToolFingerprint(tool);
-            String toolRevision = toolRevision(tool);
-            if (state.askRequested) {
-                String approvalId = "apr-" + UUID.randomUUID();
-                JsonObject argumentSummary =
-                        approvalPolicy.argumentProjector().project(callContext, tool, state.arguments);
-                Instant createdAt = clock.instant();
-                ApprovalRequest approval = new ApprovalRequest(
-                        approvalId,
+                return resolved(
+                        runKey,
                         batchId,
-                        callContext.sessionKey(),
-                        context.runId(),
-                        context.turnIndex(),
-                        callIndex,
-                        call.id(),
-                        call.name(),
-                        argumentSummary,
-                        state.askReason,
-                        expectedSessionVersion,
-                        expectedTipEntryId,
-                        createdAt,
-                        createdAt.plus(approvalPolicy.timeout()));
-                FrozenToolCall frozen = new FrozenToolCall(
                         callIndex,
                         call,
                         state.arguments,
-                        FrozenCallDisposition.REQUIRE_APPROVAL,
-                        approvalId,
-                        null,
                         fingerprint,
-                        toolRevision);
-                return new PreparedCall(frozen, approval);
+                        replayPolicy,
+                        executionKey,
+                        ToolIntentState.FAILED,
+                        safeError("Tool arguments failed Schema validation: "
+                                + String.join("; ", finalErrors)),
+                        now);
             }
-            FrozenToolCall frozen = new FrozenToolCall(
+            return buildPreparedOutcome(
+                    runKey,
+                    batchId,
                     callIndex,
                     call,
-                    state.arguments,
-                    FrozenCallDisposition.ALLOW,
-                    null,
-                    null,
+                    tool,
+                    callContext,
+                    state,
                     fingerprint,
-                    toolRevision);
-            return new PreparedCall(frozen, null);
+                    replayPolicy,
+                    executionKey,
+                    nextSuspensionOrdinal,
+                    now);
         } catch (RuntimeException error) {
-            return immediate(
+            return resolved(
+                    runKey,
+                    batchId,
                     callIndex,
                     call,
                     state.arguments,
-                    ToolResult.error(safeError("Tool preflight failed: " + safeMessage(error))),
-                    null,
-                    null);
+                    fingerprint,
+                    replayPolicy,
+                    executionKey,
+                    ToolIntentState.FAILED,
+                    safeError("Tool preflight failed: " + safeMessage(error)),
+                    now);
         }
     }
 
-    /** Applies one policy decision, revalidating every transform before another policy executes. */
+    /** Produces either an executable intent or a suspended intent for a validated call. */
+    private PreparedCall buildPreparedOutcome(
+            RunKey runKey,
+            String batchId,
+            int callIndex,
+            ToolCall call,
+            AgentTool tool,
+            ToolCallContext callContext,
+            CallState state,
+            String fingerprint,
+            ReplayPolicy replayPolicy,
+            String executionKey,
+            int nextSuspensionOrdinal,
+            Instant now) {
+        if (AskUserTool.TOOL_NAME.equals(call.name())) {
+            InputRequest request;
+            try {
+                request = AskUserTool.parseRequest(state.arguments, schemaValidator);
+            } catch (RuntimeException error) {
+                return resolved(
+                        runKey,
+                        batchId,
+                        callIndex,
+                        call,
+                        state.arguments,
+                        fingerprint,
+                        replayPolicy,
+                        executionKey,
+                        ToolIntentState.FAILED,
+                        safeError(safeMessage(error)),
+                        now);
+            }
+            ToolIntent intent = preparedIntent(
+                    runKey,
+                    batchId,
+                    callIndex,
+                    call,
+                    state.arguments,
+                    fingerprint,
+                    replayPolicy,
+                    executionKey,
+                    now);
+            SuspensionItem item = pendingItem(
+                    batchId,
+                    nextSuspensionOrdinal,
+                    intent.intentId(),
+                    request,
+                    now.plus(approvalPolicy.timeout()));
+            return new PreparedCall(intent, item);
+        }
+        if (WAIT_SUBTASKS_TOOL.equals(call.name())) {
+            Optional<ChildWaitRequest> delegated = childWaitResolver.apply(call);
+            if (delegated.isPresent()) {
+                ChildWaitRequest waitRequest = delegated.get();
+                ToolIntent intent = preparedIntent(
+                        runKey,
+                        batchId,
+                        callIndex,
+                        call,
+                        state.arguments,
+                        fingerprint,
+                        replayPolicy,
+                        executionKey,
+                        now);
+                SuspensionItem item = pendingItem(
+                        batchId,
+                        nextSuspensionOrdinal,
+                        intent.intentId(),
+                        waitRequest,
+                        waitRequest.waitUntil());
+                return new PreparedCall(intent, item);
+            }
+        }
+        if (state.askInput != null) {
+            InputRequest inputRequest = new InputRequest(
+                    state.askInput.title(), state.askInput.description(), state.askInput.schema());
+            ToolIntent intent = preparedIntent(
+                    runKey,
+                    batchId,
+                    callIndex,
+                    call,
+                    state.arguments,
+                    fingerprint,
+                    replayPolicy,
+                    executionKey,
+                    now);
+            SuspensionItem item = pendingItem(
+                    batchId,
+                    nextSuspensionOrdinal,
+                    intent.intentId(),
+                    inputRequest,
+                    now.plus(approvalPolicy.timeout()));
+            return new PreparedCall(intent, item);
+        }
+        boolean policyApproval = approvalPolicy.requiresApproval(tool);
+        if (state.askApproval != null || policyApproval) {
+            String reason = state.askApproval != null
+                    ? state.askApproval.reason()
+                    : "Tool '" + tool.definition().name() + "' requires explicit approval";
+            JsonObject summary = state.askApproval != null
+                    && !state.askApproval.argumentSummary().fields().isEmpty()
+                    ? state.askApproval.argumentSummary()
+                    : approvalPolicy.argumentProjector().project(callContext, tool, state.arguments);
+            ApprovalRequest approvalRequest =
+                    new ApprovalRequest(call.id(), call.name(), summary, reason);
+            ToolIntent intent = preparedIntent(
+                    runKey,
+                    batchId,
+                    callIndex,
+                    call,
+                    state.arguments,
+                    fingerprint,
+                    replayPolicy,
+                    executionKey,
+                    now);
+            Instant expiresAt = now.plus(approvalPolicy.timeoutFor(tool.definition().name()));
+            SuspensionItem item = pendingItem(
+                    batchId, nextSuspensionOrdinal, intent.intentId(), approvalRequest, expiresAt);
+            return new PreparedCall(intent, item);
+        }
+        ToolIntent intent = preparedIntent(
+                runKey,
+                batchId,
+                callIndex,
+                call,
+                state.arguments,
+                fingerprint,
+                replayPolicy,
+                executionKey,
+                now);
+        return new PreparedCall(intent, null);
+    }
+
+    /** Applies one sealed guardrail or middleware decision without short-circuiting asks. */
     private void applyDecision(AgentTool tool, CallState state, GuardrailDecision decision) {
         Objects.requireNonNull(decision, "guardrail decision");
-        if (decision instanceof GuardrailDecision.Deny deny) {
-            state.error = ToolResult.error(safeError(deny.reason())).withTerminate(deny.terminate());
-            return;
-        }
-        if (decision instanceof GuardrailDecision.Transform transform) {
-            state.arguments = transform.updatedArguments();
-            List<String> errors = validate(tool, state.arguments);
-            if (!errors.isEmpty()) {
-                state.error = ToolResult.error(safeError(
-                        "Transformed tool arguments failed Schema validation: "
-                                + String.join("; ", errors)));
+        switch (decision) {
+            case GuardrailDecision.Allow ignored -> {
+                // Evaluation continues unchanged.
             }
-            return;
-        }
-        if (decision instanceof GuardrailDecision.Ask ask) {
-            if (!state.askRequested) {
-                state.askRequested = true;
-                state.askReason = ask.reason();
-            } else if (state.askReason == null || state.askReason.isBlank()) {
-                state.askReason = ask.reason();
+            case GuardrailDecision.Deny deny -> {
+                state.terminalState = ToolIntentState.REJECTED;
+                state.terminalMessage = safeError(deny.reason());
             }
+            case GuardrailDecision.Transform transform -> {
+                state.arguments = transform.arguments();
+                List<String> errors = validate(tool, state.arguments);
+                if (!errors.isEmpty()) {
+                    state.terminalState = ToolIntentState.FAILED;
+                    state.terminalMessage = safeError(
+                            "Transformed tool arguments failed Schema validation: "
+                                    + String.join("; ", errors));
+                }
+            }
+            case GuardrailDecision.AskApproval ask -> {
+                if (state.askApproval == null) {
+                    state.askApproval = ask;
+                }
+            }
+            case GuardrailDecision.AskInput ask -> {
+                List<String> schemaErrors =
+                        AskUserTool.validateInputSchema(ask.schema(), schemaValidator);
+                if (!schemaErrors.isEmpty()) {
+                    state.terminalState = ToolIntentState.FAILED;
+                    state.terminalMessage = safeError(
+                            "Invalid user-input schema from guardrail: "
+                                    + String.join("; ", schemaErrors));
+                    return;
+                }
+                if (state.askInput == null) {
+                    state.askInput = ask;
+                }
+            }
+            default -> throw JaException.internalError(
+                    "Unsupported GuardrailDecision: " + decision.getClass().getName(), null);
         }
     }
 
-    /** Validates current arguments through the replaceable Schema port. */
+    /** Resolves registered tools and falls back to built-in {@code ask_user} when permitted. */
+    private static AgentTool resolveTool(ToolCatalog tools, String name) {
+        Optional<AgentTool> registered = tools.find(name);
+        if (registered.isPresent()) {
+            return registered.get();
+        }
+        if (AskUserTool.TOOL_NAME.equals(name)) {
+            return AskUserTool.instance();
+        }
+        return null;
+    }
+
+    /** Validates arguments against a tool's parameter schema using the configured port. */
     private List<String> validate(AgentTool tool, JsonObject arguments) {
-        List<String> errors = runtime.schemaValidator().validate(tool.definition().parameters(), arguments);
-        return errors == null ? List.of("Schema validator returned no validation result") : errors;
+        List<String> errors =
+                schemaValidator.validate(tool.definition().parameters(), arguments);
+        return errors == null
+                ? List.of("Schema validator returned no validation result")
+                : errors;
     }
 
-    /** Builds one frozen immediate-error call with no associated approval request. */
-    private static PreparedCall immediate(
+    /** Creates one frozen {@link ToolIntentState#PREPARED} ledger row. */
+    private static ToolIntent preparedIntent(
+            RunKey runKey,
+            String batchId,
             int callIndex,
             ToolCall call,
             JsonObject arguments,
-            ToolResult result,
             String fingerprint,
-            String toolRevision) {
-        FrozenToolCall frozen = new FrozenToolCall(
+            ReplayPolicy replayPolicy,
+            String executionKey,
+            Instant now) {
+        return new ToolIntent(
+                runKey,
+                batchId,
                 callIndex,
-                call,
-                arguments,
-                FrozenCallDisposition.IMMEDIATE_ERROR,
-                null,
-                result,
-                fingerprint,
-                toolRevision);
-        return new PreparedCall(frozen, null);
-    }
-
-    /**
-     * Creates explicit per-call identity context carrying the full tenant-scoped session key.
-     *
-     * @param sessionKey owning tenant-scoped session identity
-     * @param context immutable run context
-     * @param call model-requested tool call
-     * @return immutable tool-call context without thread-local state
-     */
-    static ToolCallContext toolCallContext(
-            SessionKey sessionKey, RunContext context, ToolCall call) {
-        return new ToolCallContext(
-                sessionKey,
-                context.runId(),
-                context.runId() + ":" + context.turnIndex(),
                 call.id(),
                 call.name(),
-                Map.of("turnIndex", context.turnIndex()));
+                arguments,
+                fingerprint,
+                replayPolicy,
+                executionKey,
+                ToolIntentState.PREPARED,
+                0,
+                0L,
+                null,
+                null,
+                null,
+                now);
     }
 
-    /**
-     * Computes a deterministic SHA-256 fingerprint over tool identity, schema, and capabilities so
-     * approvals frozen against one tool definition cannot silently execute a changed definition.
-     *
-     * @param tool resolved tool strategy
-     * @return lowercase hexadecimal SHA-256 fingerprint
-     */
-    static String computeToolFingerprint(AgentTool tool) {
-        Objects.requireNonNull(tool, "tool");
-        ToolDefinition definition = Objects.requireNonNull(tool.definition(), "tool.definition");
-        ToolFlags flags = Objects.requireNonNull(tool.flags(), "tool.flags");
-        String material = "name=" + lengthPrefixed(definition.name())
-                + ";description=" + lengthPrefixed(definition.description())
-                + ";parameters=" + lengthPrefixed(canonicalJson(definition.parameters()))
-                + ";flags=" + lengthPrefixed(flags.toString());
+    /** Creates one already-closed preflight {@link ToolIntent} carrying its safe error result. */
+    private static PreparedCall resolved(
+            RunKey runKey,
+            String batchId,
+            int callIndex,
+            ToolCall call,
+            JsonObject arguments,
+            String fingerprint,
+            ReplayPolicy replayPolicy,
+            String executionKey,
+            ToolIntentState state,
+            String message,
+            Instant now) {
+        ToolResult errorResult = ToolResult.error(message);
+        ToolIntent intent = new ToolIntent(
+                runKey,
+                batchId,
+                callIndex,
+                call.id(),
+                call.name(),
+                arguments,
+                fingerprint,
+                replayPolicy,
+                executionKey,
+                state,
+                0,
+                0L,
+                errorResult,
+                PREFLIGHT_ACTOR,
+                message,
+                now);
+        return new PreparedCall(intent, null);
+    }
+
+    /** Creates a pending suspension item correlated to its owning frozen tool intent. */
+    private static SuspensionItem pendingItem(
+            String batchId,
+            int ordinal,
+            String intentId,
+            SuspensionRequest request,
+            Instant expiresAt) {
+        return new SuspensionItem(
+                batchId + ":s" + ordinal,
+                ordinal,
+                intentId,
+                request,
+                expiresAt,
+                ItemState.PENDING,
+                null,
+                null,
+                null,
+                null);
+    }
+
+    /** Builds a deterministic placeholder fingerprint when no tool definition exists. */
+    private static String fallbackFingerprint(String toolName) {
+        return sha256Hex(toolName + "|{}|NEVER|false|false");
+    }
+
+    /** Computes a lowercase hexadecimal SHA-256 digest over UTF-8 text. */
+    private static String sha256Hex(String material) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             return HexFormat.of().formatHex(digest.digest(material.getBytes(StandardCharsets.UTF_8)));
@@ -396,98 +746,7 @@ final class ToolBatchPreflight {
         }
     }
 
-    /** Returns the compact revision marker stored beside the definition fingerprint. */
-    static String toolRevision(AgentTool tool) {
-        Objects.requireNonNull(tool, "tool");
-        return tool.flags().requiresApproval() + ":" + tool.executionMode().name();
-    }
-
-    /** Prefixes text with its character length so concatenated fingerprint fields stay unambiguous. */
-    private static String lengthPrefixed(String value) {
-        String safeValue = value == null ? "" : value;
-        return safeValue.length() + ":" + safeValue;
-    }
-
-    /** Serializes JSON with sorted object keys and normalized numbers for stable hashing. */
-    private static String canonicalJson(JsonValue value) {
-        Objects.requireNonNull(value, "json value");
-        StringBuilder out = new StringBuilder();
-        appendCanonical(value, out);
-        return out.toString();
-    }
-
-    /** Appends one canonical JSON value without provider codec dependencies. */
-    private static void appendCanonical(JsonValue value, StringBuilder out) {
-        switch (value) {
-            case JsonNull ignored -> out.append("null");
-            case JsonBoolean bool -> out.append(bool.value() ? "true" : "false");
-            case JsonNumber number -> out.append(
-                    io.github.kongweiguang.ja.agent.application.output.StructuredOutputJson
-                            .formatNumber(number.value()));
-            case JsonString string -> appendQuoted(string.value(), out);
-            case JsonArray array -> {
-                out.append('[');
-                for (int index = 0; index < array.size(); index++) {
-                    if (index > 0) {
-                        out.append(',');
-                    }
-                    appendCanonical(array.get(index), out);
-                }
-                out.append(']');
-            }
-            case JsonObject object -> {
-                out.append('{');
-                List<String> keys = new ArrayList<>(object.fields().keySet());
-                Collections.sort(keys);
-                for (int index = 0; index < keys.size(); index++) {
-                    if (index > 0) {
-                        out.append(',');
-                    }
-                    String key = keys.get(index);
-                    appendQuoted(key, out);
-                    out.append(':');
-                    appendCanonical(object.get(key), out);
-                }
-                out.append('}');
-            }
-        }
-    }
-
-    /** Escapes a JSON string deterministically using only standard JSON escapes. */
-    private static void appendQuoted(String value, StringBuilder out) {
-        out.append('"');
-        for (int index = 0; index < value.length(); index++) {
-            char current = value.charAt(index);
-            switch (current) {
-                case '"' -> out.append("\\\"");
-                case '\\' -> out.append("\\\\");
-                case '\b' -> out.append("\\b");
-                case '\f' -> out.append("\\f");
-                case '\n' -> out.append("\\n");
-                case '\r' -> out.append("\\r");
-                case '\t' -> out.append("\\t");
-                default -> {
-                    if (current < 0x20) {
-                        out.append("\\u");
-                        out.append(hexDigit((current >> 12) & 0x0f));
-                        out.append(hexDigit((current >> 8) & 0x0f));
-                        out.append(hexDigit((current >> 4) & 0x0f));
-                        out.append(hexDigit(current & 0x0f));
-                    } else {
-                        out.append(current);
-                    }
-                }
-            }
-        }
-        out.append('"');
-    }
-
-    /** Converts one nibble to a lowercase hexadecimal character. */
-    private static char hexDigit(int value) {
-        return (char) (value < 10 ? '0' + value : 'a' + (value - 10));
-    }
-
-    /** Returns a sanitized error message for unexpected preflight exceptions. */
+    /** Extracts a bounded sanitized message from an unexpected preflight exception. */
     private static String safeMessage(Throwable error) {
         String message = error.getMessage() == null || error.getMessage().isBlank()
                 ? error.getClass().getSimpleName()
@@ -495,25 +754,25 @@ final class ToolBatchPreflight {
         return safeError(message);
     }
 
-    /** Redacts and bounds diagnostic text before it enters a tool result. */
+    /** Redacts and truncates diagnostic strings before entering tool results or intents. */
     private static String safeError(String message) {
         return SensitiveDataSanitizer.sanitizeDiagnostic(message, MAX_ERROR_CHARS);
     }
 
-    /** Mutable per-call preflight state confined to the single preflight thread. */
+    /** Mutable per-call preflight accumulator confined to the single preflight pass. */
     private static final class CallState {
         private JsonObject arguments;
-        private ToolResult error;
-        private boolean askRequested;
-        private String askReason;
+        private ToolIntentState terminalState;
+        private String terminalMessage;
+        private GuardrailDecision.AskApproval askApproval;
+        private GuardrailDecision.AskInput askInput;
 
-        /** Captures the initial arguments so later transforms replace them atomically. */
         private CallState(JsonObject arguments) {
             this.arguments = arguments;
         }
     }
 
-    /** Immutable per-call result pairing the frozen plan with an optional approval request. */
-    private record PreparedCall(FrozenToolCall frozenCall, ApprovalRequest approval) {
+    /** Per-call pair of a frozen intent and an optional suspension item. */
+    private record PreparedCall(ToolIntent intent, SuspensionItem suspensionItem) {
     }
 }

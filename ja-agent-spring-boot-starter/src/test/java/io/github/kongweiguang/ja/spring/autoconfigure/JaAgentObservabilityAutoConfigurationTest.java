@@ -57,7 +57,7 @@ class JaAgentObservabilityAutoConfigurationTest {
 
                     AgentRuntime runtime = context.getBean(AgentRuntime.class);
                     assertThat(runtime.middlewares()).contains(middleware);
-                    assertThat(runtime.approvalPolicy().timeout()).isEqualTo(Duration.ofHours(24));
+                    assertThat(runtime.approvalPolicy().timeout()).isEqualTo(Duration.ofHours(24L));
                     assertThat(runtime.approvalPolicy().policyRevision()).isEqualTo("v1");
                     assertThat(runtime.subRunPolicy().maxDepth()).isEqualTo(2);
                     assertThat(runtime.subRunPolicy().maxConcurrentChildren()).isEqualTo(4);
@@ -65,18 +65,26 @@ class JaAgentObservabilityAutoConfigurationTest {
                 });
     }
 
-    /** Backs off when the observability feature switch is disabled. */
+    /** Backs off when either the global agent switch or observability switch is disabled. */
     @Test
-    void backsOffWhenObservabilityIsDisabled() {
+    void backsOffWhenAgentOrObservabilityIsDisabled() {
         contextRunner
                 .withUserConfiguration(MeterRegistryConfiguration.class)
                 .withPropertyValues("ja.agent.observability.enabled=false")
                 .run(context -> {
                     assertThat(context).hasNotFailed();
                     assertThat(context).doesNotHaveBean(ObservabilityMiddleware.class);
-                    AgentRuntime runtime = context.getBean(AgentRuntime.class);
-                    assertThat(runtime.middlewares())
+                    assertThat(context.getBean(AgentRuntime.class).middlewares())
                             .noneMatch(ObservabilityMiddleware.class::isInstance);
+                });
+
+        contextRunner
+                .withUserConfiguration(MeterRegistryConfiguration.class)
+                .withPropertyValues("ja.agent.enabled=false")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).doesNotHaveBean(ObservabilityMiddleware.class);
+                    assertThat(context).doesNotHaveBean(AgentRuntime.class);
                 });
     }
 
@@ -86,8 +94,7 @@ class JaAgentObservabilityAutoConfigurationTest {
         contextRunner.run(context -> {
             assertThat(context).hasNotFailed();
             assertThat(context).doesNotHaveBean(ObservabilityMiddleware.class);
-            AgentRuntime runtime = context.getBean(AgentRuntime.class);
-            assertThat(runtime.middlewares())
+            assertThat(context.getBean(AgentRuntime.class).middlewares())
                     .noneMatch(ObservabilityMiddleware.class::isInstance);
         });
     }
@@ -111,26 +118,21 @@ class JaAgentObservabilityAutoConfigurationTest {
                 });
     }
 
-    /** Provides a real in-memory Micrometer registry for the test context. */
     @Configuration(proxyBeanMethods = false)
     static class MeterRegistryConfiguration {
-        /** Creates the registry bean used by the auto-configuration condition. */
         @Bean
         MeterRegistry meterRegistry() {
             return new SimpleMeterRegistry();
         }
     }
 
-    /** Provides both a registry and a host-owned observability middleware. */
     @Configuration(proxyBeanMethods = false)
     static class CustomMiddlewareConfiguration {
-        /** Creates the registry bean. */
         @Bean
         MeterRegistry meterRegistry() {
             return new SimpleMeterRegistry();
         }
 
-        /** Creates a deliberately distinguishable custom middleware. */
         @Bean
         ObservabilityMiddleware customObservabilityMiddleware(MeterRegistry meterRegistry) {
             return JaObservability.create(

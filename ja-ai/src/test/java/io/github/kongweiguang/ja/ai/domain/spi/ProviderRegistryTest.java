@@ -102,8 +102,10 @@ class ProviderRegistryTest {
         assertInstanceOf(OpenAiCompletionsProvider.class, registry.resolve(ModelRef.openAi("model")));
         assertInstanceOf(OpenAiResponsesProvider.class, registry.resolve(ModelRef.openAiResponses("model")));
         assertInstanceOf(AnthropicMessagesProvider.class, registry.resolve(ModelRef.anthropic("model")));
+        assertInstanceOf(io.github.kongweiguang.ja.ai.infrastructure.provider.google.GoogleGeminiProvider.class,
+                registry.resolve(ModelRef.gemini("model")));
         assertInstanceOf(MockModelProvider.class, registry.resolve(ModelRef.mock("model")));
-        assertEquals(4, registry.providers().size());
+        assertEquals(5, registry.providers().size());
     }
 
     /** Verifies domain-facing defaults use ServiceLoader without vendor types in the registry API. */
@@ -112,8 +114,10 @@ class ProviderRegistryTest {
         ProviderRegistry registry = ProviderRegistry.createDefault(CREDENTIALS);
 
         assertInstanceOf(OpenAiCompletionsProvider.class, registry.resolve(ModelRef.openAi("model")));
+        assertInstanceOf(io.github.kongweiguang.ja.ai.infrastructure.provider.google.GoogleGeminiProvider.class,
+                registry.resolve(ModelRef.gemini("model")));
         assertInstanceOf(MockModelProvider.class, registry.resolve(ModelRef.mock("model")));
-        assertEquals(4, registry.providers().size());
+        assertEquals(5, registry.providers().size());
     }
 
     /** Creates a model reference for routing tests. */

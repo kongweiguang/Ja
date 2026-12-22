@@ -2,10 +2,9 @@
 package io.github.kongweiguang.ja.solon.autoconfigure;
 
 import io.github.kongweiguang.ja.agent.application.AgentRuntime;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalPolicy;
-import io.github.kongweiguang.ja.agent.domain.approval.DefaultApprovalArgumentProjector;
+import io.github.kongweiguang.ja.agent.application.delivery.EventDelivery;
+import io.github.kongweiguang.ja.agent.application.delivery.InMemoryLiveEventChannel;
 import io.github.kongweiguang.ja.agent.domain.context.CompactionStrategy;
-import io.github.kongweiguang.ja.agent.domain.context.ContextBudget;
 import io.github.kongweiguang.ja.agent.domain.context.ContextPolicy;
 import io.github.kongweiguang.ja.agent.domain.context.DefaultCompactionStrategy;
 import io.github.kongweiguang.ja.agent.domain.context.DefaultTokenEstimator;
@@ -13,20 +12,28 @@ import io.github.kongweiguang.ja.agent.domain.context.ModelSummaryGenerator;
 import io.github.kongweiguang.ja.agent.domain.context.PromptSection;
 import io.github.kongweiguang.ja.agent.domain.context.SummaryGenerator;
 import io.github.kongweiguang.ja.agent.domain.context.TokenEstimator;
+import io.github.kongweiguang.ja.agent.domain.delivery.RuntimeSettings;
 import io.github.kongweiguang.ja.agent.domain.extension.AgentExtension;
+import io.github.kongweiguang.ja.agent.domain.governance.CostEstimator;
 import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
+import io.github.kongweiguang.ja.agent.domain.middleware.ContextContributor;
 import io.github.kongweiguang.ja.agent.domain.middleware.ToolGuardrail;
+import io.github.kongweiguang.ja.agent.domain.middleware.TurnPlanner;
 import io.github.kongweiguang.ja.agent.domain.output.OutputContract;
-import io.github.kongweiguang.ja.agent.domain.run.RunContext;
-import io.github.kongweiguang.ja.agent.domain.session.SessionStore;
+import io.github.kongweiguang.ja.agent.domain.profile.RunProfile;
+import io.github.kongweiguang.ja.agent.domain.session.AgentStore;
+import io.github.kongweiguang.ja.agent.domain.session.LiveEventChannel;
 import io.github.kongweiguang.ja.agent.domain.subrun.SubRunPolicy;
+import io.github.kongweiguang.ja.agent.domain.suspension.ApprovalPolicy;
+import io.github.kongweiguang.ja.agent.domain.suspension.DefaultApprovalArgumentProjector;
 import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
+import io.github.kongweiguang.ja.agent.domain.trace.ExecutionTraceBridge;
 import io.github.kongweiguang.ja.agent.infrastructure.store.InMemorySessionStore;
 import io.github.kongweiguang.ja.agent.infrastructure.store.JsonlSessionStore;
+import io.github.kongweiguang.ja.agent.infrastructure.wire.AgentEventWireCodec;
 import io.github.kongweiguang.ja.ai.domain.json.JsonCodec;
 import io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits;
 import io.github.kongweiguang.ja.ai.domain.model.CompatibilityProfile;
-import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
 import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
 import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
 import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
@@ -34,6 +41,7 @@ import io.github.kongweiguang.ja.ai.domain.spi.CredentialResolver;
 import io.github.kongweiguang.ja.ai.domain.spi.Credentials;
 import io.github.kongweiguang.ja.ai.domain.spi.HttpTransport;
 import io.github.kongweiguang.ja.ai.domain.spi.ModelProvider;
+import io.github.kongweiguang.ja.ai.domain.spi.ModelRouter;
 import io.github.kongweiguang.ja.ai.domain.spi.ProviderRegistry;
 import io.github.kongweiguang.ja.ai.domain.spi.RetryPolicy;
 import io.github.kongweiguang.ja.ai.infrastructure.http.OkHttpTransport;
@@ -53,11 +61,14 @@ import org.noear.solon.core.BeanWrap;
 import org.noear.solon.core.util.ClassUtil;
 
 /**
- * Conditional Solon composition root for the Ja agent runtime.
+ * Conditional Solon composition root for the Ja 1.0 agent runtime.
  *
  * <p>Only stable Ja core APIs are referenced directly. Optional observability and SSE modules are
  * guarded by {@link ClassUtil#loadClass(ClassLoader, String)} checks and isolated in separate
  * classes so applications omitting those dependencies never trigger missing-class linkage errors.
+ * Bound properties flow through core's {@link RuntimeSettings}, and {@link AgentEventWireCodec}
+ * plus {@link EventDelivery} are exposed straight from the assembled runtime so zero wire or
+ * streaming logic is duplicated in Solon.
  *
  * @author kongweiguang
  */
@@ -118,24 +129,39 @@ public final class JaAgentAutoConfiguration {
             context.wrapAndPut(ProviderRegistry.class, providerRegistry);
         }
 
-        SessionStore sessionStore = context.getBean(SessionStore.class);
-        if (sessionStore == null) {
-            sessionStore = createSessionStore(properties);
-            context.wrapAndPut(SessionStore.class, sessionStore);
+        AgentStore agentStore = context.getBean(AgentStore.class);
+        if (agentStore == null) {
+            agentStore = createAgentStore(properties);
+            context.wrapAndPut(AgentStore.class, agentStore);
+        }
+
+        LiveEventChannel liveEventChannel = context.getBean(LiveEventChannel.class);
+        if (liveEventChannel == null) {
+            liveEventChannel = new InMemoryLiveEventChannel();
+            context.wrapAndPut(LiveEventChannel.class, liveEventChannel);
         }
 
         registerOptionalObservability(context, properties);
 
-        if (!context.hasWrap(AgentRuntime.class)) {
-            AgentRuntime runtime = buildRuntime(
+        AgentRuntime runtime = context.getBean(AgentRuntime.class);
+        if (runtime == null) {
+            runtime = buildRuntime(
                     properties,
                     credentialResolver,
                     providerRegistry,
-                    sessionStore,
+                    agentStore,
+                    liveEventChannel,
                     toolScanner,
                     context);
             ownedCloseables.push(runtime);
             context.wrapAndPut(AgentRuntime.class, runtime);
+        }
+
+        if (!context.hasWrap(AgentEventWireCodec.class)) {
+            context.wrapAndPut(AgentEventWireCodec.class, runtime.wireCodec());
+        }
+        if (!context.hasWrap(EventDelivery.class)) {
+            context.wrapAndPut(EventDelivery.class, runtime.eventDelivery());
         }
     }
 
@@ -179,8 +205,8 @@ public final class JaAgentAutoConfiguration {
         return registry;
     }
 
-    /** Creates the configured default store; any host SessionStore bean takes precedence. */
-    private static SessionStore createSessionStore(JaAgentProperties properties) {
+    /** Creates the configured default store; any host {@link AgentStore} bean takes precedence. */
+    private static AgentStore createAgentStore(JaAgentProperties properties) {
         JaAgentProperties.StoreProperties store = properties.getStore();
         if (store.getType() == JaAgentProperties.StoreType.JSONL) {
             return new JsonlSessionStore(jsonlDirectory(store.getDirectory()));
@@ -199,22 +225,23 @@ public final class JaAgentAutoConfiguration {
         JaAgentObservabilityAutoConfiguration.registerIfApplicable(context, properties);
     }
 
-    /** Builds one shared runtime from bound properties and all discovered Solon extension beans. */
+    /** Builds one shared runtime from {@link RuntimeSettings} and all discovered Solon beans. */
     @SuppressWarnings({"rawtypes", "unchecked"})
     private static AgentRuntime buildRuntime(
             JaAgentProperties properties,
             CredentialResolver credentialResolver,
             ProviderRegistry providerRegistry,
-            SessionStore sessionStore,
+            AgentStore agentStore,
+            LiveEventChannel liveEventChannel,
             JaToolBeanScanner toolScanner,
             AppContext context) {
         toolScanner.scan(context);
+        RuntimeSettings settings = properties.toRuntimeSettings();
+        ContextPolicy policy = settings.contextPolicy();
+        ModelRef primaryModel = modelRef(properties.getModel());
         JaAgentProperties.ApprovalProperties approval = properties.getApproval();
         JaAgentProperties.SubrunProperties subrun = properties.getSubrun();
         JaAgentProperties.AttachmentProperties attachments = properties.getAttachments();
-
-        ModelRef primaryModel = modelRef(properties.getModel());
-        ContextPolicy policy = contextPolicy(properties);
 
         TokenEstimator estimator = context.getBean(TokenEstimator.class);
         if (estimator == null) {
@@ -234,53 +261,82 @@ public final class JaAgentAutoConfiguration {
             context.wrapAndPut(CompactionStrategy.class, strategy);
         }
 
+        ApprovalPolicy approvalPolicy = context.getBean(ApprovalPolicy.class);
+        if (approvalPolicy == null) {
+            approvalPolicy = new ApprovalPolicy(
+                    approval.getTimeout(),
+                    DefaultApprovalArgumentProjector.strictDefault(),
+                    approval.getPolicyRevision(),
+                    Map.of(),
+                    approval.getRequiredTools());
+            context.wrapAndPut(ApprovalPolicy.class, approvalPolicy);
+        }
+
+        SubRunPolicy subRunPolicy = context.getBean(SubRunPolicy.class);
+        if (subRunPolicy == null) {
+            subRunPolicy = new SubRunPolicy(
+                    subrun.getMaxDepth(),
+                    subrun.getMaxConcurrentChildren(),
+                    subrun.isInheritAttachments(),
+                    subrun.getAllowedTools());
+            context.wrapAndPut(SubRunPolicy.class, subRunPolicy);
+        }
+
         AgentRuntime.Builder builder = AgentRuntime.builder()
+                .settings(settings)
                 .model(primaryModel)
                 .credentialResolver(credentialResolver)
                 .providerRegistry(providerRegistry)
                 .systemPrompt(nullToEmpty(properties.getSystemPrompt()))
-                .maxTurns(properties.getMaxTurns())
-                .shutdownTimeout(properties.getShutdownTimeout())
-                .toolExecutionMode(properties.getToolExecutionMode())
                 .steeringMode(properties.getSteeringMode())
                 .followUpMode(properties.getFollowUpMode())
-                .thinkingLevel(properties.getModel().getThinkingLevel())
-                .sessionStore(sessionStore)
+                .store(agentStore)
+                .liveEventChannel(liveEventChannel)
                 .tokenEstimator(estimator)
                 .compaction(policy, strategy)
-                .approvalPolicy(new ApprovalPolicy(
-                        approval.getTimeout(),
-                        DefaultApprovalArgumentProjector.strictDefault(),
-                        approval.getPolicyRevision()))
-                .subRunPolicy(new SubRunPolicy(
-                        subrun.getMaxDepth(),
-                        subrun.getMaxConcurrentChildren(),
-                        subrun.isInheritAttachments(),
-                        subrun.getAllowedTools()))
+                .approvalPolicy(approvalPolicy)
+                .subRunPolicy(subRunPolicy)
                 .enableSubtaskTool(subrun.isEnableSubtaskTool())
+                .autoRecovery(properties.isAutoRecovery())
+                .recoveryInterval(properties.getRecoveryInterval())
+                .maxCachedSessions(properties.getMaxCachedSessions())
                 .attachmentLimits(new AttachmentLimits(
                         attachments.getMaxFileBytes(),
                         attachments.getMaxRequestBytes(),
                         attachments.getMaxAttachmentsPerMessage(),
                         attachments.getMaxAttachmentsPerRequest(),
                         AttachmentLimits.defaults().allowedMimeTypes()));
-        if (properties.getModel().getMaxTokens() != null) {
-            builder.maxTokens(properties.getModel().getMaxTokens());
-        }
 
-        // Request defaults run first so application middleware can intentionally override them.
-        if (properties.getModel().getTemperature() != null
-                || properties.getModel().getMaxTokens() != null) {
-            builder.middleware(new ModelRequestMiddleware(properties.getModel()));
+        if (hasText(properties.getDefaultProfile())) {
+            builder.defaultProfile(properties.getDefaultProfile());
         }
+        orderedBeansOfType(context, RunProfile.class).forEach(builder::profile);
         orderedBeansOfType(context, AgentTool.class).forEach(builder::tool);
         toolScanner.tools().forEach(builder::tool);
+        orderedBeansOfType(context, ContextContributor.class).forEach(builder::contextContributor);
         orderedBeansOfType(context, AgentMiddleware.class).forEach(builder::middleware);
         orderedBeansOfType(context, ToolGuardrail.class).forEach(builder::guardrail);
         orderedBeansOfType(context, AgentExtension.class).forEach(builder::extension);
         orderedBeansOfType(context, PromptSection.class).forEach(builder::promptSection);
         for (OutputContract contract : orderedBeansOfType(context, OutputContract.class)) {
             builder.outputContract(contract);
+        }
+
+        TurnPlanner turnPlanner = context.getBean(TurnPlanner.class);
+        if (turnPlanner != null) {
+            builder.turnPlanner(turnPlanner);
+        }
+        ModelRouter modelRouter = context.getBean(ModelRouter.class);
+        if (modelRouter != null) {
+            builder.modelRouter(modelRouter);
+        }
+        CostEstimator costEstimator = context.getBean(CostEstimator.class);
+        if (costEstimator != null) {
+            builder.costEstimator(costEstimator);
+        }
+        ExecutionTraceBridge traceBridge = context.getBean(ExecutionTraceBridge.class);
+        if (traceBridge != null) {
+            builder.traceBridge(traceBridge);
         }
         Clock clock = context.getBean(Clock.class);
         if (clock != null) {
@@ -331,6 +387,22 @@ public final class JaAgentAutoConfiguration {
         String api = requireText(model.getApi(), "ja.agent.model.api");
         String provider = requireText(model.getProvider(), "ja.agent.model.provider");
         String name = requireText(model.getName(), "ja.agent.model.name");
+        if (ModelApi.GOOGLE_GEMINI.equals(api)) {
+            ModelRef gemini = model.getEndpoint() == null
+                    ? ModelRef.gemini(name)
+                    : ModelRef.gemini(name, model.getEndpoint());
+            String credentialId = hasText(model.getCredentialId())
+                    ? model.getCredentialId()
+                    : gemini.credentialId();
+            return new ModelRef(
+                    provider,
+                    gemini.model(),
+                    gemini.api(),
+                    gemini.endpoint(),
+                    credentialId,
+                    gemini.compatibility(),
+                    gemini.capabilities());
+        }
         URI endpoint = model.getEndpoint() == null ? defaultEndpoint(api) : model.getEndpoint();
         CompatibilityProfile compatibility = isKnownProtocol(api)
                 ? CompatibilityProfile.standard()
@@ -345,6 +417,7 @@ public final class JaAgentAutoConfiguration {
             case ModelApi.OPENAI_COMPLETIONS -> URI.create("https://api.openai.com/v1/chat/completions");
             case ModelApi.OPENAI_RESPONSES -> URI.create("https://api.openai.com/v1/responses");
             case ModelApi.ANTHROPIC_MESSAGES -> URI.create("https://api.anthropic.com/v1/messages");
+            case ModelApi.GOOGLE_GEMINI -> URI.create("https://generativelanguage.googleapis.com/v1beta");
             case ModelApi.MOCK -> URI.create("http://localhost/mock");
             default -> LOCAL_ENDPOINT;
         };
@@ -355,52 +428,8 @@ public final class JaAgentAutoConfiguration {
         return ModelApi.OPENAI_COMPLETIONS.equals(api)
                 || ModelApi.OPENAI_RESPONSES.equals(api)
                 || ModelApi.ANTHROPIC_MESSAGES.equals(api)
+                || ModelApi.GOOGLE_GEMINI.equals(api)
                 || ModelApi.MOCK.equals(api);
-    }
-
-    /**
-     * Builds the unified context policy from external compaction properties while clamping token
-     * reserves so small test windows satisfy compaction invariants without throwing.
-     */
-    private static ContextPolicy contextPolicy(JaAgentProperties properties) {
-        JaAgentProperties.CompactionProperties compaction = properties.getCompaction();
-        ContextBudget budget = new ContextBudget(
-                compaction.getContextWindowTokens(),
-                compaction.getOutputReserveTokens(),
-                compaction.getAutoCompactThreshold(),
-                compaction.getKeepRecentTurns());
-        int usable = budget.usableInputTokens();
-        int safetyMargin = compaction.getSafetyMarginTokens() < 0
-                ? compaction.getSafetyMarginTokens()
-                : Math.min(compaction.getSafetyMarginTokens(), usable / 10);
-        int keepRecent = compaction.getKeepRecentTokens() <= 0
-                ? compaction.getKeepRecentTokens()
-                : Math.min(compaction.getKeepRecentTokens(), Math.max(1, usable / 2));
-        double rawTarget = compaction.getTargetUtilization();
-        double targetUtil = Double.isFinite(rawTarget) && rawTarget > 0.0 && rawTarget <= 1.0
-                ? Math.min(rawTarget, budget.autoCompactThreshold())
-                : rawTarget;
-        int rawProtected = compaction.getPruning().getProtectRecentTokens();
-        int protectedTools = rawProtected < 0
-                ? rawProtected
-                : Math.min(rawProtected, usable / 4);
-        int rawMaxSummary = compaction.getSummary().getMaxTokens();
-        int maxSummaryCap = Math.max(1, Math.max(budget.outputReserveTokens(), usable / 4));
-        int maxSummary = rawMaxSummary <= 0
-                ? rawMaxSummary
-                : Math.max(1, Math.min(rawMaxSummary, maxSummaryCap));
-        return new ContextPolicy(
-                budget,
-                compaction.isEnabled(),
-                safetyMargin,
-                keepRecent,
-                targetUtil,
-                protectedTools,
-                maxSummary,
-                compaction.getSummary().getMaxCalls(),
-                compaction.getPruning().isEnabled(),
-                compaction.getOverflowRecovery().isEnabled(),
-                compaction.getOverflowRecovery().getMaxAttempts());
     }
 
     /**
@@ -451,6 +480,19 @@ public final class JaAgentAutoConfiguration {
         String credentialId = hasText(summary.getModelCredentialId())
                 ? summary.getModelCredentialId()
                 : primaryModel.credentialId();
+        if (ModelApi.GOOGLE_GEMINI.equals(api)) {
+            ModelRef gemini = summary.getModelEndpoint() != null
+                    ? ModelRef.gemini(name, summary.getModelEndpoint())
+                    : ModelRef.gemini(name);
+            return new ModelRef(
+                    provider,
+                    gemini.model(),
+                    gemini.api(),
+                    gemini.endpoint(),
+                    credentialId,
+                    gemini.compatibility(),
+                    gemini.capabilities());
+        }
         CompatibilityProfile compatibility = apiChanged
                 ? (isKnownProtocol(api)
                         ? CompatibilityProfile.standard()
@@ -483,36 +525,5 @@ public final class JaAgentAutoConfiguration {
             throw new IllegalArgumentException(propertyName + " must not be blank");
         }
         return value;
-    }
-
-    /**
-     * Applies optional model request defaults which are not present on the core runtime builder.
-     *
-     * @author kongweiguang
-     */
-    static final class ModelRequestMiddleware implements AgentMiddleware {
-        private final Double temperature;
-        private final Integer maxTokens;
-
-        /** Captures only non-secret request defaults, never the containing properties object. */
-        ModelRequestMiddleware(JaAgentProperties.ModelProperties model) {
-            temperature = model.getTemperature();
-            maxTokens = model.getMaxTokens();
-        }
-
-        /** Runs before application middleware so explicit application policy remains authoritative. */
-        @Override
-        public int order() {
-            return Integer.MIN_VALUE;
-        }
-
-        /** Copies the immutable request while replacing only configured sampling values. */
-        @Override
-        public CompletionRequest prepareRequest(RunContext context, CompletionRequest request) {
-            return CompletionRequest.Builder.from(request)
-                    .temperature(temperature == null ? request.temperature() : temperature)
-                    .maxTokens(maxTokens == null ? request.maxTokens() : maxTokens)
-                    .build();
-        }
     }
 }

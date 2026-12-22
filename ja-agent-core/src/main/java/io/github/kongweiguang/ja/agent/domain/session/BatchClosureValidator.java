@@ -1,29 +1,25 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.domain.session;
 
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalDecision;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalResolution;
-import io.github.kongweiguang.ja.agent.domain.approval.FrozenCallDisposition;
-import io.github.kongweiguang.ja.agent.domain.approval.FrozenToolCall;
-import io.github.kongweiguang.ja.agent.domain.approval.SuspendedToolBatch;
+import io.github.kongweiguang.ja.agent.domain.intent.ToolIntent;
+import io.github.kongweiguang.ja.agent.domain.intent.ToolIntentState;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.json.JsonBoolean;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.json.JsonString;
 import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 
 /**
- * Shared frozen-batch closure validator used by every store implementation before committing
- * tool results or cancellation entries.
+ * Shared tool-batch closure validator used by every store implementation before committing
+ * original-order {@code tool-result} or cancellation entries.
  *
  * <p>Validation inspects the persisted message JSON directly so attachment references never require
  * binary materialization. Exactly one original-order {@code tool-result} entry must exist for every
- * frozen call, preserving its tool-call identity and name, and calls which were rejected, denied,
- * expired, or cancelled must be recorded as explicit error results.
+ * frozen {@link ToolIntent}, preserving its tool-call identity and name, and intents in
+ * {@link ToolIntentState#REJECTED}, {@link ToolIntentState#CANCELLED}, or
+ * {@link ToolIntentState#FAILED} must be recorded as explicit error results.
  *
  * @author kongweiguang
  */
@@ -33,83 +29,84 @@ public final class BatchClosureValidator {
     }
 
     /**
-     * Verifies that completion tool-result entries close the frozen batch in exact original order.
+     * Verifies that completion tool-result entries close every frozen intent in original order.
      *
-     * @param batch frozen suspended tool batch owning the immutable calls and approvals
-     * @param resolutions terminal approval decisions effective for the claim
+     * @param batchId owning frozen tool-batch identifier
+     * @param intents ordered tool intents frozen during {@code PREPARE_TOOLS}
      * @param toolResultEntries submitted session entries closing the batch
-     * @param optionalResolver optional attachment resolver; retained for store API symmetry, never
-     *     needed because closure checks metadata JSON only
      */
     public static void validateCompletion(
-            SuspendedToolBatch batch,
-            List<ApprovalResolution> resolutions,
-            List<SessionEntry> toolResultEntries,
-            AttachmentResolver optionalResolver) {
-        Objects.requireNonNull(batch, "batch");
-        Objects.requireNonNull(resolutions, "resolutions");
+            String batchId, List<ToolIntent> intents, List<SessionEntry> toolResultEntries) {
+        Objects.requireNonNull(batchId, "batchId");
+        List<ToolIntent> frozenIntents = requireIntentList(intents, batchId);
         List<SessionEntry> entries = requireEntryList(toolResultEntries, "tool result");
-        List<FrozenToolCall> calls = batch.calls();
-        if (entries.size() != calls.size()) {
+        if (entries.size() != frozenIntents.size()) {
             throw JaException.invalidArgument(
-                    "Tool result count " + entries.size() + " does not match frozen call count "
-                            + calls.size() + " for approval batch " + batch.batchId());
+                    "Tool result count " + entries.size() + " does not match intent count "
+                            + frozenIntents.size() + " for batch " + batchId);
         }
-        Map<String, ApprovalResolution> resolutionsById = indexResolutions(resolutions, batch.batchId());
-        for (int index = 0; index < calls.size(); index++) {
-            FrozenToolCall frozen = calls.get(index);
-            ToolResultFacts facts = toolResultFacts(entries.get(index), index, batch.batchId());
-            requireCallIdentity(frozen, facts, batch.batchId(), "tool result");
-            ApprovalResolution resolution = null;
-            if (frozen.disposition() == FrozenCallDisposition.REQUIRE_APPROVAL) {
-                resolution = resolutionsById.get(frozen.approvalId());
-                if (resolution == null) {
-                    throw JaException.invalidArgument(
-                            "Missing approval resolution '" + frozen.approvalId()
-                                    + "' while closing call " + frozen.originalCall().id()
-                                    + " for approval batch " + batch.batchId());
-                }
+        for (int index = 0; index < frozenIntents.size(); index++) {
+            ToolIntent intent = frozenIntents.get(index);
+            if (!intent.state().isTerminal()) {
+                throw JaException.invalidArgument(
+                        "Intent " + intent.intentId() + " is not terminal (" + intent.state()
+                                + ") when closing batch " + batchId);
             }
-            boolean mandatoryError = frozen.disposition() == FrozenCallDisposition.IMMEDIATE_ERROR
-                    || (resolution != null
-                            && (resolution.decision() == ApprovalDecision.DENY
-                                    || resolution.decision() == ApprovalDecision.EXPIRED));
+            ToolResultFacts facts = toolResultFacts(entries.get(index), index, batchId);
+            requireCallIdentity(intent, facts, batchId, "tool result");
+            boolean mandatoryError = intent.state() == ToolIntentState.REJECTED
+                    || intent.state() == ToolIntentState.CANCELLED
+                    || intent.state() == ToolIntentState.FAILED;
             if (mandatoryError && !facts.isError()) {
                 throw JaException.invalidArgument(
-                        "Frozen call " + frozen.originalCall().id() + " disposition "
-                                + frozen.disposition() + " requires an error tool result in approval batch "
-                                + batch.batchId());
+                        "Intent " + intent.intentId() + " state " + intent.state()
+                                + " requires an error tool result in batch " + batchId);
             }
         }
     }
 
     /**
-     * Verifies that cancellation entries close every frozen call in original order as explicit
-     * unexecuted error results.
+     * Verifies that cancellation entries close every frozen intent in original order as explicit
+     * error results.
      *
-     * @param batch frozen suspended tool batch owning the immutable calls
+     * @param batchId owning frozen tool-batch identifier
+     * @param intents ordered tool intents frozen during {@code PREPARE_TOOLS}
      * @param cancellationEntries submitted session entries closing the cancelled batch
      */
     public static void validateCancellation(
-            SuspendedToolBatch batch, List<SessionEntry> cancellationEntries) {
-        Objects.requireNonNull(batch, "batch");
+            String batchId, List<ToolIntent> intents, List<SessionEntry> cancellationEntries) {
+        Objects.requireNonNull(batchId, "batchId");
+        List<ToolIntent> frozenIntents = requireIntentList(intents, batchId);
         List<SessionEntry> entries = requireEntryList(cancellationEntries, "cancellation");
-        List<FrozenToolCall> calls = batch.calls();
-        if (entries.size() != calls.size()) {
+        if (entries.size() != frozenIntents.size()) {
             throw JaException.invalidArgument(
-                    "Cancellation result count " + entries.size() + " does not match frozen call count "
-                            + calls.size() + " for approval batch " + batch.batchId());
+                    "Cancellation result count " + entries.size() + " does not match intent count "
+                            + frozenIntents.size() + " for batch " + batchId);
         }
-        for (int index = 0; index < calls.size(); index++) {
-            FrozenToolCall frozen = calls.get(index);
-            ToolResultFacts facts = toolResultFacts(entries.get(index), index, batch.batchId());
-            requireCallIdentity(frozen, facts, batch.batchId(), "cancellation result");
+        for (int index = 0; index < frozenIntents.size(); index++) {
+            ToolIntent intent = frozenIntents.get(index);
+            ToolResultFacts facts = toolResultFacts(entries.get(index), index, batchId);
+            requireCallIdentity(intent, facts, batchId, "cancellation result");
             if (!facts.isError()) {
                 throw JaException.invalidArgument(
-                        "Cancellation result for call " + frozen.originalCall().id()
-                                + " must record isError=true in approval batch " + batch.batchId());
+                        "Cancellation result for call " + intent.toolCallId()
+                                + " must record isError=true in batch " + batchId);
             }
         }
+    }
+
+    /** Requires a non-null immutable intent list with no null elements. */
+    private static List<ToolIntent> requireIntentList(List<ToolIntent> intents, String batchId) {
+        if (intents == null) {
+            throw JaException.invalidArgument("Intents are required for batch " + batchId);
+        }
+        for (ToolIntent intent : intents) {
+            if (intent == null) {
+                throw JaException.invalidArgument(
+                        "Intents cannot contain null for batch " + batchId);
+            }
+        }
+        return List.copyOf(intents);
     }
 
     /** Requires a non-null immutable entry list with no null elements. */
@@ -125,41 +122,23 @@ public final class BatchClosureValidator {
         return List.copyOf(entries);
     }
 
-    /** Indexes resolutions by approval identity and rejects duplicate conflicting entries. */
-    private static Map<String, ApprovalResolution> indexResolutions(
-            List<ApprovalResolution> resolutions, String batchId) {
-        Map<String, ApprovalResolution> indexed = new LinkedHashMap<>();
-        for (ApprovalResolution resolution : resolutions) {
-            if (resolution == null) {
-                throw JaException.invalidArgument(
-                        "Approval resolutions cannot contain null for batch " + batchId);
-            }
-            if (indexed.putIfAbsent(resolution.approvalId(), resolution) != null) {
-                throw JaException.invalidArgument(
-                        "Duplicate approval resolution '" + resolution.approvalId()
-                                + "' for approval batch " + batchId);
-            }
-        }
-        return indexed;
-    }
-
     /** Extracts the minimal tool-result metadata from persisted JSON without loading attachments. */
     private static ToolResultFacts toolResultFacts(
             SessionEntry entry, int index, String batchId) {
         if (entry.type() != EntryType.MESSAGE) {
             throw JaException.invalidArgument(
-                    "Entry at index " + index + " of approval batch " + batchId
+                    "Entry at index " + index + " of batch " + batchId
                             + " must be a MESSAGE entry");
         }
         if (!(entry.payload() instanceof JsonObject payload)) {
             throw JaException.invalidArgument(
-                    "Entry at index " + index + " of approval batch " + batchId
+                    "Entry at index " + index + " of batch " + batchId
                             + " must contain a JSON object message payload");
         }
         JsonValue type = payload.get("type");
         if (!(type instanceof JsonString typeString) || !"tool-result".equals(typeString.value())) {
             throw JaException.invalidArgument(
-                    "Entry at index " + index + " of approval batch " + batchId
+                    "Entry at index " + index + " of batch " + batchId
                             + " must encode a tool-result message");
         }
         String toolCallId = stringField(payload, "toolCallId", index, batchId);
@@ -167,7 +146,7 @@ public final class BatchClosureValidator {
         JsonValue error = payload.get("isError");
         if (!(error instanceof JsonBoolean booleanValue)) {
             throw JaException.invalidArgument(
-                    "Entry at index " + index + " of approval batch " + batchId
+                    "Entry at index " + index + " of batch " + batchId
                             + " must encode a boolean isError field");
         }
         return new ToolResultFacts(toolCallId, toolName, booleanValue.value());
@@ -179,7 +158,7 @@ public final class BatchClosureValidator {
         JsonValue value = payload.get(field);
         if (!(value instanceof JsonString string) || string.value().isBlank()) {
             throw JaException.invalidArgument(
-                    "Entry at index " + index + " of approval batch " + batchId
+                    "Entry at index " + index + " of batch " + batchId
                             + " must encode a non-blank " + field + " field");
         }
         return string.value();
@@ -187,19 +166,19 @@ public final class BatchClosureValidator {
 
     /** Enforces exact original call id, name, and ordering at the given index. */
     private static void requireCallIdentity(
-            FrozenToolCall frozen, ToolResultFacts facts, String batchId, String label) {
-        String expectedId = frozen.originalCall().id();
-        String expectedName = frozen.originalCall().name();
+            ToolIntent intent, ToolResultFacts facts, String batchId, String label) {
+        String expectedId = intent.toolCallId();
+        String expectedName = intent.toolName();
         if (!expectedId.equals(facts.toolCallId())) {
             throw JaException.invalidArgument(
                     "Out-of-order or mismatched " + label + " toolCallId at index "
-                            + frozen.callIndex() + " for approval batch " + batchId
+                            + intent.callIndex() + " for batch " + batchId
                             + ": expected '" + expectedId + "'");
         }
         if (!expectedName.equals(facts.toolName())) {
             throw JaException.invalidArgument(
                     "Mismatched " + label + " toolName for call '" + expectedId
-                            + "' in approval batch " + batchId);
+                            + "' in batch " + batchId);
         }
     }
 

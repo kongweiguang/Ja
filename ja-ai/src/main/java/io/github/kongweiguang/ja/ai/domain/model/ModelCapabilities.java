@@ -39,6 +39,9 @@ public record ModelCapabilities(
     private static final Set<String> ANTHROPIC_OFFICIAL_MIME_TYPES = union(
             AttachmentLimits.DEFAULT_IMAGE_MIME_TYPES,
             AttachmentLimits.DEFAULT_DOCUMENT_MIME_TYPES);
+    private static final Set<String> GEMINI_OFFICIAL_MIME_TYPES = union(
+            AttachmentLimits.DEFAULT_IMAGE_MIME_TYPES,
+            AttachmentLimits.DEFAULT_DOCUMENT_MIME_TYPES);
 
     /** Defensively snapshots modality and MIME sets and requires an explicit attachment budget. */
     public ModelCapabilities {
@@ -111,6 +114,22 @@ public record ModelCapabilities(
                         MediaModality.PDF,
                         MediaModality.TEXT_DOCUMENT),
                 ANTHROPIC_OFFICIAL_MIME_TYPES,
+                AttachmentLimits.defaults());
+    }
+
+    /** Declares Google Gemini official protocol capabilities including native schema and documents. */
+    public static ModelCapabilities geminiOfficialDefaults() {
+        return new ModelCapabilities(
+                true,
+                true,
+                true,
+                true,
+                Set.of(
+                        MediaModality.TEXT,
+                        MediaModality.IMAGE,
+                        MediaModality.PDF,
+                        MediaModality.TEXT_DOCUMENT),
+                GEMINI_OFFICIAL_MIME_TYPES,
                 AttachmentLimits.defaults());
     }
 

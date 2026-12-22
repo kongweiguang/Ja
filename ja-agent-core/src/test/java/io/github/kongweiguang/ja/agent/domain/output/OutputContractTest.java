@@ -8,8 +8,11 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.kongweiguang.ja.agent.application.OutputContracts;
+import io.github.kongweiguang.ja.agent.domain.governance.RunAccounting;
 import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
+import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
 import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
@@ -412,16 +415,17 @@ class OutputContractTest {
     }
 
     /** Creates a terminal AgentResult fixture for structured result invariant tests. */
-    private static AgentResult agentResult(RunState state, String errorMessage) {
-        return new AgentResult(
-                "session-1",
-                "run-1",
+    private static AgentResult<String> agentResult(RunState state, String errorMessage) {
+        return new AgentResult<>(
+                RunKey.of(SessionKey.of("session-1"), "run-1"),
                 state,
                 null,
-                List.of(),
+                null,
                 Usage.ZERO,
+                RunAccounting.ZERO,
                 1,
                 Duration.ofMillis(1),
+                null,
                 errorMessage);
     }
 }

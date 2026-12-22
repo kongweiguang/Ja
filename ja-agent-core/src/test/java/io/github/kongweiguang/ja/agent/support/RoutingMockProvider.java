@@ -37,7 +37,7 @@ public final class RoutingMockProvider implements ModelProvider {
         return ModelApi.MOCK;
     }
 
-    /** Selects scripts using request metadata assembled by AgentLoop, never thread-local state. */
+    /** Selects scripts using request metadata assembled by RequestPlanner, never thread-local state. */
     @Override
     public EventStream<AssistantMessageEvent, AssistantMessage> stream(
             CompletionRequest request, CancellationToken cancellation) {

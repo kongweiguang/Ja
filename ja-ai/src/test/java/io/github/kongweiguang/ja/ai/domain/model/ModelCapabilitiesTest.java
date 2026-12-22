@@ -84,6 +84,24 @@ class ModelCapabilitiesTest {
         assertTrue(anthropic.supportsMimeType("application/json"));
         assertEquals(AttachmentLimits.defaults(), anthropic.attachmentLimits());
 
+        ModelCapabilities gemini = ModelCapabilities.geminiOfficialDefaults();
+        assertTrue(gemini.tools());
+        assertTrue(gemini.nativeJsonSchema());
+        assertTrue(gemini.nativeJsonSchemaWithTools());
+        assertTrue(gemini.namedToolChoice());
+        assertEquals(
+                Set.of(
+                        MediaModality.TEXT,
+                        MediaModality.IMAGE,
+                        MediaModality.PDF,
+                        MediaModality.TEXT_DOCUMENT),
+                gemini.inputModalities());
+        assertTrue(gemini.supportsMimeType("image/png"));
+        assertTrue(gemini.supportsMimeType("application/pdf"));
+        assertTrue(gemini.supportsMimeType("text/plain"));
+        assertTrue(gemini.supportsMimeType("text/markdown"));
+        assertEquals(AttachmentLimits.defaults(), gemini.attachmentLimits());
+
         ModelCapabilities conservative = ModelCapabilities.openAiCompatibleConservative();
         assertTrue(conservative.tools());
         assertFalse(conservative.nativeJsonSchema());
@@ -262,6 +280,29 @@ class ModelCapabilitiesTest {
         assertEquals(
                 ModelCapabilities.anthropicOfficialDefaults(),
                 ModelRef.anthropic("claude-test").capabilities());
+        ModelRef gemini = ModelRef.gemini("gemini-2.5-pro");
+        assertEquals("google", gemini.provider());
+        assertEquals("gemini-2.5-pro", gemini.model());
+        assertEquals(ModelApi.GOOGLE_GEMINI, gemini.api());
+        assertEquals("GEMINI_API_KEY", gemini.credentialId());
+        assertEquals(
+                URI.create("https://generativelanguage.googleapis.com/v1beta/models/"
+                        + "gemini-2.5-pro:streamGenerateContent?alt=sse"),
+                gemini.endpoint());
+        assertEquals(ModelCapabilities.geminiOfficialDefaults(), gemini.capabilities());
+        ModelRef geminiCustom = ModelRef.gemini(
+                "models/gemini-2.5-flash", URI.create("http://localhost:8080/v1beta/"));
+        assertEquals("gemini-2.5-flash", geminiCustom.model());
+        assertEquals(
+                URI.create("http://localhost:8080/v1beta/models/"
+                        + "gemini-2.5-flash:streamGenerateContent?alt=sse"),
+                geminiCustom.endpoint());
+        ModelRef geminiExplicit = ModelRef.gemini(
+                "gemini-2.5-flash",
+                URI.create("http://localhost:8080/custom/models/gemini-2.5-flash:streamGenerateContent?alt=sse"));
+        assertEquals(
+                URI.create("http://localhost:8080/custom/models/gemini-2.5-flash:streamGenerateContent?alt=sse"),
+                geminiExplicit.endpoint());
         assertEquals(
                 ModelCapabilities.openAiCompatibleConservative(),
                 ModelRef.openAiCompatible(
@@ -298,6 +339,16 @@ class ModelCapabilitiesTest {
                                 "p",
                                 "m",
                                 ModelApi.ANTHROPIC_MESSAGES,
+                                endpoint,
+                                "cred",
+                                CompatibilityProfile.standard())
+                        .capabilities());
+        assertEquals(
+                ModelCapabilities.geminiOfficialDefaults(),
+                new ModelRef(
+                                "p",
+                                "m",
+                                ModelApi.GOOGLE_GEMINI,
                                 endpoint,
                                 "cred",
                                 CompatibilityProfile.standard())

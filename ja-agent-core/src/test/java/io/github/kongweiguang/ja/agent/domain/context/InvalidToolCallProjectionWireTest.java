@@ -2,9 +2,7 @@
 package io.github.kongweiguang.ja.agent.domain.context;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
 import io.github.kongweiguang.ja.ai.domain.json.JsonCodec;
@@ -319,10 +317,12 @@ class InvalidToolCallProjectionWireTest {
                 SessionKey.of("s"),
                 list.size(),
                 list.getLast().id(),
+                null,
                 "title",
                 Map.of(),
                 NOW,
-                NOW.plusSeconds(list.size()));
+                NOW.plusSeconds(list.size()),
+                null);
         return new SessionTree(snapshot, list);
     }
 

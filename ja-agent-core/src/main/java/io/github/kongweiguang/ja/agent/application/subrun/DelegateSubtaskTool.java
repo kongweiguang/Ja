@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.application.subrun;
 
-import io.github.kongweiguang.ja.agent.application.AgentRuntime;
-import io.github.kongweiguang.ja.agent.application.AgentSession;
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
+import io.github.kongweiguang.ja.agent.application.SubRunExecutor;
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
 import io.github.kongweiguang.ja.agent.domain.subrun.ChildRunHandle;
 import io.github.kongweiguang.ja.agent.domain.subrun.ChildRunRequest;
 import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
+import io.github.kongweiguang.ja.agent.domain.tool.ReplayPolicy;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolFlags;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
@@ -20,12 +20,14 @@ import io.github.kongweiguang.ja.ai.domain.model.ToolDefinition;
 import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletionStage;
+import java.util.function.Function;
 
 /**
- * Built-in asynchronous subtask delegation tool which starts a child run and returns its identity
- * immediately so parent execution never blocks on child model calls or human approvals.
+ * Built-in asynchronous subtask delegation tool which starts an isolated child run and returns its
+ * identity immediately so parent execution never blocks on child model calls or human approvals.
  *
  * @author kongweiguang
  */
@@ -33,27 +35,40 @@ public final class DelegateSubtaskTool implements AgentTool {
     /** Model-facing tool name. */
     public static final String TOOL_NAME = "delegate_subtask";
 
+    private static final int MAX_PROFILE_ID_LENGTH = 128;
     private static final int MAX_TASK_LENGTH = 20_000;
     private static final int MAX_BACKGROUND_LENGTH = 8_000;
-    private static final Set<String> ALLOWED_FIELDS = Set.of("task", "background", "inheritContext");
+    private static final Set<String> ALLOWED_FIELDS =
+            Set.of("profileId", "task", "backgroundSummary", "inheritContext");
     private static final ToolDefinition DEFINITION = new ToolDefinition(
             TOOL_NAME,
             "Start an isolated child agent run for a task asynchronously. "
-                    + "Returns childSessionId, childRunId, and immediate state; "
-                    + "use get_subtask_result to read the completed summary.",
+                    + "Returns childSessionId and childRunId; use get_subtask_result or "
+                    + "wait_subtasks to observe completion.",
             delegateSchema());
     private static final ToolFlags FLAGS = ToolFlags.builder()
             .readOnly(false)
             .concurrencySafe(true)
             .evictable(false)
             .prunable(false)
+            .replayPolicy(ReplayPolicy.NEVER)
             .build();
 
-    private final AgentRuntime runtime;
+    private final SubRunExecutor executor;
+    private final Function<RunKey, Optional<SubRunParentScope>> parentScopeResolver;
 
-    /** Creates the tool bound to one runtime; parent identity always comes from the call context. */
-    public DelegateSubtaskTool(AgentRuntime runtime) {
-        this.runtime = Objects.requireNonNull(runtime, "runtime");
+    /**
+     * Creates the delegation tool bound to a {@link SubRunExecutor} and parent scope resolver.
+     *
+     * @param executor sub-run application service
+     * @param parentScopeResolver resolves the calling parent run's frozen profile and depth
+     */
+    public DelegateSubtaskTool(
+            SubRunExecutor executor,
+            Function<RunKey, Optional<SubRunParentScope>> parentScopeResolver) {
+        this.executor = Objects.requireNonNull(executor, "executor");
+        this.parentScopeResolver =
+                Objects.requireNonNull(parentScopeResolver, "parentScopeResolver");
     }
 
     @Override
@@ -74,13 +89,26 @@ public final class DelegateSubtaskTool implements AgentTool {
             ToolUpdateSink updates) {
         Objects.requireNonNull(context, "context");
         Objects.requireNonNull(arguments, "arguments");
-        if (cancellation != null && cancellation.isCancelled()) {
+        CancellationToken effectiveCancel =
+                cancellation == null ? context.cancellation() : cancellation;
+        if (effectiveCancel.isCancelled()) {
             return SubRunToolSupport.error("Delegation was cancelled");
         }
         String unknown = SubRunToolSupport.firstUnknownField(arguments, ALLOWED_FIELDS);
         if (unknown != null) {
             return SubRunToolSupport.error(
                     "Invalid delegate_subtask arguments: unsupported field '" + unknown + "'");
+        }
+        String profileId = null;
+        if (arguments.containsKey("profileId")) {
+            JsonValue profileValue = arguments.get("profileId");
+            if (!(profileValue instanceof JsonString profileString)
+                    || profileString.value().isBlank()
+                    || profileString.value().length() > MAX_PROFILE_ID_LENGTH) {
+                return SubRunToolSupport.error(
+                        "Invalid delegate_subtask arguments: 'profileId' must be a non-blank string up to 128 characters");
+            }
+            profileId = profileString.value().strip();
         }
         JsonValue taskValue = arguments.get("task");
         if (!(taskValue instanceof JsonString taskString)) {
@@ -92,18 +120,18 @@ public final class DelegateSubtaskTool implements AgentTool {
             return SubRunToolSupport.error(
                     "Invalid delegate_subtask arguments: 'task' must contain 1 to 20000 characters");
         }
-        String background = null;
-        if (arguments.containsKey("background")) {
-            JsonValue backgroundValue = arguments.get("background");
+        String backgroundSummary = null;
+        if (arguments.containsKey("backgroundSummary")) {
+            JsonValue backgroundValue = arguments.get("backgroundSummary");
             if (!(backgroundValue instanceof JsonString backgroundString)) {
                 return SubRunToolSupport.error(
-                        "Invalid delegate_subtask arguments: 'background' must be a string");
+                        "Invalid delegate_subtask arguments: 'backgroundSummary' must be a string");
             }
             if (backgroundString.value().length() > MAX_BACKGROUND_LENGTH) {
                 return SubRunToolSupport.error(
-                        "Invalid delegate_subtask arguments: 'background' must not exceed 8000 characters");
+                        "Invalid delegate_subtask arguments: 'backgroundSummary' must not exceed 8000 characters");
             }
-            background = backgroundString.value();
+            backgroundSummary = backgroundString.value();
         }
         boolean inheritContext = true;
         if (arguments.containsKey("inheritContext")) {
@@ -115,33 +143,43 @@ public final class DelegateSubtaskTool implements AgentTool {
             inheritContext = inheritFlag.value();
         }
         try {
-            SessionKey sessionKey = context.sessionKey();
-            AgentSession parentSession = runtime.getSession(sessionKey);
-            ChildRunRequest request = new ChildRunRequest(
-                    UserMessage.text(task), background, inheritContext);
-            ChildRunHandle handle = runtime.subRunExecutor()
-                    .spawn(parentSession, context.runId(), request);
-            JsonObject payload = JsonObject.builder()
-                    .put("childSessionId", handle.sessionKey().sessionId())
-                    .put("childRunId", handle.run().runId())
-                    .put("state", handle.run().state().name())
-                    .build();
-            return SubRunToolSupport.text(SubRunToolSupport.json(payload));
+            RunKey parentRun = context.runKey();
+            SubRunParentScope scope = parentScopeResolver.apply(parentRun)
+                    .orElseThrow(() -> new IllegalStateException(
+                            "Parent run scope not available: " + parentRun.runId()));
+            ChildRunRequest<String> request = new ChildRunRequest<>(
+                    profileId, UserMessage.text(task), backgroundSummary, inheritContext, null);
+            ChildRunHandle<String> handle = executor.spawn(
+                    parentRun, scope.profile(), scope.depth(), request, effectiveCancel);
+            JsonObject.Builder payload = JsonObject.builder()
+                    .put("childSessionId", handle.childRunKey().sessionId())
+                    .put("childRunId", handle.childRunKey().runId());
+            if (profileId == null) {
+                payload.put("profileId", scope.profile().profileId());
+            } else {
+                payload.put("profileId", profileId);
+            }
+            return SubRunToolSupport.text(SubRunToolSupport.json(payload.build()));
         } catch (RuntimeException error) {
             return SubRunToolSupport.error(
                     "Failed to delegate subtask: " + SubRunToolSupport.safeMessage(error));
         }
     }
 
-    /** Builds the frozen model-facing schema which intentionally excludes tenant, user, and policy control. */
+    /** Builds the frozen model-facing schema excluding tenant, user, and policy overrides. */
     private static JsonObject delegateSchema() {
         JsonObject properties = JsonObject.builder()
+                .put("profileId", JsonObject.builder()
+                        .put("type", "string")
+                        .put("minLength", 1)
+                        .put("maxLength", MAX_PROFILE_ID_LENGTH)
+                        .build())
                 .put("task", JsonObject.builder()
                         .put("type", "string")
                         .put("minLength", 1)
                         .put("maxLength", MAX_TASK_LENGTH)
                         .build())
-                .put("background", JsonObject.builder()
+                .put("backgroundSummary", JsonObject.builder()
                         .put("type", "string")
                         .put("maxLength", MAX_BACKGROUND_LENGTH)
                         .build())

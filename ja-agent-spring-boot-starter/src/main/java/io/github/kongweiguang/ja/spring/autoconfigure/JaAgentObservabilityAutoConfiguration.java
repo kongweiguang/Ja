@@ -9,21 +9,22 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.observation.ObservationRegistry;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.AllNestedConditions;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Conditional;
 
 /**
  * Optional Spring Boot auto-configuration for Ja Agent observability middleware.
  *
- * <p>This configuration loads only when both the optional observability module and Micrometer's
- * {@link MeterRegistry} are present, and a host application has actually contributed a registry
- * bean. The middleware is exposed as an ordinary {@code AgentMiddleware} bean so the runtime
- * composition root picks it up without a hard dependency on observability classes. A missing
- * {@link ObservationRegistry} degrades cleanly to metrics-only behavior.
+ * <p>Loads only when both {@code ja-agent-observability} and Micrometer's {@link MeterRegistry}
+ * are on the classpath and a registry bean is present. Missing {@link ObservationRegistry} degrades
+ * cleanly to metrics-only mode, and disabling either {@code ja.agent.enabled} or
+ * {@code ja.agent.observability.enabled} backs off uniformly.
  *
  * @author kongweiguang
  */
@@ -37,17 +38,12 @@ import org.springframework.context.annotation.Bean;
 @ConditionalOnClass({JaObservability.class, MeterRegistry.class})
 @ConditionalOnBean(MeterRegistry.class)
 @EnableConfigurationProperties(JaAgentProperties.class)
-@ConditionalOnProperty(
-        prefix = "ja.agent.observability",
-        name = "enabled",
-        havingValue = "true",
-        matchIfMissing = true)
+@Conditional(JaAgentObservabilityAutoConfiguration.EnabledCondition.class)
 public class JaAgentObservabilityAutoConfiguration {
     /**
-     * Creates metrics and optional tracing middleware from bound observability properties.
+     * Creates fail-safe metrics and optional tracing middleware from bound observability settings.
      *
-     * <p>The middleware itself is fail-safe and isolates registry failures, so this bean remains
-     * strictly optional: any host-provided {@link ObservabilityMiddleware} suppresses it.
+     * <p>Any host-provided {@link ObservabilityMiddleware} bean takes precedence cleanly.
      */
     @Bean
     @ConditionalOnMissingBean(ObservabilityMiddleware.class)
@@ -67,5 +63,28 @@ public class JaAgentObservabilityAutoConfiguration {
         ObservationRegistry registry =
                 observationRegistry.getIfAvailable(() -> ObservationRegistry.NOOP);
         return JaObservability.create(meterRegistry, registry, options);
+    }
+
+    /**
+     * Requires both the global agent switch and the observability switch to remain enabled.
+     *
+     * @author kongweiguang
+     */
+    static final class EnabledCondition extends AllNestedConditions {
+        EnabledCondition() {
+            super(ConfigurationPhase.REGISTER_BEAN);
+        }
+
+        @ConditionalOnProperty(prefix = "ja.agent", name = "enabled", havingValue = "true", matchIfMissing = true)
+        static class AgentEnabled {
+        }
+
+        @ConditionalOnProperty(
+                prefix = "ja.agent.observability",
+                name = "enabled",
+                havingValue = "true",
+                matchIfMissing = true)
+        static class ObservabilityEnabled {
+        }
     }
 }

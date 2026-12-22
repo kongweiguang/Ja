@@ -6,19 +6,30 @@ import static io.github.kongweiguang.ja.mcp.support.McpTestSupport.callResult;
 import static io.github.kongweiguang.ja.mcp.support.McpTestSupport.config;
 import static io.github.kongweiguang.ja.mcp.support.McpTestSupport.initializeResult;
 import static io.github.kongweiguang.ja.mcp.support.McpTestSupport.json;
+import static io.github.kongweiguang.ja.mcp.support.McpTestSupport.promptGetResult;
+import static io.github.kongweiguang.ja.mcp.support.McpTestSupport.promptsPageResult;
 import static io.github.kongweiguang.ja.mcp.support.McpTestSupport.requestJson;
+import static io.github.kongweiguang.ja.mcp.support.McpTestSupport.resourceReadBlobResult;
+import static io.github.kongweiguang.ja.mcp.support.McpTestSupport.resourceReadTextResult;
+import static io.github.kongweiguang.ja.mcp.support.McpTestSupport.resourcesPageResult;
 import static io.github.kongweiguang.ja.mcp.support.McpTestSupport.sse;
 import static io.github.kongweiguang.ja.mcp.support.McpTestSupport.sseEvent;
 import static io.github.kongweiguang.ja.mcp.support.McpTestSupport.takeRequest;
+import static io.github.kongweiguang.ja.mcp.support.McpTestSupport.toolsListChangedNotification;
 import static io.github.kongweiguang.ja.mcp.support.McpTestSupport.toolsPageResult;
 import static io.github.kongweiguang.ja.mcp.support.McpTestSupport.toolsResult;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
+import io.github.kongweiguang.ja.agent.domain.trace.ExecutionTraceBridge;
+import io.github.kongweiguang.ja.agent.domain.trace.TraceContext;
+import io.github.kongweiguang.ja.agent.domain.trace.TraceScope;
 import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
@@ -28,12 +39,22 @@ import io.github.kongweiguang.ja.ai.domain.stream.CancellationTokenSource;
 import io.github.kongweiguang.ja.ai.infrastructure.http.OkHttpTransport;
 import io.github.kongweiguang.ja.ai.infrastructure.json.JacksonJsonCodec;
 import io.github.kongweiguang.ja.mcp.domain.McpCallResult;
+import io.github.kongweiguang.ja.mcp.domain.McpCredentialResolver;
+import io.github.kongweiguang.ja.mcp.domain.McpPromptDescriptor;
+import io.github.kongweiguang.ja.mcp.domain.McpPromptResult;
+import io.github.kongweiguang.ja.mcp.domain.McpRequestContext;
+import io.github.kongweiguang.ja.mcp.domain.McpResourceContent;
+import io.github.kongweiguang.ja.mcp.domain.McpResourceDescriptor;
+import io.github.kongweiguang.ja.mcp.domain.McpServerConfig;
 import io.github.kongweiguang.ja.mcp.domain.McpServerStatus;
 import io.github.kongweiguang.ja.mcp.domain.McpToolDescriptor;
+import java.net.URI;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
@@ -448,6 +469,223 @@ class StreamableHttpMcpClientTest {
         JsonObject secondPage = requestJson(takeRequest(server));
         assertEquals("tools/list", secondPage.getString("method"));
         assertEquals("next", secondPage.getObject("params").getString("cursor"));
+    }
+
+    /** Verifies remote MCP sessions isolate per tenant, optional user, and credential scope. */
+    @Test
+    void remoteSessionsIsolateByTenantUserAndCredentialScope() throws Exception {
+        McpServerConfig cfg = new McpServerConfig(
+                "multi",
+                URI.create(server.url("/mcp").toString()),
+                Map.of(),
+                Duration.ofSeconds(2L),
+                false,
+                null,
+                true);
+        AtomicReference<String> tokenForA = new AtomicReference<>("token-a1");
+        McpCredentialResolver resolver = context -> {
+            if (context.sessionKey() == null) {
+                return Map.of();
+            }
+            String tenant = context.sessionKey().tenantId();
+            return "tenant-a".equals(tenant)
+                    ? Map.of("Authorization", "Bearer " + tokenForA.get())
+                    : Map.of("Authorization", "Bearer token-b");
+        };
+        McpRequestContext tenantAAlice =
+                McpRequestContext.of("multi", new SessionKey("tenant-a", "alice", "s1"));
+        McpRequestContext tenantABob =
+                McpRequestContext.of("multi", new SessionKey("tenant-a", "bob", "s2"));
+        McpRequestContext tenantBAlice =
+                McpRequestContext.of("multi", new SessionKey("tenant-b", "alice", "s3"));
+
+        // tenant-a/alice init + ack + call
+        server.enqueue(json(initializeResult(1L), "sess-a-alice"));
+        server.enqueue(accepted());
+        server.enqueue(json(callResult(2L, "ok-a-alice"), null));
+        // tenant-b/alice init + ack + call
+        server.enqueue(json(initializeResult(3L), "sess-b-alice"));
+        server.enqueue(accepted());
+        server.enqueue(json(callResult(4L, "ok-b-alice"), null));
+        // tenant-a/bob init + ack + call (includeUserInSessionScope = true)
+        server.enqueue(json(initializeResult(5L), "sess-a-bob"));
+        server.enqueue(accepted());
+        server.enqueue(json(callResult(6L, "ok-a-bob"), null));
+        // tenant-a/alice rotated credential init + ack + call
+        server.enqueue(json(initializeResult(7L), "sess-a-alice-v2"));
+        server.enqueue(accepted());
+        server.enqueue(json(callResult(8L, "ok-a-alice-v2"), null));
+
+        try (StreamableHttpMcpClient client =
+                new StreamableHttpMcpClient(cfg, resolver, ExecutionTraceBridge.noop())) {
+            assertEquals("ok-a-alice", ((TextContent) client.callTool(
+                    "echo", JsonObject.empty(), tenantAAlice, CancellationToken.none())
+                    .content().getFirst()).text());
+            assertEquals("ok-b-alice", ((TextContent) client.callTool(
+                    "echo", JsonObject.empty(), tenantBAlice, CancellationToken.none())
+                    .content().getFirst()).text());
+            assertEquals("ok-a-bob", ((TextContent) client.callTool(
+                    "echo", JsonObject.empty(), tenantABob, CancellationToken.none())
+                    .content().getFirst()).text());
+            assertEquals("sess-a-alice", client.sessionId(tenantAAlice));
+            assertEquals("sess-b-alice", client.sessionId(tenantBAlice));
+            assertEquals("sess-a-bob", client.sessionId(tenantABob));
+            assertNotEquals(client.sessionId(tenantAAlice), client.sessionId(tenantBAlice));
+            assertNotEquals(client.sessionId(tenantAAlice), client.sessionId(tenantABob));
+
+            tokenForA.set("token-a2");
+            assertEquals("ok-a-alice-v2", ((TextContent) client.callTool(
+                    "echo", JsonObject.empty(), tenantAAlice, CancellationToken.none())
+                    .content().getFirst()).text());
+            assertEquals("sess-a-alice-v2", client.sessionId(tenantAAlice));
+            assertEquals("sess-b-alice", client.sessionId(tenantBAlice));
+        }
+    }
+
+    /** Verifies 404 expiry invalidates only the failing tenant session, leaving others intact. */
+    @Test
+    void sessionExpiryIsIsolatedPerTenant() {
+        McpRequestContext tenantA =
+                McpRequestContext.of("test", new SessionKey("tenant-a", "u", "s1"));
+        McpRequestContext tenantB =
+                McpRequestContext.of("test", new SessionKey("tenant-b", "u", "s2"));
+        server.enqueue(json(initializeResult(1L), "sess-a"));
+        server.enqueue(accepted());
+        server.enqueue(json(initializeResult(2L), "sess-b"));
+        server.enqueue(accepted());
+        server.enqueue(new MockResponse().setResponseCode(404).setBody("expired"));
+
+        try (StreamableHttpMcpClient client = newClient(Duration.ofSeconds(2L))) {
+            client.initialize(tenantA, CancellationToken.none());
+            client.initialize(tenantB, CancellationToken.none());
+            assertThrows(
+                    JaException.class,
+                    () -> client.callTool("echo", JsonObject.empty(), tenantA, CancellationToken.none()));
+            assertFalse(client.isInitialized(tenantA));
+            assertNull(client.sessionId(tenantA));
+            assertTrue(client.isInitialized(tenantB));
+            assertEquals("sess-b", client.sessionId(tenantB));
+        }
+    }
+
+    /** Verifies dynamic auth headers and W3C trace headers propagate without fragmenting sessions. */
+    @Test
+    void propagatesDynamicAuthAndW3cTraceHeadersWithoutFragmentingSession() throws Exception {
+        String tp1 = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        String tp2 = "00-4bf92f3577b34da6a3ce929d0e0e4736-1111111111111111-01";
+        ExecutionTraceBridge bridge = new ExecutionTraceBridge() {
+            @Override
+            public TraceContext capture() {
+                return TraceContext.empty();
+            }
+
+            @Override
+            public TraceScope activate(TraceContext context) {
+                return TraceScope.NOOP;
+            }
+
+            @Override
+            public Map<String, String> injectHeaders(TraceContext context) {
+                return Map.of(
+                        "traceparent", context.traceparent(),
+                        "tracestate", context.tracestate());
+            }
+
+            @Override
+            public TraceContext extractHeaders(Map<String, String> headers) {
+                return TraceContext.empty();
+            }
+        };
+        McpCredentialResolver resolver = context -> Map.of("Authorization", "Bearer dynamic-tok");
+        McpRequestContext ctx1 = new McpRequestContext(
+                "test",
+                new SessionKey("tenant-1", "u", "s1"),
+                new TraceContext(tp1, "vendor=one", Map.of()));
+        McpRequestContext ctx2 = new McpRequestContext(
+                "test",
+                new SessionKey("tenant-1", "u", "s1"),
+                new TraceContext(tp2, "vendor=two", Map.of()));
+
+        server.enqueue(json(initializeResult(1L), "shared-t1"));
+        server.enqueue(accepted());
+        server.enqueue(json(callResult(2L, "first"), null));
+        server.enqueue(json(callResult(3L, "second"), null));
+
+        try (StreamableHttpMcpClient client = new StreamableHttpMcpClient(
+                config(server, "test", Duration.ofSeconds(2L), false), resolver, bridge)) {
+            client.callTool("echo", JsonObject.empty(), ctx1, CancellationToken.none());
+            client.callTool("echo", JsonObject.empty(), ctx2, CancellationToken.none());
+        }
+
+        takeRequest(server); // initialize
+        takeRequest(server); // initialized
+        RecordedRequest call1 = takeRequest(server);
+        assertEquals("Bearer dynamic-tok", call1.getHeader("Authorization"));
+        assertEquals(tp1, call1.getHeader("traceparent"));
+        assertEquals("vendor=one", call1.getHeader("tracestate"));
+        assertEquals("shared-t1", call1.getHeader("Mcp-Session-Id"));
+
+        RecordedRequest call2 = takeRequest(server);
+        assertEquals("Bearer dynamic-tok", call2.getHeader("Authorization"));
+        assertEquals(tp2, call2.getHeader("traceparent"));
+        assertEquals("vendor=two", call2.getHeader("tracestate"));
+        assertEquals("shared-t1", call2.getHeader("Mcp-Session-Id"));
+    }
+
+    /** Verifies {@code notifications/tools/list_changed} on an SSE stream invokes registered listeners. */
+    @Test
+    void sseToolsListChangedTriggersListener() throws Exception {
+        server.enqueue(json(initializeResult(1L), "sse-notify"));
+        server.enqueue(accepted());
+        server.enqueue(sse(
+                sseEvent(toolsListChangedNotification()) + sseEvent(toolsResult(2L, "echo")),
+                null));
+
+        AtomicInteger notifications = new AtomicInteger();
+        try (StreamableHttpMcpClient client = newClient(Duration.ofSeconds(2L));
+                AutoCloseable registration = client.onToolsListChanged(notifications::incrementAndGet)) {
+            client.initialize(CancellationToken.none());
+            List<McpToolDescriptor> tools = client.listTools(CancellationToken.none());
+            assertEquals(1, tools.size());
+            assertEquals(1, notifications.get());
+        }
+    }
+
+    /** Verifies optional Resources and Prompts discovery and read/get round-trips. */
+    @Test
+    void resourcesAndPromptsRoundTripWithPagination() {
+        server.enqueue(json(initializeResult(1L), "rp-session"));
+        server.enqueue(accepted());
+        server.enqueue(json(resourcesPageResult(2L, "doc:///a", "A", "p2"), null));
+        server.enqueue(json(resourcesPageResult(3L, "doc:///b", "B", null), null));
+        server.enqueue(json(resourceReadTextResult(4L, "doc:///a", "text/plain", "hello doc"), null));
+        server.enqueue(json(resourceReadBlobResult(5L, "doc:///bin", "application/octet-stream", "AQID"), null));
+        server.enqueue(json(promptsPageResult(6L, "summarize", "pp2"), null));
+        server.enqueue(json(promptsPageResult(7L, "review", null), null));
+        server.enqueue(json(promptGetResult(8L, "Summary prompt", "Summarize Java 21"), null));
+
+        try (StreamableHttpMcpClient client = newClient(Duration.ofSeconds(2L))) {
+            List<McpResourceDescriptor> resources = client.listResources(CancellationToken.none());
+            assertEquals(List.of("doc:///a", "doc:///b"),
+                    resources.stream().map(McpResourceDescriptor::uri).toList());
+            McpResourceContent text = client.readResource("doc:///a", CancellationToken.none());
+            assertTrue(text.isText());
+            assertEquals("hello doc", text.text());
+            McpResourceContent blob = client.readResource("doc:///bin", CancellationToken.none());
+            assertTrue(blob.isBinary());
+            assertEquals("AQID", blob.blobBase64());
+
+            List<McpPromptDescriptor> prompts = client.listPrompts(CancellationToken.none());
+            assertEquals(List.of("summarize", "review"),
+                    prompts.stream().map(McpPromptDescriptor::name).toList());
+            McpPromptResult prompt = client.getPrompt(
+                    "summarize", Map.of("topic", "Java 21"), CancellationToken.none());
+            assertEquals("Summary prompt", prompt.description());
+            assertEquals(1, prompt.messages().size());
+            assertEquals("user", prompt.messages().getFirst().role());
+            assertEquals("Summarize Java 21",
+                    ((TextContent) prompt.messages().getFirst().content().getFirst()).text());
+        }
     }
 
     /** Creates a real OkHttp-backed client against the current test server. */

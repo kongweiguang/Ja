@@ -6,17 +6,22 @@ import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
 import io.github.kongweiguang.ja.agent.domain.session.EntryType;
 import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.domain.session.SessionTree;
+import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
+import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
-import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
+import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 
 /**
  * Policy-driven compaction orchestrating {@link CompactionPlanner}, {@link SummaryGenerator}, and
  * exact post-compaction token-gain validation.
+ *
+ * <p>All terminal paths return a {@link CompactionOutcome} carrying consumed summary usage and
+ * elapsed duration so callers can settle budgets and close observations uniformly.
  *
  * @author kongweiguang
  */
@@ -54,56 +59,12 @@ public final class DefaultCompactionStrategy implements CompactionStrategy {
         this.planner = new CompactionPlanner(contextProjection);
     }
 
-    /** Compacts only at or above the policy threshold and only when the summary reduces tokens. */
-    @Override
-    public Optional<CompactionPayload> compact(SessionTree tree, ContextBudget budget) {
-        return compact(tree, budget, CancellationToken.none());
-    }
-
-    /** Compacts below the automatic threshold when a safe cut yields a net token reduction. */
-    @Override
-    public Optional<CompactionPayload> compactNow(SessionTree tree, ContextBudget budget) {
-        return compactNow(tree, budget, CancellationToken.none());
-    }
-
-    /** Compacts with an explicit cancellation token for model-backed summaries. */
-    @Override
-    public Optional<CompactionPayload> compact(
-            SessionTree tree, ContextBudget budget, CancellationToken cancellation) {
-        Objects.requireNonNull(tree, "tree");
-        Objects.requireNonNull(budget, "budget");
-        return unwrap(compact(
-                tree,
-                ContextPolicy.fromBudget(budget),
-                CompactionRequest.threshold(),
-                0L,
-                estimateEffectiveTokens(tree),
-                EstimateSource.HEURISTIC,
-                cancellation));
-    }
-
-    /** Manually compacts with an explicit cancellation token for model-backed summaries. */
-    @Override
-    public Optional<CompactionPayload> compactNow(
-            SessionTree tree, ContextBudget budget, CancellationToken cancellation) {
-        Objects.requireNonNull(tree, "tree");
-        Objects.requireNonNull(budget, "budget");
-        return unwrap(compact(
-                tree,
-                ContextPolicy.fromBudget(budget),
-                CompactionRequest.manual(),
-                0L,
-                estimateEffectiveTokens(tree),
-                EstimateSource.HEURISTIC,
-                cancellation));
-    }
-
     /**
      * Plans a safe cut, summarizes removed history and any split-turn prefix, verifies strict net
      * token reduction using exact rendered wrapper overhead, and emits versioned boundary metadata.
      */
     @Override
-    public CompactionResult compact(
+    public CompactionOutcome compact(
             SessionTree tree,
             ContextPolicy policy,
             CompactionRequest request,
@@ -116,10 +77,14 @@ public final class DefaultCompactionStrategy implements CompactionStrategy {
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(estimateSource, "estimateSource");
         Objects.requireNonNull(cancellation, "cancellation");
-        cancellation.throwIfCancelled();
 
         long startNanos = System.nanoTime();
-        CompactionPlanner.PlanOutcome outcome = planner.plan(
+        if (cancellation.isCancelled()) {
+            return CompactionOutcome.cancelled(
+                    cancellation.reason(), Usage.ZERO, elapsedSince(startNanos));
+        }
+
+        CompactionPlanner.PlanOutcome planOutcome = planner.plan(
                 tree,
                 policy,
                 tokenEstimator,
@@ -127,13 +92,13 @@ public final class DefaultCompactionStrategy implements CompactionStrategy {
                 fixedRequestTokens,
                 currentEffectiveTokens,
                 estimateSource);
-        if (outcome instanceof CompactionPlanner.PlanOutcome.NoPlan noPlan) {
-            return new CompactionResult.Skipped(
-                    noPlan.reason(),
-                    measureUsage(tree, policy, fixedRequestTokens, currentEffectiveTokens, estimateSource));
+        if (planOutcome instanceof CompactionPlanner.PlanOutcome.NoPlan noPlan) {
+            return CompactionOutcome.skipped(
+                    noPlan.reason(), Usage.ZERO, elapsedSince(startNanos));
         }
 
-        CompactionPlanner.CompactionPlan plan = ((CompactionPlanner.PlanOutcome.Planned) outcome).plan();
+        CompactionPlanner.CompactionPlan plan =
+                ((CompactionPlanner.PlanOutcome.Planned) planOutcome).plan();
         int summaryInputBudget = resolveSummaryInputBudget(policy);
         SummaryInput summaryInput = new SummaryInput(
                 plan.previousSummary(),
@@ -144,18 +109,37 @@ public final class DefaultCompactionStrategy implements CompactionStrategy {
                 summaryInputBudget,
                 plan.splitTurn());
 
-        SummaryOutput output = Objects.requireNonNull(
-                summaryGenerator.summarize(summaryInput, cancellation), "summaryGenerator output");
-        cancellation.throwIfCancelled();
-
-        long tokensAfter = measureTokensAfter(output.summary(), plan.retainedEntries(), fixedRequestTokens);
-        if (tokensAfter >= plan.tokensBefore()) {
-            return new CompactionResult.Skipped(
-                    CompactionResult.SkipReason.NO_TOKEN_GAIN,
-                    measureUsage(tree, policy, fixedRequestTokens, currentEffectiveTokens, estimateSource));
+        SummaryOutput output;
+        try {
+            output = Objects.requireNonNull(
+                    summaryGenerator.summarize(summaryInput, cancellation),
+                    "summaryGenerator output");
+        } catch (JaException error) {
+            Duration elapsed = elapsedSince(startNanos);
+            if (error.errorCode() == JaErrorCode.CANCELLED) {
+                return CompactionOutcome.cancelled(error.getMessage(), Usage.ZERO, elapsed);
+            }
+            return CompactionOutcome.failed(error.getMessage(), Usage.ZERO, elapsed);
+        } catch (RuntimeException error) {
+            return CompactionOutcome.failed(
+                    error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage(),
+                    Usage.ZERO,
+                    elapsedSince(startNanos));
         }
 
-        long durationMillis = Math.max(0L, (System.nanoTime() - startNanos) / 1_000_000L);
+        if (cancellation.isCancelled()) {
+            return CompactionOutcome.cancelled(
+                    cancellation.reason(), output.usage(), elapsedSince(startNanos));
+        }
+
+        long tokensAfter = measureTokensAfter(output.summary(), plan.retainedEntries(), fixedRequestTokens);
+        Duration elapsed = elapsedSince(startNanos);
+        if (tokensAfter >= plan.tokensBefore()) {
+            // Preserve summary token usage even when the resulting summary yields no context savings.
+            return CompactionOutcome.skipped(
+                    CompactionOutcome.SkipReason.NO_TOKEN_GAIN, output.usage(), elapsed);
+        }
+
         CompactionDetails details = new CompactionDetails(
                 CompactionDetails.CURRENT_VERSION,
                 request.trigger().name(),
@@ -165,12 +149,12 @@ public final class DefaultCompactionStrategy implements CompactionStrategy {
                 plan.removedMessageCount(),
                 plan.retainedMessageCount(),
                 estimateSource.name(),
-                durationMillis,
+                elapsed.toMillis(),
                 request.customInstructions(),
                 output.usage());
         CompactionPayload payload = new CompactionPayload(
                 plan.firstKeptEntryId(), output.summary(), plan.tokensBefore(), tokensAfter, details);
-        return new CompactionResult.Applied(plan.firstKeptEntryId(), payload, request.trigger());
+        return CompactionOutcome.applied(payload, output.usage(), elapsed);
     }
 
     /** Derives the summary call input token budget, clamping cleanly for tiny test policies. */
@@ -207,86 +191,8 @@ public final class DefaultCompactionStrategy implements CompactionStrategy {
                 Math.addExact(Math.max(0L, fixedRequestTokens), summaryTokens), retainedTokens);
     }
 
-    /** Estimates current effective history tokens including prior summary and attachment metadata. */
-    private long estimateEffectiveTokens(SessionTree tree) {
-        ContextProjection.EffectiveHistory effective = contextProjection.effectiveHistory(tree);
-        long total = effective.latestCompaction() == null
-                ? 0L
-                : tokenEstimator.estimate(ContextProjection.formatSummaryMessage(
-                        effective.latestPayload().summary(), effective.latestCompaction().createdAt()));
-        for (SessionEntry entry : effective.effectiveEntries()) {
-            if (entry.type() != EntryType.MESSAGE) {
-                continue;
-            }
-            Message message = ContextProjection.decodePersistedMessage(entry.payload(), null, false);
-            total = Math.addExact(total, tokenEstimator.estimate(message));
-            total = Math.addExact(
-                    total, ContextProjection.estimateAttachmentTokens(entry, tokenEstimator));
-        }
-        return total;
-    }
-
-    /** Builds a {@link ContextUsage} snapshot for skipped compaction diagnostics. */
-    private ContextUsage measureUsage(
-            SessionTree tree,
-            ContextPolicy policy,
-            long fixedRequestTokens,
-            long currentEffectiveTokens,
-            EstimateSource estimateSource) {
-        ContextProjection.EffectiveHistory effective = contextProjection.effectiveHistory(tree);
-        long conversationTokens = effective.latestCompaction() == null
-                ? 0L
-                : tokenEstimator.estimate(ContextProjection.formatSummaryMessage(
-                        effective.latestPayload().summary(), effective.latestCompaction().createdAt()));
-        long toolObservationTokens = 0L;
-        long attachmentTokens = 0L;
-        for (SessionEntry entry : effective.effectiveEntries()) {
-            if (entry.type() != EntryType.MESSAGE) {
-                continue;
-            }
-            Message message = ContextProjection.decodePersistedMessage(entry.payload(), null, false);
-            long msgTokens = tokenEstimator.estimate(message);
-            long attachTokens = ContextProjection.estimateAttachmentTokens(entry, tokenEstimator);
-            attachmentTokens = Math.addExact(attachmentTokens, attachTokens);
-            if (message instanceof ToolResultMessage) {
-                toolObservationTokens = Math.addExact(toolObservationTokens, msgTokens);
-            } else {
-                conversationTokens = Math.addExact(conversationTokens, msgTokens);
-            }
-        }
-        long fixed = Math.max(0L, fixedRequestTokens);
-        long estimatedInput = Math.addExact(
-                Math.addExact(fixed, conversationTokens),
-                Math.addExact(toolObservationTokens, attachmentTokens));
-        long compactionCount = tree.activePath().stream()
-                .filter(entry -> entry.type() == EntryType.COMPACTION)
-                .count();
-        String latestId = effective.latestCompaction() == null
-                ? null
-                : effective.latestCompaction().id();
-        return new ContextUsage(
-                fixed,
-                0L,
-                0L,
-                conversationTokens,
-                toolObservationTokens,
-                attachmentTokens,
-                estimatedInput,
-                Math.max(0L, currentEffectiveTokens),
-                policy.inputLimitTokens(),
-                policy.triggerTokens(),
-                policy.targetTokens(),
-                policy.budget().contextWindowTokens(),
-                policy.budget().outputReserveTokens(),
-                estimateSource,
-                latestId,
-                compactionCount);
-    }
-
-    /** Converts the rich outcome back to the legacy optional payload contract. */
-    private static Optional<CompactionPayload> unwrap(CompactionResult result) {
-        return result instanceof CompactionResult.Applied applied
-                ? Optional.of(applied.payload())
-                : Optional.empty();
+    /** Computes non-negative elapsed duration from a monotonic start timestamp. */
+    private static Duration elapsedSince(long startNanos) {
+        return Duration.ofNanos(Math.max(0L, System.nanoTime() - startNanos));
     }
 }

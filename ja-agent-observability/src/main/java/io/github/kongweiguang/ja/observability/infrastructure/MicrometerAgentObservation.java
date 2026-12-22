@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.observability.infrastructure;
 
+import io.github.kongweiguang.ja.agent.domain.context.CompactionStatus;
+import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.observability.JaObservabilityOptions;
 import io.micrometer.observation.Observation;
 import io.micrometer.observation.ObservationRegistry;
@@ -11,12 +13,18 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Micrometer Observation tracing facade for agent runs, turns, model calls, tools, and approvals.
+ * Micrometer Observation tracing facade for agent runs, turns, model calls, tools, suspensions,
+ * and compactions with OpenTelemetry {@code gen_ai.*} semantic convention key-values.
  *
  * <p>Parent-child links are always set explicitly on each {@link Observation.Context}; this module
  * never opens scopes and never relies on {@code ThreadLocal} propagation, so observations remain
- * correct across virtual threads and asynchronous completion stages. Active segment observations
- * are stopped on suspension and a fresh segment linked to the prior segment is opened on resume.
+ * correct across virtual threads and asynchronous completion stages. Unbounded span attributes
+ * ({@code gen_ai.usage.input_tokens}, {@code gen_ai.usage.output_tokens},
+ * {@code gen_ai.tool.call.id}) are recorded exclusively as high-cardinality key-values so they
+ * never enter low-cardinality Meter tags.
+ *
+ * <p>This class intentionally contains zero OpenTelemetry API imports so Micrometer-only
+ * deployments work cleanly when {@code opentelemetry-api} is absent.
  *
  * @author kongweiguang
  */
@@ -33,6 +41,8 @@ public final class MicrometerAgentObservation {
     public static final String TOOL = "ja.agent.tool";
     /** Observation name for one approval request batch. */
     public static final String APPROVAL = "ja.agent.approval";
+    /** Observation name for one unified suspension batch. */
+    public static final String SUSPENSION = "ja.agent.suspension";
     /** Observation name for one context compaction attempt. */
     public static final String COMPACTION = "ja.agent.compaction";
 
@@ -91,7 +101,8 @@ public final class MicrometerAgentObservation {
     private Observation startObservation(
             String name,
             Observation parent,
-            Map<String, String> lowCardinalityKeyValues) {
+            Map<String, String> lowCardinalityKeyValues,
+            Map<String, String> highCardinalityKeyValues) {
         try {
             if (!isActive()) {
                 return null;
@@ -106,6 +117,11 @@ public final class MicrometerAgentObservation {
             if (lowCardinalityKeyValues != null) {
                 for (Map.Entry<String, String> entry : lowCardinalityKeyValues.entrySet()) {
                     observation.lowCardinalityKeyValue(entry.getKey(), entry.getValue());
+                }
+            }
+            if (highCardinalityKeyValues != null) {
+                for (Map.Entry<String, String> entry : highCardinalityKeyValues.entrySet()) {
+                    observation.highCardinalityKeyValue(entry.getKey(), entry.getValue());
                 }
             }
             observation.start();
@@ -131,22 +147,38 @@ public final class MicrometerAgentObservation {
         }
     }
 
-    /** Builds a small immutable key-value map for one model observation. */
+    /** Builds low-cardinality key-values for one model observation using OTel {@code gen_ai.*}. */
     private Map<String, String> modelKeyValues(
             String provider,
             String api,
             String model) {
+        String normalizedProvider = tags.provider(provider);
+        String normalizedApi = tags.api(api);
+        String normalizedModel = tags.model(model);
         Map<String, String> values = new HashMap<>();
-        values.put("provider", tags.provider(provider));
-        values.put("api", tags.api(api));
-        values.put("model", tags.model(model));
+        values.put("provider", normalizedProvider);
+        values.put("api", normalizedApi);
+        values.put("model", normalizedModel);
+        values.put(LowCardinalityTags.GEN_AI_SYSTEM, normalizedProvider);
+        values.put(LowCardinalityTags.GEN_AI_REQUEST_MODEL, normalizedModel);
+        values.put(LowCardinalityTags.GEN_AI_OPERATION_NAME, tags.operationName("chat"));
         return values;
     }
 
-    /** Builds a one-entry key-value map for one tool observation. */
+    /** Builds low-cardinality key-values for one tool observation using OTel {@code gen_ai.*}. */
     private Map<String, String> toolKeyValues(String toolName) {
+        String normalizedTool = tags.tool(toolName);
         Map<String, String> values = new HashMap<>();
-        values.put("tool", tags.tool(toolName));
+        values.put("tool", normalizedTool);
+        values.put(LowCardinalityTags.GEN_AI_TOOL_NAME, normalizedTool);
+        values.put(LowCardinalityTags.GEN_AI_OPERATION_NAME, tags.operationName("execute_tool"));
+        return values;
+    }
+
+    /** Builds low-cardinality key-values for a root run observation segment. */
+    private Map<String, String> runKeyValues() {
+        Map<String, String> values = new HashMap<>();
+        values.put(LowCardinalityTags.GEN_AI_OPERATION_NAME, tags.operationName("invoke_agent"));
         return values;
     }
 
@@ -162,7 +194,7 @@ public final class MicrometerAgentObservation {
         private Observation previousSegment;
         private Observation turnObservation;
         private Integer activeTurnIndex;
-        private Observation approvalObservation;
+        private Observation suspensionObservation;
         private Observation compactionObservation;
         private final Map<String, Observation> modelObservations = new HashMap<>();
         private final Map<String, Observation> toolObservations = new HashMap<>();
@@ -179,7 +211,7 @@ public final class MicrometerAgentObservation {
                         return;
                     }
                     previousSegment = null;
-                    runObservation = startObservation(RUN, null, null);
+                    runObservation = startObservation(RUN, null, runKeyValues(), null);
                 }
             } catch (Throwable failure) {
                 LOGGER.debug("Failed to start Ja run observation", failure);
@@ -197,7 +229,7 @@ public final class MicrometerAgentObservation {
                         stopObservation(turnObservation, null);
                     }
                     activeTurnIndex = turnIndex;
-                    turnObservation = startObservation(TURN, runObservation, null);
+                    turnObservation = startObservation(TURN, runObservation, null, null);
                 }
             } catch (Throwable failure) {
                 LOGGER.debug("Failed to start Ja turn observation", failure);
@@ -236,8 +268,8 @@ public final class MicrometerAgentObservation {
                         stopObservation(previous, null);
                     }
                     Observation parent = turnObservation != null ? turnObservation : runObservation;
-                    Observation observation =
-                            startObservation(MODEL, parent, modelKeyValues(provider, api, model));
+                    Observation observation = startObservation(
+                            MODEL, parent, modelKeyValues(provider, api, model), null);
                     if (observation != null) {
                         modelObservations.put(key, observation);
                     }
@@ -249,12 +281,41 @@ public final class MicrometerAgentObservation {
 
         /** Stops a model observation with its low-cardinality outcome. */
         public void onModelEnded(String key, String outcome) {
+            onModelEnded(key, outcome, null, null);
+        }
+
+        /**
+         * Stops a model observation attaching normalized finish reason as low-cardinality and token
+         * usage strictly as high-cardinality (span-only) key-values.
+         */
+        public void onModelEnded(String key, String outcome, String stopReason, Usage usage) {
             try {
                 synchronized (lock) {
                     if (key == null) {
                         return;
                     }
-                    stopObservation(modelObservations.remove(key), outcome);
+                    Observation observation = modelObservations.remove(key);
+                    if (observation == null || observation == Observation.NOOP) {
+                        return;
+                    }
+                    if (stopReason != null && !stopReason.isBlank()) {
+                        observation.lowCardinalityKeyValue(
+                                LowCardinalityTags.GEN_AI_RESPONSE_FINISH_REASONS,
+                                tags.finishReason(stopReason));
+                    }
+                    if (usage != null) {
+                        if (usage.inputTokens() > 0L) {
+                            observation.highCardinalityKeyValue(
+                                    LowCardinalityTags.GEN_AI_USAGE_INPUT_TOKENS,
+                                    Long.toString(usage.inputTokens()));
+                        }
+                        if (usage.outputTokens() > 0L) {
+                            observation.highCardinalityKeyValue(
+                                    LowCardinalityTags.GEN_AI_USAGE_OUTPUT_TOKENS,
+                                    Long.toString(usage.outputTokens()));
+                        }
+                    }
+                    stopObservation(observation, outcome);
                 }
             } catch (Throwable failure) {
                 LOGGER.debug("Failed to finish Ja model observation", failure);
@@ -269,8 +330,12 @@ public final class MicrometerAgentObservation {
                         return;
                     }
                     Observation parent = turnObservation != null ? turnObservation : runObservation;
-                    Observation observation =
-                            startObservation(TOOL, parent, toolKeyValues(toolName));
+                    Map<String, String> highCardinality = new HashMap<>();
+                    if (!toolCallId.isBlank()) {
+                        highCardinality.put(LowCardinalityTags.GEN_AI_TOOL_CALL_ID, toolCallId);
+                    }
+                    Observation observation = startObservation(
+                            TOOL, parent, toolKeyValues(toolName), highCardinality);
                     if (observation != null) {
                         toolObservations.put(toolCallId, observation);
                     }
@@ -294,18 +359,31 @@ public final class MicrometerAgentObservation {
             }
         }
 
-        /** Starts an approval observation, replacing any previous open approval span. */
+        /** Starts a suspension observation using the approval observation name for legacy callers. */
         public void onApprovalRequested() {
+            onSuspensionOpened(APPROVAL, "approval");
+        }
+
+        /** Starts a unified suspension observation replacing any prior open suspension span. */
+        public void onSuspensionOpened(String kind) {
+            onSuspensionOpened(SUSPENSION, kind);
+        }
+
+        /** Starts a suspension observation with a bounded low-cardinality kind attribute. */
+        private void onSuspensionOpened(String observationName, String kind) {
             try {
                 synchronized (lock) {
-                    if (approvalObservation != null) {
-                        stopObservation(approvalObservation, null);
+                    if (suspensionObservation != null) {
+                        stopObservation(suspensionObservation, null);
                     }
                     Observation parent = turnObservation != null ? turnObservation : runObservation;
-                    approvalObservation = startObservation(APPROVAL, parent, null);
+                    Map<String, String> values = new HashMap<>();
+                    values.put("kind", kind == null || kind.isBlank() ? LowCardinalityTags.OTHER : kind);
+                    suspensionObservation =
+                            startObservation(observationName, parent, values, null);
                 }
             } catch (Throwable failure) {
-                LOGGER.debug("Failed to start Ja approval observation", failure);
+                LOGGER.debug("Failed to start Ja suspension observation", failure);
             }
         }
 
@@ -319,7 +397,10 @@ public final class MicrometerAgentObservation {
                     Observation parent = turnObservation != null ? turnObservation : runObservation;
                     Map<String, String> values = new HashMap<>();
                     values.put("trigger", tags.compactionTrigger(trigger));
-                    compactionObservation = startObservation(COMPACTION, parent, values);
+                    values.put(
+                            LowCardinalityTags.GEN_AI_OPERATION_NAME,
+                            tags.operationName("compaction"));
+                    compactionObservation = startObservation(COMPACTION, parent, values, null);
                 }
             } catch (Throwable failure) {
                 LOGGER.debug("Failed to start Ja compaction observation", failure);
@@ -327,12 +408,15 @@ public final class MicrometerAgentObservation {
         }
 
         /**
-         * Closes the active compaction observation with bounded trigger, strategy, outcome, and
-         * optional recoverability attributes. Standalone completion events without a start are
-         * ignored safely.
+         * Closes the active compaction observation across all four statuses ({@code APPLIED},
+         * {@code SKIPPED}, {@code FAILED}, {@code CANCELLED}) with bounded trigger, strategy,
+         * outcome, and optional bounded skip reason.
          */
         public void onCompactionEnded(
-                String trigger, String strategy, String outcome, Boolean recoverable) {
+                String trigger,
+                String strategy,
+                CompactionStatus status,
+                String reason) {
             try {
                 synchronized (lock) {
                     Observation observation = compactionObservation;
@@ -343,8 +427,42 @@ public final class MicrometerAgentObservation {
                     observation.lowCardinalityKeyValue("trigger", tags.compactionTrigger(trigger));
                     observation.lowCardinalityKeyValue(
                             "strategy", tags.compactionStrategy(strategy));
+                    observation.lowCardinalityKeyValue("outcome", tags.compactionStatus(status));
+                    if (status == CompactionStatus.SKIPPED && reason != null && !reason.isBlank()) {
+                        observation.lowCardinalityKeyValue(
+                                "reason", tags.compactionSkipReason(reason));
+                    }
+                    observation.stop();
+                }
+            } catch (Throwable failure) {
+                LOGGER.debug("Failed to finish Ja compaction observation", failure);
+            }
+        }
+
+        /**
+         * Closes the active compaction observation with a string outcome and optional recoverability
+         * flag. Preserves all four compaction outcome states instead of collapsing unknown states.
+         */
+        public void onCompactionEnded(
+                String trigger, String strategy, String outcome, Boolean recoverable) {
+            try {
+                synchronized (lock) {
+                    Observation observation = compactionObservation;
+                    compactionObservation = null;
+                    if (observation == null || observation == Observation.NOOP) {
+                        return;
+                    }
+                    String normalizedOutcome = switch (outcome == null ? "" : outcome.toLowerCase(java.util.Locale.ROOT)) {
+                        case "applied" -> "applied";
+                        case "skipped" -> "skipped";
+                        case "failed" -> "failed";
+                        case "cancelled", "canceled" -> "cancelled";
+                        default -> LowCardinalityTags.OTHER;
+                    };
+                    observation.lowCardinalityKeyValue("trigger", tags.compactionTrigger(trigger));
                     observation.lowCardinalityKeyValue(
-                            "outcome", "failed".equals(outcome) ? "failed" : "applied");
+                            "strategy", tags.compactionStrategy(strategy));
+                    observation.lowCardinalityKeyValue("outcome", normalizedOutcome);
                     if (recoverable != null) {
                         observation.lowCardinalityKeyValue(
                                 "recoverable", Boolean.toString(recoverable));
@@ -387,9 +505,9 @@ public final class MicrometerAgentObservation {
                     }
                     Observation parent = previousSegment;
                     previousSegment = null;
-                    runObservation = startObservation(RUN, parent, null);
+                    runObservation = startObservation(RUN, parent, runKeyValues(), null);
                     if (activeTurnIndex != null) {
-                        turnObservation = startObservation(TURN, runObservation, null);
+                        turnObservation = startObservation(TURN, runObservation, null, null);
                     }
                 }
             } catch (Throwable failure) {
@@ -418,15 +536,15 @@ public final class MicrometerAgentObservation {
             }
         }
 
-        /** Stops and clears all open model, tool, approval, compaction, and turn child observations. */
+        /** Stops and clears all open model, tool, suspension, compaction, and turn child observations. */
         private void stopOpenChildren(String outcome) {
             if (compactionObservation != null) {
                 stopObservation(compactionObservation, outcome);
                 compactionObservation = null;
             }
-            if (approvalObservation != null) {
-                stopObservation(approvalObservation, outcome);
-                approvalObservation = null;
+            if (suspensionObservation != null) {
+                stopObservation(suspensionObservation, outcome);
+                suspensionObservation = null;
             }
             if (!modelObservations.isEmpty()) {
                 for (Observation observation : new ArrayList<>(modelObservations.values())) {

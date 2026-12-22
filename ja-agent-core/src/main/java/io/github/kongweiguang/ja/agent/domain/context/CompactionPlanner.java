@@ -172,7 +172,7 @@ public final class CompactionPlanner {
         }
 
         /** No compaction boundary should be appended. */
-        record NoPlan(CompactionResult.SkipReason reason) implements PlanOutcome {
+        record NoPlan(CompactionOutcome.SkipReason reason) implements PlanOutcome {
             /** Validates the non-null skip reason. */
             public NoPlan {
                 Objects.requireNonNull(reason, "reason");
@@ -209,29 +209,29 @@ public final class CompactionPlanner {
 
         long triggerTokens = policy.triggerTokens();
         if (trigger == CompactionTrigger.THRESHOLD && !policy.autoEnabled()) {
-            return new PlanOutcome.NoPlan(CompactionResult.SkipReason.DISABLED);
+            return new PlanOutcome.NoPlan(CompactionOutcome.SkipReason.DISABLED);
         }
         if (trigger == CompactionTrigger.THRESHOLD && currentEffectiveTokens < triggerTokens) {
-            return new PlanOutcome.NoPlan(CompactionResult.SkipReason.BELOW_THRESHOLD);
+            return new PlanOutcome.NoPlan(CompactionOutcome.SkipReason.BELOW_THRESHOLD);
         }
 
         List<SessionEntry> activePath = tree.activePath();
         if (!activePath.isEmpty()
                 && activePath.getLast().type() == EntryType.COMPACTION
                 && trigger != CompactionTrigger.OVERFLOW) {
-            return new PlanOutcome.NoPlan(CompactionResult.SkipReason.ALREADY_COMPACTED);
+            return new PlanOutcome.NoPlan(CompactionOutcome.SkipReason.ALREADY_COMPACTED);
         }
 
         ContextProjection.EffectiveHistory effective = contextProjection.effectiveHistory(tree);
         List<SessionEntry> effectiveEntries = effective.effectiveEntries();
         List<DecodedEntry> decoded = decodeEntries(effectiveEntries, estimator);
         if (decoded.isEmpty()) {
-            return new PlanOutcome.NoPlan(CompactionResult.SkipReason.NOTHING_TO_COMPACT);
+            return new PlanOutcome.NoPlan(CompactionOutcome.SkipReason.NOTHING_TO_COMPACT);
         }
 
         List<ContextGroup> groups = partitionGroups(decoded);
         if (groups.size() <= 1) {
-            return new PlanOutcome.NoPlan(CompactionResult.SkipReason.NOTHING_TO_COMPACT);
+            return new PlanOutcome.NoPlan(CompactionOutcome.SkipReason.NOTHING_TO_COMPACT);
         }
 
         CompactionPayload latestPayload = effective.latestPayload();
@@ -278,15 +278,15 @@ public final class CompactionPlanner {
 
         if (candidateCut < 0) {
             if (trigger == CompactionTrigger.MANUAL && effectiveMeasure < keepBudget) {
-                return new PlanOutcome.NoPlan(CompactionResult.SkipReason.NOTHING_TO_COMPACT);
+                return new PlanOutcome.NoPlan(CompactionOutcome.SkipReason.NOTHING_TO_COMPACT);
             }
-            return new PlanOutcome.NoPlan(CompactionResult.SkipReason.NO_SAFE_BOUNDARY);
+            return new PlanOutcome.NoPlan(CompactionOutcome.SkipReason.NO_SAFE_BOUNDARY);
         }
 
         Map<String, DecodedEntry> decodedById = indexDecoded(decoded);
         int safeCut = findSafeCutGroupIndex(groups, candidateCut, decodedById);
         if (safeCut <= 0 || safeCut >= groups.size()) {
-            return new PlanOutcome.NoPlan(CompactionResult.SkipReason.NO_SAFE_BOUNDARY);
+            return new PlanOutcome.NoPlan(CompactionOutcome.SkipReason.NO_SAFE_BOUNDARY);
         }
 
         String firstKeptEntryId = groups.get(safeCut).entries().getFirst().id();

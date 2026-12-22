@@ -8,21 +8,23 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolUpdateSink;
 import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
-import java.time.Duration;
+import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -126,143 +128,115 @@ class InitialContextSeedTest {
         assertEquals(JaErrorCode.INVALID_ARGUMENT, missingChild.errorCode());
     }
 
-    /** Verifies legacy session-id constructors and partition-aware SessionKey construction both work. */
+    /** Verifies ToolCallContext enforces partition alignment, correlation fields, and safe defaults. */
     @Test
-    void toolCallContextSupportsSessionKeyAndLegacySessionIdCallers() {
-        ToolCallContext legacy = new ToolCallContext("legacy-session", "run", "turn", "call", "tool");
-        assertEquals(SessionKey.of("legacy-session"), legacy.sessionKey());
-        assertEquals("legacy-session", legacy.sessionId());
-        assertEquals("run", legacy.runId());
-        assertEquals("turn", legacy.turnId());
-        assertEquals("call", legacy.toolCallId());
-        assertEquals("tool", legacy.toolName());
-        assertTrue(legacy.attributes().isEmpty());
+    void toolCallContextEnforcesPartitionAlignmentAndSafeDefaults() {
+        SessionKey sessionKey = new SessionKey("tenant-a", "user-a", "partitioned-session");
+        RunKey runKey = RunKey.of(sessionKey, "run-1");
+        ToolCallContext defaulted = new ToolCallContext(
+                sessionKey, runKey, "call-1", "exec-1", 0, null, null);
+        assertEquals(sessionKey, defaulted.sessionKey());
+        assertEquals(runKey, defaulted.runKey());
+        assertEquals("partitioned-session", defaulted.sessionId());
+        assertEquals("run-1", defaulted.runId());
+        assertEquals("call-1", defaulted.toolCallId());
+        assertEquals("exec-1", defaulted.executionKey());
+        assertEquals(0, defaulted.attempt());
+        assertEquals(CancellationToken.none(), defaulted.cancellation());
+        assertEquals(ToolUpdateSink.noop(), defaulted.updateSink());
+        assertDoesNotThrow(() -> defaulted.onUpdate(ToolResult.text("progress")));
+        assertThrows(NullPointerException.class, () -> defaulted.onUpdate(null));
 
-        Map<String, Object> originalAttributes = new HashMap<>();
-        originalAttributes.put("turnIndex", 2);
-        ToolCallContext withAttributes = new ToolCallContext(
-                "legacy-session", "run", "turn", "call", "tool", originalAttributes);
-        originalAttributes.put("mutated", true);
-        assertEquals(Map.of("turnIndex", 2), withAttributes.attributes());
-        assertEquals(SessionKey.of("legacy-session"), withAttributes.sessionKey());
+        AtomicReference<ToolResult> seen = new AtomicReference<>();
+        ToolCallContext wired = new ToolCallContext(
+                sessionKey, runKey, "call-1", "exec-1", 2, CancellationToken.none(), seen::set);
+        ToolResult update = ToolResult.text("step");
+        wired.onUpdate(update);
+        assertEquals(update, seen.get());
+
+        RunKey foreignRun = RunKey.of(new SessionKey("tenant-b", "user-a", "partitioned-session"), "run-1");
         assertThrows(
-                UnsupportedOperationException.class,
-                () -> withAttributes.attributes().put("new", "value"));
+                JaException.class,
+                () -> new ToolCallContext(sessionKey, foreignRun, "call-1", "exec-1", 0, null, null));
+        assertThrows(
+                JaException.class,
+                () -> new ToolCallContext(sessionKey, runKey, " ", "exec-1", 0, null, null));
+        assertThrows(
+                JaException.class,
+                () -> new ToolCallContext(sessionKey, runKey, "call-1", "", 0, null, null));
+        assertThrows(
+                JaException.class,
+                () -> new ToolCallContext(sessionKey, runKey, "call-1", "exec-1", -1, null, null));
         assertThrows(
                 NullPointerException.class,
-                () -> new ToolCallContext(
-                        "legacy-session", "run", "turn", "call", "tool", Map.of("null", null)));
-
-        SessionKey partitionedKey = new SessionKey("tenant-a", "user-a", "partitioned-session");
-        ToolCallContext partitioned = new ToolCallContext(
-                partitionedKey, "run", "turn", "call", "tool", Map.of("k", "v"));
-        assertEquals(partitionedKey, partitioned.sessionKey());
-        assertEquals("partitioned-session", partitioned.sessionId());
-        assertEquals(Map.of("k", "v"), partitioned.attributes());
-
-        ToolCallContext noAttributes =
-                new ToolCallContext(partitionedKey, "run", "turn", "call", "tool");
-        assertEquals(partitionedKey, noAttributes.sessionKey());
-        assertEquals("partitioned-session", noAttributes.sessionId());
-        assertTrue(noAttributes.attributes().isEmpty());
-        assertThrows(
-                NullPointerException.class,
-                () -> new ToolCallContext((SessionKey) null, "run", "turn", "call", "tool"));
+                () -> new ToolCallContext(null, runKey, "call-1", "exec-1", 0, null, null));
     }
 
-    /** Verifies child requests normalize background hints and child results validate required fields. */
+    /** Verifies child requests normalize optional metadata and child results validate required fields. */
     @Test
     void childRunRequestAndResultEnforceDomainInvariants() {
-        ChildRunRequest inheriting = ChildRunRequest.of("analyze slow queries");
+        ChildRunRequest<String> inheriting = ChildRunRequest.of("analyze slow queries");
         assertTrue(inheriting.inheritContext());
+        assertNull(inheriting.profileId());
         assertNull(inheriting.backgroundSummary());
+        assertNull(inheriting.output());
         assertEquals("analyze slow queries", text(inheriting.task()));
 
-        ChildRunRequest prepared = ChildRunRequest.of(UserMessage.text("prepared task"));
+        ChildRunRequest<String> prepared = ChildRunRequest.of(UserMessage.text("prepared task"));
         assertTrue(prepared.inheritContext());
         assertNull(prepared.backgroundSummary());
 
-        ChildRunRequest isolated = ChildRunRequest.isolated("isolated task");
+        ChildRunRequest<String> isolated = ChildRunRequest.isolated("isolated task");
         assertFalse(isolated.inheritContext());
         assertNull(isolated.backgroundSummary());
         assertEquals("isolated task", text(isolated.task()));
 
-        ChildRunRequest normalized =
-                new ChildRunRequest(UserMessage.text("task"), "  keep this hint  ", true);
-        assertEquals("keep this hint", normalized.backgroundSummary());
-        ChildRunRequest blankSummary =
-                new ChildRunRequest(UserMessage.text("task"), "   \t ", true);
-        assertNull(blankSummary.backgroundSummary());
-        assertThrows(NullPointerException.class, () -> new ChildRunRequest(null, null, true));
+        ChildRunRequest<String> withProfile = ChildRunRequest.withProfile("worker", "run task");
+        assertEquals("worker", withProfile.profileId());
+        assertTrue(withProfile.inheritContext());
+        assertThrows(JaException.class, () -> ChildRunRequest.withProfile(" ", "task"));
 
-        ChildRunResult result = new ChildRunResult(
-                SessionKey.of("child-session"),
-                "run-parent",
-                "run-child",
+        ChildRunRequest<String> normalized =
+                new ChildRunRequest<>("  worker  ", UserMessage.text("task"), "  keep this hint  ", true, null);
+        assertEquals("worker", normalized.profileId());
+        assertEquals("keep this hint", normalized.backgroundSummary());
+        ChildRunRequest<String> blankSummary =
+                new ChildRunRequest<>("   ", UserMessage.text("task"), "   \t ", true, null);
+        assertNull(blankSummary.profileId());
+        assertNull(blankSummary.backgroundSummary());
+        assertThrows(NullPointerException.class, () -> new ChildRunRequest<>(null, null, null, true, null));
+
+        RunKey childKey = RunKey.of(SessionKey.of("child-session"), "run-child");
+        ChildRunResult<String> result = new ChildRunResult<>(
+                childKey,
                 RunState.COMPLETED,
+                "done",
+                "value",
+                null,
+                null);
+        assertEquals(childKey, result.childRunKey());
+        assertEquals(RunState.COMPLETED, result.terminalState());
+        assertTrue(result.isSucceeded());
+        assertEquals("done", result.summaryText());
+        assertEquals("value", result.value());
+        assertEquals(Usage.ZERO, result.usage());
+        assertNull(result.failure());
+
+        ChildRunResult<String> failed = new ChildRunResult<>(
+                childKey,
+                RunState.FAILED,
+                null,
                 null,
                 Usage.ZERO,
-                2,
-                Duration.ofSeconds(3),
-                null);
-        assertEquals("child-session", result.childSessionKey().sessionId());
-        assertEquals("run-parent", result.parentRunId());
-        assertEquals("run-child", result.childRunId());
-        assertEquals(RunState.COMPLETED, result.state());
-        assertNull(result.finalMessage());
-        assertEquals(Usage.ZERO, result.totalUsage());
-        assertEquals(2, result.turns());
-        assertEquals(Duration.ofSeconds(3), result.duration());
-        assertNull(result.errorMessage());
+                JaException.internalError("boom", null));
+        assertFalse(failed.isSucceeded());
 
         assertThrows(
-                JaException.class,
-                () -> new ChildRunResult(
-                        SessionKey.of("child-session"),
-                        " ",
-                        "run-child",
-                        RunState.COMPLETED,
-                        null,
-                        Usage.ZERO,
-                        0,
-                        Duration.ZERO,
-                        null));
-        assertThrows(
-                JaException.class,
-                () -> new ChildRunResult(
-                        SessionKey.of("child-session"),
-                        "run-parent",
-                        " ",
-                        RunState.COMPLETED,
-                        null,
-                        Usage.ZERO,
-                        0,
-                        Duration.ZERO,
-                        null));
-        assertThrows(
-                JaException.class,
-                () -> new ChildRunResult(
-                        SessionKey.of("child-session"),
-                        "run-parent",
-                        "run-child",
-                        RunState.COMPLETED,
-                        null,
-                        Usage.ZERO,
-                        -1,
-                        Duration.ZERO,
-                        null));
+                NullPointerException.class,
+                () -> new ChildRunResult<>(null, RunState.COMPLETED, null, null, Usage.ZERO, null));
         assertThrows(
                 NullPointerException.class,
-                () -> new ChildRunResult(
-                        SessionKey.of("child-session"),
-                        "run-parent",
-                        "run-child",
-                        RunState.COMPLETED,
-                        null,
-                        null,
-                        0,
-                        Duration.ZERO,
-                        null));
+                () -> new ChildRunResult<>(childKey, null, null, null, Usage.ZERO, null));
     }
 
     /** Creates a valid seed for target-session validation tests. */

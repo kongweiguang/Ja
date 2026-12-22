@@ -8,8 +8,12 @@ import io.github.kongweiguang.ja.agent.domain.context.EstimateSource;
 import io.github.kongweiguang.ja.agent.domain.context.ObservationPruner;
 import io.github.kongweiguang.ja.agent.domain.context.PromptSection;
 import io.github.kongweiguang.ja.agent.domain.context.TokenEstimator;
+import io.github.kongweiguang.ja.agent.domain.session.AttachmentResolver;
+import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
 import io.github.kongweiguang.ja.agent.domain.session.EntryType;
+import io.github.kongweiguang.ja.agent.domain.session.MessageCodec;
 import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
+import io.github.kongweiguang.ja.agent.domain.session.SessionReadView;
 import io.github.kongweiguang.ja.agent.domain.session.SessionTree;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
@@ -22,6 +26,7 @@ import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
 import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
+import io.github.kongweiguang.ja.ai.domain.model.ResponseFormat;
 import io.github.kongweiguang.ja.ai.domain.model.SystemMessage;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.ThinkingContent;
@@ -33,6 +38,9 @@ import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -48,7 +56,7 @@ import java.util.concurrent.atomic.AtomicReference;
  *
  * @author kongweiguang
  */
-final class ContextManager {
+public final class ContextManager {
     private static final double MIN_CALIBRATION_RATIO = 1.0;
     private static final double MAX_CALIBRATION_RATIO = 2.5;
     private static final double CALIBRATION_EMA_ALPHA = 0.3;
@@ -67,7 +75,7 @@ final class ContextManager {
     /**
      * Last observed provider prompt token count tied to a specific request shape and history tip.
      */
-    record UsageAnchor(
+    public record UsageAnchor(
             String modelKey,
             String requestFingerprint,
             String coveredEntryId,
@@ -80,7 +88,7 @@ final class ContextManager {
      * Request metadata captured immediately before calling a provider so usage recorded on return
      * binds to the exact prompt, tools, and history prefix that were measured.
      */
-    record AnchorBasis(
+    public record AnchorBasis(
             String requestFingerprint,
             String coveredEntryId,
             long coveredEntryCount,
@@ -89,7 +97,7 @@ final class ContextManager {
     }
 
     /** Outcome of a request-local Tier-1 observation pruning pass. */
-    record PruneStep(
+    public record PruneStep(
             List<Message> messages,
             ContextUsage usage,
             int prunedCount,
@@ -97,23 +105,54 @@ final class ContextManager {
     }
 
     /** Creates a manager backed by the runtime's configured token estimator. */
-    ContextManager(TokenEstimator estimator) {
+    public ContextManager(TokenEstimator estimator) {
         this.estimator = Objects.requireNonNull(estimator, "estimator");
     }
 
     /** Clears any cached provider anchor after branching or committing a compaction boundary. */
-    void invalidateAnchor() {
+    public void invalidateAnchor() {
         usageAnchor.set(null);
     }
 
     /** Returns the current provider usage anchor for diagnostics and tests. */
-    UsageAnchor usageAnchor() {
+    public UsageAnchor usageAnchor() {
         return usageAnchor.get();
     }
 
     /** Returns the current bounded self-calibration factor in {@code [1.0, 2.5]}. */
-    double calibrationRatio() {
+    public double calibrationRatio() {
         return calibrationRatio.get();
+    }
+
+    /**
+     * Projects a consistent {@link SessionReadView} into provider-ready messages without loading
+     * the full session tree.
+     */
+    public static List<Message> project(SessionReadView readView) {
+        return project(readView, null);
+    }
+
+    /**
+     * Projects a consistent {@link SessionReadView} into provider-ready messages using its
+     * compaction boundary and active-path slice without calling {@code readTree()}.
+     *
+     * <p>Reuses {@link ContextProjection#formatSummaryMessage(String, Instant)} and
+     * {@link ContextProjection#closeToolPairs(List)} while sanitizing historical invalid tool calls
+     * so replayed malformed arguments cannot poison subsequent provider requests.
+     */
+    public static List<Message> project(SessionReadView readView, AttachmentResolver resolver) {
+        Objects.requireNonNull(readView, "readView");
+        List<Message> messages = new ArrayList<>();
+        if (readView.boundary() != null) {
+            messages.add(ContextProjection.formatSummaryMessage(
+                    readView.boundary().summary(), boundaryTimestamp(readView)));
+        }
+        for (SessionEntry entry : readView.activeEntries()) {
+            if (entry.type() == EntryType.MESSAGE) {
+                messages.add(MessageCodec.fromJson(entry.payload(), resolver));
+            }
+        }
+        return ContextProjection.closeToolPairs(sanitizeInvalidToolCallsForReplay(messages));
     }
 
     /**
@@ -131,7 +170,7 @@ final class ContextManager {
      *     messages are decoded without resolving attachments
      * @return immutable context usage snapshot
      */
-    ContextUsage measure(
+    public ContextUsage measure(
             SessionTree tree,
             ContextPolicy policy,
             ModelRef model,
@@ -140,21 +179,149 @@ final class ContextManager {
             List<ToolDefinition> tools,
             long responseSchemaTokens,
             List<Message> transformedMessages) {
+        return measure(
+                tree,
+                policy,
+                model,
+                systemPrompt,
+                null,
+                promptSections,
+                tools,
+                null,
+                responseSchemaTokens,
+                transformedMessages);
+    }
+
+    /**
+     * Measures full request context usage including volatile dynamic context and structured output
+     * format metadata against a full {@link SessionTree}.
+     */
+    public ContextUsage measure(
+            SessionTree tree,
+            ContextPolicy policy,
+            ModelRef model,
+            String systemPrompt,
+            String dynamicContextPrompt,
+            List<PromptSection> promptSections,
+            List<ToolDefinition> tools,
+            ResponseFormat responseFormat,
+            long responseSchemaTokens,
+            List<Message> transformedMessages) {
         Objects.requireNonNull(tree, "tree");
+        ContextProjection.EffectiveHistory effective = projection.effectiveHistory(tree);
+        String latestCompactionId = effective.latestCompaction() == null
+                ? null
+                : effective.latestCompaction().id();
+        Instant boundaryTime = effective.latestCompaction() == null
+                ? null
+                : effective.latestCompaction().createdAt();
+        return measureInternal(
+                effective.latestPayload(),
+                boundaryTime,
+                effective.effectiveEntries(),
+                latestCompactionId,
+                countCompactions(tree),
+                policy,
+                model,
+                systemPrompt,
+                dynamicContextPrompt,
+                promptSections,
+                tools,
+                responseFormat,
+                responseSchemaTokens,
+                transformedMessages);
+    }
+
+    /**
+     * Measures full request context usage from a single-transaction {@link SessionReadView} without
+     * loading inactive branches or calling {@code readTree()}.
+     */
+    public ContextUsage measure(
+            SessionReadView readView,
+            ContextPolicy policy,
+            ModelRef model,
+            String systemPrompt,
+            List<PromptSection> promptSections,
+            List<ToolDefinition> tools,
+            long responseSchemaTokens,
+            List<Message> transformedMessages) {
+        return measure(
+                readView,
+                policy,
+                model,
+                systemPrompt,
+                null,
+                promptSections,
+                tools,
+                null,
+                responseSchemaTokens,
+                transformedMessages);
+    }
+
+    /**
+     * Measures full request context usage from a {@link SessionReadView} including volatile dynamic
+     * context and structured output format metadata.
+     */
+    public ContextUsage measure(
+            SessionReadView readView,
+            ContextPolicy policy,
+            ModelRef model,
+            String systemPrompt,
+            String dynamicContextPrompt,
+            List<PromptSection> promptSections,
+            List<ToolDefinition> tools,
+            ResponseFormat responseFormat,
+            long responseSchemaTokens,
+            List<Message> transformedMessages) {
+        Objects.requireNonNull(readView, "readView");
+        List<SessionEntry> entries = readView.activeEntries();
+        CompactionPayload boundary = readView.boundary();
+        Instant boundaryTime = boundary == null ? null : boundaryTimestamp(readView);
+        long compactions = countCompactions(entries) + (boundary == null ? 0L : 1L);
+        return measureInternal(
+                boundary,
+                boundaryTime,
+                entries,
+                latestCompactionId(readView),
+                compactions,
+                policy,
+                model,
+                systemPrompt,
+                dynamicContextPrompt,
+                promptSections,
+                tools,
+                responseFormat,
+                responseSchemaTokens,
+                transformedMessages);
+    }
+
+    /**
+     * Shared measurement routine so tree-backed and active-path read-view accounting stay aligned
+     * on token breakdowns, fingerprint invalidation, and provider usage-anchor calibration.
+     */
+    private ContextUsage measureInternal(
+            CompactionPayload boundary,
+            Instant boundaryTimestamp,
+            List<SessionEntry> effectiveEntries,
+            String latestCompactionId,
+            long compactionCount,
+            ContextPolicy policy,
+            ModelRef model,
+            String systemPrompt,
+            String dynamicContextPrompt,
+            List<PromptSection> promptSections,
+            List<ToolDefinition> tools,
+            ResponseFormat responseFormat,
+            long responseSchemaTokens,
+            List<Message> transformedMessages) {
         Objects.requireNonNull(policy, "policy");
         Objects.requireNonNull(model, "model");
         Objects.requireNonNull(promptSections, "promptSections");
         Objects.requireNonNull(tools, "tools");
 
-        long systemTokens = estimateSystemTokens(systemPrompt, promptSections);
+        long systemTokens = estimateSystemTokens(systemPrompt, dynamicContextPrompt, promptSections);
         long toolSchemaTokens = estimateToolSchemaTokens(tools);
         long safeResponseSchemaTokens = Math.max(0L, responseSchemaTokens);
-        ContextProjection.EffectiveHistory effective = projection.effectiveHistory(tree);
-        List<SessionEntry> effectiveEntries = effective.effectiveEntries();
-        String latestCompactionId = effective.latestCompaction() == null
-                ? null
-                : effective.latestCompaction().id();
-        long compactionCount = countCompactions(tree);
 
         long attachmentTokens = 0L;
         for (SessionEntry entry : effectiveEntries) {
@@ -164,7 +331,7 @@ final class ContextManager {
 
         long[] textBreakdown = transformedMessages != null
                 ? measureMessageList(transformedMessages)
-                : measureEntries(effective);
+                : measureEntries(boundary, boundaryTimestamp, effectiveEntries);
         long conversationTokens = textBreakdown[0];
         long toolObservationTokens = textBreakdown[1];
 
@@ -173,7 +340,12 @@ final class ContextManager {
                 safeAdd(safeAdd(conversationTokens, toolObservationTokens), attachmentTokens));
 
         String fingerprint = requestFingerprint(
-                systemPrompt, promptSections, tools, safeResponseSchemaTokens);
+                systemPrompt,
+                dynamicContextPrompt,
+                promptSections,
+                tools,
+                responseFormat,
+                safeResponseSchemaTokens);
         UsageAnchor anchor = usageAnchor.get();
         long effectiveInputTokens;
         EstimateSource source;
@@ -220,7 +392,7 @@ final class ContextManager {
      * <p>Compacting history cannot shrink system prompts, tool schemas, or output schemas, so
      * rejecting early avoids wasted summarization calls and surfaces an actionable breakdown.
      */
-    void assertFixedOverheadWithinBudget(ContextUsage usage, ContextPolicy policy) {
+    public void assertFixedOverheadWithinBudget(ContextUsage usage, ContextPolicy policy) {
         Objects.requireNonNull(usage, "usage");
         Objects.requireNonNull(policy, "policy");
         long fixed = safeAdd(
@@ -238,37 +410,133 @@ final class ContextManager {
     }
 
     /** Computes the sum of non-compactable system, prompt-section, tool, and output-schema tokens. */
-    long fixedRequestTokens(
+    public long fixedRequestTokens(
             String systemPrompt,
             List<PromptSection> promptSections,
             List<ToolDefinition> tools,
             long responseSchemaTokens) {
-        long systemTokens = estimateSystemTokens(systemPrompt, promptSections);
+        long systemTokens = estimateSystemTokens(systemPrompt, null, promptSections);
         long toolSchemaTokens = estimateToolSchemaTokens(tools);
         return safeAdd(safeAdd(systemTokens, toolSchemaTokens), Math.max(0L, responseSchemaTokens));
     }
 
     /** Captures an anchor basis describing the exact tree prefix and request shape sent upstream. */
-    AnchorBasis captureAnchorBasis(
+    public AnchorBasis captureAnchorBasis(
             SessionTree tree,
             String systemPrompt,
             List<PromptSection> promptSections,
             List<ToolDefinition> tools,
             long responseSchemaTokens,
             long rawEstimatedInputTokens) {
+        return captureAnchorBasis(
+                tree,
+                systemPrompt,
+                null,
+                promptSections,
+                tools,
+                null,
+                responseSchemaTokens,
+                rawEstimatedInputTokens);
+    }
+
+    /**
+     * Captures an anchor basis over a {@link SessionTree} including dynamic context and structured
+     * output format so calibration binds to the exact outbound shape.
+     */
+    public AnchorBasis captureAnchorBasis(
+            SessionTree tree,
+            String systemPrompt,
+            String dynamicContextPrompt,
+            List<PromptSection> promptSections,
+            List<ToolDefinition> tools,
+            ResponseFormat responseFormat,
+            long responseSchemaTokens,
+            long rawEstimatedInputTokens) {
         Objects.requireNonNull(tree, "tree");
-        Objects.requireNonNull(promptSections, "promptSections");
-        Objects.requireNonNull(tools, "tools");
         ContextProjection.EffectiveHistory effective = projection.effectiveHistory(tree);
-        List<SessionEntry> effectiveEntries = effective.effectiveEntries();
-        String coveredEntryId = effectiveEntries.isEmpty()
-                ? null
-                : effectiveEntries.getLast().id();
         String latestCompactionId = effective.latestCompaction() == null
                 ? null
                 : effective.latestCompaction().id();
+        return buildAnchorBasis(
+                effective.effectiveEntries(),
+                latestCompactionId,
+                systemPrompt,
+                dynamicContextPrompt,
+                promptSections,
+                tools,
+                responseFormat,
+                responseSchemaTokens,
+                rawEstimatedInputTokens);
+    }
+
+    /** Captures an anchor basis directly from a consistent {@link SessionReadView}. */
+    public AnchorBasis captureAnchorBasis(
+            SessionReadView readView,
+            String systemPrompt,
+            List<PromptSection> promptSections,
+            List<ToolDefinition> tools,
+            long responseSchemaTokens,
+            long rawEstimatedInputTokens) {
+        return captureAnchorBasis(
+                readView,
+                systemPrompt,
+                null,
+                promptSections,
+                tools,
+                null,
+                responseSchemaTokens,
+                rawEstimatedInputTokens);
+    }
+
+    /**
+     * Captures an anchor basis from a {@link SessionReadView} including dynamic context and
+     * structured output format metadata without calling {@code readTree()}.
+     */
+    public AnchorBasis captureAnchorBasis(
+            SessionReadView readView,
+            String systemPrompt,
+            String dynamicContextPrompt,
+            List<PromptSection> promptSections,
+            List<ToolDefinition> tools,
+            ResponseFormat responseFormat,
+            long responseSchemaTokens,
+            long rawEstimatedInputTokens) {
+        Objects.requireNonNull(readView, "readView");
+        return buildAnchorBasis(
+                readView.activeEntries(),
+                latestCompactionId(readView),
+                systemPrompt,
+                dynamicContextPrompt,
+                promptSections,
+                tools,
+                responseFormat,
+                responseSchemaTokens,
+                rawEstimatedInputTokens);
+    }
+
+    /** Builds an immutable anchor basis from already-resolved effective entries and request shape. */
+    private static AnchorBasis buildAnchorBasis(
+            List<SessionEntry> effectiveEntries,
+            String latestCompactionId,
+            String systemPrompt,
+            String dynamicContextPrompt,
+            List<PromptSection> promptSections,
+            List<ToolDefinition> tools,
+            ResponseFormat responseFormat,
+            long responseSchemaTokens,
+            long rawEstimatedInputTokens) {
+        Objects.requireNonNull(promptSections, "promptSections");
+        Objects.requireNonNull(tools, "tools");
+        String coveredEntryId = effectiveEntries.isEmpty()
+                ? null
+                : effectiveEntries.getLast().id();
         String fingerprint = requestFingerprint(
-                systemPrompt, promptSections, tools, Math.max(0L, responseSchemaTokens));
+                systemPrompt,
+                dynamicContextPrompt,
+                promptSections,
+                tools,
+                responseFormat,
+                Math.max(0L, responseSchemaTokens));
         return new AnchorBasis(
                 fingerprint,
                 coveredEntryId,
@@ -281,7 +549,7 @@ final class ContextManager {
      * Records normalized provider prompt tokens and updates the bounded calibration ratio when the
      * local sample is large enough to avoid small-sample noise.
      */
-    void recordProviderUsage(
+    public void recordProviderUsage(
             ModelRef model,
             String api,
             String requestFingerprint,
@@ -322,7 +590,7 @@ final class ContextManager {
     }
 
     /** Records provider usage directly from a pre-captured {@link AnchorBasis}. */
-    void recordProviderUsage(AnchorBasis basis, ModelRef model, String api, Usage usage) {
+    public void recordProviderUsage(AnchorBasis basis, ModelRef model, String api, Usage usage) {
         Objects.requireNonNull(basis, "basis");
         recordProviderUsage(
                 model,
@@ -341,7 +609,7 @@ final class ContextManager {
      * <p>Pruning never mutates durable session history; it only shrinks stale tool observations
      * inside the outbound request copy to avoid unnecessary Tier-2 summarization calls.
      */
-    PruneStep pruneObservationsIfNeeded(
+    public PruneStep pruneObservationsIfNeeded(
             List<Message> messages, ContextUsage usage, ContextPolicy policy) {
         return pruneObservationsIfNeeded(
                 messages,
@@ -352,7 +620,7 @@ final class ContextManager {
     }
 
     /** Applies request-local Tier-1 pruning with explicit protection and preview bounds. */
-    PruneStep pruneObservationsIfNeeded(
+    public PruneStep pruneObservationsIfNeeded(
             List<Message> messages,
             ContextUsage usage,
             ContextPolicy policy,
@@ -391,29 +659,109 @@ final class ContextManager {
     }
 
     /** Computes a stable SHA-256 fingerprint over system prompt, sections, tools, and schema size. */
-    static String requestFingerprint(
+    public static String requestFingerprint(
             String systemPrompt,
             List<PromptSection> promptSections,
             List<ToolDefinition> tools,
             long responseSchemaTokens) {
+        return requestFingerprint(systemPrompt, null, promptSections, tools, null, responseSchemaTokens);
+    }
+
+    /**
+     * Computes a deterministic SHA-256 fingerprint over stable and dynamic prompts, sorted prompt
+     * sections, sorted tool definitions, structured output schema, and schema token estimate so
+     * usage-anchor calibration invalidates whenever any request-shaping input changes.
+     */
+    public static String requestFingerprint(
+            String systemPrompt,
+            String dynamicContextPrompt,
+            List<PromptSection> promptSections,
+            List<ToolDefinition> tools,
+            ResponseFormat responseFormat,
+            long responseSchemaTokens) {
+        return computeFingerprint(
+                null,
+                systemPrompt,
+                dynamicContextPrompt,
+                promptSections,
+                tools,
+                responseFormat,
+                responseSchemaTokens);
+    }
+
+    /**
+     * Computes a deterministic SHA-256 fingerprint including the selected {@link ModelRef} so
+     * planned request identities change whenever the model, prompts, tools, or output schema change.
+     */
+    public static String requestFingerprint(
+            ModelRef model,
+            String systemPrompt,
+            String dynamicContextPrompt,
+            List<PromptSection> promptSections,
+            List<ToolDefinition> tools,
+            ResponseFormat responseFormat,
+            long responseSchemaTokens) {
+        Objects.requireNonNull(model, "model");
+        return computeFingerprint(
+                model,
+                systemPrompt,
+                dynamicContextPrompt,
+                promptSections,
+                tools,
+                responseFormat,
+                responseSchemaTokens);
+    }
+
+    /** Shared length-prefixed SHA-256 fingerprint computation with deterministic ordering. */
+    private static String computeFingerprint(
+            ModelRef model,
+            String systemPrompt,
+            String dynamicContextPrompt,
+            List<PromptSection> promptSections,
+            List<ToolDefinition> tools,
+            ResponseFormat responseFormat,
+            long responseSchemaTokens) {
+        Objects.requireNonNull(promptSections, "promptSections");
+        Objects.requireNonNull(tools, "tools");
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            if (model != null) {
+                updateLengthPrefixed(digest, modelKey(model));
+                digest.update((byte) '|');
+            }
             updateLengthPrefixed(digest, systemPrompt == null ? "" : systemPrompt);
             digest.update((byte) '|');
-            for (PromptSection section : promptSections) {
+            updateLengthPrefixed(digest, dynamicContextPrompt == null ? "" : dynamicContextPrompt);
+            digest.update((byte) '|');
+            List<PromptSection> sortedSections = new ArrayList<>(promptSections);
+            sortedSections.sort(Comparator.comparingInt(PromptSection::order)
+                    .thenComparing(PromptSection::name));
+            for (PromptSection section : sortedSections) {
                 updateLengthPrefixed(digest, section.name());
                 updateLengthPrefixed(digest, Integer.toString(section.order()));
                 updateLengthPrefixed(digest, section.content());
             }
             digest.update((byte) '|');
-            for (ToolDefinition tool : tools) {
+            List<ToolDefinition> sortedTools = new ArrayList<>(tools);
+            sortedTools.sort(Comparator.comparing(ToolDefinition::name));
+            for (ToolDefinition tool : sortedTools) {
+                String parameters = tool.parameters().toString();
                 updateLengthPrefixed(digest, tool.name());
                 updateLengthPrefixed(digest, tool.description() == null ? "" : tool.description());
-                updateLengthPrefixed(digest, Integer.toString(tool.parameters().toString().length()));
-                updateLengthPrefixed(digest, tool.parameters().toString());
+                updateLengthPrefixed(digest, Integer.toString(parameters.length()));
+                updateLengthPrefixed(digest, parameters);
             }
             digest.update((byte) '|');
-            updateLengthPrefixed(digest, Long.toString(responseSchemaTokens));
+            if (responseFormat == null) {
+                updateLengthPrefixed(digest, "null");
+            } else {
+                String schema = responseFormat.schema().toString();
+                updateLengthPrefixed(digest, responseFormat.name());
+                updateLengthPrefixed(digest, Boolean.toString(responseFormat.strict()));
+                updateLengthPrefixed(digest, schema);
+            }
+            digest.update((byte) '|');
+            updateLengthPrefixed(digest, Long.toString(Math.max(0L, responseSchemaTokens)));
             return HexFormat.of().formatHex(digest.digest());
         } catch (NoSuchAlgorithmException error) {
             throw JaException.internalError("SHA-256 is unavailable", error);
@@ -421,14 +769,19 @@ final class ContextManager {
     }
 
     /** Returns the canonical key combining provider, API protocol, and model name. */
-    static String modelKey(ModelRef model) {
+    public static String modelKey(ModelRef model) {
         return model.provider() + ":" + model.api() + ":" + model.model();
     }
 
     /** Counts compaction boundary entries along the active path. */
-    static int countCompactions(SessionTree tree) {
+    public static int countCompactions(SessionTree tree) {
+        return countCompactions(tree.activePath());
+    }
+
+    /** Counts compaction boundary entries within an ordered entry slice. */
+    public static int countCompactions(List<SessionEntry> entries) {
         int count = 0;
-        for (SessionEntry entry : tree.activePath()) {
+        for (SessionEntry entry : entries) {
             if (entry.type() == EntryType.COMPACTION) {
                 count++;
             }
@@ -436,11 +789,15 @@ final class ContextManager {
         return count;
     }
 
-    /** Estimates tokens consumed by the base system prompt and all ordered prompt sections. */
-    private long estimateSystemTokens(String systemPrompt, List<PromptSection> promptSections) {
+    /** Estimates tokens consumed by stable system instructions, dynamic context, and sections. */
+    private long estimateSystemTokens(
+            String systemPrompt, String dynamicContextPrompt, List<PromptSection> promptSections) {
         long tokens = 0L;
         if (systemPrompt != null && !systemPrompt.isBlank()) {
             tokens = safeAdd(tokens, estimator.estimateText(systemPrompt) + MESSAGE_OVERHEAD);
+        }
+        if (dynamicContextPrompt != null && !dynamicContextPrompt.isBlank()) {
+            tokens = safeAdd(tokens, estimator.estimateText(dynamicContextPrompt) + MESSAGE_OVERHEAD);
         }
         for (PromptSection section : promptSections) {
             tokens = safeAdd(tokens, estimator.estimateText(section.name()));
@@ -476,15 +833,18 @@ final class ContextManager {
     }
 
     /** Splits effective history entries into conversation vs. tool-observation tokens without I/O. */
-    private long[] measureEntries(ContextProjection.EffectiveHistory effective) {
+    private long[] measureEntries(
+            CompactionPayload boundary,
+            Instant boundaryTimestamp,
+            List<SessionEntry> effectiveEntries) {
         long conversation = 0L;
         long toolObservations = 0L;
-        if (effective.latestPayload() != null) {
-            Message summary = ContextProjection.formatSummaryMessage(
-                    effective.latestPayload().summary(), effective.latestCompaction().createdAt());
+        if (boundary != null) {
+            Instant timestamp = boundaryTimestamp == null ? Instant.EPOCH : boundaryTimestamp;
+            Message summary = ContextProjection.formatSummaryMessage(boundary.summary(), timestamp);
             conversation = safeAdd(conversation, estimateMessageWithoutAttachments(summary));
         }
-        for (SessionEntry entry : effective.effectiveEntries()) {
+        for (SessionEntry entry : effectiveEntries) {
             if (entry.type() != EntryType.MESSAGE) {
                 continue;
             }
@@ -495,6 +855,90 @@ final class ContextManager {
             }
         }
         return new long[]{conversation, toolObservations};
+    }
+
+    /** Resolves a deterministic compaction identifier for a {@link SessionReadView}. */
+    private static String latestCompactionId(SessionReadView readView) {
+        List<SessionEntry> entries = readView.activeEntries();
+        for (int index = entries.size() - 1; index >= 0; index--) {
+            SessionEntry entry = entries.get(index);
+            if (entry.type() == EntryType.COMPACTION) {
+                return entry.id();
+            }
+        }
+        CompactionPayload boundary = readView.boundary();
+        return boundary == null ? null : boundaryKey(boundary);
+    }
+
+    /** Derives a collision-resistant key from a boundary payload so anchor invalidation tracks edits. */
+    private static String boundaryKey(CompactionPayload boundary) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            updateLengthPrefixed(digest, boundary.firstKeptEntryId());
+            digest.update((byte) '|');
+            updateLengthPrefixed(digest, boundary.summary());
+            digest.update((byte) '|');
+            updateLengthPrefixed(digest, Long.toString(boundary.tokensBefore()));
+            digest.update((byte) '|');
+            updateLengthPrefixed(digest, Long.toString(boundary.tokensAfter()));
+            return "boundary:" + HexFormat.of().formatHex(digest.digest());
+        } catch (NoSuchAlgorithmException error) {
+            throw JaException.internalError("SHA-256 is unavailable", error);
+        }
+    }
+
+    /** Picks a deterministic summary message timestamp for a {@link SessionReadView}. */
+    private static Instant boundaryTimestamp(SessionReadView readView) {
+        List<SessionEntry> entries = readView.activeEntries();
+        for (int index = entries.size() - 1; index >= 0; index--) {
+            SessionEntry entry = entries.get(index);
+            if (entry.type() == EntryType.COMPACTION) {
+                return entry.createdAt();
+            }
+        }
+        return readView.session().updatedAt();
+    }
+
+    /**
+     * Replaces historical invalid tool calls with protocol-valid empty-argument calls for replay.
+     *
+     * <p>Matches {@link ContextProjection} semantics so read-view projections never fail provider
+     * serialization on malformed historical tool-call JSON.
+     */
+    private static List<Message> sanitizeInvalidToolCallsForReplay(List<Message> messages) {
+        List<Message> sanitized = new ArrayList<>(messages.size());
+        boolean changed = false;
+        for (Message message : messages) {
+            if (message instanceof AssistantMessage assistant && assistant.hasToolCalls()) {
+                List<ContentBlock> content = new ArrayList<>(assistant.content().size());
+                boolean assistantChanged = false;
+                for (ContentBlock block : assistant.content()) {
+                    if (block instanceof ToolCall call && call.hasArgumentsError()) {
+                        content.add(ToolCall.of(call.id(), call.name(), JsonObject.empty()));
+                        assistantChanged = true;
+                    } else {
+                        content.add(block);
+                    }
+                }
+                if (assistantChanged) {
+                    sanitized.add(new AssistantMessage(
+                            content,
+                            assistant.api(),
+                            assistant.provider(),
+                            assistant.model(),
+                            assistant.responseId(),
+                            assistant.usage(),
+                            assistant.stopReason(),
+                            assistant.errorMessage(),
+                            assistant.timestamp(),
+                            assistant.duration()));
+                    changed = true;
+                    continue;
+                }
+            }
+            sanitized.add(message);
+        }
+        return changed ? List.copyOf(sanitized) : messages;
     }
 
     /** Estimates entries appended after the matched anchor index including attachment metadata. */

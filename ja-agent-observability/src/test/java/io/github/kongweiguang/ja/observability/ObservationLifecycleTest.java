@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.observability;
 
+import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.OPENAI_COMPLETIONS;
 import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.RUN_ID;
+import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.RUN_KEY;
 import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.SESSION_ID;
 import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.assistantMessage;
 import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.completedResult;
@@ -14,13 +16,14 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.ai.domain.stream.EventSubscriber;
 import io.github.kongweiguang.ja.observability.application.ObservabilityMiddleware;
+import io.github.kongweiguang.ja.observability.infrastructure.LowCardinalityTags;
 import io.github.kongweiguang.ja.observability.infrastructure.MicrometerAgentMetrics;
+import io.micrometer.common.KeyValue;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.micrometer.observation.Observation;
 import io.micrometer.observation.ObservationHandler;
@@ -36,16 +39,17 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import org.junit.jupiter.api.Test;
 
 /**
- * Verifies explicit parent/child Observation hierarchy across virtual threads, low-cardinality
- * key-values without payload leakage, and suspend/resume segment closure without ThreadLocal state.
+ * Verifies explicit parent/child Observation hierarchy across virtual threads, OTel
+ * {@code gen_ai.*} key-value separation (low-cardinality vs span-only high-cardinality), and
+ * suspend/resume segment closure without ThreadLocal state.
  *
  * @author kongweiguang
  */
 class ObservationLifecycleTest {
 
-    /** Verifies run -> turn -> model/tool hierarchy, suspend closure, and linked resume segment. */
+    /** Verifies run -> turn -> model/tool hierarchy, gen_ai.* attributes, and suspend closure. */
     @Test
-    void buildsExplicitHierarchyAndClosesSuspendedSegments() {
+    void buildsExplicitHierarchyWithGenAiAttributesAndClosesSuspendedSegments() {
         SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
         ObservationRegistry observationRegistry = ObservationRegistry.create();
         RecordingHandler handler = new RecordingHandler();
@@ -58,32 +62,28 @@ class ObservationLifecycleTest {
                 .allowedToolNames("query_orders")
                 .build();
         ObservabilityMiddleware middleware = new ObservabilityMiddleware(
-                meterRegistry,
-                observationRegistry,
-                options,
-                () -> 0L,
-                Clock.systemUTC());
-        EventSubscriber<AgentEvent> subscriber = middleware
-                .observeRun(SessionKey.of(SESSION_ID), RUN_ID)
-                .orElseThrow();
+                meterRegistry, observationRegistry, options, () -> 0L, Clock.systemUTC());
+        EventSubscriber<AgentEvent> subscriber = middleware.observeRun(RUN_KEY).orElseThrow();
 
-        feedOnVirtualThread(subscriber, new AgentEvent.RunStarted(SESSION_ID, RUN_ID));
-        feedOnVirtualThread(subscriber, new AgentEvent.TurnStarted(SESSION_ID, RUN_ID, 1));
+        feedOnVirtualThread(subscriber, new AgentEvent.RunStarted(RUN_KEY, "default"));
+        feedOnVirtualThread(subscriber, new AgentEvent.TurnStarted(RUN_KEY, 1, OPENAI_COMPLETIONS));
         feedOnVirtualThread(subscriber, new AgentEvent.ModelCallStarted(
-                SESSION_ID, RUN_ID, 1, 1, "OpenAI", "openai-completions", "gpt-secret-model"));
+                RUN_KEY, 1, "att-1", OPENAI_COMPLETIONS, "turn"));
         handler.assertOpenNames(Set.of("ja.agent.run", "ja.agent.turn", "ja.agent.model"));
         feedOnVirtualThread(subscriber, new AgentEvent.ModelCallEnded(
-                SESSION_ID,
-                RUN_ID,
+                RUN_KEY,
                 1,
-                1,
-                Usage.ZERO,
+                "att-1",
+                OPENAI_COMPLETIONS,
+                "turn",
+                new Usage(42, 18, 0, 0, 0, 60),
                 Duration.ofMillis(5),
-                "completed"));
+                "stop",
+                null));
         feedOnVirtualThread(subscriber, new AgentEvent.ToolExecutionStart(
-                SESSION_ID, RUN_ID, "tool-call-1", "query_orders", JsonObject.empty()));
+                RUN_KEY, "tool-call-1", "query_orders", "exec-1", 0, JsonObject.empty()));
         feedOnVirtualThread(subscriber, new AgentEvent.ToolExecutionEnd(
-                SESSION_ID, RUN_ID, "tool-call-1", "query_orders", ToolResult.text("ok")));
+                RUN_KEY, "tool-call-1", "query_orders", "exec-1", ToolResult.text("ok")));
 
         assertEquals(1, handler.starts("ja.agent.run").size());
         assertEquals(1, handler.starts("ja.agent.turn").size());
@@ -99,21 +99,33 @@ class ObservationLifecycleTest {
         assertParentIs(handler.starts("ja.agent.model").get(0), modelOne, turnOne);
         assertParentIs(handler.starts("ja.agent.tool").get(0), toolOne, turnOne);
 
-        assertEquals("openai", keyValue(modelOne, "provider"));
-        assertEquals("openai-completions", keyValue(modelOne, "api"));
-        assertEquals("other", keyValue(modelOne, "model"));
-        assertEquals("query_orders", keyValue(toolOne, "tool"));
+        assertEquals("invoke_agent", lowKeyValue(runOne, LowCardinalityTags.GEN_AI_OPERATION_NAME));
+        assertEquals("openai", lowKeyValue(modelOne, "provider"));
+        assertEquals("openai-completions", lowKeyValue(modelOne, "api"));
+        assertEquals("other", lowKeyValue(modelOne, "model"));
+        assertEquals("openai", lowKeyValue(modelOne, LowCardinalityTags.GEN_AI_SYSTEM));
+        assertEquals("other", lowKeyValue(modelOne, LowCardinalityTags.GEN_AI_REQUEST_MODEL));
+        assertEquals("chat", lowKeyValue(modelOne, LowCardinalityTags.GEN_AI_OPERATION_NAME));
+        assertEquals("stop", lowKeyValue(modelOne, LowCardinalityTags.GEN_AI_RESPONSE_FINISH_REASONS));
+        assertEquals("42", highKeyValue(modelOne, LowCardinalityTags.GEN_AI_USAGE_INPUT_TOKENS));
+        assertEquals("18", highKeyValue(modelOne, LowCardinalityTags.GEN_AI_USAGE_OUTPUT_TOKENS));
+
+        assertEquals("query_orders", lowKeyValue(toolOne, "tool"));
+        assertEquals("query_orders", lowKeyValue(toolOne, LowCardinalityTags.GEN_AI_TOOL_NAME));
+        assertEquals("execute_tool", lowKeyValue(toolOne, LowCardinalityTags.GEN_AI_OPERATION_NAME));
+        assertEquals("tool-call-1", highKeyValue(toolOne, LowCardinalityTags.GEN_AI_TOOL_CALL_ID));
+        assertNull(toolOne.getLowCardinalityKeyValue(LowCardinalityTags.GEN_AI_TOOL_CALL_ID));
 
         // Suspend: all open segment spans must close and no run observation remains live.
-        feedOnVirtualThread(subscriber, new AgentEvent.RunSuspended(SESSION_ID, RUN_ID, "batch-1", 1));
+        feedOnVirtualThread(subscriber, new AgentEvent.RunSuspended(RUN_KEY, "batch-1", 1));
         assertTrue(handler.openMap.isEmpty(), "observations remained open across suspend: " + handler.openMap);
         assertEquals(1, handler.stops("ja.agent.run").size());
         assertEquals(1, handler.stops("ja.agent.turn").size());
-        assertNull(keyValue(runOne, "outcome"));
-        assertNull(keyValue(turnOne, "outcome"));
+        assertNull(lowKeyValue(runOne, "outcome"));
+        assertNull(lowKeyValue(turnOne, "outcome"));
 
         // Resume: fresh run segment explicitly linked to the stopped segment, plus fresh turn span.
-        feedOnVirtualThread(subscriber, new AgentEvent.RunResumed(SESSION_ID, RUN_ID, "batch-1", 1));
+        feedOnVirtualThread(subscriber, new AgentEvent.RunResumed(RUN_KEY, "batch-1", 1));
         assertEquals(2, handler.starts("ja.agent.run").size());
         assertEquals(2, handler.starts("ja.agent.turn").size());
         assertEquals(Set.of("ja.agent.run", "ja.agent.turn"), Set.copyOf(handler.openMap.values()));
@@ -125,17 +137,16 @@ class ObservationLifecycleTest {
         assertParentIs(handler.starts("ja.agent.turn").get(1), turnTwo, runTwo);
 
         feedOnVirtualThread(subscriber, new AgentEvent.ToolExecutionStart(
-                SESSION_ID, RUN_ID, "tool-call-2", "query_orders", JsonObject.empty()));
+                RUN_KEY, "tool-call-2", "query_orders", "exec-2", 0, JsonObject.empty()));
         feedOnVirtualThread(subscriber, new AgentEvent.ToolExecutionEnd(
-                SESSION_ID, RUN_ID, "tool-call-2", "query_orders", ToolResult.text("ok")));
+                RUN_KEY, "tool-call-2", "query_orders", "exec-2", ToolResult.text("ok")));
         assertEquals(2, handler.starts("ja.agent.tool").size());
         Observation.Context toolTwo = handler.starts("ja.agent.tool").get(1).context();
         assertParentIs(handler.starts("ja.agent.tool").get(1), toolTwo, turnTwo);
 
         feedOnVirtualThread(subscriber, new AgentEvent.TurnEnd(
-                SESSION_ID, RUN_ID, 1, assistantMessage(), List.of()));
-        feedOnVirtualThread(subscriber, new AgentEvent.RunCompleted(
-                SESSION_ID, RUN_ID, completedResult()));
+                RUN_KEY, 1, assistantMessage(), List.of()));
+        feedOnVirtualThread(subscriber, new AgentEvent.RunCompleted(RUN_KEY, completedResult()));
 
         assertTrue(handler.openMap.isEmpty());
         for (String name : List.of("ja.agent.run", "ja.agent.turn", "ja.agent.model", "ja.agent.tool")) {
@@ -144,15 +155,14 @@ class ObservationLifecycleTest {
                     handler.stops(name).size(),
                     "unbalanced start/stop for " + name);
         }
-        assertEquals("success", keyValue(modelOne, "outcome"));
-        assertEquals("success", keyValue(toolOne, "outcome"));
-        assertEquals("success", keyValue(toolTwo, "outcome"));
-        assertEquals("success", keyValue(runTwo, "outcome"));
-        assertEquals("success", keyValue(turnTwo, "outcome"));
+        assertEquals("success", lowKeyValue(modelOne, "outcome"));
+        assertEquals("success", lowKeyValue(toolOne, "outcome"));
+        assertEquals("success", lowKeyValue(toolTwo, "outcome"));
+        assertEquals("success", lowKeyValue(runTwo, "outcome"));
+        assertEquals("success", lowKeyValue(turnTwo, "outcome"));
 
-        // No sensitive or high-cardinality tags/keys anywhere.
+        // No sensitive or high-cardinality values ever leak into low-cardinality key-values.
         for (Observation.Context context : handler.allContexts) {
-            assertEquals(0L, context.getHighCardinalityKeyValues().stream().count());
             for (String forbidden : List.of(
                     "sessionId",
                     "runId",
@@ -164,12 +174,15 @@ class ObservationLifecycleTest {
                     "prompt",
                     "arguments",
                     "attachments",
-                    "secret")) {
+                    "secret",
+                    LowCardinalityTags.GEN_AI_TOOL_CALL_ID,
+                    LowCardinalityTags.GEN_AI_USAGE_INPUT_TOKENS,
+                    LowCardinalityTags.GEN_AI_USAGE_OUTPUT_TOKENS)) {
                 assertFalse(
                         context.getLowCardinalityKeyValue(forbidden) != null,
-                        "forbidden observation key " + forbidden + " on " + context.getName());
+                        "forbidden low-cardinality key " + forbidden + " on " + context.getName());
             }
-            for (io.micrometer.common.KeyValue keyValue : context.getLowCardinalityKeyValues()) {
+            for (KeyValue keyValue : context.getLowCardinalityKeyValues()) {
                 assertFalse(
                         keyValue.getValue().contains(SESSION_ID)
                                 || keyValue.getValue().contains(RUN_ID)
@@ -197,13 +210,11 @@ class ObservationLifecycleTest {
                 JaObservabilityOptions.builder().tracingEnabled(true).build(),
                 () -> 0L,
                 Clock.systemUTC());
-        EventSubscriber<AgentEvent> subscriber = middleware
-                .observeRun(SessionKey.of(SESSION_ID), RUN_ID)
-                .orElseThrow();
+        EventSubscriber<AgentEvent> subscriber = middleware.observeRun(RUN_KEY).orElseThrow();
         feed(
                 subscriber,
-                new AgentEvent.RunStarted(SESSION_ID, RUN_ID),
-                new AgentEvent.RunCompleted(SESSION_ID, RUN_ID, completedResult()));
+                new AgentEvent.RunStarted(RUN_KEY, null),
+                new AgentEvent.RunCompleted(RUN_KEY, completedResult()));
 
         assertEquals(
                 1.0,
@@ -218,8 +229,13 @@ class ObservationLifecycleTest {
         assertSame(expectedParentContext, child.parent().getContextView());
     }
 
-    private static String keyValue(Observation.Context context, String key) {
-        io.micrometer.common.KeyValue value = context.getLowCardinalityKeyValue(key);
+    private static String lowKeyValue(Observation.Context context, String key) {
+        KeyValue value = context.getLowCardinalityKeyValue(key);
+        return value == null ? null : value.getValue();
+    }
+
+    private static String highKeyValue(Observation.Context context, String key) {
+        KeyValue value = context.getHighCardinalityKeyValue(key);
         return value == null ? null : value.getValue();
     }
 

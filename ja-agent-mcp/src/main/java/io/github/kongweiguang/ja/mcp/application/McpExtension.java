@@ -1,14 +1,19 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.mcp.application;
 
+import io.github.kongweiguang.ja.agent.domain.extension.AgentExtension;
+import io.github.kongweiguang.ja.agent.domain.extension.ExtensionSnapshot;
+import io.github.kongweiguang.ja.agent.domain.extension.ResourceOwnership;
+import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
+import io.github.kongweiguang.ja.agent.domain.trace.ExecutionTraceBridge;
 import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationTokenSource;
-import io.github.kongweiguang.ja.agent.domain.extension.AgentExtension;
-import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
+import io.github.kongweiguang.ja.mcp.domain.McpCatalogSnapshot;
 import io.github.kongweiguang.ja.mcp.domain.McpClient;
+import io.github.kongweiguang.ja.mcp.domain.McpCredentialResolver;
 import io.github.kongweiguang.ja.mcp.domain.McpServerConfig;
 import io.github.kongweiguang.ja.mcp.domain.McpServerStatus;
 import io.github.kongweiguang.ja.mcp.domain.McpToolDescriptor;
@@ -16,9 +21,13 @@ import io.github.kongweiguang.ja.mcp.infrastructure.StreamableHttpMcpClient;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionException;
@@ -28,51 +37,121 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * OCP extension which discovers and contributes tools from any number of optional MCP servers.
+ * OCP extension discovering and contributing tools from any number of optional MCP servers through
+ * atomic versioned {@link ExtensionSnapshot} updates and explicit {@link ResourceOwnership}.
  *
- * <p>Discovery is lazy on first use and can be explicitly refreshed. Each server is isolated by a
- * separate client and a separate diagnostic snapshot; a failed server never prevents healthy servers
- * from contributing their tools.
+ * <p>Discovery runs lazily on first use and may be refreshed explicitly or automatically in
+ * response to coalesced {@code notifications/tools/list_changed} events. Each server is isolated
+ * behind its own client, catalog snapshot, and diagnostic status so a failing server never blocks
+ * healthy peers.
  *
  * @author kongweiguang
  */
-public final class McpExtension implements AgentExtension, AutoCloseable {
-    /** Stable extension identity used by the core composition builder. */
+public final class McpExtension implements AgentExtension {
+    /** Stable extension identity used by the core {@code ExtensionRegistry}. */
     public static final String ID = "mcp";
+    /** Default coalescing window applied to bursts of {@code tools/list_changed} notifications. */
+    public static final Duration DEFAULT_REFRESH_COALESCE_DELAY = Duration.ofMillis(50L);
 
     private static final Logger LOGGER = LoggerFactory.getLogger(McpExtension.class);
     private static final int MAX_ERROR_CHARS = 256;
 
     private final List<ServerBinding> bindings;
+    private final List<AutoCloseable> listChangedRegistrations;
+    private final ResourceOwnership ownership;
+    private final ExecutionTraceBridge traceBridge;
+    private final Duration refreshCoalesceDelay;
     private final Object refreshLock = new Object();
+    private final AtomicLong versionCounter = new AtomicLong(0L);
+    private final AtomicReference<ExtensionSnapshot> snapshotRef =
+            new AtomicReference<>(new ExtensionSnapshot(ID, 0L, List.of(), List.of()));
+    private final AtomicReference<Map<String, McpCatalogSnapshot>> catalogSnapshotsRef =
+            new AtomicReference<>(Map.of());
+    private final AtomicBoolean refreshPending = new AtomicBoolean();
+    private final AtomicBoolean refreshScheduled = new AtomicBoolean();
 
-    private volatile List<AgentTool> tools = List.of();
     private volatile List<McpServerStatus> statuses = List.of();
     private volatile boolean started;
     private volatile boolean closed;
+    private volatile Thread refreshWorker;
 
-    /** Creates an extension using one owned Streamable HTTP client per configuration. */
+    /** Creates an {@code OWNED} extension using one Streamable HTTP client per configuration. */
     public McpExtension(McpServerConfig... configs) {
         this(List.of(configs));
     }
 
-    /** Creates an extension using the default Streamable HTTP client factory. */
+    /** Creates an {@code OWNED} extension using default HTTP clients, no dynamic auth, and no-op tracing. */
     public McpExtension(List<McpServerConfig> configs) {
-        this(configs, StreamableHttpMcpClient::new);
-    }
-
-    /** Creates an extension with one explicitly supplied client for one configuration. */
-    public McpExtension(McpServerConfig config, McpClient client) {
-        this(List.of(config), ignored -> client);
+        this(
+                configs,
+                McpCredentialResolver.empty(),
+                ExecutionTraceBridge.noop(),
+                DEFAULT_REFRESH_COALESCE_DELAY);
     }
 
     /**
-     * Creates an extension with an open client factory for transport substitution and testing.
+     * Creates an {@code OWNED} extension using Streamable HTTP clients wired with dynamic
+     * credential resolution and W3C trace propagation.
+     *
+     * @param configs ordered server configurations
+     * @param credentialResolver dynamic per-request header resolver
+     * @param traceBridge framework-neutral W3C trace propagation bridge
+     */
+    public McpExtension(
+            List<McpServerConfig> configs,
+            McpCredentialResolver credentialResolver,
+            ExecutionTraceBridge traceBridge) {
+        this(configs, credentialResolver, traceBridge, DEFAULT_REFRESH_COALESCE_DELAY);
+    }
+
+    /**
+     * Creates an {@code OWNED} extension with configurable notification coalescing delay.
+     *
+     * @param configs ordered server configurations
+     * @param credentialResolver dynamic per-request header resolver
+     * @param traceBridge framework-neutral W3C trace propagation bridge
+     * @param refreshCoalesceDelay non-negative debounce window coalescing rapid notifications
+     */
+    public McpExtension(
+            List<McpServerConfig> configs,
+            McpCredentialResolver credentialResolver,
+            ExecutionTraceBridge traceBridge,
+            Duration refreshCoalesceDelay) {
+        this(
+                configs,
+                config -> new StreamableHttpMcpClient(config, credentialResolver, traceBridge),
+                ResourceOwnership.OWNED,
+                traceBridge,
+                refreshCoalesceDelay);
+    }
+
+    /**
+     * Creates a {@code BORROWED} extension wrapping an externally managed client instance.
+     *
+     * <p>Closing this extension detaches notification listeners without closing {@code client}.
+     *
+     * @param config server policy matching {@code client}
+     * @param client host-managed MCP client
+     */
+    public McpExtension(McpServerConfig config, McpClient client) {
+        this(
+                List.of(Objects.requireNonNull(config, "config")),
+                ignored -> Objects.requireNonNull(client, "client"),
+                ResourceOwnership.BORROWED,
+                ExecutionTraceBridge.noop(),
+                DEFAULT_REFRESH_COALESCE_DELAY);
+    }
+
+    /**
+     * Creates an {@code OWNED} extension using an open client factory for transport substitution.
      *
      * @param configs ordered server configurations
      * @param clientFactory factory invoked independently for each server
@@ -80,8 +159,37 @@ public final class McpExtension implements AgentExtension, AutoCloseable {
     public McpExtension(
             List<McpServerConfig> configs,
             Function<McpServerConfig, ? extends McpClient> clientFactory) {
+        this(
+                configs,
+                clientFactory,
+                ResourceOwnership.OWNED,
+                ExecutionTraceBridge.noop(),
+                DEFAULT_REFRESH_COALESCE_DELAY);
+    }
+
+    /**
+     * Full constructor permitting explicit ownership, trace propagation, and coalescing tuning.
+     *
+     * @param configs ordered server configurations
+     * @param clientFactory factory invoked independently for each server
+     * @param ownership whether {@link #close()} closes created clients
+     * @param traceBridge framework-neutral trace propagation bridge
+     * @param refreshCoalesceDelay non-negative coalescing window for {@code list_changed} events
+     */
+    public McpExtension(
+            List<McpServerConfig> configs,
+            Function<McpServerConfig, ? extends McpClient> clientFactory,
+            ResourceOwnership ownership,
+            ExecutionTraceBridge traceBridge,
+            Duration refreshCoalesceDelay) {
         Objects.requireNonNull(configs, "configs");
         Objects.requireNonNull(clientFactory, "clientFactory");
+        this.ownership = Objects.requireNonNull(ownership, "ownership");
+        this.traceBridge = traceBridge == null ? ExecutionTraceBridge.noop() : traceBridge;
+        this.refreshCoalesceDelay = Objects.requireNonNull(refreshCoalesceDelay, "refreshCoalesceDelay");
+        if (refreshCoalesceDelay.isNegative()) {
+            throw JaException.invalidArgument("MCP refresh coalesce delay cannot be negative");
+        }
         List<McpServerConfig> snapshot = List.copyOf(configs);
         Set<String> ids = new HashSet<>();
         for (McpServerConfig config : snapshot) {
@@ -90,6 +198,7 @@ public final class McpExtension implements AgentExtension, AutoCloseable {
             }
         }
         List<ServerBinding> created = new ArrayList<>(snapshot.size());
+        List<AutoCloseable> registrations = new ArrayList<>(snapshot.size());
         for (McpServerConfig config : snapshot) {
             McpClient client = null;
             String factoryError = null;
@@ -97,6 +206,8 @@ public final class McpExtension implements AgentExtension, AutoCloseable {
                 client = clientFactory.apply(config);
                 if (client == null) {
                     factoryError = "MCP client factory returned null";
+                } else {
+                    registrations.add(client.onToolsListChanged(this::scheduleCoalescedRefresh));
                 }
             } catch (RuntimeException error) {
                 factoryError = safeMessage(error);
@@ -104,20 +215,56 @@ public final class McpExtension implements AgentExtension, AutoCloseable {
             }
             created.add(new ServerBinding(config, client, factoryError));
         }
-        bindings = List.copyOf(created);
+        this.bindings = List.copyOf(created);
+        this.listChangedRegistrations = List.copyOf(registrations);
     }
 
-    /** Returns the stable extension identity. */
+    /** Returns the stable extension name registered in {@code ExtensionRegistry}. */
     @Override
-    public String id() {
+    public String name() {
         return ID;
     }
 
-    /** Returns healthy discovered tools, lazily starting discovery when the runtime first composes them. */
+    /**
+     * Returns {@link ResourceOwnership#OWNED} for config/factory-created extensions and
+     * {@link ResourceOwnership#BORROWED} for externally injected clients.
+     */
     @Override
-    public List<AgentTool> tools() {
+    public ResourceOwnership ownership() {
+        return ownership;
+    }
+
+    /**
+     * Returns the current immutable versioned snapshot, lazily running initial discovery on first
+     * access unless already closed.
+     */
+    @Override
+    public ExtensionSnapshot snapshot() {
         ensureStarted();
-        return List.copyOf(tools);
+        return snapshotRef.get();
+    }
+
+    /** Returns healthy discovered tools from the current atomic snapshot. */
+    public List<AgentTool> tools() {
+        return snapshot().tools();
+    }
+
+    /** Returns the current monotonically increasing snapshot version without forcing discovery. */
+    public long version() {
+        return snapshotRef.get().version();
+    }
+
+    /** Returns the latest per-server immutable catalog snapshots without blocking. */
+    public Map<String, McpCatalogSnapshot> catalogSnapshots() {
+        return catalogSnapshotsRef.get();
+    }
+
+    /** Returns the latest immutable catalog snapshot for {@code serverId}, if present. */
+    public Optional<McpCatalogSnapshot> catalogSnapshot(String serverId) {
+        if (serverId == null || serverId.isBlank()) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(catalogSnapshotsRef.get().get(serverId));
     }
 
     /** Returns per-server health snapshots, lazily starting discovery on first monitoring access. */
@@ -136,7 +283,7 @@ public final class McpExtension implements AgentExtension, AutoCloseable {
         }
     }
 
-    /** Refreshes every server independently and publishes one immutable tool/status snapshot. */
+    /** Refreshes every server independently and atomically bumps the published snapshot version. */
     public List<McpServerStatus> refresh() {
         return refresh(CancellationToken.none());
     }
@@ -155,30 +302,42 @@ public final class McpExtension implements AgentExtension, AutoCloseable {
                 }
                 List<AgentTool> discoveredTools = new ArrayList<>();
                 List<McpServerStatus> discoveredStatuses = new ArrayList<>(bindings.size());
+                Map<String, McpCatalogSnapshot> serverCatalogs = new LinkedHashMap<>(bindings.size());
                 Set<String> toolNames = new HashSet<>();
+                long nextVersion = versionCounter.incrementAndGet();
+                Instant refreshedAt = Instant.now();
                 for (DiscoveryTask task : tasks) {
                     Discovery discovery = awaitDiscovery(task, cancellation);
                     ServerBinding binding = task.binding();
+                    String serverId = binding.config().id();
                     discoveredStatuses.add(discovery.status());
                     if (!discovery.status().available()) {
+                        serverCatalogs.put(
+                                serverId,
+                                new McpCatalogSnapshot(serverId, nextVersion, List.of(), refreshedAt));
                         continue;
                     }
+                    serverCatalogs.put(
+                            serverId,
+                            new McpCatalogSnapshot(
+                                    serverId, nextVersion, discovery.descriptors(), refreshedAt));
                     for (AgentTool tool : discovery.tools()) {
                         String name = tool.definition().name();
                         if (!toolNames.add(name)) {
                             LOGGER.warn(
                                     "Skipping duplicate MCP tool name '{}' from server {}",
                                     name,
-                                    binding.config().id());
+                                    serverId);
                             continue;
                         }
                         discoveredTools.add(tool);
                     }
                 }
-                tools = List.copyOf(discoveredTools);
                 statuses = List.copyOf(discoveredStatuses);
+                catalogSnapshotsRef.set(Collections.unmodifiableMap(serverCatalogs));
+                snapshotRef.set(new ExtensionSnapshot(ID, nextVersion, discoveredTools, List.of()));
                 started = true;
-                return List.copyOf(statuses);
+                return List.copyOf(discoveredStatuses);
             } finally {
                 for (DiscoveryTask task : tasks) {
                     if (!task.future().isDone()) {
@@ -191,7 +350,93 @@ public final class McpExtension implements AgentExtension, AutoCloseable {
         }
     }
 
-    /** Starts one independent discovery and links its child token to the caller without sharing timeout state. */
+    /**
+     * Detaches push listeners, stops any coalesced refresh worker, and closes clients only when
+     * {@link #ownership()} is {@link ResourceOwnership#OWNED}.
+     */
+    @Override
+    public void close() {
+        Thread workerToInterrupt;
+        synchronized (refreshLock) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            refreshPending.set(false);
+            workerToInterrupt = refreshWorker;
+            long closedVersion = versionCounter.incrementAndGet();
+            snapshotRef.set(new ExtensionSnapshot(ID, closedVersion, List.of(), List.of()));
+            catalogSnapshotsRef.set(Map.of());
+            for (AutoCloseable registration : listChangedRegistrations) {
+                closeRegistration(registration);
+            }
+            if (ownership == ResourceOwnership.OWNED) {
+                for (ServerBinding binding : bindings) {
+                    if (binding.client() == null) {
+                        continue;
+                    }
+                    try {
+                        binding.client().close();
+                    } catch (Exception error) {
+                        LOGGER.warn("Failed to close MCP client for server {}", binding.config().id(), error);
+                    }
+                }
+            }
+        }
+        if (workerToInterrupt != null) {
+            workerToInterrupt.interrupt();
+        }
+    }
+
+    /** Coalesces rapid {@code notifications/tools/list_changed} bursts into minimal refreshes. */
+    private void scheduleCoalescedRefresh() {
+        if (closed) {
+            return;
+        }
+        refreshPending.set(true);
+        if (!refreshScheduled.compareAndSet(false, true)) {
+            return;
+        }
+        refreshWorker = Thread.ofVirtual()
+                .name("ja-mcp-refresh")
+                .start(this::drainPendingRefreshes);
+    }
+
+    /** Loops until no trailing notification arrived while the previous refresh was running. */
+    private void drainPendingRefreshes() {
+        try {
+            while (!closed) {
+                if (!refreshCoalesceDelay.isZero()) {
+                    try {
+                        Thread.sleep(refreshCoalesceDelay.toMillis());
+                    } catch (InterruptedException error) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
+                if (closed || !refreshPending.getAndSet(false)) {
+                    break;
+                }
+                try {
+                    refresh(CancellationToken.none());
+                } catch (RuntimeException error) {
+                    if (!closed) {
+                        LOGGER.warn("Coalesced MCP refresh failed: {}", safeMessage(error));
+                    }
+                }
+            }
+        } finally {
+            refreshWorker = null;
+            refreshScheduled.set(false);
+            if (!closed && refreshPending.get() && refreshScheduled.compareAndSet(false, true)) {
+                refreshWorker = Thread.ofVirtual()
+                        .name("ja-mcp-refresh")
+                        .start(this::drainPendingRefreshes);
+            }
+        }
+    }
+
+    /** Starts one independent discovery and links its child token without sharing timeout state. */
     private DiscoveryTask submitDiscovery(
             ExecutorService executor, ServerBinding binding, CancellationToken cancellation) {
         CancellationTokenSource child = new CancellationTokenSource();
@@ -209,7 +454,8 @@ public final class McpExtension implements AgentExtension, AutoCloseable {
     /** Waits for one discovery with a two-operation bound and converts only that server's timeout to a status. */
     private Discovery awaitDiscovery(DiscoveryTask task, CancellationToken cancellation) {
         try {
-            return task.future().get(discoveryTimeoutNanos(task.binding().config().timeout()), TimeUnit.NANOSECONDS);
+            return task.future().get(
+                    discoveryTimeoutNanos(task.binding().config().timeout()), TimeUnit.NANOSECONDS);
         } catch (TimeoutException error) {
             task.cancel();
             return failed(
@@ -245,29 +491,7 @@ public final class McpExtension implements AgentExtension, AutoCloseable {
         } catch (ArithmeticException error) {
             return Long.MAX_VALUE;
         }
-        return nanos > Long.MAX_VALUE / 2 ? Long.MAX_VALUE : Math.max(1L, nanos * 2);
-    }
-
-    /** Closes every created client without allowing one close failure to prevent the remaining cleanup. */
-    @Override
-    public void close() {
-        synchronized (refreshLock) {
-            if (closed) {
-                return;
-            }
-            closed = true;
-            tools = List.of();
-            for (ServerBinding binding : bindings) {
-                if (binding.client() == null) {
-                    continue;
-                }
-                try {
-                    binding.client().close();
-                } catch (Exception error) {
-                    LOGGER.warn("Failed to close MCP client for server {}", binding.config().id(), error);
-                }
-            }
-        }
+        return nanos > Long.MAX_VALUE / 2L ? Long.MAX_VALUE : Math.max(1L, nanos * 2L);
     }
 
     /** Discovers one server and converts its ordinary failure into a local diagnostic result. */
@@ -281,7 +505,8 @@ public final class McpExtension implements AgentExtension, AutoCloseable {
             List<McpToolDescriptor> descriptors = binding.client().listTools(cancellation);
             List<AgentTool> adapters = new ArrayList<>(descriptors.size());
             for (McpToolDescriptor descriptor : descriptors) {
-                adapters.add(new McpToolAdapter(binding.config(), descriptor, binding.client()));
+                adapters.add(new McpToolAdapter(
+                        binding.config(), descriptor, binding.client(), traceBridge));
             }
             McpServerStatus status = new McpServerStatus(
                     binding.config().id(),
@@ -290,7 +515,7 @@ public final class McpExtension implements AgentExtension, AutoCloseable {
                     descriptors.size(),
                     null,
                     Instant.now());
-            return new Discovery(adapters, status);
+            return new Discovery(descriptors, adapters, status);
         } catch (RuntimeException error) {
             if (cancellation.isCancelled()) {
                 cancellation.throwIfCancelled();
@@ -318,6 +543,7 @@ public final class McpExtension implements AgentExtension, AutoCloseable {
                     error.getClass().getSimpleName());
         }
         return new Discovery(
+                List.of(),
                 List.of(),
                 new McpServerStatus(
                         binding.config().id(),
@@ -365,12 +591,15 @@ public final class McpExtension implements AgentExtension, AutoCloseable {
         return SensitiveDataSanitizer.sanitizeDiagnostic(message, MAX_ERROR_CHARS);
     }
 
-    /** Removes a parent cancellation registration without masking the discovery result. */
+    /** Removes a cancellation or notification registration without masking the primary outcome. */
     private static void closeRegistration(AutoCloseable registration) {
+        if (registration == null) {
+            return;
+        }
         try {
             registration.close();
         } catch (Exception error) {
-            LOGGER.warn("Failed to close MCP discovery cancellation registration", error);
+            LOGGER.warn("Failed to close MCP registration", error);
         }
     }
 
@@ -411,9 +640,13 @@ public final class McpExtension implements AgentExtension, AutoCloseable {
     }
 
     /** Successful or failed discovery outcome confined to one server. */
-    private record Discovery(List<AgentTool> tools, McpServerStatus status) {
-        /** Takes defensive snapshots of the discovered adapter list. */
+    private record Discovery(
+            List<McpToolDescriptor> descriptors,
+            List<AgentTool> tools,
+            McpServerStatus status) {
+        /** Takes defensive snapshots of the discovered descriptor and adapter lists. */
         private Discovery {
+            descriptors = List.copyOf(descriptors);
             tools = List.copyOf(tools);
             Objects.requireNonNull(status, "status");
         }

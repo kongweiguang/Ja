@@ -2,17 +2,32 @@
 package io.github.kongweiguang.ja.agent.application;
 
 import io.github.kongweiguang.ja.agent.domain.context.ContextProjection;
-import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
-import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
-import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
+import io.github.kongweiguang.ja.agent.domain.execution.ExecutionPhase;
+import io.github.kongweiguang.ja.agent.domain.execution.OutputProgress;
+import io.github.kongweiguang.ja.agent.domain.execution.PendingQueues;
+import io.github.kongweiguang.ja.agent.domain.execution.RunCheckpoint;
+import io.github.kongweiguang.ja.agent.domain.execution.TurnSnapshot;
+import io.github.kongweiguang.ja.agent.domain.governance.RunAccounting;
+import io.github.kongweiguang.ja.agent.domain.governance.RunBudget;
+import io.github.kongweiguang.ja.agent.domain.output.OutputContract;
+import io.github.kongweiguang.ja.agent.domain.profile.RunProfile;
+import io.github.kongweiguang.ja.agent.domain.profile.RunProfileSnapshot;
+import io.github.kongweiguang.ja.agent.domain.run.ExecutionFence;
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
 import io.github.kongweiguang.ja.agent.domain.session.AttachmentRef;
 import io.github.kongweiguang.ja.agent.domain.session.AttachmentResolver;
 import io.github.kongweiguang.ja.agent.domain.session.ChildRunAdmission;
+import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
+import io.github.kongweiguang.ja.agent.domain.session.EntryType;
+import io.github.kongweiguang.ja.agent.domain.session.JournalEventDraft;
 import io.github.kongweiguang.ja.agent.domain.session.MessageCodec;
+import io.github.kongweiguang.ja.agent.domain.session.RunExecutionStore;
 import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
-import io.github.kongweiguang.ja.agent.domain.session.SessionTree;
+import io.github.kongweiguang.ja.agent.domain.session.SessionReadView;
+import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
+import io.github.kongweiguang.ja.agent.domain.session.SessionStore;
 import io.github.kongweiguang.ja.agent.domain.session.StoredAttachment;
 import io.github.kongweiguang.ja.agent.domain.session.StoredRun;
 import io.github.kongweiguang.ja.agent.domain.subrun.ChildRunHandle;
@@ -20,9 +35,15 @@ import io.github.kongweiguang.ja.agent.domain.subrun.ChildRunRequest;
 import io.github.kongweiguang.ja.agent.domain.subrun.ChildRunResult;
 import io.github.kongweiguang.ja.agent.domain.subrun.InitialContextSeed;
 import io.github.kongweiguang.ja.agent.domain.subrun.SubRunPolicy;
-import io.github.kongweiguang.ja.ai.application.media.ValidatedAttachment;
+import io.github.kongweiguang.ja.agent.domain.suspension.ChildOutcomeSummary;
+import io.github.kongweiguang.ja.agent.domain.suspension.ChildWaitResult;
+import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
+import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
+import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
+import io.github.kongweiguang.ja.ai.domain.json.JsonString;
+import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.domain.model.AttachmentContent;
 import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
@@ -30,283 +51,739 @@ import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
 import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
 import io.github.kongweiguang.ja.ai.domain.model.MediaModality;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
+import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
-import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
+import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationTokenSource;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.HashSet;
+import java.util.Comparator;
+import java.util.HexFormat;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Default sub-run coordinator which freezes parent context, validates depth and concurrency, and
- * owns the linked cancellation and terminal result lifecycle of each child run.
+ * Default sub-run coordinator enforcing monotonic permission narrowing, atomic durable admission,
+ * linked cancellation propagation, and bounded waiting without depending on {@code AgentRuntime}.
+ *
+ * <p>Runtime-specific profile resolution, child execution dispatch, live lookup, and cancellation
+ * are injected through {@link SubRunRuntimeAdapter} to eliminate circular construction graphs.
  *
  * @author kongweiguang
  */
-final class DefaultSubRunExecutor implements SubRunExecutor {
+public final class DefaultSubRunExecutor implements SubRunExecutor {
     private static final Logger LOGGER = LoggerFactory.getLogger(DefaultSubRunExecutor.class);
     private static final int MAX_TITLE_LENGTH = 80;
+    private static final int MAX_ERROR_LENGTH = 1_024;
+    private static final Duration DEFAULT_WAIT_TIMEOUT = Duration.ofSeconds(30);
+    private static final long POLL_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(50L);
 
-    private final AgentRuntime runtime;
+    private final RunExecutionStore runStore;
+    private final SessionStore sessionStore;
+    private final SubRunRuntimeAdapter adapter;
+    private final Clock clock;
+    private final String ownerId;
+    private final Duration leaseDuration;
+    private final ConcurrentHashMap<RunKey, ActiveChild> activeChildren = new ConcurrentHashMap<>();
 
-    /** Creates the executor bound to one shared runtime; callers come from session facades. */
-    DefaultSubRunExecutor(AgentRuntime runtime) {
-        this.runtime = Objects.requireNonNull(runtime, "runtime");
+    /**
+     * Creates a sub-run executor backed by durable store ports and a narrow runtime adapter.
+     *
+     * @param runStore durable run execution, child-listing, and atomic child-admission store
+     * @param sessionStore durable session read-view and attachment store
+     * @param adapter narrow runtime port decoupling child dispatch from {@code AgentRuntime}
+     * @param clock authoritative UTC clock for timestamps and lease expiration
+     * @param ownerId runtime instance identifier placed in initial child execution fences
+     * @param leaseDuration initial execution lease duration assigned to admitted children
+     */
+    public DefaultSubRunExecutor(
+            RunExecutionStore runStore,
+            SessionStore sessionStore,
+            SubRunRuntimeAdapter adapter,
+            Clock clock,
+            String ownerId,
+            Duration leaseDuration) {
+        this.runStore = Objects.requireNonNull(runStore, "runStore");
+        this.sessionStore = Objects.requireNonNull(sessionStore, "sessionStore");
+        this.adapter = Objects.requireNonNull(adapter, "adapter");
+        this.clock = Objects.requireNonNull(clock, "clock");
+        if (ownerId == null || ownerId.isBlank()) {
+            throw JaException.invalidArgument("ownerId cannot be blank");
+        }
+        this.ownerId = ownerId;
+        this.leaseDuration = Objects.requireNonNull(leaseDuration, "leaseDuration");
+        if (leaseDuration.isZero() || leaseDuration.isNegative()) {
+            throw JaException.invalidArgument("leaseDuration must be positive");
+        }
+    }
+
+    /**
+     * Narrow adapter decoupling {@link DefaultSubRunExecutor} from {@code AgentRuntime}.
+     *
+     * @author kongweiguang
+     */
+    public interface SubRunRuntimeAdapter {
+        /**
+         * Resolves a pre-registered child profile by identifier.
+         *
+         * @param profileId non-blank profile identifier
+         * @return registered profile when available
+         */
+        Optional<RunProfile> resolveProfile(String profileId);
+
+        /**
+         * Starts execution of an already-admitted child run under its frozen effective profile.
+         *
+         * @param admission committed durable child admission aggregate
+         * @param taskMessage composed initial task message persisted for the child
+         * @param effectiveProfile effective child profile with narrowed permissions
+         * @param output optional structured output contract requested for the child
+         * @param childCancellation cooperative cancellation source linked to the parent run
+         * @param <T> decoded terminal output type
+         * @return completion stage yielding the child run's terminal outcome
+         */
+        <T> CompletionStage<ChildRunResult<T>> startChildSessionRun(
+                ChildRunAdmission admission,
+                UserMessage taskMessage,
+                RunProfileSnapshot effectiveProfile,
+                OutputContract<T> output,
+                CancellationTokenSource childCancellation);
+
+        /**
+         * Reads the current durable or live snapshot of a run by full tenant-scoped key.
+         *
+         * @param runKey tenant-scoped run identity
+         * @return run record when present
+         */
+        Optional<StoredRun> findRun(RunKey runKey);
+
+        /**
+         * Requests cooperative cancellation of a run with a safe diagnostic reason.
+         *
+         * @param runKey tenant-scoped run identity to cancel
+         * @param reason non-blank diagnostic reason
+         */
+        void abortRun(RunKey runKey, String reason);
     }
 
     @Override
-    public ChildRunHandle spawn(AgentSession parentSession, String parentRunId, ChildRunRequest request) {
-        Objects.requireNonNull(parentSession, "parentSession");
-        if (parentRunId == null || parentRunId.isBlank()) {
-            throw JaException.invalidArgument("parentRunId cannot be blank");
+    public <T> ChildRunHandle<T> spawn(
+            RunKey parentRun,
+            RunProfileSnapshot parentProfile,
+            int parentDepth,
+            ChildRunRequest<T> request,
+            CancellationToken parentCancellation) {
+        Objects.requireNonNull(parentRun, "parentRun");
+        Objects.requireNonNull(parentProfile, "parentProfile");
+        if (parentDepth < 0) {
+            throw JaException.invalidArgument("parentDepth cannot be negative");
         }
         Objects.requireNonNull(request, "request");
-        // Serialize sibling spawns per parent session so concurrency validation and registration are atomic.
-        synchronized (parentSession) {
-            SubRunPolicy policy = Objects.requireNonNull(runtime.subRunPolicy(), "subRunPolicy");
-            DefaultAgentRun liveParent = null;
-            int parentDepth;
-            Optional<DefaultAgentRun> liveOrSuspended = parentSession.findLiveOrSuspendedRun(parentRunId);
-            if (liveOrSuspended.isPresent()) {
-                liveParent = liveOrSuspended.get();
-                if (liveParent.session() != parentSession
-                        || !liveParent.session().key().equals(parentSession.key())) {
-                    throw JaException.invalidArgument(
-                            "Parent run " + parentRunId + " does not belong to session "
-                                    + parentSession.sessionId());
-                }
-                RunState parentState = liveParent.state();
-                if (parentState == RunState.CANCELLED
-                        || parentState == RunState.CANCEL_REQUESTED
-                        || liveParent.cancellation().isCancelled()) {
-                    throw JaException.invalidArgument(
-                            "Cannot spawn a child run from cancelled parent run: " + parentRunId);
-                }
-                parentDepth = liveParent.depth();
-            } else {
-                StoredRun stored = runtime.sessionStore()
-                        .findRun(parentSession.key(), parentRunId)
-                        .orElseThrow(() -> JaException.invalidArgument(
-                                "Parent run not found: " + parentRunId));
-                if (!stored.sessionKey().equals(parentSession.key())) {
-                    throw JaException.invalidArgument(
-                            "Parent run " + parentRunId + " does not belong to session "
-                                    + parentSession.sessionId());
-                }
-                if (stored.state() == RunState.CANCELLED
-                        || stored.state() == RunState.CANCEL_REQUESTED) {
-                    throw JaException.invalidArgument(
-                            "Cannot spawn a child run from cancelled parent run: " + parentRunId);
-                }
-                parentDepth = stored.depth();
-            }
+        if (!parentRun.sessionKey().equals(parentProfile.sessionKey())) {
+            throw JaException.invalidArgument(
+                    "parentProfile sessionKey must match parentRun sessionKey");
+        }
+        CancellationToken effectiveParentCancel =
+                parentCancellation == null ? CancellationToken.none() : parentCancellation;
+        if (effectiveParentCancel.isCancelled()) {
+            throw JaException.cancelled(cancelMessage(effectiveParentCancel.reason()));
+        }
 
-            int childDepth = parentDepth + 1;
-            SessionKey parentKey = parentSession.key();
-            // Local policy checks are only an early diagnostic; the store remains the final authority.
-            int activeChildren = countActiveChildren(parentSession, parentKey, parentRunId);
-            policy.validateSpawn(childDepth, activeChildren);
-            SessionTree parentTree = parentSession.tree();
-            String stopBeforeEntryId =
-                    liveParent == null ? null : liveParent.currentAssistantEntryId();
-            List<Message> frozenMessages = request.inheritContext()
-                    ? new ContextProjection().projectBeforeEntry(
-                            parentTree,
-                            stopBeforeEntryId,
-                            parentSession.attachmentResolver(),
-                            policy.inheritAttachments())
-                    : List.of();
-            List<StoredAttachment> copiedAttachments = List.of();
-            SessionKey childKey = new SessionKey(
-                    parentKey.tenantId(), parentKey.userId(), "sub-" + UUID.randomUUID());
-            Instant now = runtime.clock().instant();
-            InitialContextSeed seed = new InitialContextSeed(
+        // Verify parent state before allocating child storage or freezing context.
+        Optional<StoredRun> storedParent = lookupRun(parentRun);
+        if (storedParent.isPresent()) {
+            RunState state = storedParent.get().state();
+            if (state == RunState.CANCELLED || state == RunState.CANCEL_REQUESTED) {
+                throw JaException.invalidArgument(
+                        "Cannot spawn a child run from cancelled parent run: " + parentRun.runId());
+            }
+        }
+
+        SubRunPolicy policy = parentProfile.subRunPolicy();
+        int childDepth = Math.addExact(parentDepth, 1);
+        int activeCount = countDurableActiveChildren(parentRun);
+        // Local check provides an early diagnostic; runStore.admitChildRun remains the atomic authority.
+        policy.validateSpawn(childDepth, activeCount);
+
+        RunProfile childProfile = resolveTargetProfile(request.profileId());
+        SessionKey parentKey = parentRun.sessionKey();
+        SessionKey childKey = new SessionKey(
+                parentKey.tenantId(), parentKey.userId(), "sub-" + UUID.randomUUID());
+        RunProfileSnapshot effectiveProfile = buildEffectiveProfile(
+                parentProfile, childProfile, policy, childKey, request.output());
+
+        Instant now = clock.instant();
+        InitialContextSeed seed = buildContextSeed(
+                parentRun, childDepth, request, policy.inheritAttachments(), now);
+        UserMessage taskMessage = composeTaskMessage(request);
+        String childRunId = UUID.randomUUID().toString();
+        RunKey childRunKey = RunKey.of(childKey, childRunId);
+        ExecutionFence fence = new ExecutionFence(ownerId, 0L, now.plus(leaseDuration));
+
+        String outputContractId = request.output() != null
+                ? request.output().id()
+                : effectiveProfile.outputContractId();
+        String outputContractFingerprint = request.output() != null
+                ? request.output().fingerprint()
+                : null;
+        OutputProgress outputProgress = outputContractId == null
+                ? OutputProgress.none()
+                : new OutputProgress(outputContractId, outputContractFingerprint, 0);
+
+        StoredRun initialRun = new StoredRun(
+                childRunKey,
+                RunState.ACCEPTED,
+                ExecutionPhase.PREPARE_TURN,
+                0L,
+                fence,
+                null,
+                null,
+                effectiveProfile,
+                RunAccounting.ZERO,
+                outputContractId,
+                outputContractFingerprint,
+                parentKey.sessionId(),
+                parentRun.runId(),
+                childDepth,
+                null,
+                null,
+                null,
+                now,
+                now,
+                null);
+        Map<String, String> childMetadata = Map.of(
+                "parentSessionId", parentKey.sessionId(),
+                "parentRunId", parentRun.runId(),
+                "profileId", effectiveProfile.profileId());
+        String requestFingerprint = computeSpawnFingerprint(
+                parentRun, effectiveProfile, request, childDepth);
+        List<JournalEventDraft> events = List.of(new JournalEventDraft(
+                "subrun.admitted",
+                null,
+                JsonObject.builder()
+                        .put("parentSessionId", parentKey.sessionId())
+                        .put("parentRunId", parentRun.runId())
+                        .put("childSessionId", childKey.sessionId())
+                        .put("childRunId", childRunId)
+                        .put("profileId", effectiveProfile.profileId())
+                        .put("depth", (long) childDepth)
+                        .build()));
+
+        ChildRunAdmission admission = ChildRunAdmission.prepare(
+                parentRun,
+                policy.maxConcurrentChildren(),
+                childKey,
+                childTitle(request.task()),
+                childMetadata,
+                seed,
+                List.of(),
+                List.of(taskMessage),
+                initialRun,
+                tipEntryId -> new RunCheckpoint(
+                        childRunKey,
+                        0L,
+                        ExecutionPhase.PREPARE_TURN,
+                        0,
+                        tipEntryId,
+                        null,
+                        null,
+                        effectiveProfile,
+                        TurnSnapshot.initial(0),
+                        RunAccounting.ZERO,
+                        outputProgress,
+                        PendingQueues.empty()),
+                "ja-subrun:" + childRunId,
+                requestFingerprint,
+                fence,
+                events,
+                now,
+                ChildRunAdmission::decodeBase64);
+
+        if (runStore.admitChildRun(admission).isEmpty()) {
+            throw JaException.invalidArgument(
+                    "Active child runs reached maxConcurrentChildren "
+                            + policy.maxConcurrentChildren());
+        }
+
+        CancellationTokenSource childCancellation = new CancellationTokenSource();
+        AutoCloseable parentCancelReg = effectiveParentCancel.onCancel(() -> {
+            String reason = cancelMessage(effectiveParentCancel.reason());
+            childCancellation.cancel(reason);
+            safeAbortRun(childRunKey, reason);
+        });
+        // Guard the narrow window where the parent cancelled while admission was being persisted.
+        if (effectiveParentCancel.isCancelled()) {
+            closeRegistration(parentCancelReg);
+            closeCancellation(childCancellation);
+            String reason = cancelMessage(effectiveParentCancel.reason());
+            safeAbortRun(childRunKey, reason);
+            throw JaException.cancelled(reason);
+        }
+
+        ActiveChild active = new ActiveChild(parentRun, childCancellation, parentCancelReg);
+        activeChildren.put(childRunKey, active);
+
+        CompletionStage<ChildRunResult<T>> rawStage;
+        try {
+            rawStage = Objects.requireNonNull(
+                    adapter.startChildSessionRun(
+                            admission,
+                            taskMessage,
+                            effectiveProfile,
+                            request.output(),
+                            childCancellation),
+                    "startChildSessionRun returned null");
+        } catch (RuntimeException error) {
+            cleanupChild(childRunKey, active);
+            safeAbortRun(childRunKey, "Failed to start child run");
+            throw error;
+        }
+
+        CompletableFuture<ChildRunResult<T>> managedStage = new CompletableFuture<>();
+        rawStage.whenComplete((result, error) -> {
+            ChildRunResult<T> outcome = result != null
+                    ? result
+                    : failedResult(childRunKey, error);
+            cleanupChild(childRunKey, active);
+            managedStage.complete(outcome);
+        });
+
+        Runnable abortAction = () -> {
+            String reason = "Child run cancelled by parent run";
+            childCancellation.cancel(reason);
+            safeAbortRun(childRunKey, reason);
+        };
+        return new ChildRunHandle<>(childRunKey, managedStage, abortAction);
+    }
+
+    @Override
+    public ChildWaitResult waitForChildren(
+            RunKey parentRun,
+            List<RunKey> childRuns,
+            boolean requireAll,
+            Duration timeout,
+            CancellationToken cancellation) {
+        Objects.requireNonNull(parentRun, "parentRun");
+        Objects.requireNonNull(childRuns, "childRuns");
+        if (childRuns.isEmpty()) {
+            throw JaException.invalidArgument("childRuns cannot be empty");
+        }
+        Duration effectiveTimeout = timeout == null ? DEFAULT_WAIT_TIMEOUT : timeout;
+        if (effectiveTimeout.isNegative()) {
+            throw JaException.invalidArgument("timeout cannot be negative");
+        }
+        CancellationToken effectiveCancel =
+                cancellation == null ? CancellationToken.none() : cancellation;
+
+        List<RunKey> uniqueChildren = deduplicateAndValidateOwnership(parentRun, childRuns);
+        long timeoutNanos = safeToNanos(effectiveTimeout);
+        long deadlineNanos = System.nanoTime() + timeoutNanos;
+
+        while (true) {
+            effectiveCancel.throwIfCancelled();
+            List<ChildOutcomeSummary> outcomes = new ArrayList<>(uniqueChildren.size());
+            int terminalCount = 0;
+            for (RunKey childKey : uniqueChildren) {
+                StoredRun stored = findOwnedChild(parentRun, childKey)
+                        .orElseThrow(() -> JaException.invalidArgument(
+                                "Child run not found for parent run: " + childKey.runId()));
+                if (stored.state().isTerminal()) {
+                    terminalCount++;
+                }
+                outcomes.add(toOutcomeSummary(stored));
+            }
+            boolean satisfied = requireAll
+                    ? terminalCount == uniqueChildren.size()
+                    : terminalCount > 0;
+            if (satisfied) {
+                return new ChildWaitResult(outcomes, false);
+            }
+            long remainingNanos = deadlineNanos - System.nanoTime();
+            if (remainingNanos <= 0L) {
+                return new ChildWaitResult(outcomes, true);
+            }
+            awaitNextChange(uniqueChildren, Math.min(remainingNanos, POLL_INTERVAL_NANOS), effectiveCancel);
+        }
+    }
+
+    @Override
+    public void cancelChild(RunKey parentRun, RunKey childRun, String reason) {
+        Objects.requireNonNull(parentRun, "parentRun");
+        Objects.requireNonNull(childRun, "childRun");
+        StoredRun stored = findOwnedChild(parentRun, childRun)
+                .orElseThrow(() -> JaException.invalidArgument(
+                        "Child run not found for parent run: " + childRun.runId()));
+        if (stored.state().isTerminal()) {
+            return;
+        }
+        String normalizedReason = reason == null || reason.isBlank()
+                ? "Cancelled by parent run"
+                : SensitiveDataSanitizer.sanitizeDiagnostic(reason, MAX_ERROR_LENGTH);
+        ActiveChild active = activeChildren.get(childRun);
+        if (active != null && active.parentRun.equals(parentRun)) {
+            active.childCancellation.cancel(normalizedReason);
+        }
+        adapter.abortRun(childRun, normalizedReason);
+    }
+
+    @Override
+    public Optional<ChildRunResult<?>> getChildResult(RunKey parentRun, RunKey childRun) {
+        Objects.requireNonNull(parentRun, "parentRun");
+        Objects.requireNonNull(childRun, "childRun");
+        return findOwnedChild(parentRun, childRun).map(this::toChildRunResult);
+    }
+
+    /**
+     * Resolves an optional explicit profile id through the runtime adapter.
+     */
+    private RunProfile resolveTargetProfile(String profileId) {
+        if (profileId == null) {
+            return null;
+        }
+        return adapter.resolveProfile(profileId)
+                .orElseThrow(() -> JaException.invalidArgument(
+                        "Unknown sub-run profile: " + profileId));
+    }
+
+    /**
+     * Builds the child's frozen effective profile snapshot enforcing strict permission intersection.
+     *
+     * <p>Because {@link RunProfileSnapshot#allowedTools()} treats an empty set as unrestricted, any
+     * non-empty input allowlists that intersect to empty fail closed with
+     * {@link JaException#executionRejected(String)} rather than widening permissions.
+     */
+    private static RunProfileSnapshot buildEffectiveProfile(
+            RunProfileSnapshot parentProfile,
+            RunProfile childProfile,
+            SubRunPolicy parentPolicy,
+            SessionKey childKey,
+            OutputContract<?> requestedOutput) {
+        Set<String> childAllowed = childProfile == null ? Set.of() : childProfile.allowedTools();
+        Set<String> effectiveTools = intersectAllowedTools(
+                parentProfile.allowedTools(), childAllowed, parentPolicy.allowedTools());
+        Set<String> effectiveMcp = childProfile == null
+                ? parentProfile.mcpServerIds()
+                : intersectMcpServers(parentProfile.mcpServerIds(), childProfile.mcpServerIds());
+        SubRunPolicy effectiveSubRunPolicy = childProfile == null
+                ? narrowSubRunPolicy(parentPolicy, parentPolicy, effectiveTools)
+                : narrowSubRunPolicy(parentPolicy, childProfile.subRunPolicy(), effectiveTools);
+
+        String profileId = childProfile == null ? parentProfile.profileId() : childProfile.id();
+        String version = childProfile == null ? parentProfile.version() : "1.0";
+        ModelRef defaultModel = childProfile == null
+                ? parentProfile.defaultModel()
+                : childProfile.defaultModel();
+        List<ModelRef> candidateModels = childProfile == null
+                ? parentProfile.candidateModels()
+                : childProfile.candidateModels();
+        if (childProfile != null) {
+            if (!parentProfile.isModelAllowed(defaultModel)) {
+                throw JaException.executionRejected(
+                        "Child profile '" + childProfile.id()
+                                + "' defaultModel is outside parent profile '"
+                                + parentProfile.profileId() + "' candidateModels");
+            }
+            List<ModelRef> narrowedCandidates = new ArrayList<>();
+            for (ModelRef candidate : candidateModels) {
+                if (parentProfile.isModelAllowed(candidate)) {
+                    narrowedCandidates.add(candidate);
+                }
+            }
+            if (narrowedCandidates.isEmpty()) {
+                throw JaException.executionRejected(
+                        "Child profile '" + childProfile.id()
+                                + "' candidateModels do not intersect parent profile '"
+                                + parentProfile.profileId() + "' candidateModels");
+            }
+            candidateModels = List.copyOf(narrowedCandidates);
+        }
+        RunBudget budget = childProfile == null
+                ? parentProfile.budget()
+                : RunBudget.narrow(parentProfile.budget(), childProfile.defaultBudget());
+        var toolPolicy = childProfile == null
+                ? parentProfile.toolExecutionPolicy()
+                : childProfile.toolExecutionPolicy();
+        var loopGuard = childProfile == null
+                ? parentProfile.loopGuardPolicy()
+                : childProfile.loopGuardPolicy();
+        var cachePolicy = childProfile == null
+                ? parentProfile.cachePolicy()
+                : childProfile.cachePolicy();
+        var thinking = childProfile == null
+                ? parentProfile.thinkingLevel()
+                : childProfile.thinkingLevel();
+        String outputContractId = requestedOutput != null
+                ? requestedOutput.id()
+                : (childProfile == null ? null : childProfile.defaultOutputContractId());
+        String fingerprint = computeProfileFingerprint(
+                profileId, version, defaultModel, candidateModels, effectiveTools, effectiveMcp, outputContractId);
+
+        return new RunProfileSnapshot(
+                profileId,
+                version,
+                fingerprint,
+                childKey,
+                defaultModel,
+                candidateModels,
+                effectiveTools,
+                effectiveMcp,
+                budget,
+                toolPolicy,
+                loopGuard,
+                cachePolicy,
+                thinking,
+                effectiveSubRunPolicy,
+                outputContractId);
+    }
+
+    /**
+     * Intersects three allowlists where an empty set means "no restriction added by this layer".
+     * Fails closed if at least one layer restricts tools and their intersection is empty.
+     */
+    private static Set<String> intersectAllowedTools(
+            Set<String> parentTools, Set<String> childTools, Set<String> policyTools) {
+        Set<String> intersection = null;
+        for (Set<String> constraint : List.of(parentTools, childTools, policyTools)) {
+            if (constraint.isEmpty()) {
+                continue;
+            }
+            if (intersection == null) {
+                intersection = new LinkedHashSet<>(constraint);
+            } else {
+                intersection.retainAll(constraint);
+            }
+        }
+        if (intersection == null) {
+            return Set.of();
+        }
+        if (intersection.isEmpty()) {
+            throw JaException.executionRejected(
+                    "Effective child tool permissions are empty after intersecting parent profile, "
+                            + "child profile, and sub-run policy");
+        }
+        return Set.copyOf(intersection);
+    }
+
+    /**
+     * Intersects MCP server allowlists so children can never gain server visibility absent from the parent.
+     */
+    private static Set<String> intersectMcpServers(Set<String> parentServers, Set<String> childServers) {
+        if (parentServers.isEmpty() || childServers.isEmpty()) {
+            return Set.of();
+        }
+        Set<String> intersection = new LinkedHashSet<>(parentServers);
+        intersection.retainAll(childServers);
+        return Set.copyOf(intersection);
+    }
+
+    /**
+     * Monotonically narrows grandchild policy so a child can never expand depth, concurrency,
+     * attachment inheritance, or tool visibility beyond its parent policy.
+     */
+    private static SubRunPolicy narrowSubRunPolicy(
+            SubRunPolicy parentPolicy, SubRunPolicy childPolicy, Set<String> effectiveTools) {
+        int maxDepth = Math.min(parentPolicy.maxDepth(), childPolicy.maxDepth());
+        int maxConcurrent = Math.min(
+                parentPolicy.maxConcurrentChildren(), childPolicy.maxConcurrentChildren());
+        if (maxDepth == 0 || maxConcurrent == 0) {
+            return SubRunPolicy.disabled();
+        }
+        boolean inheritAttachments =
+                parentPolicy.inheritAttachments() && childPolicy.inheritAttachments();
+        Set<String> narrowedTools;
+        try {
+            narrowedTools = intersectAllowedTools(
+                    parentPolicy.allowedTools(), childPolicy.allowedTools(), effectiveTools);
+        } catch (JaException emptyIntersection) {
+            return SubRunPolicy.disabled();
+        }
+        return new SubRunPolicy(maxDepth, maxConcurrent, inheritAttachments, narrowedTools);
+    }
+
+    /**
+     * Freezes parent context at spawn time using the store's active-path read view.
+     */
+    private InitialContextSeed buildContextSeed(
+            RunKey parentRun,
+            int childDepth,
+            ChildRunRequest<?> request,
+            boolean inheritAttachments,
+            Instant now) {
+        SessionKey parentKey = parentRun.sessionKey();
+        if (!request.inheritContext()) {
+            Optional<SessionSnapshot> header = sessionStore.find(parentKey);
+            long version = header.map(SessionSnapshot::version).orElse(0L);
+            String tipEntryId = header.map(SessionSnapshot::tipEntryId).orElse(null);
+            return new InitialContextSeed(
                     parentKey,
-                    parentRunId,
-                    parentTree.snapshot().version(),
-                    parentTree.snapshot().tipEntryId(),
-                    frozenMessages,
+                    parentRun.runId(),
+                    version,
+                    tipEntryId,
+                    List.of(),
                     request.backgroundSummary(),
                     childDepth,
                     now);
-            Map<String, String> childMetadata = Map.of(
-                    "parentSessionId", parentKey.sessionId(),
-                    "parentRunId", parentRunId);
-            UserMessage taskMessage = composeTaskMessage(request);
-            String childRunId = UUID.randomUUID().toString();
-            StoredRun initialRun = new StoredRun(
-                    childKey,
-                    childRunId,
-                    RunState.ACCEPTED,
-                    0L,
-                    null,
-                    null,
-                    0,
-                    Usage.ZERO,
-                    Duration.ZERO,
-                    null,
-                    null,
-                    parentKey.sessionId(),
-                    parentRunId,
-                    childDepth,
-                    null,
-                    null,
-                    now,
-                    now,
-                    null);
-            var model = runtime.model();
-            var capabilities = runtime.providerRegistry().resolve(model).capabilities(model);
-            Map<AttachmentContent, ValidatedAttachment> validated =
-                    runtime.attachmentPolicy().validateAndDecode(List.of(taskMessage), capabilities);
-            ChildRunAdmission admission = ChildRunAdmission.prepare(
-                    parentKey,
-                    parentRunId,
-                    policy.maxConcurrentChildren(),
-                    childKey,
-                    childTitle(request.task()),
-                    childMetadata,
-                    seed,
-                    copiedAttachments,
-                    List.of(taskMessage),
-                    initialRun,
-                    "ja-auto-run:" + childRunId,
-                    runtime.instanceId(),
-                    now.plus(runtime.executingClaimLease()),
-                    now,
-                    content -> {
-                        ValidatedAttachment validatedAttachment = validated.get(content);
-                        return validatedAttachment != null
-                                ? new ChildRunAdmission.DecodedPayload(
-                                        validatedAttachment.decodedBytes(),
-                                        validatedAttachment.sha256Hex())
-                                : ChildRunAdmission.decodeBase64(content);
-                    });
-            var admitted = runtime.sessionStore().admitChildRun(admission);
-            if (admitted.isEmpty()) {
-                throw JaException.invalidArgument(
-                        "Active child runs reached maxConcurrentChildren "
-                                + policy.maxConcurrentChildren());
-            }
-
-            AgentSession childSession = null;
-            CancellationTokenSource childCancellation = liveParent != null
-                    ? liveParent.cancellation().createLinkedChild()
-                    : new CancellationTokenSource();
-            AgentRun childRun;
-            try {
-                childSession = runtime.getSession(childKey);
-                childRun = childSession.startCommittedChildRun(
-                        admission, taskMessage, childCancellation);
-            } catch (RuntimeException error) {
-                closeCancellation(childCancellation);
-                if (childSession != null) {
-                    cleanupFailedSpawn(childSession, childKey);
-                } else {
-                    try {
-                        runtime.deleteSession(childKey);
-                    } catch (RuntimeException cleanupError) {
-                        LOGGER.debug(
-                                "Failed to delete unopened child admission {}: {}",
-                                childKey.sessionId(),
-                                SensitiveDataSanitizer.sanitizeDiagnostic(
-                                        safeMessage(cleanupError), 256));
-                    }
-                }
-                throw error;
-            }
-            AgentSession committedSession = Objects.requireNonNull(childSession);
-            AutoCloseable parentAbortRegistration = null;
-            if (liveParent != null) {
-                parentAbortRegistration = liveParent.cancellation().onCancel(
-                        () -> abortChildSession(committedSession));
-            }
-            DefaultChildRunHandle handle = new DefaultChildRunHandle(
-                    parentSession,
-                    parentKey,
-                    parentRunId,
-                    childKey,
-                    committedSession,
-                    childRun,
-                    childCancellation,
-                    parentAbortRegistration);
-            parentSession.registerChildHandle(parentRunId, handle);
-            handle.attachResult(childRun.result());
-            return handle;
         }
-    }
-
-    @Override
-    public Optional<ChildRunResult> findChildResult(
-            SessionKey parentKey, String parentRunId, String childSessionId, String childRunId) {
-        if (parentKey == null
-                || parentRunId == null
-                || parentRunId.isBlank()
-                || childSessionId == null
-                || childSessionId.isBlank()
-                || childRunId == null
-                || childRunId.isBlank()) {
-            return Optional.empty();
-        }
-        SessionKey childKey = new SessionKey(parentKey.tenantId(), parentKey.userId(), childSessionId);
-        StoredRun stored = runtime.sessionStore().findRun(childKey, childRunId).orElse(null);
-        if (stored == null
-                || !stored.sessionKey().equals(childKey)
-                || !Objects.equals(stored.parentSessionId(), parentKey.sessionId())
-                || !Objects.equals(stored.parentRunId(), parentRunId)) {
-            return Optional.empty();
-        }
-        AssistantMessage finalMessage = stored.state() == RunState.COMPLETED
-                ? decodeFinalMessage(childKey, stored.finalEntryId())
+        SessionReadView readView = sessionStore.readActive(parentKey);
+        AttachmentResolver resolver = inheritAttachments
+                ? reference -> resolveParentAttachment(parentKey, reference)
                 : null;
-        return Optional.of(new ChildRunResult(
-                childKey,
-                parentRunId,
-                stored.runId(),
-                stored.state(),
-                finalMessage,
-                stored.totalUsage(),
-                stored.turns(),
-                stored.activeDuration(),
-                stored.errorMessage()));
+        List<Message> projected = projectReadView(readView, resolver, inheritAttachments);
+        return new InitialContextSeed(
+                parentKey,
+                parentRun.runId(),
+                readView.session().version(),
+                readView.session().tipEntryId(),
+                projected,
+                request.backgroundSummary(),
+                childDepth,
+                now);
     }
 
-    /** Decodes a completed child's final assistant entry with strict child-scoped attachment resolution. */
-    private AssistantMessage decodeFinalMessage(SessionKey childKey, String finalEntryId) {
-        if (finalEntryId == null) {
-            return null;
+    /**
+     * Projects a single-transaction {@link SessionReadView} while excluding any trailing open tool
+     * batch (typically the currently executing delegation call) and enforcing closed tool pairs.
+     */
+    private static List<Message> projectReadView(
+            SessionReadView readView, AttachmentResolver resolver, boolean inheritAttachments) {
+        List<SessionEntry> entries = readView.activeEntries();
+        int endExclusive = trimTrailingOpenToolBatch(entries);
+        List<Message> messages = new ArrayList<>();
+        CompactionPayload boundary = readView.boundary();
+        if (boundary != null) {
+            messages.add(ContextProjection.formatSummaryMessage(
+                    boundary.summary(), readView.session().updatedAt()));
         }
-        AttachmentResolver resolver = reference -> resolveChildAttachment(childKey, reference);
-        for (SessionEntry entry : runtime.sessionStore().loadEntries(childKey)) {
-            if (!entry.id().equals(finalEntryId)) {
+        for (int index = 0; index < endExclusive; index++) {
+            SessionEntry entry = entries.get(index);
+            if (entry.type() != EntryType.MESSAGE) {
                 continue;
             }
-            Message message = MessageCodec.fromJson(entry.payload(), resolver);
-            return message instanceof AssistantMessage assistant ? assistant : null;
+            JsonValue payload = inheritAttachments ? entry.payload() : omitAttachments(entry.payload());
+            messages.add(MessageCodec.fromJson(payload, inheritAttachments ? resolver : null));
         }
-        return null;
+        return ContextProjection.closeToolPairs(messages);
     }
 
-    /** Rehydrates an attachment reference owned by the child session without reading parent storage. */
-    private AttachmentContent resolveChildAttachment(SessionKey childKey, AttachmentRef reference) {
-        StoredAttachment stored = runtime.sessionStore()
-                .findAttachment(childKey, reference.attachmentId())
+    /**
+     * Finds the start of any trailing assistant tool-call batch lacking matching tool results so the
+     * child never inherits an unclosed in-flight delegation call.
+     */
+    private static int trimTrailingOpenToolBatch(List<SessionEntry> path) {
+        List<String> pending = new ArrayList<>();
+        int pendingStart = -1;
+        for (int index = 0; index < path.size(); index++) {
+            SessionEntry entry = path.get(index);
+            if (entry.type() != EntryType.MESSAGE || !(entry.payload() instanceof JsonObject payload)) {
+                continue;
+            }
+            String type = optionalString(payload, "type");
+            if ("tool-result".equals(type)) {
+                String callId = optionalString(payload, "toolCallId");
+                if (callId != null) {
+                    int match = pending.indexOf(callId);
+                    if (match >= 0) {
+                        pending.remove(match);
+                    }
+                }
+                continue;
+            }
+            if (!pending.isEmpty()) {
+                pending.clear();
+                pendingStart = -1;
+            }
+            if ("assistant".equals(type)) {
+                List<String> callIds = extractToolCallIds(payload);
+                if (!callIds.isEmpty()) {
+                    pending.addAll(callIds);
+                    pendingStart = index;
+                }
+            }
+        }
+        return !pending.isEmpty() && pendingStart >= 0 ? pendingStart : path.size();
+    }
+
+    /** Extracts tool call ids from persisted assistant JSON without decoding attachments. */
+    private static List<String> extractToolCallIds(JsonObject payload) {
+        JsonValue content = payload.get("content");
+        if (!(content instanceof JsonArray array)) {
+            return List.of();
+        }
+        List<String> ids = new ArrayList<>();
+        for (JsonValue value : array.values()) {
+            if (value instanceof JsonObject block && "tool-call".equals(optionalString(block, "type"))) {
+                String id = optionalString(block, "id");
+                if (id != null) {
+                    ids.add(id);
+                }
+            }
+        }
+        return ids;
+    }
+
+    /** Replaces attachment blocks with safe text markers so omitted payloads are never loaded. */
+    private static JsonValue omitAttachments(JsonValue payload) {
+        if (!(payload instanceof JsonObject object)) {
+            return payload;
+        }
+        JsonValue content = object.get("content");
+        if (!(content instanceof JsonArray array)) {
+            return object;
+        }
+        List<JsonValue> blocks = new ArrayList<>(array.size());
+        for (JsonValue value : array.values()) {
+            if (value instanceof JsonObject block) {
+                String type = optionalString(block, "type");
+                if ("attachment".equals(type) || "image".equals(type) || "document".equals(type)) {
+                    String mime = optionalString(block, "mimeType");
+                    String safeMime = mime == null || mime.isBlank() ? "unknown" : mime.strip();
+                    blocks.add(JsonObject.builder()
+                            .put("type", "text")
+                            .put("text", "[omitted attachment: " + safeMime + "]")
+                            .build());
+                    continue;
+                }
+            }
+            blocks.add(value);
+        }
+        JsonObject.Builder builder = JsonObject.builder();
+        for (Map.Entry<String, JsonValue> field : object.fields().entrySet()) {
+            if ("content".equals(field.getKey())) {
+                builder.put("content", JsonArray.of(blocks));
+            } else {
+                builder.put(field.getKey(), field.getValue());
+            }
+        }
+        return builder.build();
+    }
+
+    /** Rehydrates one parent attachment reference when attachment inheritance is explicitly enabled. */
+    private AttachmentContent resolveParentAttachment(SessionKey parentKey, AttachmentRef reference) {
+        StoredAttachment stored = sessionStore.findAttachment(parentKey, reference.attachmentId())
                 .orElseThrow(() -> JaException.invalidAttachment(
-                        "Attachment not found for child session: " + reference.attachmentId()));
+                        "Attachment not found for parent session: " + reference.attachmentId()));
         String base64 = Base64.getEncoder().encodeToString(stored.content());
         if (reference.modality() == MediaModality.IMAGE) {
             return new ImageContent(base64, reference.mimeType());
@@ -317,8 +794,179 @@ final class DefaultSubRunExecutor implements SubRunExecutor {
         return new DocumentContent(base64, reference.mimeType(), fileName);
     }
 
+    /** Counts durable non-terminal children consuming admission slots under {@code parentRun}. */
+    private int countDurableActiveChildren(RunKey parentRun) {
+        int count = 0;
+        for (StoredRun child : runStore.findChildren(parentRun)) {
+            if (ChildRunAdmission.isAdmissionActive(child.state())) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /** Deduplicates child keys and ensures each shares the parent tenant and user partitions. */
+    private static List<RunKey> deduplicateAndValidateOwnership(RunKey parentRun, List<RunKey> childRuns) {
+        LinkedHashSet<RunKey> unique = new LinkedHashSet<>();
+        SessionKey parentKey = parentRun.sessionKey();
+        for (RunKey childKey : childRuns) {
+            Objects.requireNonNull(childKey, "childRuns element");
+            if (!parentKey.tenantId().equals(childKey.tenantId())
+                    || !parentKey.userId().equals(childKey.userId())) {
+                throw JaException.invalidArgument(
+                        "Child run does not belong to parent tenant/user partition: " + childKey.runId());
+            }
+            unique.add(childKey);
+        }
+        return List.copyOf(unique);
+    }
+
+    /** Looks up a child run and verifies exact parent session and run ownership. */
+    private Optional<StoredRun> findOwnedChild(RunKey parentRun, RunKey childRun) {
+        SessionKey parentKey = parentRun.sessionKey();
+        SessionKey childKey = childRun.sessionKey();
+        if (!parentKey.tenantId().equals(childKey.tenantId())
+                || !parentKey.userId().equals(childKey.userId())) {
+            return Optional.empty();
+        }
+        Optional<StoredRun> found = lookupRun(childRun);
+        if (found.isEmpty()) {
+            return Optional.empty();
+        }
+        StoredRun stored = found.get();
+        if (!parentKey.sessionId().equals(stored.parentSessionId())
+                || !parentRun.runId().equals(stored.parentRunId())) {
+            return Optional.empty();
+        }
+        return found;
+    }
+
+    /** Queries the runtime adapter first so live in-memory transitions are visible before falling back to store. */
+    private Optional<StoredRun> lookupRun(RunKey runKey) {
+        return adapter.findRun(runKey).or(() -> runStore.findRun(runKey));
+    }
+
+    /** Blocks briefly until a tracked child changes, cancellation fires, or the poll slice elapses. */
+    private void awaitNextChange(List<RunKey> childRuns, long waitNanos, CancellationToken cancellation) {
+        CompletableFuture<Void> signal = new CompletableFuture<>();
+        List<AutoCloseable> registrations = new ArrayList<>();
+        registrations.add(cancellation.onCancel(() -> signal.complete(null)));
+        for (RunKey childKey : childRuns) {
+            ActiveChild active = activeChildren.get(childKey);
+            if (active != null) {
+                registrations.add(active.onDone(() -> signal.complete(null)));
+            }
+        }
+        try {
+            signal.get(waitNanos, TimeUnit.NANOSECONDS);
+        } catch (TimeoutException ignored) {
+            // Expected poll boundary so durable-only children are re-checked cleanly.
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw JaException.cancelled("Interrupted while waiting for child runs", interrupted);
+        } catch (ExecutionException error) {
+            throw JaException.internalError("Failed while waiting for child runs", error.getCause());
+        } finally {
+            for (AutoCloseable registration : registrations) {
+                closeRegistration(registration);
+            }
+        }
+    }
+
+    /** Maps a durable run record into the public outcome summary stored inside {@link ChildWaitResult}. */
+    private ChildOutcomeSummary toOutcomeSummary(StoredRun stored) {
+        String summary = stored.state() == RunState.COMPLETED ? extractSummaryText(stored) : null;
+        String errorMessage = stored.errorMessage() == null
+                ? null
+                : SensitiveDataSanitizer.sanitizeDiagnostic(stored.errorMessage(), MAX_ERROR_LENGTH);
+        return new ChildOutcomeSummary(
+                stored.key(),
+                stored.state(),
+                summary,
+                stored.terminalResultJson(),
+                errorMessage);
+    }
+
+    /** Maps a durable run record into a bounded public {@link ChildRunResult}. */
+    private ChildRunResult<?> toChildRunResult(StoredRun stored) {
+        String summary = stored.state() == RunState.COMPLETED ? extractSummaryText(stored) : null;
+        JaException failure = buildFailure(stored);
+        return new ChildRunResult<>(
+                stored.key(),
+                stored.state(),
+                summary,
+                stored.terminalResultJson(),
+                stored.accounting().consumedUsage(),
+                failure);
+    }
+
+    /** Extracts only visible assistant text for the child's final entry without loading attachments. */
+    private String extractSummaryText(StoredRun stored) {
+        String finalEntryId = stored.finalEntryId();
+        if (finalEntryId == null) {
+            return null;
+        }
+        try {
+            SessionReadView view = sessionStore.readActive(stored.sessionKey());
+            List<SessionEntry> entries = view.activeEntries();
+            for (int index = entries.size() - 1; index >= 0; index--) {
+                SessionEntry entry = entries.get(index);
+                if (!finalEntryId.equals(entry.id()) || entry.type() != EntryType.MESSAGE) {
+                    continue;
+                }
+                Message message = MessageCodec.fromJson(omitAttachments(entry.payload()), null);
+                if (message instanceof AssistantMessage assistant) {
+                    return assistant.text();
+                }
+                return null;
+            }
+        } catch (RuntimeException error) {
+            LOGGER.debug(
+                    "Failed to decode summary text for child run {}: {}",
+                    stored.runId(),
+                    SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(error), 256));
+        }
+        return null;
+    }
+
+    /** Reconstructs a safe typed failure descriptor from persisted terminal error metadata. */
+    private static JaException buildFailure(StoredRun stored) {
+        if (stored.state() == RunState.COMPLETED || !stored.state().isTerminal()) {
+            return null;
+        }
+        String message = stored.errorMessage() == null || stored.errorMessage().isBlank()
+                ? (stored.state() == RunState.CANCELLED ? "Child run cancelled" : "Child run failed")
+                : SensitiveDataSanitizer.sanitizeDiagnostic(stored.errorMessage(), MAX_ERROR_LENGTH);
+        if (stored.state() == RunState.CANCELLED) {
+            return JaException.cancelled(message);
+        }
+        String code = stored.errorCode();
+        if (code != null) {
+            for (JaErrorCode value : JaErrorCode.values()) {
+                if (value.name().equals(code) || value.code().equals(code)) {
+                    return JaException.of(value, false, null, null, message, null);
+                }
+            }
+        }
+        return JaException.internalError(message, null);
+    }
+
+    /** Wraps an abnormal child completion into an explicit failed result. */
+    private static <T> ChildRunResult<T> failedResult(RunKey childRunKey, Throwable error) {
+        Throwable root = unwrap(error);
+        JaException failure = root instanceof JaException ja
+                ? ja
+                : JaException.internalError(
+                        SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(root), MAX_ERROR_LENGTH),
+                        root);
+        RunState state = failure.errorCode() == JaErrorCode.CANCELLED
+                ? RunState.CANCELLED
+                : RunState.FAILED;
+        return new ChildRunResult<>(childRunKey, state, null, null, null, failure);
+    }
+
     /** Prepends an explicit background summary block while preserving all task content blocks. */
-    private static UserMessage composeTaskMessage(ChildRunRequest request) {
+    private static UserMessage composeTaskMessage(ChildRunRequest<?> request) {
         String background = request.backgroundSummary();
         if (background == null || background.isBlank()) {
             return request.task();
@@ -329,7 +977,7 @@ final class DefaultSubRunExecutor implements SubRunExecutor {
         return new UserMessage(blocks, request.task().timestamp());
     }
 
-    /** Derives a bounded display title from the first text block of a delegated task. */
+    /** Derives a bounded display title from the first text block of the delegated task. */
     private static String childTitle(UserMessage task) {
         for (ContentBlock block : task.content()) {
             if (block instanceof TextContent text) {
@@ -347,56 +995,131 @@ final class DefaultSubRunExecutor implements SubRunExecutor {
         return "Subtask";
     }
 
-    /** Counts active (non-terminal) children durably and from still-live local handles. */
-    private int countActiveChildren(
-            AgentSession parentSession, SessionKey parentKey, String parentRunId) {
-        Set<String> counted = new HashSet<>();
-        int count = 0;
-        for (StoredRun child : runtime.sessionStore().findChildRuns(parentKey, parentRunId)) {
-            if (!child.state().isTerminal()) {
-                counted.add(child.runId());
-                count++;
-            }
-        }
-        for (ChildRunHandle handle : parentSession.activeChildren(parentRunId)) {
-            String runId = handle.run().runId();
-            if (!handle.run().state().isTerminal() && counted.add(runId)) {
-                count++;
-            }
-        }
-        return count;
+    /** Computes a deterministic SHA-256 fingerprint for the effective frozen child profile. */
+    private static String computeProfileFingerprint(
+            String profileId,
+            String version,
+            ModelRef defaultModel,
+            List<ModelRef> candidateModels,
+            Set<String> effectiveTools,
+            Set<String> effectiveMcp,
+            String outputContractId) {
+        List<String> sortedTools = effectiveTools.stream().sorted(Comparator.naturalOrder()).toList();
+        List<String> sortedMcp = effectiveMcp.stream().sorted(Comparator.naturalOrder()).toList();
+        String material = String.join(
+                "|",
+                profileId,
+                version,
+                defaultModel.provider() + ":" + defaultModel.api() + ":" + defaultModel.model(),
+                candidateModels.stream()
+                        .map(m -> m.provider() + ":" + m.api() + ":" + m.model())
+                        .toList()
+                        .toString(),
+                sortedTools.toString(),
+                sortedMcp.toString(),
+                outputContractId == null ? "" : outputContractId);
+        return sha256Hex(material);
     }
 
-    /** Aborts the child session from a linked parent cancellation callback without propagating failures. */
-    private static void abortChildSession(AgentSession childSession) {
+    /** Computes a deterministic SHA-256 request fingerprint for child admission idempotency checks. */
+    private static String computeSpawnFingerprint(
+            RunKey parentRun,
+            RunProfileSnapshot effectiveProfile,
+            ChildRunRequest<?> request,
+            int childDepth) {
+        StringBuilder taskText = new StringBuilder();
+        for (ContentBlock block : request.task().content()) {
+            if (block instanceof TextContent text) {
+                taskText.append(text.text());
+            } else {
+                taskText.append('[').append(block.getClass().getSimpleName()).append(']');
+            }
+        }
+        String material = String.join(
+                "|",
+                parentRun.tenantId(),
+                parentRun.userId(),
+                parentRun.sessionId(),
+                parentRun.runId(),
+                effectiveProfile.fingerprint(),
+                Integer.toString(childDepth),
+                Boolean.toString(request.inheritContext()),
+                request.backgroundSummary() == null ? "" : request.backgroundSummary(),
+                taskText.toString());
+        return sha256Hex(material);
+    }
+
+    /** Hashes UTF-8 text into lowercase hexadecimal SHA-256. */
+    private static String sha256Hex(String material) {
         try {
-            childSession.abort("Parent run cancelled");
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            return HexFormat.of().formatHex(digest.digest(material.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException error) {
+            throw new IllegalStateException("SHA-256 is required by the Java platform", error);
+        }
+    }
+
+    /** Converts a duration to nanoseconds without overflowing {@code long}. */
+    private static long safeToNanos(Duration duration) {
+        try {
+            return duration.toNanos();
+        } catch (ArithmeticException overflow) {
+            return Long.MAX_VALUE;
+        }
+    }
+
+    /** Removes active tracking and releases cancellation registrations exactly once. */
+    private void cleanupChild(RunKey childRunKey, ActiveChild active) {
+        if (!active.cleaned.compareAndSet(false, true)) {
+            return;
+        }
+        activeChildren.remove(childRunKey, active);
+        closeRegistration(active.parentCancelRegistration);
+        closeCancellation(active.childCancellation);
+        active.notifyDone();
+    }
+
+    /** Requests durable cancellation without masking the caller's original failure path. */
+    private void safeAbortRun(RunKey childRunKey, String reason) {
+        try {
+            adapter.abortRun(childRunKey, reason);
         } catch (RuntimeException error) {
             LOGGER.warn(
-                    "Failed to abort child session {} after parent cancellation: {}",
-                    childSession.sessionId(),
+                    "Failed to abort child run {}: {}",
+                    childRunKey.runId(),
                     SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(error), 256));
         }
     }
 
-    /** Best-effort cleanup for a seeded child session whose run could not be started. */
-    private void cleanupFailedSpawn(AgentSession childSession, SessionKey childKey) {
-        try {
-            childSession.close(Duration.ZERO);
-        } catch (RuntimeException error) {
-            LOGGER.debug(
-                    "Failed to close partially started child session {}: {}",
-                    childKey.sessionId(),
-                    SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(error), 256));
+    /** Returns a non-blank cancellation message. */
+    private static String cancelMessage(String reason) {
+        return reason == null || reason.isBlank() ? "Parent run cancelled" : reason;
+    }
+
+    /** Reads a string field from JSON when present. */
+    private static String optionalString(JsonObject object, String name) {
+        JsonValue value = object.get(name);
+        return value instanceof JsonString string ? string.value() : null;
+    }
+
+    /** Unwraps completion wrappers to inspect the underlying failure cause. */
+    private static Throwable unwrap(Throwable error) {
+        Throwable current = error;
+        while ((current instanceof CompletionException || current instanceof ExecutionException)
+                && current.getCause() != null) {
+            current = current.getCause();
         }
-        try {
-            runtime.deleteSession(childKey);
-        } catch (RuntimeException error) {
-            LOGGER.debug(
-                    "Failed to delete partially started child session {}: {}",
-                    childKey.sessionId(),
-                    SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(error), 256));
+        return current;
+    }
+
+    /** Returns a concise fallback diagnostic message. */
+    private static String safeMessage(Throwable error) {
+        if (error == null) {
+            return "Unknown failure";
         }
+        Throwable root = unwrap(error);
+        String message = root.getMessage();
+        return message == null || message.isBlank() ? root.getClass().getSimpleName() : message;
     }
 
     /** Closes a cancellation source while keeping cleanup failures non-fatal. */
@@ -410,7 +1133,7 @@ final class DefaultSubRunExecutor implements SubRunExecutor {
         }
     }
 
-    /** Closes a registration while keeping cleanup failures non-fatal. */
+    /** Closes a registration handle while keeping cleanup failures non-fatal. */
     private static void closeRegistration(AutoCloseable registration) {
         if (registration == null) {
             return;
@@ -419,154 +1142,51 @@ final class DefaultSubRunExecutor implements SubRunExecutor {
             registration.close();
         } catch (Exception error) {
             LOGGER.debug(
-                    "Failed to close parent cancellation registration: {}",
+                    "Failed to close cancellation registration: {}",
                     SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(error), 256));
         }
     }
 
-    /** Extracts a concise diagnostic message without exposing stack internals. */
-    private static String safeMessage(Throwable error) {
-        Throwable current = error;
-        while ((current instanceof CompletionException || current instanceof ExecutionException)
-                && current.getCause() != null) {
-            current = current.getCause();
-        }
-        String message = current.getMessage();
-        return message == null || message.isBlank() ? current.getClass().getSimpleName() : message;
-    }
-
-    /** Live child handle whose result completion owns cleanup, linking release, and parent event emission. */
-    private static final class DefaultChildRunHandle implements ChildRunHandle {
-        private final AgentSession parentSession;
-        private final SessionKey parentKey;
-        private final String parentRunId;
-        private final SessionKey childKey;
-        private final AgentSession childSession;
-        private final AgentRun childRun;
+    /** Active in-memory child tracking record owning linked cancellation and waiter notifications. */
+    private static final class ActiveChild {
+        private final RunKey parentRun;
         private final CancellationTokenSource childCancellation;
-        private final AutoCloseable parentAbortRegistration;
-        private final AtomicBoolean finished = new AtomicBoolean();
-        private volatile CompletionStage<ChildRunResult> resultStage;
+        private final AutoCloseable parentCancelRegistration;
+        private final AtomicBoolean cleaned = new AtomicBoolean();
+        private final Set<Runnable> doneListeners = ConcurrentHashMap.newKeySet();
 
-        /** Captures the identity and cleanup registrations for one started child run. */
-        private DefaultChildRunHandle(
-                AgentSession parentSession,
-                SessionKey parentKey,
-                String parentRunId,
-                SessionKey childKey,
-                AgentSession childSession,
-                AgentRun childRun,
+        /** Creates one active child tracking entry. */
+        private ActiveChild(
+                RunKey parentRun,
                 CancellationTokenSource childCancellation,
-                AutoCloseable parentAbortRegistration) {
-            this.parentSession = parentSession;
-            this.parentKey = parentKey;
-            this.parentRunId = parentRunId;
-            this.childKey = childKey;
-            this.childSession = childSession;
-            this.childRun = childRun;
+                AutoCloseable parentCancelRegistration) {
+            this.parentRun = parentRun;
             this.childCancellation = childCancellation;
-            this.parentAbortRegistration = parentAbortRegistration;
+            this.parentCancelRegistration = parentCancelRegistration;
         }
 
-        /** Wraps the raw child future so cleanup runs exactly once even when nobody observes result(). */
-        void attachResult(CompletionStage<AgentResult> rawResult) {
-            this.resultStage = Objects.requireNonNull(rawResult, "rawResult")
-                    .handle((result, error) -> {
-                        ChildRunResult mapped = result != null
-                                ? mapResult(result)
-                                : failedResult(error);
-                        finish(mapped);
-                        return mapped;
-                    });
-        }
-
-        @Override
-        public SessionKey sessionKey() {
-            return childKey;
-        }
-
-        @Override
-        public AgentRun run() {
-            return childRun;
-        }
-
-        @Override
-        public CompletionStage<ChildRunResult> result() {
-            CompletionStage<ChildRunResult> stage = resultStage;
-            if (stage == null) {
-                throw new IllegalStateException("Child result was not attached");
+        /** Registers a callback triggered when this child terminates; fires immediately if already done. */
+        private AutoCloseable onDone(Runnable listener) {
+            doneListeners.add(listener);
+            if (cleaned.get() && doneListeners.remove(listener)) {
+                listener.run();
+                return () -> {
+                    // Already fired.
+                };
             }
-            return stage;
+            return () -> doneListeners.remove(listener);
         }
 
-        @Override
-        public void abort(String reason) {
-            childSession.abort(reason);
-        }
-
-        /** Maps a terminal agent result into the bounded public child result shape. */
-        private ChildRunResult mapResult(AgentResult result) {
-            return new ChildRunResult(
-                    childKey,
-                    parentRunId,
-                    childRun.runId(),
-                    result.state(),
-                    result.finalMessage(),
-                    result.totalUsage(),
-                    result.turns(),
-                    result.duration(),
-                    result.errorMessage());
-        }
-
-        /** Produces an explicit failed result when the underlying run future completes abnormally. */
-        private ChildRunResult failedResult(Throwable error) {
-            String message = error == null
-                    ? "Child run completed without a result"
-                    : SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(error), 1_024);
-            return new ChildRunResult(
-                    childKey,
-                    parentRunId,
-                    childRun.runId(),
-                    RunState.FAILED,
-                    null,
-                    Usage.ZERO,
-                    0,
-                    Duration.ZERO,
-                    message);
-        }
-
-        /** Releases parent linkage, cancellation callbacks, and emits SubRunEnded while parent is live. */
-        private void finish(ChildRunResult childResult) {
-            if (!finished.compareAndSet(false, true)) {
-                return;
-            }
-            try {
-                parentSession.unregisterChildHandle(parentRunId, this);
-            } catch (RuntimeException error) {
-                LOGGER.warn(
-                        "Failed to unregister child handle {} from parent run {}: {}",
-                        childKey.sessionId(),
-                        parentRunId,
-                        SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(error), 256));
-            }
-            closeRegistration(parentAbortRegistration);
-            closeCancellation(childCancellation);
-            try {
-                Optional<DefaultAgentRun> liveParent = parentSession.findLiveOrSuspendedRun(parentRunId);
-                if (liveParent.isPresent() && !liveParent.get().state().isTerminal()) {
-                    liveParent.get().emit(new AgentEvent.SubRunEnded(
-                            parentKey.sessionId(),
-                            parentRunId,
-                            childKey.sessionId(),
-                            childRun.runId(),
-                            childResult.state().name()));
+        /** Notifies and releases all waiting listeners once after cleanup. */
+        private void notifyDone() {
+            for (Runnable listener : doneListeners) {
+                if (doneListeners.remove(listener)) {
+                    try {
+                        listener.run();
+                    } catch (RuntimeException error) {
+                        LOGGER.debug("Waiter wakeup listener failed", error);
+                    }
                 }
-            } catch (RuntimeException error) {
-                LOGGER.warn(
-                        "Failed to emit SubRunEnded for child run {} in parent run {}: {}",
-                        childRun.runId(),
-                        parentRunId,
-                        SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(error), 256));
             }
         }
     }

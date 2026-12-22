@@ -2,34 +2,53 @@
 package io.github.kongweiguang.ja.spring.properties;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
-import io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits;
-import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
-import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
+import io.github.kongweiguang.ja.agent.application.AgentRuntime;
+import io.github.kongweiguang.ja.agent.domain.context.ContextBudget;
+import io.github.kongweiguang.ja.agent.domain.context.ContextPolicy;
+import io.github.kongweiguang.ja.agent.domain.delivery.RuntimeSettings;
+import io.github.kongweiguang.ja.agent.domain.governance.ExecutionAdmissionPolicy;
+import io.github.kongweiguang.ja.agent.domain.governance.LoopGuardPolicy;
+import io.github.kongweiguang.ja.agent.domain.governance.MoneyAmount;
+import io.github.kongweiguang.ja.agent.domain.governance.RunBudget;
 import io.github.kongweiguang.ja.agent.domain.session.QueueDrainMode;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionMode;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionPolicy;
+import io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits;
+import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
+import io.github.kongweiguang.ja.ai.domain.model.PromptCachePolicy;
+import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
+import java.math.BigDecimal;
 import java.net.URI;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Set;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.NestedConfigurationProperty;
 
 /**
- * External configuration for the Ja agent runtime.
+ * External Spring Boot configuration for the Ja 1.0 agent runtime.
  *
- * <p>The API key is intentionally only a local-development convenience. It is never included in
- * this class's diagnostic string and is never logged by the auto-configuration.
+ * <p>All framework-neutral defaults, limits, and redaction invariants converge through
+ * {@link #toRuntimeSettings()} so Spring Boot and Solon starters bind onto the exact same core
+ * {@link RuntimeSettings} contract.
  *
  * @author kongweiguang
  */
 @ConfigurationProperties(prefix = "ja.agent")
 public class JaAgentProperties {
+    private static final int DEFAULT_MAX_TOKENS = 4_096;
+
     private boolean enabled = true;
     @NestedConfigurationProperty
     private final ModelProperties model = new ModelProperties();
     private String systemPrompt = "";
+    private String defaultProfile;
     private int maxTurns = 16;
-    private Duration shutdownTimeout = Duration.ofSeconds(5);
-    private ToolExecutionMode toolExecutionMode = ToolExecutionMode.PARALLEL;
+    private Duration shutdownTimeout = Duration.ofSeconds(15L);
+    private Duration executingClaimLease = Duration.ofSeconds(60L);
+    private boolean autoRecovery;
+    private Duration recoveryInterval = AgentRuntime.DEFAULT_RECOVERY_INTERVAL;
+    private int maxCachedSessions = AgentRuntime.DEFAULT_MAX_CACHED_SESSIONS;
     private QueueDrainMode steeringMode = QueueDrainMode.ONE_AT_A_TIME;
     private QueueDrainMode followUpMode = QueueDrainMode.ONE_AT_A_TIME;
     @NestedConfigurationProperty
@@ -39,6 +58,18 @@ public class JaAgentProperties {
     @NestedConfigurationProperty
     private final RetryProperties retry = new RetryProperties();
     @NestedConfigurationProperty
+    private final BudgetProperties budget = new BudgetProperties();
+    @NestedConfigurationProperty
+    private final ToolExecutionProperties toolExecution = new ToolExecutionProperties();
+    @NestedConfigurationProperty
+    private final LoopGuardProperties loopGuard = new LoopGuardProperties();
+    @NestedConfigurationProperty
+    private final PromptCacheProperties promptCache = new PromptCacheProperties();
+    @NestedConfigurationProperty
+    private final AdmissionProperties admission = new AdmissionProperties();
+    @NestedConfigurationProperty
+    private final SseProperties sse = new SseProperties();
+    @NestedConfigurationProperty
     private final ObservabilityProperties observability = new ObservabilityProperties();
     @NestedConfigurationProperty
     private final ApprovalProperties approval = new ApprovalProperties();
@@ -46,6 +77,44 @@ public class JaAgentProperties {
     private final SubrunProperties subrun = new SubrunProperties();
     @NestedConfigurationProperty
     private final AttachmentProperties attachments = new AttachmentProperties();
+
+    /**
+     * Converts these mutable Spring-bound properties into an immutable, validated core
+     * {@link RuntimeSettings} snapshot.
+     *
+     * <p>Centralizing the conversion prevents Spring Boot and Solon starters from drifting on
+     * defaults, policy validation, or secret redaction.
+     *
+     * @return immutable framework-neutral runtime settings
+     */
+    public RuntimeSettings toRuntimeSettings() {
+        ContextBudget contextBudget = compaction.toContextBudget();
+        ContextPolicy contextPolicy = compaction.toContextPolicy(contextBudget);
+        int resolvedMaxTokens = model.getMaxTokens() == null ? DEFAULT_MAX_TOKENS : model.getMaxTokens();
+        String baseUrl = model.getEndpoint() == null ? null : model.getEndpoint().toString();
+        return RuntimeSettings.builder()
+                .model(model.getName())
+                .baseUrl(baseUrl)
+                .apiKey(model.getApiKey())
+                .apiProtocol(model.getApi())
+                .systemPrompt(systemPrompt)
+                .thinkingLevel(model.getThinkingLevel())
+                .maxTokens(resolvedMaxTokens)
+                .maxTurns(maxTurns)
+                .contextBudget(contextBudget)
+                .contextPolicy(contextPolicy)
+                .runBudget(budget.toRunBudget())
+                .toolExecutionPolicy(toolExecution.toToolExecutionPolicy())
+                .loopGuardPolicy(loopGuard.toLoopGuardPolicy())
+                .promptCachePolicy(promptCache.toPromptCachePolicy())
+                .admissionPolicy(admission.toExecutionAdmissionPolicy())
+                .shutdownTimeout(shutdownTimeout)
+                .executingClaimLease(executingClaimLease)
+                .sseBufferSize(sse.getBufferSize())
+                .sseHeartbeatInterval(sse.getHeartbeatInterval())
+                .sseMaxTimeout(sse.getMaxTimeout())
+                .build();
+    }
 
     /** Returns whether auto-configuration is enabled. */
     public boolean isEnabled() {
@@ -72,6 +141,16 @@ public class JaAgentProperties {
         this.systemPrompt = systemPrompt;
     }
 
+    /** Returns the optional default profile identifier selected when a run omits {@code profileId}. */
+    public String getDefaultProfile() {
+        return defaultProfile;
+    }
+
+    /** Sets the optional default profile identifier. */
+    public void setDefaultProfile(String defaultProfile) {
+        this.defaultProfile = defaultProfile;
+    }
+
     /** Returns the maximum number of model turns in one run. */
     public int getMaxTurns() {
         return maxTurns;
@@ -92,14 +171,54 @@ public class JaAgentProperties {
         this.shutdownTimeout = shutdownTimeout;
     }
 
-    /** Returns the tool execution policy. */
-    public ToolExecutionMode getToolExecutionMode() {
-        return toolExecutionMode;
+    /** Returns the active execution lease duration used for ownership fencing. */
+    public Duration getExecutingClaimLease() {
+        return executingClaimLease;
     }
 
-    /** Sets the tool execution policy. */
+    /** Sets the active execution lease duration used for ownership fencing. */
+    public void setExecutingClaimLease(Duration executingClaimLease) {
+        this.executingClaimLease = executingClaimLease;
+    }
+
+    /** Returns whether background recovery scanning starts automatically with the runtime. */
+    public boolean isAutoRecovery() {
+        return autoRecovery;
+    }
+
+    /** Sets whether background recovery scanning starts automatically with the runtime. */
+    public void setAutoRecovery(boolean autoRecovery) {
+        this.autoRecovery = autoRecovery;
+    }
+
+    /** Returns the sweep interval used when background recovery scanning is enabled. */
+    public Duration getRecoveryInterval() {
+        return recoveryInterval;
+    }
+
+    /** Sets the sweep interval used when background recovery scanning is enabled. */
+    public void setRecoveryInterval(Duration recoveryInterval) {
+        this.recoveryInterval = recoveryInterval;
+    }
+
+    /** Returns the maximum number of idle session facades cached in memory. */
+    public int getMaxCachedSessions() {
+        return maxCachedSessions;
+    }
+
+    /** Sets the maximum number of idle session facades cached in memory. */
+    public void setMaxCachedSessions(int maxCachedSessions) {
+        this.maxCachedSessions = maxCachedSessions;
+    }
+
+    /** Returns the tool execution mode, delegating to {@link #getToolExecution()} as the single source. */
+    public ToolExecutionMode getToolExecutionMode() {
+        return toolExecution.getMode();
+    }
+
+    /** Sets the tool execution mode on {@link #getToolExecution()} so top-level and nested keys stay aligned. */
     public void setToolExecutionMode(ToolExecutionMode toolExecutionMode) {
-        this.toolExecutionMode = toolExecutionMode;
+        toolExecution.setMode(toolExecutionMode);
     }
 
     /** Returns the inner-loop steering queue policy. */
@@ -137,6 +256,36 @@ public class JaAgentProperties {
         return retry;
     }
 
+    /** Returns default cumulative run budget settings. */
+    public BudgetProperties getBudget() {
+        return budget;
+    }
+
+    /** Returns tool execution timeout, concurrency, and replay settings. */
+    public ToolExecutionProperties getToolExecution() {
+        return toolExecution;
+    }
+
+    /** Returns loop-detection guard settings. */
+    public LoopGuardProperties getLoopGuard() {
+        return loopGuard;
+    }
+
+    /** Returns provider-neutral prompt-cache settings. */
+    public PromptCacheProperties getPromptCache() {
+        return promptCache;
+    }
+
+    /** Returns concurrency admission control settings. */
+    public AdmissionProperties getAdmission() {
+        return admission;
+    }
+
+    /** Returns SSE delivery buffer, heartbeat, and maximum lifetime settings. */
+    public SseProperties getSse() {
+        return sse;
+    }
+
     /** Returns optional observability middleware settings. */
     public ObservabilityProperties getObservability() {
         return observability;
@@ -157,7 +306,7 @@ public class JaAgentProperties {
         return attachments;
     }
 
-    /** Supported built-in session store types. */
+    /** Supported built-in agent store types. */
     public enum StoreType {
         /** Keep sessions in process memory. */
         MEMORY,
@@ -179,7 +328,6 @@ public class JaAgentProperties {
         private String credentialId = "OPENAI_API_KEY";
         private String apiKey;
         private ThinkingLevel thinkingLevel = ThinkingLevel.OFF;
-        private Double temperature;
         private Integer maxTokens;
 
         /** Returns the provider identifier. */
@@ -232,7 +380,7 @@ public class JaAgentProperties {
             this.credentialId = credentialId;
         }
 
-        /** Returns the optional local-development API key without exposing it to accidental JSON serialization. */
+        /** Returns the optional local-development API key without exposing it to JSON serialization. */
         @JsonIgnore
         public String getApiKey() {
             return apiKey;
@@ -253,17 +401,7 @@ public class JaAgentProperties {
             this.thinkingLevel = thinkingLevel;
         }
 
-        /** Returns the optional sampling temperature. */
-        public Double getTemperature() {
-            return temperature;
-        }
-
-        /** Sets the optional sampling temperature. */
-        public void setTemperature(Double temperature) {
-            this.temperature = temperature;
-        }
-
-        /** Returns the optional output token bound. */
+        /** Returns the optional output token bound; {@code null} falls back to core defaults. */
         public Integer getMaxTokens() {
             return maxTokens;
         }
@@ -283,7 +421,6 @@ public class JaAgentProperties {
                     + ", credentialId=" + credentialId
                     + ", apiKey=" + (apiKey == null || apiKey.isBlank() ? "<empty>" : "<redacted>")
                     + ", thinkingLevel=" + thinkingLevel
-                    + ", temperature=" + temperature
                     + ", maxTokens=" + maxTokens
                     + ")";
         }
@@ -320,6 +457,461 @@ public class JaAgentProperties {
     }
 
     /**
+     * Default cumulative run budget ceilings enforced across model calls, tools, tokens, time, and cost.
+     *
+     * @author kongweiguang
+     */
+    public static class BudgetProperties {
+        private Integer maxModelCalls;
+        private Integer maxToolCalls;
+        private Long maxInputTokens;
+        private Long maxOutputTokens;
+        private Long maxTotalTokens;
+        private Duration maxActiveDuration;
+        private Instant deadline;
+        private BigDecimal maxCostAmount;
+        private String maxCostCurrency;
+
+        /** Builds an immutable {@link RunBudget}, pairing cost amount and currency explicitly. */
+        public RunBudget toRunBudget() {
+            MoneyAmount maxCost = null;
+            if (maxCostAmount != null) {
+                if (maxCostCurrency == null || maxCostCurrency.isBlank()) {
+                    throw new IllegalArgumentException(
+                            "ja.agent.budget.max-cost-currency must not be blank when maxCostAmount is set");
+                }
+                maxCost = new MoneyAmount(maxCostAmount, maxCostCurrency);
+            }
+            return RunBudget.builder()
+                    .maxModelCalls(maxModelCalls)
+                    .maxToolCalls(maxToolCalls)
+                    .maxInputTokens(maxInputTokens)
+                    .maxOutputTokens(maxOutputTokens)
+                    .maxTotalTokens(maxTotalTokens)
+                    .maxActiveDuration(maxActiveDuration)
+                    .deadline(deadline)
+                    .maxCost(maxCost)
+                    .build();
+        }
+
+        /** Returns the maximum number of model calls per run, or {@code null} if uncapped. */
+        public Integer getMaxModelCalls() {
+            return maxModelCalls;
+        }
+
+        /** Sets the maximum number of model calls per run. */
+        public void setMaxModelCalls(Integer maxModelCalls) {
+            this.maxModelCalls = maxModelCalls;
+        }
+
+        /** Returns the maximum number of tool calls per run, or {@code null} if uncapped. */
+        public Integer getMaxToolCalls() {
+            return maxToolCalls;
+        }
+
+        /** Sets the maximum number of tool calls per run. */
+        public void setMaxToolCalls(Integer maxToolCalls) {
+            this.maxToolCalls = maxToolCalls;
+        }
+
+        /** Returns the maximum cumulative input tokens per run, or {@code null} if uncapped. */
+        public Long getMaxInputTokens() {
+            return maxInputTokens;
+        }
+
+        /** Sets the maximum cumulative input tokens per run. */
+        public void setMaxInputTokens(Long maxInputTokens) {
+            this.maxInputTokens = maxInputTokens;
+        }
+
+        /** Returns the maximum cumulative output tokens per run, or {@code null} if uncapped. */
+        public Long getMaxOutputTokens() {
+            return maxOutputTokens;
+        }
+
+        /** Sets the maximum cumulative output tokens per run. */
+        public void setMaxOutputTokens(Long maxOutputTokens) {
+            this.maxOutputTokens = maxOutputTokens;
+        }
+
+        /** Returns the maximum cumulative total tokens per run, or {@code null} if uncapped. */
+        public Long getMaxTotalTokens() {
+            return maxTotalTokens;
+        }
+
+        /** Sets the maximum cumulative total tokens per run. */
+        public void setMaxTotalTokens(Long maxTotalTokens) {
+            this.maxTotalTokens = maxTotalTokens;
+        }
+
+        /** Returns the maximum active duration excluding suspension waits, or {@code null} if uncapped. */
+        public Duration getMaxActiveDuration() {
+            return maxActiveDuration;
+        }
+
+        /** Sets the maximum active duration excluding suspension waits. */
+        public void setMaxActiveDuration(Duration maxActiveDuration) {
+            this.maxActiveDuration = maxActiveDuration;
+        }
+
+        /** Returns the absolute wall-clock deadline, or {@code null} if uncapped. */
+        public Instant getDeadline() {
+            return deadline;
+        }
+
+        /** Sets the absolute wall-clock deadline. */
+        public void setDeadline(Instant deadline) {
+            this.deadline = deadline;
+        }
+
+        /** Returns the optional monetary cost ceiling amount. */
+        public BigDecimal getMaxCostAmount() {
+            return maxCostAmount;
+        }
+
+        /** Sets the optional monetary cost ceiling amount. */
+        public void setMaxCostAmount(BigDecimal maxCostAmount) {
+            this.maxCostAmount = maxCostAmount;
+        }
+
+        /** Returns the ISO 3-letter currency code paired with {@link #getMaxCostAmount()}. */
+        public String getMaxCostCurrency() {
+            return maxCostCurrency;
+        }
+
+        /** Sets the ISO 3-letter currency code paired with {@link #getMaxCostAmount()}. */
+        public void setMaxCostCurrency(String maxCostCurrency) {
+            this.maxCostCurrency = maxCostCurrency;
+        }
+    }
+
+    /**
+     * Tool invocation timeout, batch execution mode, concurrency, and safe-replay bounds.
+     *
+     * @author kongweiguang
+     */
+    public static class ToolExecutionProperties {
+        private Duration timeout = Duration.ofSeconds(30L);
+        private ToolExecutionMode mode = ToolExecutionMode.PARALLEL;
+        private int maxConcurrent = 8;
+        private int maxReplayAttempts = 1;
+
+        /** Builds an immutable {@link ToolExecutionPolicy}. */
+        public ToolExecutionPolicy toToolExecutionPolicy() {
+            return new ToolExecutionPolicy(timeout, mode, maxConcurrent, maxReplayAttempts);
+        }
+
+        /** Returns the per-tool invocation timeout. */
+        public Duration getTimeout() {
+            return timeout;
+        }
+
+        /** Sets the per-tool invocation timeout. */
+        public void setTimeout(Duration timeout) {
+            this.timeout = timeout;
+        }
+
+        /** Returns the batch tool execution mode. */
+        public ToolExecutionMode getMode() {
+            return mode;
+        }
+
+        /** Sets the batch tool execution mode. */
+        public void setMode(ToolExecutionMode mode) {
+            this.mode = mode;
+        }
+
+        /** Returns the maximum number of concurrent tool calls per batch. */
+        public int getMaxConcurrent() {
+            return maxConcurrent;
+        }
+
+        /** Sets the maximum number of concurrent tool calls per batch. */
+        public void setMaxConcurrent(int maxConcurrent) {
+            this.maxConcurrent = maxConcurrent;
+        }
+
+        /** Returns the maximum automated safe-replay attempts per tool intent. */
+        public int getMaxReplayAttempts() {
+            return maxReplayAttempts;
+        }
+
+        /** Sets the maximum automated safe-replay attempts per tool intent. */
+        public void setMaxReplayAttempts(int maxReplayAttempts) {
+            this.maxReplayAttempts = maxReplayAttempts;
+        }
+    }
+
+    /**
+     * Repeated-call and consecutive-failure loop guard settings.
+     *
+     * @author kongweiguang
+     */
+    public static class LoopGuardProperties {
+        private boolean enabled = true;
+        private int windowSize = 8;
+        private int repeatThreshold = 3;
+        private int consecutiveFailureThreshold = 3;
+        private Set<String> exemptTools = Set.of("ask_user", "wait_subtasks");
+
+        /** Builds an immutable {@link LoopGuardPolicy}, collapsing disabled configurations cleanly. */
+        public LoopGuardPolicy toLoopGuardPolicy() {
+            if (!enabled) {
+                return LoopGuardPolicy.disabled();
+            }
+            return new LoopGuardPolicy(
+                    true, windowSize, repeatThreshold, consecutiveFailureThreshold, exemptTools);
+        }
+
+        /** Returns whether loop detection is enabled. */
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        /** Sets whether loop detection is enabled. */
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        /** Returns the sliding observation window size. */
+        public int getWindowSize() {
+            return windowSize;
+        }
+
+        /** Sets the sliding observation window size. */
+        public void setWindowSize(int windowSize) {
+            this.windowSize = windowSize;
+        }
+
+        /** Returns the repeated identical call threshold. */
+        public int getRepeatThreshold() {
+            return repeatThreshold;
+        }
+
+        /** Sets the repeated identical call threshold. */
+        public void setRepeatThreshold(int repeatThreshold) {
+            this.repeatThreshold = repeatThreshold;
+        }
+
+        /** Returns the consecutive tool failure threshold. */
+        public int getConsecutiveFailureThreshold() {
+            return consecutiveFailureThreshold;
+        }
+
+        /** Sets the consecutive tool failure threshold. */
+        public void setConsecutiveFailureThreshold(int consecutiveFailureThreshold) {
+            this.consecutiveFailureThreshold = consecutiveFailureThreshold;
+        }
+
+        /** Returns tool names exempted from loop detection. */
+        public Set<String> getExemptTools() {
+            return exemptTools;
+        }
+
+        /** Sets tool names exempted from loop detection. */
+        public void setExemptTools(Set<String> exemptTools) {
+            this.exemptTools = copySet(exemptTools);
+        }
+    }
+
+    /**
+     * Provider-neutral prompt caching hints mapped by each protocol adapter.
+     *
+     * @author kongweiguang
+     */
+    public static class PromptCacheProperties {
+        private PromptCachePolicy.Mode mode = PromptCachePolicy.Mode.OFF;
+        private String cacheKey;
+        private String retention;
+        private boolean cacheSystemPrompt;
+        private boolean cacheTools;
+        private boolean cacheHistoryBreakpoint;
+
+        /** Builds an immutable {@link PromptCachePolicy}, ensuring {@code OFF} clears all flags. */
+        public PromptCachePolicy toPromptCachePolicy() {
+            if (mode == null || mode == PromptCachePolicy.Mode.OFF) {
+                return PromptCachePolicy.off();
+            }
+            return new PromptCachePolicy(
+                    mode, cacheKey, retention, cacheSystemPrompt, cacheTools, cacheHistoryBreakpoint);
+        }
+
+        /** Returns the caching strategy mode. */
+        public PromptCachePolicy.Mode getMode() {
+            return mode;
+        }
+
+        /** Sets the caching strategy mode. */
+        public void setMode(PromptCachePolicy.Mode mode) {
+            this.mode = mode;
+        }
+
+        /** Returns the optional routing cache key. */
+        public String getCacheKey() {
+            return cacheKey;
+        }
+
+        /** Sets the optional routing cache key. */
+        public void setCacheKey(String cacheKey) {
+            this.cacheKey = cacheKey;
+        }
+
+        /** Returns the optional provider retention hint (such as {@code 5m} or {@code 1h}). */
+        public String getRetention() {
+            return retention;
+        }
+
+        /** Sets the optional provider retention hint. */
+        public void setRetention(String retention) {
+            this.retention = retention;
+        }
+
+        /** Returns whether the stable system prompt prefix is cached. */
+        public boolean isCacheSystemPrompt() {
+            return cacheSystemPrompt;
+        }
+
+        /** Sets whether the stable system prompt prefix is cached. */
+        public void setCacheSystemPrompt(boolean cacheSystemPrompt) {
+            this.cacheSystemPrompt = cacheSystemPrompt;
+        }
+
+        /** Returns whether the stable tool definition block is cached. */
+        public boolean isCacheTools() {
+            return cacheTools;
+        }
+
+        /** Sets whether the stable tool definition block is cached. */
+        public void setCacheTools(boolean cacheTools) {
+            this.cacheTools = cacheTools;
+        }
+
+        /** Returns whether a breakpoint is placed on conversation history. */
+        public boolean isCacheHistoryBreakpoint() {
+            return cacheHistoryBreakpoint;
+        }
+
+        /** Sets whether a breakpoint is placed on conversation history. */
+        public void setCacheHistoryBreakpoint(boolean cacheHistoryBreakpoint) {
+            this.cacheHistoryBreakpoint = cacheHistoryBreakpoint;
+        }
+    }
+
+    /**
+     * Global, per-tenant, and tool-level concurrency admission caps.
+     *
+     * @author kongweiguang
+     */
+    public static class AdmissionProperties {
+        private int maxGlobalConcurrentRuns = 64;
+        private int maxTenantConcurrentRuns = 16;
+        private int maxConcurrentToolsPerRun = 4;
+        private int maxGlobalConcurrentTools = 32;
+        private Duration acquireTimeout = Duration.ofSeconds(10L);
+
+        /** Builds an immutable {@link ExecutionAdmissionPolicy}. */
+        public ExecutionAdmissionPolicy toExecutionAdmissionPolicy() {
+            return new ExecutionAdmissionPolicy(
+                    maxGlobalConcurrentRuns,
+                    maxTenantConcurrentRuns,
+                    maxConcurrentToolsPerRun,
+                    maxGlobalConcurrentTools,
+                    acquireTimeout);
+        }
+
+        /** Returns the global concurrent active run limit. */
+        public int getMaxGlobalConcurrentRuns() {
+            return maxGlobalConcurrentRuns;
+        }
+
+        /** Sets the global concurrent active run limit. */
+        public void setMaxGlobalConcurrentRuns(int maxGlobalConcurrentRuns) {
+            this.maxGlobalConcurrentRuns = maxGlobalConcurrentRuns;
+        }
+
+        /** Returns the per-tenant concurrent active run limit. */
+        public int getMaxTenantConcurrentRuns() {
+            return maxTenantConcurrentRuns;
+        }
+
+        /** Sets the per-tenant concurrent active run limit. */
+        public void setMaxTenantConcurrentRuns(int maxTenantConcurrentRuns) {
+            this.maxTenantConcurrentRuns = maxTenantConcurrentRuns;
+        }
+
+        /** Returns the concurrent tool limit per run. */
+        public int getMaxConcurrentToolsPerRun() {
+            return maxConcurrentToolsPerRun;
+        }
+
+        /** Sets the concurrent tool limit per run. */
+        public void setMaxConcurrentToolsPerRun(int maxConcurrentToolsPerRun) {
+            this.maxConcurrentToolsPerRun = maxConcurrentToolsPerRun;
+        }
+
+        /** Returns the global concurrent tool limit. */
+        public int getMaxGlobalConcurrentTools() {
+            return maxGlobalConcurrentTools;
+        }
+
+        /** Sets the global concurrent tool limit. */
+        public void setMaxGlobalConcurrentTools(int maxGlobalConcurrentTools) {
+            this.maxGlobalConcurrentTools = maxGlobalConcurrentTools;
+        }
+
+        /** Returns the maximum wait duration when acquiring an admission permit. */
+        public Duration getAcquireTimeout() {
+            return acquireTimeout;
+        }
+
+        /** Sets the maximum wait duration when acquiring an admission permit. */
+        public void setAcquireTimeout(Duration acquireTimeout) {
+            this.acquireTimeout = acquireTimeout;
+        }
+    }
+
+    /**
+     * Streaming delivery buffer capacity, keep-alive heartbeat interval, and maximum stream timeout.
+     *
+     * @author kongweiguang
+     */
+    public static class SseProperties {
+        private int bufferSize = 256;
+        private Duration heartbeatInterval = Duration.ofSeconds(15L);
+        private Duration maxTimeout = Duration.ofMinutes(10L);
+
+        /** Returns the bounded per-subscriber live event buffer size. */
+        public int getBufferSize() {
+            return bufferSize;
+        }
+
+        /** Sets the bounded per-subscriber live event buffer size. */
+        public void setBufferSize(int bufferSize) {
+            this.bufferSize = bufferSize;
+        }
+
+        /** Returns the keep-alive heartbeat interval. */
+        public Duration getHeartbeatInterval() {
+            return heartbeatInterval;
+        }
+
+        /** Sets the keep-alive heartbeat interval. */
+        public void setHeartbeatInterval(Duration heartbeatInterval) {
+            this.heartbeatInterval = heartbeatInterval;
+        }
+
+        /** Returns the maximum allowed lifetime for one SSE subscription. */
+        public Duration getMaxTimeout() {
+            return maxTimeout;
+        }
+
+        /** Sets the maximum allowed lifetime for one SSE subscription. */
+        public void setMaxTimeout(Duration maxTimeout) {
+            this.maxTimeout = maxTimeout;
+        }
+    }
+
+    /**
      * Context-window and automatic compaction policy.
      *
      * @author kongweiguang
@@ -339,6 +931,55 @@ public class JaAgentProperties {
         private final SummaryProperties summary = new SummaryProperties();
         @NestedConfigurationProperty
         private final OverflowRecoveryProperties overflowRecovery = new OverflowRecoveryProperties();
+
+        /** Builds the immutable {@link ContextBudget} from bound window settings. */
+        public ContextBudget toContextBudget() {
+            return new ContextBudget(
+                    contextWindowTokens,
+                    outputReserveTokens,
+                    autoCompactThreshold,
+                    keepRecentTurns);
+        }
+
+        /**
+         * Builds the immutable {@link ContextPolicy} while clamping reserves so small test windows
+         * satisfy compaction invariants without failing startup.
+         */
+        public ContextPolicy toContextPolicy(ContextBudget budget) {
+            int usable = budget.usableInputTokens();
+            int safetyMargin = safetyMarginTokens < 0
+                    ? safetyMarginTokens
+                    : Math.min(safetyMarginTokens, usable / 10);
+            int keepRecent = keepRecentTokens <= 0
+                    ? keepRecentTokens
+                    : Math.min(keepRecentTokens, Math.max(1, usable / 2));
+            double targetUtil = Double.isFinite(targetUtilization)
+                    && targetUtilization > 0.0
+                    && targetUtilization <= 1.0
+                    ? Math.min(targetUtilization, budget.autoCompactThreshold())
+                    : targetUtilization;
+            int rawProtected = pruning.getProtectRecentTokens();
+            int protectedTools = rawProtected < 0
+                    ? rawProtected
+                    : Math.min(rawProtected, usable / 4);
+            int rawMaxSummary = summary.getMaxTokens();
+            int maxSummaryCap = Math.max(1, Math.max(budget.outputReserveTokens(), usable / 4));
+            int maxSummary = rawMaxSummary <= 0
+                    ? rawMaxSummary
+                    : Math.max(1, Math.min(rawMaxSummary, maxSummaryCap));
+            return new ContextPolicy(
+                    budget,
+                    enabled,
+                    safetyMargin,
+                    keepRecent,
+                    targetUtil,
+                    protectedTools,
+                    maxSummary,
+                    summary.getMaxCalls(),
+                    pruning.isEnabled(),
+                    overflowRecovery.isEnabled(),
+                    overflowRecovery.getMaxAttempts());
+        }
 
         /** Returns whether automatic threshold compaction is enabled. */
         public boolean isEnabled() {
@@ -620,8 +1261,8 @@ public class JaAgentProperties {
      */
     public static class RetryProperties {
         private int maxAttempts = 3;
-        private Duration initialDelay = Duration.ofMillis(300);
-        private Duration maxDelay = Duration.ofSeconds(10);
+        private Duration initialDelay = Duration.ofMillis(300L);
+        private Duration maxDelay = Duration.ofSeconds(10L);
 
         /** Returns the maximum attempts including the initial request. */
         public int getMaxAttempts() {
@@ -740,13 +1381,14 @@ public class JaAgentProperties {
     }
 
     /**
-     * Approval policy timeout, modification, and policy revision identity.
+     * Approval policy timeout, policy revision identity, and extra required-approval tool names.
      *
      * @author kongweiguang
      */
     public static class ApprovalProperties {
-        private Duration timeout = Duration.ofHours(24);
+        private Duration timeout = Duration.ofHours(24L);
         private String policyRevision = "v1";
+        private Set<String> requiredTools = Set.of();
 
         /** Returns the lifetime applied to newly created approval requests. */
         public Duration getTimeout() {
@@ -766,6 +1408,16 @@ public class JaAgentProperties {
         /** Sets the persisted approval policy revision. */
         public void setPolicyRevision(String policyRevision) {
             this.policyRevision = policyRevision;
+        }
+
+        /** Returns tool names forced to require approval by policy. */
+        public Set<String> getRequiredTools() {
+            return requiredTools;
+        }
+
+        /** Sets tool names forced to require approval by policy. */
+        public void setRequiredTools(Set<String> requiredTools) {
+            this.requiredTools = copySet(requiredTools);
         }
     }
 
@@ -811,12 +1463,12 @@ public class JaAgentProperties {
             this.inheritAttachments = inheritAttachments;
         }
 
-        /** Returns whether the built-in subtask tool is registered. */
+        /** Returns whether the built-in subtask tools are registered. */
         public boolean isEnableSubtaskTool() {
             return enableSubtaskTool;
         }
 
-        /** Sets whether the built-in subtask tool is registered. */
+        /** Sets whether the built-in subtask tools are registered. */
         public void setEnableSubtaskTool(boolean enableSubtaskTool) {
             this.enableSubtaskTool = enableSubtaskTool;
         }

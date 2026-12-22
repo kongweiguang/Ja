@@ -1,17 +1,18 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.observability;
 
+import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.OPENAI_COMPLETIONS;
 import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.completedResult;
 import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.error;
 import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.feed;
+import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.runKey;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
-import io.github.kongweiguang.ja.ai.domain.stream.EventSubscriber;
 import io.github.kongweiguang.ja.observability.application.ObservabilityMiddleware;
 import io.github.kongweiguang.ja.observability.application.RunEventSubscriber;
 import io.github.kongweiguang.ja.observability.infrastructure.MicrometerAgentMetrics;
@@ -36,40 +37,41 @@ class SuspendedRunMetricsTest {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         ManualNanos clock = new ManualNanos();
         ObservabilityMiddleware middleware = newMiddleware(registry, clock);
-        RunEventSubscriber subscriber = subscribe(middleware, "s-1", "r-1");
+        RunKey key = runKey("s-1", "r-1");
+        RunEventSubscriber subscriber = subscribe(middleware, key);
 
         assertGauges(registry, middleware, 0, 0);
         assertEquals("INIT", subscriber.lifecycleState());
 
-        feed(subscriber, new AgentEvent.RunStarted("s-1", "r-1"));
+        feed(subscriber, new AgentEvent.RunStarted(key, null));
         assertGauges(registry, middleware, 1, 0);
         assertEquals("ACTIVE", subscriber.lifecycleState());
 
         // Duplicate start must not increment active twice.
-        feed(subscriber, new AgentEvent.RunStarted("s-1", "r-1"));
+        feed(subscriber, new AgentEvent.RunStarted(key, null));
         assertGauges(registry, middleware, 1, 0);
 
-        feed(subscriber, new AgentEvent.TurnStarted("s-1", "r-1", 1));
+        feed(subscriber, new AgentEvent.TurnStarted(key, 1, OPENAI_COMPLETIONS));
         clock.advanceMillis(10);
-        feed(subscriber, new AgentEvent.RunSuspended("s-1", "r-1", "batch-1", 1));
+        feed(subscriber, new AgentEvent.RunSuspended(key, "batch-1", 1));
         assertGauges(registry, middleware, 0, 1);
         assertEquals("WAITING", subscriber.lifecycleState());
 
         // Duplicate suspension must not decrement active below zero or add another waiting run.
-        feed(subscriber, new AgentEvent.RunSuspended("s-1", "r-1", "batch-1", 1));
+        feed(subscriber, new AgentEvent.RunSuspended(key, "batch-1", 1));
         assertGauges(registry, middleware, 0, 1);
 
         clock.advanceMillis(150);
-        feed(subscriber, new AgentEvent.RunResumed("s-1", "r-1", "batch-1", 1));
+        feed(subscriber, new AgentEvent.RunResumed(key, "batch-1", 1));
         assertGauges(registry, middleware, 1, 0);
         assertEquals("ACTIVE", subscriber.lifecycleState());
 
         // Duplicate resume must not increment active twice or make waiting negative.
-        feed(subscriber, new AgentEvent.RunResumed("s-1", "r-1", "batch-1", 1));
+        feed(subscriber, new AgentEvent.RunResumed(key, "batch-1", 1));
         assertGauges(registry, middleware, 1, 0);
 
         clock.advanceMillis(10);
-        feed(subscriber, new AgentEvent.RunCompleted("s-1", "r-1", completedResult()));
+        feed(subscriber, new AgentEvent.RunCompleted(key, completedResult(key)));
         assertGauges(registry, middleware, 0, 0);
         assertEquals("TERMINAL", subscriber.lifecycleState());
 
@@ -98,28 +100,26 @@ class SuspendedRunMetricsTest {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         ManualNanos clock = new ManualNanos();
         ObservabilityMiddleware middleware = newMiddleware(registry, clock);
-        RunEventSubscriber subscriber = subscribe(middleware, "s-abort", "r-abort");
+        RunKey key = runKey("s-abort", "r-abort");
+        RunEventSubscriber subscriber = subscribe(middleware, key);
 
-        feed(subscriber, new AgentEvent.RunStarted("s-abort", "r-abort"));
+        feed(subscriber, new AgentEvent.RunStarted(key, null));
         clock.advanceMillis(10);
-        feed(subscriber, new AgentEvent.RunSuspended("s-abort", "r-abort", "batch-1", 1));
+        feed(subscriber, new AgentEvent.RunSuspended(key, "batch-1", 1));
         clock.advanceMillis(200);
         assertGauges(registry, middleware, 0, 1);
 
-        feed(
-                subscriber,
-                new AgentEvent.RunFailed(
-                        "s-abort", "r-abort", error("cancelled"), RunState.CANCELLED));
+        feed(subscriber, new AgentEvent.RunFailed(key, error("cancelled"), RunState.CANCELLED));
         assertGauges(registry, middleware, 0, 0);
         assertEquals("TERMINAL", subscriber.lifecycleState());
 
         // Late and duplicate callbacks are complete no-ops for gauges and counters.
         feed(
                 subscriber,
-                new AgentEvent.RunResumed("s-abort", "r-abort", "batch-1", 1),
-                new AgentEvent.RunCompleted("s-abort", "r-abort", completedResult()),
-                new AgentEvent.RunFailed("s-abort", "r-abort", error("late"), RunState.FAILED),
-                new AgentEvent.RunSuspended("s-abort", "r-abort", "batch-2", 2));
+                new AgentEvent.RunResumed(key, "batch-1", 1),
+                new AgentEvent.RunCompleted(key, completedResult(key)),
+                new AgentEvent.RunFailed(key, error("late"), RunState.FAILED),
+                new AgentEvent.RunSuspended(key, "batch-2", 2));
         subscriber.onComplete();
         subscriber.onError(new RuntimeException("late stream error"));
         assertGauges(registry, middleware, 0, 0);
@@ -144,32 +144,31 @@ class SuspendedRunMetricsTest {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         ManualNanos clock = new ManualNanos();
         ObservabilityMiddleware middleware = newMiddleware(registry, clock);
-        RunEventSubscriber first = subscribe(middleware, "s-a", "r-a");
-        RunEventSubscriber second = subscribe(middleware, "s-b", "r-b");
+        RunKey keyA = runKey("s-a", "r-a");
+        RunKey keyB = runKey("s-b", "r-b");
+        RunEventSubscriber first = subscribe(middleware, keyA);
+        RunEventSubscriber second = subscribe(middleware, keyB);
 
-        feed(first, new AgentEvent.RunStarted("s-a", "r-a"));
-        feed(second, new AgentEvent.RunStarted("s-b", "r-b"));
+        feed(first, new AgentEvent.RunStarted(keyA, null));
+        feed(second, new AgentEvent.RunStarted(keyB, null));
         assertGauges(registry, middleware, 2, 0);
 
-        feed(first, new AgentEvent.RunSuspended("s-a", "r-a", "batch-a", 1));
+        feed(first, new AgentEvent.RunSuspended(keyA, "batch-a", 1));
         assertGauges(registry, middleware, 1, 1);
 
-        feed(second, new AgentEvent.RunSuspended("s-b", "r-b", "batch-b", 1));
+        feed(second, new AgentEvent.RunSuspended(keyB, "batch-b", 1));
         assertGauges(registry, middleware, 0, 2);
 
-        feed(first, new AgentEvent.RunResumed("s-a", "r-a", "batch-a", 1));
+        feed(first, new AgentEvent.RunResumed(keyA, "batch-a", 1));
         assertGauges(registry, middleware, 1, 1);
 
-        feed(second, new AgentEvent.RunResumed("s-b", "r-b", "batch-b", 1));
+        feed(second, new AgentEvent.RunResumed(keyB, "batch-b", 1));
         assertGauges(registry, middleware, 2, 0);
 
-        feed(first, new AgentEvent.RunCompleted("s-a", "r-a", completedResult()));
+        feed(first, new AgentEvent.RunCompleted(keyA, completedResult(keyA)));
         assertGauges(registry, middleware, 1, 0);
 
-        feed(
-                second,
-                new AgentEvent.RunFailed(
-                        "s-b", "r-b", error("failed"), RunState.FAILED));
+        feed(second, new AgentEvent.RunFailed(keyB, error("failed"), RunState.FAILED));
         assertGauges(registry, middleware, 0, 0);
 
         // Duplicate terminal callbacks on both subscribers never negative.
@@ -187,18 +186,20 @@ class SuspendedRunMetricsTest {
         ManualNanos clock = new ManualNanos();
         ObservabilityMiddleware middleware = newMiddleware(registry, clock);
 
-        RunEventSubscriber active = subscribe(middleware, "s-c1", "r-c1");
-        feed(active, new AgentEvent.RunStarted("s-c1", "r-c1"));
+        RunKey activeKey = runKey("s-c1", "r-c1");
+        RunEventSubscriber active = subscribe(middleware, activeKey);
+        feed(active, new AgentEvent.RunStarted(activeKey, null));
         assertGauges(registry, middleware, 1, 0);
         active.onComplete();
         assertGauges(registry, middleware, 0, 0);
         active.onComplete();
 
-        RunEventSubscriber waiting = subscribe(middleware, "s-c2", "r-c2");
+        RunKey waitingKey = runKey("s-c2", "r-c2");
+        RunEventSubscriber waiting = subscribe(middleware, waitingKey);
         feed(
                 waiting,
-                new AgentEvent.RunStarted("s-c2", "r-c2"),
-                new AgentEvent.RunSuspended("s-c2", "r-c2", "batch-c2", 1));
+                new AgentEvent.RunStarted(waitingKey, null),
+                new AgentEvent.RunSuspended(waitingKey, "batch-c2", 1));
         assertGauges(registry, middleware, 0, 1);
         waiting.onError(new RuntimeException("stream broken"));
         assertGauges(registry, middleware, 0, 0);
@@ -206,7 +207,7 @@ class SuspendedRunMetricsTest {
         waiting.onComplete();
         assertGauges(registry, middleware, 0, 0);
 
-        RunEventSubscriber initial = subscribe(middleware, "s-c3", "r-c3");
+        RunEventSubscriber initial = subscribe(middleware, runKey("s-c3", "r-c3"));
         initial.onComplete();
         initial.onError(new RuntimeException("never started"));
         assertGauges(registry, middleware, 0, 0);
@@ -218,20 +219,21 @@ class SuspendedRunMetricsTest {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         ObservabilityMiddleware middleware = newMiddleware(registry, new ManualNanos());
         middleware.initializeWaitingRuns(2);
-        RunEventSubscriber restored = subscribe(middleware, "s-restored", "r-restored");
+        RunKey restoredKey = runKey("s-restored", "r-restored");
+        RunEventSubscriber restored = subscribe(middleware, restoredKey);
 
         assertEquals("INIT", restored.lifecycleState());
         assertGauges(registry, middleware, 0, 2);
 
-        feed(restored, new AgentEvent.RunResumed("s-restored", "r-restored", "batch-r", 1));
+        feed(restored, new AgentEvent.RunResumed(restoredKey, "batch-r", 1));
         assertEquals("ACTIVE", restored.lifecycleState());
         assertGauges(registry, middleware, 1, 2);
 
         // Duplicate resume must not increment active again or decrement the seeded waiting baseline.
-        feed(restored, new AgentEvent.RunResumed("s-restored", "r-restored", "batch-r", 1));
+        feed(restored, new AgentEvent.RunResumed(restoredKey, "batch-r", 1));
         assertGauges(registry, middleware, 1, 2);
 
-        feed(restored, new AgentEvent.RunCompleted("s-restored", "r-restored", completedResult()));
+        feed(restored, new AgentEvent.RunCompleted(restoredKey, completedResult(restoredKey)));
         assertGauges(registry, middleware, 0, 2);
     }
 
@@ -241,28 +243,30 @@ class SuspendedRunMetricsTest {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         ObservabilityMiddleware middleware = newMiddleware(registry, new ManualNanos());
 
-        RunEventSubscriber active = subscribe(middleware, "s-active-detach", "r-active-detach");
-        feed(active, new AgentEvent.RunStarted("s-active-detach", "r-active-detach"));
+        RunKey activeKey = runKey("s-active-detach", "r-active-detach");
+        RunEventSubscriber active = subscribe(middleware, activeKey);
+        feed(active, new AgentEvent.RunStarted(activeKey, null));
         assertGauges(registry, middleware, 1, 0);
         active.close();
         assertEquals("TERMINAL", active.lifecycleState());
         assertGauges(registry, middleware, 0, 0);
         active.close();
         active.detach();
-        feed(active, new AgentEvent.RunStarted("s-active-detach", "r-active-detach"));
+        feed(active, new AgentEvent.RunStarted(activeKey, null));
         assertGauges(registry, middleware, 0, 0);
 
-        RunEventSubscriber waiting = subscribe(middleware, "s-wait-detach", "r-wait-detach");
+        RunKey waitingKey = runKey("s-wait-detach", "r-wait-detach");
+        RunEventSubscriber waiting = subscribe(middleware, waitingKey);
         feed(
                 waiting,
-                new AgentEvent.RunStarted("s-wait-detach", "r-wait-detach"),
-                new AgentEvent.RunSuspended("s-wait-detach", "r-wait-detach", "batch-w", 1));
+                new AgentEvent.RunStarted(waitingKey, null),
+                new AgentEvent.RunSuspended(waitingKey, "batch-w", 1));
         assertGauges(registry, middleware, 0, 1);
         waiting.detach();
         assertEquals("TERMINAL", waiting.lifecycleState());
         assertGauges(registry, middleware, 0, 0);
         waiting.close();
-        feed(waiting, new AgentEvent.RunResumed("s-wait-detach", "r-wait-detach", "batch-w", 1));
+        feed(waiting, new AgentEvent.RunResumed(waitingKey, "batch-w", 1));
         assertGauges(registry, middleware, 0, 0);
     }
 
@@ -275,17 +279,18 @@ class SuspendedRunMetricsTest {
         middleware.initializeWaitingRuns(5);
         assertGauges(registry, middleware, 0, 5);
 
-        RunEventSubscriber subscriber = subscribe(middleware, "s-seed", "r-seed");
+        RunKey key = runKey("s-seed", "r-seed");
+        RunEventSubscriber subscriber = subscribe(middleware, key);
         feed(
                 subscriber,
-                new AgentEvent.RunStarted("s-seed", "r-seed"),
-                new AgentEvent.RunSuspended("s-seed", "r-seed", "batch-seed", 1));
+                new AgentEvent.RunStarted(key, null),
+                new AgentEvent.RunSuspended(key, "batch-seed", 1));
         assertGauges(registry, middleware, 0, 6);
 
-        feed(subscriber, new AgentEvent.RunResumed("s-seed", "r-seed", "batch-seed", 1));
+        feed(subscriber, new AgentEvent.RunResumed(key, "batch-seed", 1));
         assertGauges(registry, middleware, 1, 5);
 
-        feed(subscriber, new AgentEvent.RunCompleted("s-seed", "r-seed", completedResult()));
+        feed(subscriber, new AgentEvent.RunCompleted(key, completedResult(key)));
         assertGauges(registry, middleware, 0, 5);
     }
 
@@ -300,13 +305,8 @@ class SuspendedRunMetricsTest {
                 Clock.systemUTC());
     }
 
-    private static RunEventSubscriber subscribe(
-            ObservabilityMiddleware middleware,
-            String sessionId,
-            String runId) {
-        return (RunEventSubscriber) middleware
-                .observeRun(SessionKey.of(sessionId), runId)
-                .orElseThrow();
+    private static RunEventSubscriber subscribe(ObservabilityMiddleware middleware, RunKey key) {
+        return (RunEventSubscriber) middleware.observeRun(key).orElseThrow();
     }
 
     private static void assertGauges(

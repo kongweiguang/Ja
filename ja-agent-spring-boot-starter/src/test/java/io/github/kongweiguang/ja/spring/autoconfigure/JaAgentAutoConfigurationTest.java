@@ -4,40 +4,61 @@ package io.github.kongweiguang.ja.spring.autoconfigure;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-
-import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
-import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
-import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
-import io.github.kongweiguang.ja.ai.domain.model.ToolDefinition;
-import io.github.kongweiguang.ja.ai.domain.spi.CredentialResolver;
-import io.github.kongweiguang.ja.ai.domain.spi.ModelProvider;
-import io.github.kongweiguang.ja.ai.domain.spi.ProviderRegistry;
-import io.github.kongweiguang.ja.ai.domain.spi.RetryPolicy;
-import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
-import io.github.kongweiguang.ja.ai.infrastructure.provider.MockModelProvider;
 import io.github.kongweiguang.ja.agent.application.AgentRuntime;
 import io.github.kongweiguang.ja.agent.application.AgentSession;
+import io.github.kongweiguang.ja.agent.application.delivery.EventDelivery;
+import io.github.kongweiguang.ja.agent.application.delivery.InMemoryLiveEventChannel;
 import io.github.kongweiguang.ja.agent.domain.context.PromptSection;
 import io.github.kongweiguang.ja.agent.domain.extension.AgentExtension;
+import io.github.kongweiguang.ja.agent.domain.extension.ExtensionSnapshot;
+import io.github.kongweiguang.ja.agent.domain.governance.CostEstimator;
+import io.github.kongweiguang.ja.agent.domain.governance.MoneyAmount;
 import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
+import io.github.kongweiguang.ja.agent.domain.middleware.ContextContribution;
+import io.github.kongweiguang.ja.agent.domain.middleware.ContextContributor;
 import io.github.kongweiguang.ja.agent.domain.middleware.GuardrailDecision;
 import io.github.kongweiguang.ja.agent.domain.middleware.ToolGuardrail;
+import io.github.kongweiguang.ja.agent.domain.middleware.TurnPlanner;
+import io.github.kongweiguang.ja.agent.domain.profile.RunProfile;
+import io.github.kongweiguang.ja.agent.domain.profile.TurnPlan;
 import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
-import io.github.kongweiguang.ja.agent.domain.run.RunContext;
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
-import io.github.kongweiguang.ja.agent.domain.session.SessionStore;
+import io.github.kongweiguang.ja.agent.domain.session.AgentStore;
+import io.github.kongweiguang.ja.agent.domain.session.LiveEventChannel;
 import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.domain.tool.JaTool;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolUpdateSink;
 import io.github.kongweiguang.ja.agent.domain.tool.Tools;
+import io.github.kongweiguang.ja.agent.domain.trace.ExecutionTraceBridge;
+import io.github.kongweiguang.ja.agent.domain.trace.TraceContext;
+import io.github.kongweiguang.ja.agent.domain.trace.TraceScope;
 import io.github.kongweiguang.ja.agent.infrastructure.store.InMemorySessionStore;
 import io.github.kongweiguang.ja.agent.infrastructure.store.JsonlSessionStore;
+import io.github.kongweiguang.ja.agent.infrastructure.wire.AgentEventWireCodec;
+import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
+import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
+import io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities;
+import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
+import io.github.kongweiguang.ja.ai.domain.model.ToolDefinition;
+import io.github.kongweiguang.ja.ai.domain.spi.CredentialResolver;
+import io.github.kongweiguang.ja.ai.domain.spi.ModelProvider;
+import io.github.kongweiguang.ja.ai.domain.spi.ModelRouter;
+import io.github.kongweiguang.ja.ai.domain.spi.ProviderRegistry;
+import io.github.kongweiguang.ja.ai.domain.spi.RetryPolicy;
+import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
+import io.github.kongweiguang.ja.ai.domain.stream.EventSubscriber;
+import io.github.kongweiguang.ja.ai.infrastructure.provider.MockModelProvider;
 import io.github.kongweiguang.ja.spring.properties.JaAgentProperties;
+import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -52,7 +73,8 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 /**
- * Verifies conditional auto-configuration and the complete Spring extension composition path.
+ * Verifies conditional auto-configuration, shared 1.0 delivery beans, and full Spring SPI
+ * composition including {@code @JaTool} scanning and profiles (SP01, SP02, SP07, SP08).
  *
  * @author kongweiguang
  */
@@ -62,44 +84,66 @@ class JaAgentAutoConfigurationTest {
 
     /** Starts with no application code and checks the useful zero-configuration defaults. */
     @Test
-    void defaultConfigurationAssemblesRuntimeAndInfrastructure() {
+    void defaultConfigurationAssemblesRuntimeAndSharedDeliveryBeans() {
         contextRunner.run(context -> {
             assertThat(context).hasNotFailed();
             assertThat(context).hasSingleBean(AgentRuntime.class);
             assertThat(context).hasSingleBean(ProviderRegistry.class);
-            assertThat(context).hasSingleBean(SessionStore.class);
+            assertThat(context).hasSingleBean(AgentStore.class);
             assertThat(context).hasSingleBean(CredentialResolver.class);
             assertThat(context).hasSingleBean(RetryPolicy.class);
+            assertThat(context).hasSingleBean(AgentEventWireCodec.class);
+            assertThat(context).hasSingleBean(EventDelivery.class);
 
             AgentRuntime runtime = context.getBean(AgentRuntime.class);
             JaAgentProperties properties = context.getBean(JaAgentProperties.class);
+            assertThat(context.getBean(AgentEventWireCodec.class)).isSameAs(runtime.wireCodec());
+            assertThat(context.getBean(EventDelivery.class)).isSameAs(runtime.eventDelivery());
             assertThat(runtime.model().model()).isEqualTo("gpt-4.1-mini");
             assertThat(runtime.model().api()).isEqualTo(ModelApi.OPENAI_COMPLETIONS);
             assertThat(runtime.maxTurns()).isEqualTo(16);
-            assertThat(runtime.shutdownTimeout()).isEqualTo(Duration.ofSeconds(5));
+            assertThat(runtime.maxTokens()).isEqualTo(4_096);
+            assertThat(runtime.shutdownTimeout()).isEqualTo(Duration.ofSeconds(15L));
+            assertThat(properties.getShutdownTimeout()).isEqualTo(Duration.ofSeconds(15L));
             assertThat(runtime.contextBudget().contextWindowTokens()).isEqualTo(128_000);
             assertThat(runtime.contextBudget().outputReserveTokens()).isEqualTo(8_192);
             assertThat(runtime.contextBudget().autoCompactThreshold()).isEqualTo(0.80);
             assertThat(runtime.contextBudget().keepRecentTurns()).isEqualTo(4);
-            assertThat(properties.getRetry().getInitialDelay().toMillis()).isEqualTo(300);
-            assertThat(properties.getRetry().getMaxDelay().toSeconds()).isEqualTo(10);
-            assertThat(runtime.sessionStore()).isInstanceOf(InMemorySessionStore.class);
+            assertThat(properties.getRetry().getInitialDelay().toMillis()).isEqualTo(300L);
+            assertThat(properties.getRetry().getMaxDelay().toSeconds()).isEqualTo(10L);
+            assertThat(runtime.store()).isInstanceOf(InMemorySessionStore.class);
             assertThat(runtime.providerRegistry().providers())
                     .extracting(ModelProvider::api)
-                    .contains(ModelApi.OPENAI_COMPLETIONS,
+                    .contains(
+                            ModelApi.OPENAI_COMPLETIONS,
                             ModelApi.OPENAI_RESPONSES,
                             ModelApi.ANTHROPIC_MESSAGES);
         });
     }
 
-    /** Binds the finite runtime shutdown deadline through relaxed Boot property binding. */
+    /** Binds shutdown deadline, auto-recovery, cache limit, and default profile selection. */
     @Test
-    void shutdownTimeoutIsBoundFromProperties() {
-        contextRunner.withPropertyValues("ja.agent.shutdown-timeout=2s").run(context -> {
-            assertThat(context).hasNotFailed();
-            assertThat(context.getBean(AgentRuntime.class).shutdownTimeout())
-                    .isEqualTo(Duration.ofSeconds(2));
-        });
+    void runtimeLifecyclePropertiesAreBoundFromProperties() {
+        contextRunner
+                .withUserConfiguration(ProfileConfiguration.class)
+                .withPropertyValues(
+                        "ja.agent.shutdown-timeout=2s",
+                        "ja.agent.executing-claim-lease=45s",
+                        "ja.agent.auto-recovery=true",
+                        "ja.agent.recovery-interval=10s",
+                        "ja.agent.max-cached-sessions=256",
+                        "ja.agent.default-profile=orders")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    AgentRuntime runtime = context.getBean(AgentRuntime.class);
+                    assertThat(runtime.shutdownTimeout()).isEqualTo(Duration.ofSeconds(2L));
+                    assertThat(runtime.executingClaimLease()).isEqualTo(Duration.ofSeconds(45L));
+                    assertThat(runtime.autoRecovery()).isTrue();
+                    assertThat(runtime.recoveryInterval()).isEqualTo(Duration.ofSeconds(10L));
+                    assertThat(runtime.maxCachedSessions()).isEqualTo(256);
+                    assertThat(runtime.defaultProfileId()).isEqualTo("orders");
+                    assertThat(runtime.findProfile("orders")).isPresent();
+                });
     }
 
     /** Disabling the feature removes the complete auto-configuration, including its properties. */
@@ -109,9 +153,11 @@ class JaAgentAutoConfigurationTest {
             assertThat(context).hasNotFailed();
             assertThat(context).doesNotHaveBean(AgentRuntime.class);
             assertThat(context).doesNotHaveBean(ProviderRegistry.class);
-            assertThat(context).doesNotHaveBean(SessionStore.class);
+            assertThat(context).doesNotHaveBean(AgentStore.class);
             assertThat(context).doesNotHaveBean(CredentialResolver.class);
             assertThat(context).doesNotHaveBean(RetryPolicy.class);
+            assertThat(context).doesNotHaveBean(AgentEventWireCodec.class);
+            assertThat(context).doesNotHaveBean(EventDelivery.class);
             assertThat(context).doesNotHaveBean(JaAgentProperties.class);
         });
     }
@@ -125,35 +171,34 @@ class JaAgentAutoConfigurationTest {
                         "ja.agent.store.directory=" + tempDir.resolve("sessions"))
                 .run(context -> {
                     assertThat(context).hasNotFailed();
-                    assertThat(context).hasSingleBean(SessionStore.class);
-                    assertThat(context.getBean(SessionStore.class)).isInstanceOf(JsonlSessionStore.class);
+                    assertThat(context).hasSingleBean(AgentStore.class);
+                    assertThat(context.getBean(AgentStore.class)).isInstanceOf(JsonlSessionStore.class);
                     assertThat(tempDir.resolve("sessions")).exists();
                 });
     }
 
-    /** A host store wins over the default without any starter-specific JDBC dependency. */
+    /** Host AgentStore and LiveEventChannel beans win over starter defaults. */
     @Test
-    void customSessionStoreTakesPrecedence() {
+    void customAgentStoreAndLiveEventChannelTakePrecedence() {
         contextRunner.withUserConfiguration(CustomStoreConfiguration.class).run(context -> {
             assertThat(context).hasNotFailed();
-            assertThat(context).hasSingleBean(SessionStore.class);
-            assertThat(context.getBean(SessionStore.class))
-                    .isSameAs(context.getBean("customSessionStore"));
-            assertThat(context.getBean(AgentRuntime.class).sessionStore())
-                    .isSameAs(context.getBean(SessionStore.class));
+            assertThat(context).hasSingleBean(AgentStore.class);
+            AgentRuntime runtime = context.getBean(AgentRuntime.class);
+            assertThat(runtime.store()).isSameAs(context.getBean("customAgentStore"));
+            assertThat(runtime.liveEventChannel())
+                    .isSameAs(context.getBean("customLiveEventChannel"));
         });
     }
 
-    /** Discovers every extension type and executes direct, annotated, and extension tools end to end. */
+    /** Wires every 1.0 optional SPI bean and executes direct, annotated, and extension tools. */
     @Test
-    void customExtensionsAreComposedAndExecutable() throws Exception {
+    void customExtensionsAndSpiBeansAreComposedAndExecutable() throws Exception {
         contextRunner
                 .withUserConfiguration(ExtensionConfiguration.class)
                 .withPropertyValues(
                         "ja.agent.model.provider=mock",
                         "ja.agent.model.name=test-model",
                         "ja.agent.model.api=mock",
-                        "ja.agent.model.temperature=0.25",
                         "ja.agent.model.max-tokens=123")
                 .run(context -> {
                     assertThat(context).hasNotFailed();
@@ -171,33 +216,39 @@ class JaAgentAutoConfigurationTest {
                     assertThat(runtime.extensions()).contains(extension);
                     assertThat(runtime.guardrails()).contains(guardrail);
                     assertThat(runtime.middlewares()).contains(middleware);
+                    assertThat(runtime.contextContributors())
+                            .contains(context.getBean(ContextContributor.class));
+                    assertThat(runtime.turnPlanner()).contains(context.getBean(TurnPlanner.class));
+                    assertThat(runtime.modelRouter()).isSameAs(context.getBean(ModelRouter.class));
+                    assertThat(runtime.costEstimator()).isSameAs(context.getBean(CostEstimator.class));
+                    assertThat(runtime.traceBridge())
+                            .isSameAs(context.getBean(ExecutionTraceBridge.class));
                     assertThat(runtime.promptSections())
                             .extracting(PromptSection::name)
                             .contains("direct-section", "extension-section");
                     assertThat(runtime.systemPrompt()).isEqualTo("customized-prompt");
+                    assertThat(runtime.maxTokens()).isEqualTo(123);
                     assertThat(runtime.providerRegistry().resolve(runtime.model()))
                             .isSameAs(context.getBean(ModelProvider.class));
                     assertThat(customizer.invocations).hasValue(1);
 
                     AgentSession session = runtime.openSession();
-                    AgentResult result = session.prompt("start").result()
+                    AgentResult<String> result = session.prompt("start").result()
                             .toCompletableFuture()
-                            .get(10, TimeUnit.SECONDS);
+                            .get(10L, TimeUnit.SECONDS);
 
                     assertThat(result.state()).isEqualTo(RunState.COMPLETED);
                     assertThat(directTool.invocations).hasValue(1);
                     assertThat(annotatedTools.invocations).hasValue(1);
                     assertThat(extension.invocations).hasValue(1);
                     assertThat(guardrail.invocations.get()).isEqualTo(3);
-                    assertThat(middleware.invocations.get()).isGreaterThanOrEqualTo(2);
-                    assertThat(middleware.temperature).isEqualTo(0.25);
-                    assertThat(middleware.maxTokens).isEqualTo(123);
+                    assertThat(middleware.observedRuns.get()).isGreaterThanOrEqualTo(1);
                 });
     }
 
-    /** Finds annotations on the target class of a JDK proxy and reuses the core reflective adapter. */
+    /** Finds annotations on the target class of a JDK proxy and avoids duplicate registration. */
     @Test
-    void proxiedJaToolBeanIsDiscovered() {
+    void proxiedJaToolBeanIsDiscoveredOnce() {
         contextRunner.withUserConfiguration(ProxyToolConfiguration.class).run(context -> {
             assertThat(context).hasNotFailed();
             AgentRuntime runtime = context.getBean(AgentRuntime.class);
@@ -218,7 +269,7 @@ class JaAgentAutoConfigurationTest {
         });
     }
 
-    /** Uses the explicit local credential first without exposing it in diagnostics. */
+    /** Uses the explicit local credential first without exposing it in diagnostics or JSON. */
     @Test
     void explicitApiKeyIsPreferredAndRedacted() throws Exception {
         contextRunner
@@ -234,18 +285,87 @@ class JaAgentAutoConfigurationTest {
                     assertThat(properties.getModel().toString())
                             .doesNotContain("local-test-secret")
                             .contains("<redacted>");
+                    assertThat(properties.toRuntimeSettings().toString())
+                            .doesNotContain("local-test-secret");
                     assertThat(new ObjectMapper().writeValueAsString(properties.getModel()))
                             .doesNotContain("local-test-secret");
                 });
     }
 
-    /** Provides a custom store which must suppress the default store bean. */
+    /** Falls back to Gemini's default credential id when the configured value is blank. */
+    @Test
+    void geminiModelRefFallsBackToDefaultCredentialIdAndPreservesCapabilities() {
+        ModelRef expected = ModelRef.gemini("gemini-2.5-flash");
+        contextRunner
+                .withPropertyValues(
+                        "ja.agent.model.provider=google",
+                        "ja.agent.model.name=models/gemini-2.5-flash",
+                        "ja.agent.model.api=" + ModelApi.GOOGLE_GEMINI,
+                        "ja.agent.model.credential-id=   ")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    AgentRuntime runtime = context.getBean(AgentRuntime.class);
+                    ModelRef model = runtime.model();
+                    assertThat(model.provider()).isEqualTo("google");
+                    assertThat(model.model()).isEqualTo(expected.model());
+                    assertThat(model.api()).isEqualTo(ModelApi.GOOGLE_GEMINI);
+                    assertThat(model.endpoint()).isEqualTo(expected.endpoint());
+                    assertThat(model.credentialId()).isEqualTo(expected.credentialId());
+                    assertThat(model.capabilities()).isEqualTo(ModelCapabilities.geminiOfficialDefaults());
+                });
+    }
+
+    /** Preserves an explicit Gemini credential id instead of overriding it with the default. */
+    @Test
+    void geminiModelRefHonorsExplicitCredentialId() {
+        contextRunner
+                .withPropertyValues(
+                        "ja.agent.model.provider=google",
+                        "ja.agent.model.name=gemini-2.5-flash",
+                        "ja.agent.model.api=" + ModelApi.GOOGLE_GEMINI,
+                        "ja.agent.model.credential-id=CUSTOM_GEMINI_KEY")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    AgentRuntime runtime = context.getBean(AgentRuntime.class);
+                    assertThat(runtime.model().credentialId()).isEqualTo("CUSTOM_GEMINI_KEY");
+                });
+    }
+
+    /** Marks the runtime instance closed cleanly when the Spring application context closes (SP07). */
+    @Test
+    void applicationContextCloseShutsDownRuntimeGracefully() {
+        String[] instanceId = new String[1];
+        contextRunner.run(context -> {
+            assertThat(context).hasNotFailed();
+            AgentRuntime runtime = context.getBean(AgentRuntime.class);
+            instanceId[0] = runtime.instanceId();
+            assertThat(AgentRuntime.isInstanceOpen(instanceId[0])).isTrue();
+        });
+        assertThat(AgentRuntime.isInstanceClosed(instanceId[0])).isTrue();
+    }
+
+    /** Supplies a registered profile bean selected by {@code ja.agent.default-profile}. */
+    @Configuration(proxyBeanMethods = false)
+    static class ProfileConfiguration {
+        @Bean
+        RunProfile ordersProfile() {
+            return RunProfile.builder("orders", ModelRef.mock("orders-model"))
+                    .displayName("Orders")
+                    .build();
+        }
+    }
+
+    /** Provides custom store and live-channel beans overriding starter defaults. */
     @Configuration(proxyBeanMethods = false)
     static class CustomStoreConfiguration {
-        /** Creates the host-owned store. */
         @Bean
-        SessionStore customSessionStore() {
+        AgentStore customAgentStore() {
             return new InMemorySessionStore();
+        }
+
+        @Bean
+        LiveEventChannel customLiveEventChannel() {
+            return new InMemoryLiveEventChannel();
         }
     }
 
@@ -254,7 +374,6 @@ class JaAgentAutoConfigurationTest {
     static class OrderedCustomizerConfiguration {
         private static final CopyOnWriteArrayList<String> CALLS = new CopyOnWriteArrayList<>();
 
-        /** Creates the later customizer first to make the test sensitive to ordering. */
         @Bean
         AgentRuntimeCustomizer secondCustomizer() {
             return new AgentRuntimeCustomizer() {
@@ -270,7 +389,6 @@ class JaAgentAutoConfigurationTest {
             };
         }
 
-        /** Creates the earlier customizer second. */
         @Bean
         AgentRuntimeCustomizer firstCustomizer() {
             return new AgentRuntimeCustomizer() {
@@ -287,55 +405,100 @@ class JaAgentAutoConfigurationTest {
         }
     }
 
-    /** Supplies all supported extension beans and a deterministic three-tool model script. */
+    /** Supplies all supported 1.0 extension and SPI beans with a deterministic tool script. */
     @Configuration(proxyBeanMethods = false)
     static class ExtensionConfiguration {
-        /** Creates a local provider whose first response calls all three contributed tools. */
         @Bean
         ModelProvider modelProvider() {
             return new MockModelProvider()
                     .enqueueToolCall("call-direct", "directTool", JsonObject.empty())
                     .enqueueToolCall("call-annotated", "annotatedTool", JsonObject.empty())
-                    .enqueueToolCall("call-extension", "extensionTool", JsonObject.empty());
+                    .enqueueToolCall("call-extension", "extensionTool", JsonObject.empty())
+                    .enqueueText("done");
         }
 
-        /** Creates a functional tool bean. */
         @Bean
         DirectTool directTool() {
             return new DirectTool();
         }
 
-        /** Creates an annotated method bean. */
         @Bean
         AnnotatedTools annotatedTools() {
             return new AnnotatedTools();
         }
 
-        /** Creates an extension contributing a tool and a named prompt section. */
         @Bean
         TestExtension testExtension() {
             return new TestExtension();
         }
 
-        /** Creates request observation middleware. */
         @Bean
         RecordingMiddleware recordingMiddleware() {
             return new RecordingMiddleware();
         }
 
-        /** Creates a preflight guardrail bean. */
         @Bean
         CountingGuardrail countingGuardrail() {
             return new CountingGuardrail();
         }
 
-        /** Creates a direct prompt contribution. */
+        @Bean
+        ContextContributor contextContributor() {
+            return (context, cancellation) -> CompletableFuture.completedFuture(
+                    List.of(new ContextContribution("spring", "ctx", 1, 16, null)));
+        }
+
+        @Bean
+        TurnPlanner turnPlanner() {
+            return (context, profile) -> new TurnPlan(
+                    profile.defaultModel(),
+                    Set.of(),
+                    null,
+                    profile.thinkingLevel(),
+                    profile.cachePolicy());
+        }
+
+        @Bean
+        ModelRouter modelRouter() {
+            return (primary, fallbacks) -> List.of(primary);
+        }
+
+        @Bean
+        CostEstimator costEstimator() {
+            return (model, usage) -> Optional.of(new MoneyAmount(BigDecimal.ONE, "USD"));
+        }
+
+        @Bean
+        ExecutionTraceBridge traceBridge() {
+            return new ExecutionTraceBridge() {
+                @Override
+                public TraceContext capture() {
+                    return TraceContext.empty();
+                }
+
+                @Override
+                public TraceScope activate(TraceContext context) {
+                    return () -> {
+                    };
+                }
+
+                @Override
+                public Map<String, String> injectHeaders(TraceContext context) {
+                    return Map.of();
+                }
+
+                @Override
+                public TraceContext extractHeaders(Map<String, String> headers) {
+                    return TraceContext.empty();
+                }
+            };
+        }
+
         @Bean
         PromptSection directPromptSection() {
             return new PromptSection("direct-section", 20, "direct prompt");
         }
 
-        /** Creates the final builder customizer. */
         @Bean
         RecordingCustomizer recordingCustomizer() {
             return new RecordingCustomizer();
@@ -345,7 +508,6 @@ class JaAgentAutoConfigurationTest {
     /** Supplies a singleton JDK proxy around an annotated target. */
     @Configuration(proxyBeanMethods = false)
     static class ProxyToolConfiguration {
-        /** Creates the proxied bean without exposing the target class as the bean type. */
         @Bean
         ProxyContract proxiedTools() {
             ProxyFactory factory = new ProxyFactory(new ProxiedTools());
@@ -356,13 +518,11 @@ class JaAgentAutoConfigurationTest {
 
     /** Contract used to ensure the bean is represented by a JDK proxy. */
     interface ProxyContract {
-        /** Invokes the proxied tool method. */
         String proxiedTool();
     }
 
     /** Target whose method annotation is invisible on the JDK proxy class. */
     public static class ProxiedTools implements ProxyContract {
-        /** Returns a deterministic tool result. */
         @Override
         @JaTool(name = "proxiedTool", description = "Proxy discovery fixture")
         public String proxiedTool() {
@@ -374,13 +534,11 @@ class JaAgentAutoConfigurationTest {
     public static final class DirectTool implements AgentTool {
         private final AtomicInteger invocations = new AtomicInteger();
 
-        /** Returns the model-facing definition. */
         @Override
         public ToolDefinition definition() {
             return new ToolDefinition("directTool", "Direct fixture", JsonObject.empty());
         }
 
-        /** Executes the local fixture without external resources. */
         @Override
         public CompletionStage<ToolResult> execute(
                 ToolCallContext context,
@@ -396,7 +554,6 @@ class JaAgentAutoConfigurationTest {
     public static final class AnnotatedTools {
         private final AtomicInteger invocations = new AtomicInteger();
 
-        /** Executes through the core reflective binder. */
         @JaTool(name = "annotatedTool", description = "Annotated fixture")
         public String annotatedTool() {
             invocations.incrementAndGet();
@@ -404,49 +561,42 @@ class JaAgentAutoConfigurationTest {
         }
     }
 
-    /** Extension fixture contributing a tool and prompt section through the OCP port. */
+    /** Extension fixture backed by the 1.0 immutable {@link ExtensionSnapshot} contract. */
     public static final class TestExtension implements AgentExtension {
         private final AtomicInteger invocations = new AtomicInteger();
+        private final ExtensionSnapshot snapshot = new ExtensionSnapshot(
+                "test-extension",
+                1L,
+                List.of(Tools.define(
+                        "extensionTool",
+                        "Extension fixture",
+                        JsonObject.empty(),
+                        (context, arguments, cancellation, updates) -> {
+                            invocations.incrementAndGet();
+                            return CompletableFuture.completedFuture(ToolResult.text("extension"));
+                        })),
+                List.of(new PromptSection("extension-section", 10, "extension prompt")));
 
-        /** Returns the stable extension identity. */
         @Override
-        public String id() {
+        public String name() {
             return "test-extension";
         }
 
-        /** Contributes one executable tool. */
         @Override
-        public List<AgentTool> tools() {
-            return List.of(Tools.define(
-                    "extensionTool",
-                    "Extension fixture",
-                    JsonObject.empty(),
-                    (context, arguments, cancellation, updates) -> {
-                        invocations.incrementAndGet();
-                        return CompletableFuture.completedFuture(ToolResult.text("extension"));
-                    }));
-        }
-
-        /** Contributes one named prompt section. */
-        @Override
-        public List<PromptSection> promptSections() {
-            return List.of(new PromptSection("extension-section", 10, "extension prompt"));
+        public ExtensionSnapshot snapshot() {
+            return snapshot;
         }
     }
 
-    /** Middleware fixture capturing the effectively assembled request. */
+    /** Middleware fixture recording observed runs through the 1.0 {@link RunKey} hook. */
     public static final class RecordingMiddleware implements AgentMiddleware {
-        private final AtomicInteger invocations = new AtomicInteger();
-        private volatile Double temperature;
-        private volatile Integer maxTokens;
+        private final AtomicInteger observedRuns = new AtomicInteger();
 
-        /** Captures sampling values after the starter's defaulting middleware has run. */
         @Override
-        public CompletionRequest prepareRequest(RunContext context, CompletionRequest request) {
-            invocations.incrementAndGet();
-            temperature = request.temperature();
-            maxTokens = request.maxTokens();
-            return request;
+        public Optional<EventSubscriber<io.github.kongweiguang.ja.agent.domain.event.AgentEvent>>
+                observeRun(RunKey runKey) {
+            observedRuns.incrementAndGet();
+            return Optional.empty();
         }
     }
 
@@ -454,7 +604,6 @@ class JaAgentAutoConfigurationTest {
     public static final class CountingGuardrail implements ToolGuardrail {
         private final AtomicInteger invocations = new AtomicInteger();
 
-        /** Allows the local fixture call and records the invocation. */
         @Override
         public GuardrailDecision evaluate(
                 ToolCallContext context, AgentTool tool, JsonObject arguments) {
@@ -467,7 +616,6 @@ class JaAgentAutoConfigurationTest {
     public static final class RecordingCustomizer implements AgentRuntimeCustomizer {
         private final AtomicInteger invocations = new AtomicInteger();
 
-        /** Applies an application-specific prompt after all discovered contributions. */
         @Override
         public void customize(AgentRuntime.Builder builder) {
             invocations.incrementAndGet();

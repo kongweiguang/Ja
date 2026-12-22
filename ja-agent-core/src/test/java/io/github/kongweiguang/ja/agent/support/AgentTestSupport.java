@@ -40,7 +40,7 @@ public final class AgentTestSupport {
     }
 
     /** Waits for a terminal result with a test-timeout guard and cancels on timeout. */
-    public static AgentResult await(AgentRun run) throws Exception {
+    public static <T> AgentResult<T> await(AgentRun<T> run) throws Exception {
         try {
             return run.result().toCompletableFuture().get(AWAIT_SECONDS, TimeUnit.SECONDS);
         } catch (TimeoutException error) {
@@ -51,12 +51,12 @@ public final class AgentTestSupport {
 
     /** Returns the current model-visible projection. */
     public static List<Message> messages(AgentSession session) {
-        return new ContextProjection().project(session.tree());
+        return new ContextProjection().project(session.readTree());
     }
 
     /** Returns persisted tool-result messages in active-path order. */
     public static List<ToolResultMessage> toolResults(AgentSession session) {
-        return session.tree().activePath().stream()
+        return session.readTree().activePath().stream()
                 .filter(entry -> entry.type() == EntryType.MESSAGE)
                 .map(SessionEntry::payload)
                 .map(MessageCodec::fromJson)

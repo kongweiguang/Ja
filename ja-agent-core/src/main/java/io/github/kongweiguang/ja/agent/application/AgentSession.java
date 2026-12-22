@@ -1,77 +1,108 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.application;
 
+import io.github.kongweiguang.ja.agent.application.recovery.RecoveryValidator;
+import io.github.kongweiguang.ja.agent.application.suspension.SuspensionService;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionOutcome;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionRequest;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionStatus;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionStrategy;
+import io.github.kongweiguang.ja.agent.domain.context.ContextPolicy;
+import io.github.kongweiguang.ja.agent.domain.context.ContextUsage;
+import io.github.kongweiguang.ja.agent.domain.context.PromptSection;
+import io.github.kongweiguang.ja.agent.domain.context.TokenEstimator;
+import io.github.kongweiguang.ja.agent.domain.execution.ExecutionPhase;
+import io.github.kongweiguang.ja.agent.domain.execution.OutputProgress;
+import io.github.kongweiguang.ja.agent.domain.execution.PendingQueues;
+import io.github.kongweiguang.ja.agent.domain.execution.RecoveryValidationResult;
+import io.github.kongweiguang.ja.agent.domain.execution.RunCheckpoint;
+import io.github.kongweiguang.ja.agent.domain.execution.TurnSnapshot;
+import io.github.kongweiguang.ja.agent.domain.governance.RunAccounting;
+import io.github.kongweiguang.ja.agent.domain.governance.RunBudget;
+import io.github.kongweiguang.ja.agent.domain.intent.OutcomeDisposition;
+import io.github.kongweiguang.ja.agent.domain.intent.OutcomeResolutionRequest;
+import io.github.kongweiguang.ja.agent.domain.intent.ToolIntent;
+import io.github.kongweiguang.ja.agent.domain.intent.ToolIntentState;
+import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
+import io.github.kongweiguang.ja.agent.domain.output.OutputContract;
+import io.github.kongweiguang.ja.agent.domain.profile.RunProfile;
+import io.github.kongweiguang.ja.agent.domain.profile.RunProfileSnapshot;
+import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
+import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
+import io.github.kongweiguang.ja.agent.domain.run.ExecutionFence;
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
+import io.github.kongweiguang.ja.agent.domain.run.RunOptions;
+import io.github.kongweiguang.ja.agent.domain.run.RunRequest;
+import io.github.kongweiguang.ja.agent.domain.run.RunState;
+import io.github.kongweiguang.ja.agent.domain.session.AttachmentRef;
+import io.github.kongweiguang.ja.agent.domain.session.AttachmentResolver;
+import io.github.kongweiguang.ja.agent.domain.session.AttachmentWriter;
+import io.github.kongweiguang.ja.agent.domain.session.CommitResult;
+import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
+import io.github.kongweiguang.ja.agent.domain.session.EntryBatch;
+import io.github.kongweiguang.ja.agent.domain.session.EntryType;
+import io.github.kongweiguang.ja.agent.domain.session.FollowUpQueue;
+import io.github.kongweiguang.ja.agent.domain.session.JournalEventDraft;
+import io.github.kongweiguang.ja.agent.domain.session.LiveEventChannel;
+import io.github.kongweiguang.ja.agent.domain.session.MessageCodec;
+import io.github.kongweiguang.ja.agent.domain.session.OperationKeys;
+import io.github.kongweiguang.ja.agent.domain.session.RunCommit;
+import io.github.kongweiguang.ja.agent.domain.session.RunExecutionStore;
+import io.github.kongweiguang.ja.agent.domain.session.SessionBusyException;
+import io.github.kongweiguang.ja.agent.domain.session.SessionConflictException;
+import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
+import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
+import io.github.kongweiguang.ja.agent.domain.session.SessionNotFoundException;
+import io.github.kongweiguang.ja.agent.domain.session.SessionReadView;
+import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
+import io.github.kongweiguang.ja.agent.domain.session.SessionStore;
+import io.github.kongweiguang.ja.agent.domain.session.SessionTree;
+import io.github.kongweiguang.ja.agent.domain.session.StartRunCommand;
+import io.github.kongweiguang.ja.agent.domain.session.SteeringQueue;
+import io.github.kongweiguang.ja.agent.domain.session.StoredAttachment;
+import io.github.kongweiguang.ja.agent.domain.session.StoredOperation;
+import io.github.kongweiguang.ja.agent.domain.session.StoredRun;
+import io.github.kongweiguang.ja.agent.domain.session.SuspensionStore;
+import io.github.kongweiguang.ja.agent.domain.session.SuspensionSubmitResult;
+import io.github.kongweiguang.ja.agent.domain.subrun.ChildRunHandle;
+import io.github.kongweiguang.ja.agent.domain.subrun.ChildRunRequest;
+import io.github.kongweiguang.ja.agent.domain.suspension.ChildWaitResult;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionBatch;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionSubmission;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolCatalog;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
+import io.github.kongweiguang.ja.ai.application.media.AttachmentPolicy;
 import io.github.kongweiguang.ja.ai.application.media.ValidatedAttachment;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
-import io.github.kongweiguang.ja.ai.domain.json.JsonString;
-import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.domain.model.AttachmentContent;
-import io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits;
 import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
 import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
 import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities;
 import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
+import io.github.kongweiguang.ja.ai.domain.model.PromptCachePolicy;
+import io.github.kongweiguang.ja.ai.domain.model.SystemMessage;
+import io.github.kongweiguang.ja.ai.domain.model.TextContent;
+import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.domain.model.ToolDefinition;
-import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
+import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
+import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
+import io.github.kongweiguang.ja.ai.domain.spi.ProviderRegistry;
+import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationTokenSource;
-import io.github.kongweiguang.ja.agent.application.output.StructuredOutputValidator;
-import io.github.kongweiguang.ja.agent.application.output.ValidationOutcome;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchView;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalPort;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalSubmission;
-import io.github.kongweiguang.ja.agent.domain.approval.RunContinuation;
-import io.github.kongweiguang.ja.agent.domain.context.CompactionRequest;
-import io.github.kongweiguang.ja.agent.domain.context.CompactionResult;
-import io.github.kongweiguang.ja.agent.domain.context.ContextPolicy;
-import io.github.kongweiguang.ja.agent.domain.context.ContextProjection;
-import io.github.kongweiguang.ja.agent.domain.context.ContextUsage;
-import io.github.kongweiguang.ja.agent.domain.output.OutputContract;
-import io.github.kongweiguang.ja.agent.domain.output.OutputStrategyMode;
-import io.github.kongweiguang.ja.agent.domain.output.OutputViolation;
-import io.github.kongweiguang.ja.agent.domain.output.StructuredAgentRun;
-import io.github.kongweiguang.ja.agent.domain.output.StructuredResult;
-import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
-import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
-import io.github.kongweiguang.ja.agent.domain.run.RunState;
-import io.github.kongweiguang.ja.agent.domain.session.AttachmentRef;
-import io.github.kongweiguang.ja.agent.domain.session.AttachmentResolver;
-import io.github.kongweiguang.ja.agent.domain.session.AttachmentWriter;
-import io.github.kongweiguang.ja.agent.domain.session.ChildRunAdmission;
-import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
-import io.github.kongweiguang.ja.agent.domain.session.EntryBatch;
-import io.github.kongweiguang.ja.agent.domain.session.EntryType;
-import io.github.kongweiguang.ja.agent.domain.session.FollowUpQueue;
-import io.github.kongweiguang.ja.agent.domain.session.MessageCodec;
-import io.github.kongweiguang.ja.agent.domain.session.OperationKeys;
-import io.github.kongweiguang.ja.agent.domain.session.PostToolCheckpoint;
-import io.github.kongweiguang.ja.agent.domain.session.RunOwnership;
-import io.github.kongweiguang.ja.agent.domain.session.SessionBusyException;
-import io.github.kongweiguang.ja.agent.domain.session.SessionConflictException;
-import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
-import io.github.kongweiguang.ja.agent.domain.session.SessionNotFoundException;
-import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
-import io.github.kongweiguang.ja.agent.domain.session.SessionStore;
-import io.github.kongweiguang.ja.agent.domain.session.SessionTree;
-import io.github.kongweiguang.ja.agent.domain.session.SteeringQueue;
-import io.github.kongweiguang.ja.agent.domain.session.StoredApprovalBatch;
-import io.github.kongweiguang.ja.agent.domain.session.StoredAttachment;
-import io.github.kongweiguang.ja.agent.domain.session.StoredRun;
-import io.github.kongweiguang.ja.agent.domain.subrun.ChildRunHandle;
-import io.github.kongweiguang.ja.agent.domain.subrun.ChildRunRequest;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -79,953 +110,1484 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
+import java.util.concurrent.ExecutorService;
 import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Session facade enforcing serial execution slots, waiting-approval suspension, typed structured
- * runs, sub-run handles, durable entry/attachment persistence, and fast shutdown detachment.
+ * Focused Ja 1.0 session facade backed by {@link SessionLifecycle} permits, unified generic
+ * {@link AgentRun} handles, durable store ports, and the single {@link RunEngine}.
+ *
+ * <p>Collaborators are injected through {@link SessionDependencies} so the session stays decoupled
+ * from {@code AgentRuntime} internals. Terminal runs live in a bounded 64-entry LRU cache without
+ * auxiliary contract maps, and manual compaction acquires an {@link AutoCloseable}
+ * {@link SessionLifecycle.SessionPermit} so initialization or summarization errors can never leak
+ * the session slot.
  *
  * @author kongweiguang
  */
-public final class AgentSession implements AutoCloseable, ApprovalPort {
+public final class AgentSession implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(AgentSession.class);
     private static final int MAX_CACHED_TERMINAL_RUNS = 64;
-    private static final String SYNTHETIC_OPERATION_PREFIX = "ja-auto-run:";
+    private static final int MAX_DIAGNOSTIC_CHARS = 256;
+    private static final String PROFILE_VERSION = "1.0";
+    private static final String COMPACT_OPERATION_PREFIX = "ja-compact:";
 
-    private final AgentRuntime runtime;
     private final SessionKey key;
-    private final SessionStore store;
-    private final Consumer<AgentSession> closeListener;
-    private final Object lock = new Object();
+    private final SessionDependencies deps;
+    private final SessionLifecycle lifecycle;
+    private final ContextManager contextManager;
     private final SteeringQueue steeringQueue = new SteeringQueue();
     private final FollowUpQueue followUpQueue = new FollowUpQueue();
-    /** Access-ordered run cache guarded by {@link #lock}; only terminal entries are evicted. */
-    private final LinkedHashMap<String, AgentRun> runsById =
+
+    private final Object stateLock = new Object();
+    /** Access-ordered LRU cache holding only terminal run handles. */
+    private final LinkedHashMap<String, DefaultAgentRun<?>> terminalCache =
             new LinkedHashMap<>(MAX_CACHED_TERMINAL_RUNS + 1, 0.75f, true);
-    /** Operation-key bindings of cached runs, kept in lockstep with {@link #runsById}. */
-    private final Map<String, String> operationKeysByRunId = new HashMap<>();
-    /** Live handles for runs currently waiting for human approval, keyed by run id. */
-    private final Map<String, DefaultAgentRun> suspendedRunsById = new LinkedHashMap<>();
-    /** Active child handles per parent run id, used for cascade cancellation. */
-    private final Map<String, List<ChildRunHandle>> activeChildrenByParentRunId = new HashMap<>();
-    /** Explicit structured-output contracts bound via restoreStructured, keyed by run id. */
-    private final Map<String, OutputContract<?>> explicitContractsByRunId = new HashMap<>();
-    private final StructuredOutputValidator structuredOutputValidator = new StructuredOutputValidator();
-    private final ContextManager contextManager;
+    /** Live handles for runs waiting on a durable suspension batch, pinned outside terminal LRU. */
+    private final Map<String, DefaultAgentRun<?>> suspendedRunsById = new LinkedHashMap<>();
+    private DefaultAgentRun<?> activeRun;
+    private SessionLifecycle.SessionPermit activePermit;
 
-    private DefaultAgentRun activeRun;
-    private DefaultAgentRun lastRun;
-    private boolean manualCompacting;
-    private CancellationTokenSource activeManualCompactionCancellation;
-    private boolean closing;
-    private boolean closed;
-
-    /** Creates a facade whose durable state remains owned by the configured store. */
-    AgentSession(AgentRuntime runtime, SessionKey key, Consumer<AgentSession> closeListener) {
-        this.runtime = Objects.requireNonNull(runtime, "runtime");
-        this.key = Objects.requireNonNull(key, "key");
-        store = runtime.sessionStore();
-        this.closeListener = Objects.requireNonNull(closeListener, "closeListener");
-        this.contextManager = new ContextManager(runtime.tokenEstimator());
+    /**
+     * Explicit package-private collaborator bundle decoupling {@link AgentSession} from
+     * {@code AgentRuntime} internals.
+     *
+     * @author kongweiguang
+     */
+    record SessionDependencies(
+            SessionStore sessionStore,
+            RunExecutionStore runStore,
+            SuspensionStore suspensionStore,
+            LiveEventChannel liveEventChannel,
+            SuspensionService suspensionService,
+            RecoveryValidator recoveryValidator,
+            SubRunExecutor subRunExecutor,
+            RunEngine runEngine,
+            CompactionStrategy compactionStrategy,
+            ContextPolicy contextPolicy,
+            TokenEstimator tokenEstimator,
+            ProviderRegistry providerRegistry,
+            AttachmentPolicy attachmentPolicy,
+            Function<String, Optional<RunProfile>> profileResolver,
+            RunProfile defaultProfile,
+            Function<String, Optional<OutputContract<?>>> contractResolver,
+            Supplier<ToolCatalog> toolCatalogSupplier,
+            String systemPrompt,
+            List<PromptSection> basePromptSections,
+            Function<List<PromptSection>, List<PromptSection>> promptSectionsResolver,
+            Integer maxTokens,
+            List<AgentMiddleware> middlewares,
+            ExecutorService executor,
+            Clock clock,
+            String instanceId,
+            Duration leaseDuration,
+            Duration shutdownTimeout,
+            Consumer<AgentSession> closeListener) {
+        /** Validates required collaborators and snapshots the middleware list defensively. */
+        SessionDependencies {
+            Objects.requireNonNull(sessionStore, "sessionStore");
+            Objects.requireNonNull(runStore, "runStore");
+            Objects.requireNonNull(suspensionStore, "suspensionStore");
+            Objects.requireNonNull(suspensionService, "suspensionService");
+            Objects.requireNonNull(recoveryValidator, "recoveryValidator");
+            Objects.requireNonNull(subRunExecutor, "subRunExecutor");
+            Objects.requireNonNull(runEngine, "runEngine");
+            Objects.requireNonNull(compactionStrategy, "compactionStrategy");
+            Objects.requireNonNull(contextPolicy, "contextPolicy");
+            Objects.requireNonNull(tokenEstimator, "tokenEstimator");
+            Objects.requireNonNull(providerRegistry, "providerRegistry");
+            Objects.requireNonNull(attachmentPolicy, "attachmentPolicy");
+            Objects.requireNonNull(profileResolver, "profileResolver");
+            Objects.requireNonNull(defaultProfile, "defaultProfile");
+            Objects.requireNonNull(contractResolver, "contractResolver");
+            Objects.requireNonNull(toolCatalogSupplier, "toolCatalogSupplier");
+            systemPrompt = systemPrompt == null ? "" : systemPrompt;
+            basePromptSections = basePromptSections == null ? List.of() : List.copyOf(basePromptSections);
+            Objects.requireNonNull(promptSectionsResolver, "promptSectionsResolver");
+            middlewares = middlewares == null ? List.of() : List.copyOf(middlewares);
+            Objects.requireNonNull(executor, "executor");
+            Objects.requireNonNull(clock, "clock");
+            if (instanceId == null || instanceId.isBlank()) {
+                throw JaException.invalidArgument("instanceId cannot be blank");
+            }
+            Objects.requireNonNull(leaseDuration, "leaseDuration");
+            Objects.requireNonNull(shutdownTimeout, "shutdownTimeout");
+            Objects.requireNonNull(closeListener, "closeListener");
+        }
     }
 
-    /** Returns the tenant-scoped session key. */
+    /** Creates a session facade whose durable history remains owned by the configured store ports. */
+    AgentSession(SessionKey key, SessionDependencies deps) {
+        this.key = Objects.requireNonNull(key, "key");
+        this.deps = Objects.requireNonNull(deps, "deps");
+        this.lifecycle = new SessionLifecycle(key.sessionId(), deps.clock());
+        this.contextManager = new ContextManager(deps.tokenEstimator());
+    }
+
+    /** Returns the full tenant-, user-, and session-scoped identity key. */
     public SessionKey key() {
         return key;
     }
 
-    /** Returns the global session identity. */
+    /** Returns the session identifier string. */
     public String sessionId() {
         return key.sessionId();
     }
 
-    /** Starts a text prompt without an idempotency key. */
-    public AgentRun prompt(String text) {
-        return prompt(UserMessage.text(text), null);
-    }
-
-    /** Starts a user prompt without an idempotency key. */
-    public AgentRun prompt(UserMessage message) {
-        return prompt(message, null);
-    }
-
     /**
-     * Starts one serial run or returns the existing live, suspended, or restored run for an
-     * idempotency key.
-     *
-     * <p>The initial message, attachments, operation binding, and accepted durable run record commit
-     * as one store transaction. Same-key retries take precedence over busy checks so callers can
-     * safely observe a run which is executing or waiting for approval.
+     * Admits and starts a plain-text or structured run, enforcing idempotency on
+     * {@link RunRequest#operationKey()}, narrowing options against the resolved {@link RunProfile},
+     * pre-validating attachments once, and transferring the {@link SessionLifecycle.SessionPermit}
+     * to the background execution task.
      */
-    public AgentRun prompt(UserMessage message, String operationKey) {
-        Objects.requireNonNull(message, "message");
-        String normalizedOperationKey = normalizeOperationKey(operationKey);
-        synchronized (lock) {
-            ensureAvailableLocked();
-            if (normalizedOperationKey != null) {
-                Optional<String> existingRunId =
-                        store.findRunIdByOperationKey(key, normalizedOperationKey);
-                if (existingRunId.isPresent()) {
-                    return existingRunForOperationLocked(existingRunId.get(), normalizedOperationKey);
-                }
+    public <T> AgentRun<T> start(RunRequest<T> request) {
+        Objects.requireNonNull(request, "request");
+        String operationKey = OperationKeys.requireValidOperationKey(request.operationKey());
+        RunProfile profile = resolveProfile(request.profileId());
+        RunProfileSnapshot profileSnapshot = freezeEffectiveProfile(
+                profile, request.options(), request.output());
+        OutputContract<T> output = request.output();
+        String contractId = output == null ? profileSnapshot.outputContractId() : output.id();
+        String contractFingerprint = output == null ? null : output.fingerprint();
+        String requestFingerprint = computeStartFingerprint(
+                profileSnapshot, contractId, contractFingerprint, request.message());
+        Optional<StoredOperation> existingOp = deps.runStore().findOperation(key, operationKey);
+        if (existingOp.isPresent()) {
+            StoredOperation bound = existingOp.get();
+            if (!bound.requestFingerprint().equals(requestFingerprint)) {
+                throw new SessionConflictException(
+                        key.sessionId(),
+                        "Operation key '" + operationKey
+                                + "' was already bound with a different request fingerprint");
             }
-            ensureNoActiveOrWaitingRunLocked();
-            return startRunInternal(
-                    message,
-                    normalizedOperationKey,
-                    null,
-                    0,
-                    null,
-                    null,
-                    null);
-        }
-    }
-
-    /** Starts a strongly typed structured run without an idempotency key. */
-    public <T> StructuredAgentRun<T> promptStructured(
-            UserMessage message, OutputContract<T> contract) {
-        return promptStructured(message, contract, null);
-    }
-
-    /**
-     * Starts a structured run or returns the verified restored/live structured handle for an
-     * existing operation key.
-     *
-     * <p>Idempotent retries restore the exact durable run only when its persisted contract identity
-     * and fingerprint match the supplied contract.
-     */
-    public <T> StructuredAgentRun<T> promptStructured(
-            UserMessage message, OutputContract<T> contract, String operationKey) {
-        Objects.requireNonNull(message, "message");
-        Objects.requireNonNull(contract, "contract");
-        String normalizedOperationKey = normalizeOperationKey(operationKey);
-        synchronized (lock) {
-            ensureAvailableLocked();
-            if (normalizedOperationKey != null) {
-                Optional<String> existingRunId =
-                        store.findRunIdByOperationKey(key, normalizedOperationKey);
-                if (existingRunId.isPresent()) {
-                    return restoreStructuredLocked(existingRunId.get(), contract);
-                }
-            }
-            ensureNoActiveOrWaitingRunLocked();
-            AgentRun started = startRunInternal(
-                    message,
-                    normalizedOperationKey,
-                    contract,
-                    0,
-                    null,
-                    null,
-                    null);
-            @SuppressWarnings("unchecked")
-            StructuredAgentRun<T> structured = (StructuredAgentRun<T>) started;
-            return structured;
-        }
-    }
-
-    /**
-     * Restores a typed structured run handle by run identity after verifying the contract identity
-     * and fingerprint against durable state; persisted strings are never used to load classes.
-     */
-    public <T> StructuredAgentRun<T> restoreStructured(String runId, OutputContract<T> contract) {
-        Objects.requireNonNull(runId, "runId");
-        Objects.requireNonNull(contract, "contract");
-        synchronized (lock) {
-            ensureAvailableLocked();
-            return restoreStructuredLocked(runId, contract);
-        }
-    }
-
-    /** Enqueues one inner-loop steering text message. */
-    public void steer(String text) {
-        steer(UserMessage.text(text));
-    }
-
-    /** Enqueues one inner-loop steering message; rejected while an approval wait owns the session. */
-    public void steer(UserMessage message) {
-        Objects.requireNonNull(message, "message");
-        validateIncomingMessages(List.of(message));
-        synchronized (lock) {
-            ensureAvailableLocked();
-            ensureNotWaitingApprovalLocked();
-            steeringQueue.enqueue(message);
-        }
-    }
-
-    /** Enqueues one outer-loop follow-up text message. */
-    public void followUp(String text) {
-        followUp(UserMessage.text(text));
-    }
-
-    /** Enqueues one outer-loop follow-up; rejected while an approval wait owns the session. */
-    public void followUp(UserMessage message) {
-        Objects.requireNonNull(message, "message");
-        validateIncomingMessages(List.of(message));
-        synchronized (lock) {
-            ensureAvailableLocked();
-            ensureNotWaitingApprovalLocked();
-            followUpQueue.enqueue(message);
-        }
-    }
-
-    /**
-     * Aborts the actively executing run and its children, or cancels a waiting approval batch and
-     * its children when the session is suspended.
-     *
-     * <p>Both this entry point and {@link #abortRun(DefaultAgentRun, String)} funnel through one
-     * lifecycle-coordinated transition that holds {@link #lock} continuously while marking
-     * cancellation intent and committing durable batch transitions, so a run can never slip into
-     * {@code suspendBatch} between cancellation inspection and cancellation publication.
-     */
-    public void abort(String reason) {
-        String effectiveReason = reason == null || reason.isBlank() ? "Cancelled" : reason;
-        synchronized (lock) {
-            abortUnifiedLocked(null, effectiveReason);
-        }
-    }
-
-    /**
-     * Unified abort entry used by {@link DefaultAgentRun#abort(String)} so a suspended run without
-     * an executing segment durably cancels its open batch and completes the handle as cancelled.
-     */
-    void abortRun(DefaultAgentRun run, String reason) {
-        Objects.requireNonNull(run, "run");
-        String effectiveReason = reason == null || reason.isBlank() ? "Cancelled" : reason;
-        synchronized (lock) {
-            abortUnifiedLocked(run, effectiveReason);
-        }
-    }
-
-    /** Single serialized abort transition covering active, suspended, and waiting batch states. */
-    private void abortUnifiedLocked(DefaultAgentRun targetRun, String effectiveReason) {
-        if (targetRun != null) {
-            if (targetRun.state().isTerminal()) {
-                return;
-            }
-            boolean isActive = activeRun == targetRun;
-            // Mark cancellation intent before any other durable transition or lock release.
-            targetRun.requestCancellationOnly(effectiveReason);
-            List<ChildRunHandle> children = activeChildrenLocked(targetRun.runId());
-            abortChildrenQuietly(children, effectiveReason);
-            cascadeDurableChildrenQuietly(targetRun.runId(), effectiveReason);
-            if (isActive && targetRun.state() != RunState.WAITING_APPROVAL) {
-                return;
-            }
-            runtime.approvalCoordinator().abortWaiting(this, effectiveReason);
-            durablyCancelNonTerminalRunQuietly(targetRun.runId(), effectiveReason);
-            return;
-        }
-        DefaultAgentRun active = activeRun;
-        if (active != null && !active.state().isTerminal()) {
-            active.requestCancellationOnly(effectiveReason);
-            List<ChildRunHandle> children = activeChildrenLocked(active.runId());
-            abortChildrenQuietly(children, effectiveReason);
-            cascadeDurableChildrenQuietly(active.runId(), effectiveReason);
-            return;
-        }
-        List<String> waitingRunIds = new ArrayList<>(suspendedRunsById.keySet());
-        store.findOpenBatch(key).ifPresent(batch -> {
-            String runId = batch.batch().continuation().runId();
-            if (!waitingRunIds.contains(runId)) {
-                waitingRunIds.add(runId);
-            }
-        });
-        for (String runId : waitingRunIds) {
-            DefaultAgentRun live = liveOrSuspendedLocked(runId);
-            if (live != null) {
-                live.requestCancellationOnly(effectiveReason);
-            }
-            abortChildrenQuietly(activeChildrenLocked(runId), effectiveReason);
-            cascadeDurableChildrenQuietly(runId, effectiveReason);
-        }
-        if (!waitingRunIds.isEmpty()) {
-            runtime.approvalCoordinator().abortWaiting(this, effectiveReason);
-            for (String runId : waitingRunIds) {
-                durablyCancelNonTerminalRunQuietly(runId, effectiveReason);
+            Optional<StoredRun> existingRun =
+                    deps.runStore().findRun(RunKey.of(key, bound.runId()));
+            if (existingRun.isPresent()) {
+                return resolveReplayRun(existingRun.get(), output);
             }
         }
-    }
 
-    /**
-     * Durably cancels a non-terminal run that has no open approval batch so persisted accepted or
-     * running children cannot remain suspended forever after a restart cascade cancellation.
-     */
-    private void durablyCancelNonTerminalRunQuietly(String runId, String reason) {
+        Map<AttachmentContent, ValidatedAttachment> validatedBytes =
+                validateAndDecodeAttachments(List.of(request.message()), profileSnapshot.defaultModel());
+
+        SessionLifecycle.SessionPermit permit =
+                lifecycle.acquire(SessionLifecycle.Operation.RUN);
+        boolean transferred = false;
+        DefaultAgentRun<T> createdRun = null;
         try {
-            Optional<StoredRun> storedOpt = store.findRun(key, runId);
-            if (storedOpt.isEmpty() || storedOpt.get().state().isTerminal()) {
-                return;
-            }
-            if (store.findOpenBatch(key).isPresent()) {
-                return;
-            }
-            StoredRun existing = storedOpt.get();
-            Instant now = runtime.clock().instant();
-            String safeReason = SensitiveDataSanitizer.sanitizeDiagnostic(reason, 1_024);
-            StoredRun terminal = new StoredRun(
-                    key,
-                    runId,
-                    RunState.CANCELLED,
-                    existing.version() + 1L,
-                    existing.firstEntryId(),
-                    existing.finalEntryId(),
-                    existing.turns(),
-                    existing.totalUsage(),
-                    existing.activeDuration(),
-                    existing.outputContractId(),
-                    existing.outputContractFingerprint(),
-                    existing.parentSessionId(),
-                    existing.parentRunId(),
-                    existing.depth(),
-                    JaException.cancelled(safeReason).errorCode().code(),
-                    safeReason,
-                    existing.createdAt(),
-                    now,
-                    now);
+            ensureNoOpenSuspension();
+            Instant now = deps.clock().instant();
             SessionSnapshot snapshot = snapshot();
-            String operationKey = operationKeysByRunId.get(runId);
-            String storeOperationKey = operationKey != null
-                    ? operationKey
-                    : syntheticOperationKey(runId);
-            store.finishRunOwned(
+            EntryBatch initialBatch = encodeMessages(
+                    List.of(request.message()),
+                    snapshot.tipEntryId(),
+                    snapshot.version(),
+                    now,
+                    validatedBytes);
+            String firstEntryId = initialBatch.entries().getFirst().id();
+            String runId = UUID.randomUUID().toString();
+            RunKey runKey = RunKey.of(key, runId);
+            ExecutionFence fence = new ExecutionFence(
+                    deps.instanceId(), 0L, now.plus(deps.leaseDuration()));
+
+            OutputProgress outputProgress = contractId == null
+                    ? OutputProgress.none()
+                    : new OutputProgress(contractId, contractFingerprint, 0);
+
+            StoredRun initialRun = new StoredRun(
+                    runKey,
+                    RunState.ACCEPTED,
+                    ExecutionPhase.PREPARE_TURN,
+                    0L,
+                    fence,
+                    firstEntryId,
+                    null,
+                    profileSnapshot,
+                    RunAccounting.ZERO,
+                    contractId,
+                    contractFingerprint,
+                    null,
+                    null,
+                    0,
+                    null,
+                    null,
+                    null,
+                    now,
+                    now,
+                    null);
+            RunCheckpoint initialCheckpoint = new RunCheckpoint(
+                    runKey,
+                    0L,
+                    ExecutionPhase.PREPARE_TURN,
+                    0,
+                    firstEntryId,
+                    null,
+                    null,
+                    profileSnapshot,
+                    TurnSnapshot.initial(0),
+                    RunAccounting.ZERO,
+                    outputProgress,
+                    PendingQueues.empty());
+            List<JournalEventDraft> drafts = List.of(new JournalEventDraft(
+                    "run.started",
+                    firstEntryId,
+                    JsonObject.builder()
+                            .put("profileId", profileSnapshot.profileId())
+                            .build()));
+            StartRunCommand command = new StartRunCommand(
                     key,
                     snapshot.version(),
                     snapshot.tipEntryId(),
-                    EntryBatch.of(List.of()),
-                    terminal,
-                    storeOperationKey,
-                    existing.executionOwnership());
-        } catch (RuntimeException error) {
-            LOGGER.warn(
-                    "Failed to durably cancel run {} in session {}: {}",
-                    runId,
-                    sessionId(),
-                    SensitiveDataSanitizer.sanitizeDiagnostic(extractMessage(error), 256));
-        }
-    }
-
-    /**
-     * Cascades cancellation to durable non-terminal children discovered through
-     * {@code findChildRuns}, opening each child session so suspended children without a live
-     * handle after restart are still durably cancelled recursively.
-     */
-    void cascadeDurableChildrenQuietly(String parentRunId, String reason) {
-        Objects.requireNonNull(parentRunId, "parentRunId");
-        List<StoredRun> children;
-        try {
-            children = store.findChildRuns(key, parentRunId);
-        } catch (RuntimeException error) {
-            LOGGER.warn(
-                    "Failed to list durable child runs for parent {}: {}",
-                    parentRunId,
-                    SensitiveDataSanitizer.sanitizeDiagnostic(extractMessage(error), 256));
-            return;
-        }
-        for (StoredRun child : children) {
-            if (child.state().isTerminal()) {
-                continue;
+                    initialBatch,
+                    initialRun,
+                    initialCheckpoint,
+                    operationKey,
+                    requestFingerprint,
+                    fence,
+                    drafts);
+            CommitResult committed = deps.runStore().start(command);
+            if (committed.idempotentReplay()) {
+                return resolveReplayRun(committed.run(), output);
             }
-            try {
-                SessionKey childKey = child.sessionKey();
-                Optional<AgentSession> childSessionOpt = runtime.findSession(childKey);
-                if (childSessionOpt.isPresent()) {
-                    AgentSession childSession = childSessionOpt.get();
-                    childSession.cascadeDurableChildrenQuietly(child.runId(), reason);
-                    childSession.abortWaitingAndRun(child.runId(), reason);
+
+            RunOptions options = request.options();
+            Integer effectiveMaxTokens = options != null && options.maxTokens() != null
+                    ? options.maxTokens()
+                    : deps.maxTokens();
+            Double effectiveTemperature = options == null ? null : options.temperature();
+            createdRun = createLiveRun(
+                    committed.run().key(),
+                    RunState.ACCEPTED,
+                    permit.cancellation(),
+                    output,
+                    profile,
+                    effectiveMaxTokens,
+                    effectiveTemperature);
+            createdRun.fence(committed.run().fence());
+            createdRun.registerObservers();
+            synchronized (stateLock) {
+                activeRun = createdRun;
+                activePermit = permit;
+            }
+            DefaultAgentRun<T> runToExecute = createdRun;
+            ExecutionFence effectiveFence = committed.run().fence();
+            deps.executor().execute(() -> {
+                try (SessionLifecycle.SessionPermit held = permit) {
+                    deps.runEngine().advance(runToExecute, effectiveFence);
+                } catch (Throwable error) {
+                    completeFailedUnexpectedly(runToExecute, error);
+                } finally {
+                    onSegmentExited(runToExecute);
                 }
-            } catch (RuntimeException error) {
-                LOGGER.warn(
-                        "Failed to cascade abort to durable child run {}: {}",
-                        child.runId(),
-                        SensitiveDataSanitizer.sanitizeDiagnostic(extractMessage(error), 256));
+            });
+            transferred = true;
+            return createdRun;
+        } catch (RuntimeException error) {
+            if (createdRun != null) {
+                completeFailedUnexpectedly(createdRun, error);
+                onSegmentExited(createdRun);
+            }
+            throw error;
+        } finally {
+            if (!transferred) {
+                permit.close();
             }
         }
     }
 
-    /** Cancels one persisted child run and its waiting batch inside an opened child session. */
-    private void abortWaitingAndRun(String runId, String reason) {
-        synchronized (lock) {
-            DefaultAgentRun live = liveOrSuspendedLocked(runId);
-            if (live != null && !live.state().isTerminal()) {
-                abortRun(live, reason);
-                return;
-            }
-            runtime.approvalCoordinator().abortWaiting(this, reason);
-            durablyCancelNonTerminalRunQuietly(runId, reason);
-            cascadeDurableChildrenQuietly(runId, reason);
-        }
+    /** Convenience entry point starting a plain-text run from raw text. */
+    public AgentRun<String> prompt(String text) {
+        return start(RunRequest.of(text));
+    }
+
+    /** Convenience entry point starting a plain-text run from a user message. */
+    public AgentRun<String> prompt(UserMessage message) {
+        return start(RunRequest.of(message));
+    }
+
+    /** Convenience entry point starting a typed structured-output run. */
+    public <T> AgentRun<T> promptStructured(UserMessage message, OutputContract<T> contract) {
+        return start(RunRequest.of(message, contract));
     }
 
     /**
-     * Waits only until the actively executing run releases the execution slot.
+     * Finds a live, suspended, LRU-cached terminal, or durable run handle by run identifier without
+     * retaining auxiliary contract maps.
+     */
+    public Optional<AgentRun<?>> findRun(String runId) {
+        Objects.requireNonNull(runId, "runId");
+        synchronized (stateLock) {
+            DefaultAgentRun<?> live = liveOrSuspendedLocked(runId);
+            if (live != null) {
+                return Optional.of(live);
+            }
+            DefaultAgentRun<?> cached = terminalCache.get(runId);
+            if (cached != null) {
+                return Optional.of(cached);
+            }
+        }
+        Optional<StoredRun> storedOpt = deps.runStore().findRun(RunKey.of(key, runId));
+        if (storedOpt.isEmpty()) {
+            return Optional.empty();
+        }
+        StoredRun stored = storedOpt.get();
+        OutputContract<?> contract = resolveRegisteredContract(stored);
+        if (stored.state().isTerminal()) {
+            DefaultAgentRun<?> restored = DefaultAgentRun.restoredTerminal(
+                    stored, contract, null, deps.liveEventChannel(), deps.clock());
+            return Optional.of(restored);
+        }
+        return Optional.of(DefaultAgentRun.restoredSnapshot(
+                stored, contract, deps.liveEventChannel(), deps.clock(), this::abortHandle));
+    }
+
+    /** Lists durable runs belonging to this session in deterministic creation order. */
+    public List<StoredRun> listRuns() {
+        return deps.runStore().listRuns(key);
+    }
+
+    /** Returns the currently open or ready suspension batch for {@code runId}, if any. */
+    public Optional<SuspensionBatch> openSuspension(String runId) {
+        Objects.requireNonNull(runId, "runId");
+        return deps.suspensionStore().findOpen(RunKey.of(key, runId));
+    }
+
+    /**
+     * Submits a validated user answer or approval decision against a unified suspension batch.
      *
-     * <p>A run suspended for approval has already released its execution slot, so this method
-     * returns immediately while its result future remains incomplete.
+     * <p>When the final item settles, {@link SuspensionService} triggers the runtime resume
+     * callback to claim and advance the run through {@link RunEngine}.
      */
-    public void waitForIdle() {
-        DefaultAgentRun terminalRun = null;
-        synchronized (lock) {
-            while (activeRun != null && !closing && !closed) {
-                try {
-                    lock.wait();
-                } catch (InterruptedException error) {
-                    Thread.currentThread().interrupt();
-                    throw JaException.cancelled("Interrupted while waiting for session idle", error);
-                }
-            }
-            if (activeRun == null && lastRun != null && lastRun.state().isTerminal()) {
-                terminalRun = lastRun;
-            }
-        }
-        if (terminalRun != null) {
-            terminalRun.result().toCompletableFuture().join();
-        }
-    }
-
-    /** Returns a current context-usage snapshot computed without loading attachment bytes. */
-    public ContextUsage contextUsage() {
-        SessionTree tree = tree();
-        return contextManager.measure(
-                tree,
-                runtime.contextPolicy(),
-                runtime.model(),
-                runtime.systemPrompt(),
-                runtime.promptSections(),
-                runtime.effectiveToolDefinitions(0),
-                0L,
-                null);
-    }
-
-    /** Manually compacts an idle session at a safe boundary, ignoring only the automatic threshold. */
-    public Optional<CompactionPayload> compact() {
-        CompactionResult result = compact(CompactionRequest.manual());
-        return result instanceof CompactionResult.Applied applied
-                ? Optional.of(applied.payload())
-                : Optional.empty();
+    public SuspensionSubmitResult submitSuspension(
+            String runId, String batchId, SuspensionSubmission submission) {
+        Objects.requireNonNull(runId, "runId");
+        Objects.requireNonNull(batchId, "batchId");
+        Objects.requireNonNull(submission, "submission");
+        return deps.suspensionService().submit(RunKey.of(key, runId), batchId, submission);
     }
 
     /**
-     * Manually compacts an idle session without holding the lifecycle lock across summarization
-     * I/O, committing strictly against the snapshot captured before summarization began.
+     * Applies an audited operator disposition to an {@code OUTCOME_UNKNOWN} tool intent and
+     * commits the transition atomically through {@link RunExecutionStore#commit(RunCommit)}.
      */
-    public CompactionResult compact(CompactionRequest request) {
+    public CommitResult resolveUnknownOutcome(OutcomeResolutionRequest request) {
         Objects.requireNonNull(request, "request");
-        CancellationTokenSource cancellationSource;
-        SessionTree tree;
-        SessionSnapshot expectedSnapshot;
-        synchronized (lock) {
-            ensureAvailableLocked();
-            ensureNoActiveOrWaitingRunLocked();
-            manualCompacting = true;
-            cancellationSource = new CancellationTokenSource();
-            activeManualCompactionCancellation = cancellationSource;
-            tree = tree();
-            expectedSnapshot = tree.snapshot();
+        if (!key.equals(request.run().sessionKey())) {
+            throw JaException.invalidArgument(
+                    "OutcomeResolutionRequest run does not belong to session " + sessionId());
         }
-        try {
-            ContextPolicy policy = runtime.contextPolicy();
-            List<ToolDefinition> tools = runtime.effectiveToolDefinitions(0);
+        RunKey runKey = request.run();
+        StoredRun stored = deps.runStore().findRun(runKey)
+                .orElseThrow(() -> JaException.invalidArgument("Unknown run: " + runKey.runId()));
+        Optional<RunCheckpoint> checkpointOpt = deps.runStore().findCheckpoint(runKey);
+        List<ToolIntent> intents = deps.runStore().findIntents(runKey, request.batchId());
+        Optional<ToolIntent> targetOpt = findIntentOptional(intents, request.callIndex());
+        Instant now = deps.clock().instant();
+        if (stored.state() != RunState.OUTCOME_UNKNOWN
+                || checkpointOpt.isEmpty()
+                || targetOpt.isEmpty()
+                || targetOpt.get().state() != ToolIntentState.OUTCOME_UNKNOWN) {
+            // Give the store a chance to replay an already-committed operationKey even after the
+            // run has moved past OUTCOME_UNKNOWN or reached a terminal state.
+            if (targetOpt.isPresent()) {
+                Optional<CommitResult> replay = tryReplayResolution(
+                        stored, checkpointOpt.orElse(null), targetOpt.get(), request, now);
+                if (replay.isPresent()) {
+                    return replay.get();
+                }
+            }
+            if (stored.state() != RunState.OUTCOME_UNKNOWN) {
+                throw JaException.runOutcomeUnknown(
+                        "Run '" + runKey.runId() + "' is in state " + stored.state()
+                                + ", expected OUTCOME_UNKNOWN");
+            }
+            if (checkpointOpt.isEmpty()) {
+                throw JaException.runOutcomeUnknown(
+                        "Missing checkpoint for OUTCOME_UNKNOWN run: " + runKey.runId());
+            }
+            ToolIntent target = targetOpt.orElseThrow(() -> JaException.invalidArgument(
+                    "Tool intent not found for batch '" + request.batchId()
+                            + "' at callIndex " + request.callIndex()));
+            throw JaException.runOutcomeUnknown(
+                    "Tool intent '" + target.intentId() + "' is in state " + target.state()
+                            + ", expected OUTCOME_UNKNOWN");
+        }
+        RunCheckpoint checkpoint = checkpointOpt.get();
+        ToolIntent target = targetOpt.get();
+
+        ExecutionFence effectiveFence = resolveFenceForResolution(stored, target, now);
+        ToolIntent updatedIntent = buildResolvedIntent(target, request, effectiveFence, now);
+        RunState targetState = request.disposition() == OutcomeDisposition.TERMINATE_RUN
+                ? RunState.FAILED
+                : RunState.RUNNING;
+        ExecutionPhase nextPhase = request.disposition() == OutcomeDisposition.TERMINATE_RUN
+                ? ExecutionPhase.FINALIZE_RUN
+                : ExecutionPhase.EXECUTE_TOOLS;
+        RunCheckpoint nextCheckpoint = new RunCheckpoint(
+                checkpoint.key(),
+                Math.addExact(stored.revision(), 1L),
+                nextPhase,
+                checkpoint.turnIndex(),
+                checkpoint.expectedTipEntryId(),
+                checkpoint.assistantEntryId(),
+                checkpoint.batchId(),
+                checkpoint.profile(),
+                checkpoint.turn(),
+                checkpoint.accounting(),
+                checkpoint.output(),
+                checkpoint.queues());
+        List<JournalEventDraft> drafts = List.of(new JournalEventDraft(
+                "tool.outcome_resolved",
+                checkpoint.expectedTipEntryId(),
+                JsonObject.builder()
+                        .put("batchId", request.batchId())
+                        .put("callIndex", request.callIndex())
+                        .put("toolCallId", target.toolCallId())
+                        .put("disposition", request.disposition().name())
+                        .put("actor", request.actor())
+                        .put("reason", SensitiveDataSanitizer.sanitizeDiagnostic(
+                                request.reason(), MAX_DIAGNOSTIC_CHARS))
+                        .build()));
+        RunCommit.ResolveUnknownOutcome commit = new RunCommit.ResolveUnknownOutcome(
+                runKey,
+                request.expectedRevision(),
+                checkpoint.expectedTipEntryId(),
+                effectiveFence,
+                request,
+                updatedIntent,
+                targetState,
+                nextPhase,
+                nextCheckpoint,
+                drafts);
+        CommitResult result = deps.runStore().commit(commit);
+        if (!result.idempotentReplay() && result.run().state() == RunState.RUNNING) {
+            dispatchResolvedRun(result.run());
+        }
+        return result;
+    }
+
+    /** Manually compacts an idle session, returning the committed boundary payload when applied. */
+    public Optional<CompactionPayload> compact() {
+        CompactionOutcome outcome = compact(CompactionRequest.manual());
+        return outcome.isApplied() ? Optional.of(outcome.payload()) : Optional.empty();
+    }
+
+    /**
+     * Manually compacts an idle session under a scoped {@link SessionLifecycle.SessionPermit}.
+     *
+     * <p>Holding the permit in a {@code try}-with-resources block spanning active-path reads,
+     * summarization, and durable commit eliminates the P0-1 manual compaction lock leak even if any
+     * step throws before summarization begins.
+     */
+    public CompactionOutcome compact(CompactionRequest request) {
+        Objects.requireNonNull(request, "request");
+        try (SessionLifecycle.SessionPermit permit =
+                lifecycle.acquire(SessionLifecycle.Operation.COMPACT)) {
+            ensureNoOpenSuspension();
+            SessionReadView readView = deps.sessionStore().readActive(key);
+            SessionTree tree = deps.sessionStore().readTree(key);
+            SessionSnapshot expectedSnapshot = readView.session();
+            RunProfile profile = deps.defaultProfile();
+            String systemPrompt = effectiveSystemPrompt(profile);
+            List<PromptSection> promptSections = resolvePromptSections(profile);
+            List<ToolDefinition> tools = deps.toolCatalogSupplier().get().definitions().stream()
+                    .filter(def -> profile.isToolAllowed(def.name()) && profile.isMcpToolAllowed(def.name()))
+                    .toList();
             ContextUsage usage = contextManager.measure(
-                    tree,
-                    policy,
-                    runtime.model(),
-                    runtime.systemPrompt(),
-                    runtime.promptSections(),
+                    readView,
+                    deps.contextPolicy(),
+                    profile.defaultModel(),
+                    systemPrompt,
+                    promptSections,
                     tools,
                     0L,
                     null);
             long fixedRequestTokens = contextManager.fixedRequestTokens(
-                    runtime.systemPrompt(), runtime.promptSections(), tools, 0L);
-            CompactionResult result = runtime.compactionStrategy().compact(
+                    systemPrompt,
+                    promptSections,
+                    tools,
+                    0L);
+            CompactionOutcome outcome = deps.compactionStrategy().compact(
                     tree,
-                    policy,
+                    deps.contextPolicy(),
                     request,
                     fixedRequestTokens,
                     usage.effectiveInputTokens(),
                     usage.source(),
-                    cancellationSource);
-            if (result instanceof CompactionResult.Skipped skipped) {
-                return skipped;
+                    permit.cancellation());
+            if (!outcome.isApplied()) {
+                return outcome;
             }
-            CompactionResult.Applied applied = (CompactionResult.Applied) result;
-            cancellationSource.throwIfCancelled();
-            String compactionEntryId = UUID.randomUUID().toString();
-            synchronized (lock) {
-                ensureNotClosedLocked();
-                cancellationSource.throwIfCancelled();
-                ensureNoActiveOrWaitingRunDuringManualCompactLocked();
-                SessionEntry entry = SessionEntry.compaction(
-                        compactionEntryId,
-                        sessionId(),
-                        expectedSnapshot.tipEntryId(),
-                        expectedSnapshot.version() + 1L,
-                        applied.payload(),
-                        runtime.clock().instant());
-                store.appendEntries(
-                        key, expectedSnapshot.version(), expectedSnapshot.tipEntryId(), List.of(entry));
-                contextManager.invalidateAnchor();
-            }
-            return new CompactionResult.Applied(
-                    compactionEntryId, applied.payload(), applied.trigger());
-        } finally {
-            synchronized (lock) {
-                if (activeManualCompactionCancellation == cancellationSource) {
-                    activeManualCompactionCancellation = null;
-                    manualCompacting = false;
-                }
-                lock.notifyAll();
-            }
+            permit.cancellation().throwIfCancelled();
+            commitManualCompactionEntry(expectedSnapshot, outcome.payload(), request);
+            contextManager.invalidateAnchor();
+            return outcome;
         }
     }
 
-    /** Switches this session's tip to an existing entry without copying historical nodes. */
+    /** Switches this session's active tip to an existing entry without copying history. */
     public SessionSnapshot branch(String targetEntryId) {
-        synchronized (lock) {
-            ensureAvailableLocked();
-            ensureNoActiveOrWaitingRunLocked();
-            SessionSnapshot snapshot = snapshot();
-            SessionSnapshot updated = store.switchTip(key, snapshot.version(), targetEntryId);
+        Objects.requireNonNull(targetEntryId, "targetEntryId");
+        try (SessionLifecycle.SessionPermit ignored =
+                lifecycle.acquire(SessionLifecycle.Operation.COMPACT)) {
+            ensureNoOpenSuspension();
+            SessionSnapshot current = snapshot();
+            SessionSnapshot updated = deps.sessionStore().branch(key, current.version(), targetEntryId);
             contextManager.invalidateAnchor();
             return updated;
         }
     }
 
-    /** Returns a fresh read-only tree projection from the store. */
-    public SessionTree tree() {
-        return new SessionTree(snapshot(), store.loadEntries(key));
+    /** Reads the session header and active path back to its effective compaction boundary. */
+    public SessionReadView readActive() {
+        return deps.sessionStore().readActive(key);
     }
 
-    /** Returns the latest durable session header. */
-    public SessionSnapshot snapshot() {
-        return store.findSession(key).orElseThrow(() -> new SessionNotFoundException(sessionId()));
+    /** Reads the complete session tree including inactive branches for inspection or maintenance. */
+    public SessionTree readTree() {
+        return deps.sessionStore().readTree(key);
     }
 
-    /** Returns the actively executing run when one currently owns the execution slot. */
-    public Optional<AgentRun> activeRun() {
-        synchronized (lock) {
-            return Optional.ofNullable(activeRun);
+    /**
+     * Measures the active path's token usage against the configured context policy using the
+     * runtime's default profile, effective system prompt, and merged prompt sections so callers
+     * stay calibrated with the engine's planner instead of duplicating token estimation.
+     */
+    public ContextUsage contextUsage() {
+        SessionReadView readView = deps.sessionStore().readActive(key);
+        RunProfile profile = deps.defaultProfile();
+        List<ToolDefinition> tools = deps.toolCatalogSupplier().get().definitions().stream()
+                .filter(def -> profile.isToolAllowed(def.name()) && profile.isMcpToolAllowed(def.name()))
+                .toList();
+        return contextManager.measure(
+                readView,
+                deps.contextPolicy(),
+                profile.defaultModel(),
+                effectiveSystemPrompt(profile),
+                resolvePromptSections(profile),
+                tools,
+                0L,
+                null);
+    }
+
+    /** Enqueues one inner-loop steering message; rejected while a suspension owns the session. */
+    public void steer(UserMessage message) {
+        Objects.requireNonNull(message, "message");
+        validateAndDecodeAttachments(List.of(message), deps.defaultProfile().defaultModel());
+        if (lifecycle.isClosing() || lifecycle.isClosed()) {
+            throw JaException.invalidArgument("Session is closed: " + sessionId());
         }
+        ensureNoOpenSuspension();
+        steeringQueue.enqueue(message);
     }
 
-    /** Returns the safe view of the session's open approval batch, if any. */
-    @Override
-    public Optional<ApprovalBatchView> pendingApprovals() {
-        return runtime.approvalCoordinator().pendingApprovals(this);
+    /** Enqueues one outer-loop follow-up message; rejected while a suspension owns the session. */
+    public void followUp(UserMessage message) {
+        Objects.requireNonNull(message, "message");
+        validateAndDecodeAttachments(List.of(message), deps.defaultProfile().defaultModel());
+        if (lifecycle.isClosing() || lifecycle.isClosed()) {
+            throw JaException.invalidArgument("Session is closed: " + sessionId());
+        }
+        ensureNoOpenSuspension();
+        followUpQueue.enqueue(message);
     }
 
-    /** Records one human approval decision and returns the run handle once the batch resumes. */
-    @Override
-    public AgentRun resume(ApprovalSubmission submission, String decidedBy) {
-        return runtime.approvalCoordinator().submit(this, submission, decidedBy);
-    }
-
-    /** Resumes a persisted ready batch or returns the run handle owning the specified run. */
-    @Override
-    public AgentRun resume(String runId) {
-        return runtime.approvalCoordinator().resumeReady(this, runId);
-    }
-
-    /** Expires due approvals from trusted scheduling and resumes or closes the affected batch. */
-    @Override
-    public Optional<AgentRun> expireApprovals(Instant now) {
-        return runtime.approvalCoordinator().expireApprovals(this, now);
-    }
-
-    /** Spawns one child run in its own session through the runtime's sub-run executor. */
-    public ChildRunHandle spawnChild(String parentRunId, ChildRunRequest request) {
+    /** Spawns one isolated child run inheriting narrowed permissions from {@code parentRunId}. */
+    public <T> ChildRunHandle<T> spawnChild(String parentRunId, ChildRunRequest<T> request) {
         Objects.requireNonNull(parentRunId, "parentRunId");
         Objects.requireNonNull(request, "request");
-        return runtime.subRunExecutor().spawn(this, parentRunId, request);
+        RunKey parentKey = RunKey.of(key, parentRunId);
+        StoredRun parent = deps.runStore().findRun(parentKey)
+                .orElseThrow(() -> JaException.invalidArgument("Unknown parent run: " + parentRunId));
+        CancellationToken parentCancellation = liveCancellation(parentRunId);
+        return deps.subRunExecutor().spawn(
+                parentKey, parent.profile(), parent.subrunDepth(), request, parentCancellation);
     }
 
-    /** Finds a live, suspended, cached, or durable run by run identity. */
-    public Optional<AgentRun> findRun(String runId) {
-        Objects.requireNonNull(runId, "runId");
-        synchronized (lock) {
-            DefaultAgentRun live = liveOrSuspendedLocked(runId);
-            if (live != null) {
-                return Optional.of(live);
-            }
-            AgentRun cached = runsById.get(runId);
-            if (cached != null) {
-                return Optional.of(cached);
-            }
-            Optional<StoredRun> storedOpt = store.findRun(key, runId);
-            if (storedOpt.isEmpty() || !storedOpt.get().state().isTerminal()) {
-                return Optional.empty();
-            }
-            StoredRun stored = storedOpt.get();
-            if (stored.outputContractId() != null) {
-                Optional<OutputContract<?>> registered = runtime
-                        .findOutputContract(stored.outputContractId())
-                        .filter(contract -> contract.fingerprint()
-                                .equals(stored.outputContractFingerprint()));
-                if (registered.isPresent()) {
-                    return Optional.of(restoredStructuredWildcard(stored, registered.get()));
-                }
-            }
-            return Optional.of(new RestoredAgentRun(this, stored));
-        }
+    /** Waits up to {@code timeout} for child runs owned by {@code parentRunId}. */
+    public ChildWaitResult waitForChildren(
+            String parentRunId, List<RunKey> children, boolean requireAll, Duration timeout) {
+        Objects.requireNonNull(parentRunId, "parentRunId");
+        Objects.requireNonNull(children, "children");
+        RunKey parentKey = RunKey.of(key, parentRunId);
+        CancellationToken parentCancellation = liveCancellation(parentRunId);
+        return deps.subRunExecutor().waitForChildren(
+                parentKey, children, requireAll, timeout, parentCancellation);
     }
 
-    /** Bridges wildcard contract capture to the typed structured restoration path. */
-    private <T> StructuredAgentRun<T> restoredStructuredWildcard(
-            StoredRun stored, OutputContract<T> contract) {
-        return restoredStructuredFromStored(stored, contract);
+    /** Returns whether the session has no active run or compaction permit and is still open. */
+    public boolean isIdle() {
+        return lifecycle.isIdle();
     }
 
-    /** Aborts active work, waits up to the runtime shutdown timeout, and removes this facade from cache. */
+    /** Returns the timestamp of the most recent lifecycle transition on this session. */
+    public Instant lastActivityAt() {
+        return lifecycle.lastActivityAt();
+    }
+
+    /** Cancels active local work and waits up to the configured runtime shutdown timeout. */
     @Override
     public void close() {
-        close(runtime.shutdownTimeout());
+        close(deps.shutdownTimeout());
     }
 
-    /** Aborts active work and waits only up to the explicit finite timeout before releasing session state. */
+    /** Cancels active local work and waits up to {@code timeout} before releasing session state. */
     public void close(Duration timeout) {
         closeForShutdown(timeout, "Session closed");
     }
 
     /**
-     * Shared bounded closure path used by runtime shutdown and explicit session closure.
-     *
-     * <p>Only an actively executing run is aborted. Runs suspended at a durable approval checkpoint
-     * detach their local observers and in-memory references without cancelling their durable
-     * approval batches so another runtime can resume them after restart.
+     * Bounded shutdown path detaching suspended handles without cancelling durable suspension
+     * batches so another runtime instance can recover them after restart.
      */
     void closeForShutdown(Duration timeout, String abortReason) {
         Objects.requireNonNull(timeout, "timeout");
         if (timeout.isNegative()) {
             throw JaException.invalidArgument("timeout cannot be negative");
         }
-        DefaultAgentRun active;
-        CancellationTokenSource manualCompactionCancellation;
-        List<DefaultAgentRun> suspended;
-        synchronized (lock) {
-            if (closed || closing) {
-                return;
-            }
-            closing = true;
+        if (!lifecycle.tryBeginClose()) {
+            return;
+        }
+        DefaultAgentRun<?> active;
+        List<DefaultAgentRun<?>> suspended;
+        synchronized (stateLock) {
             active = activeRun;
-            manualCompactionCancellation = activeManualCompactionCancellation;
             suspended = new ArrayList<>(suspendedRunsById.values());
-            for (DefaultAgentRun run : suspended) {
-                runsById.remove(run.runId(), run);
-            }
             suspendedRunsById.clear();
-            lock.notifyAll();
         }
         try {
-            if (manualCompactionCancellation != null) {
-                manualCompactionCancellation.cancel(abortReason);
-            }
-            for (DefaultAgentRun run : suspended) {
+            lifecycle.cancelActive(abortReason);
+            for (DefaultAgentRun<?> run : suspended) {
                 if (run != active) {
                     run.detachForShutdown();
                 }
             }
             if (active != null) {
                 active.abort(abortReason);
-                awaitTerminalBounded(active, timeout);
             }
+            lifecycle.awaitIdle(timeout);
         } finally {
-            synchronized (lock) {
-                closed = true;
-                closing = false;
+            lifecycle.markClosed();
+            synchronized (stateLock) {
                 activeRun = null;
-                lastRun = null;
                 suspendedRunsById.clear();
-                runsById.clear();
-                operationKeysByRunId.clear();
-                activeChildrenByParentRunId.clear();
-                lock.notifyAll();
+                terminalCache.clear();
             }
-            closeListener.accept(this);
+            deps.closeListener().accept(this);
         }
     }
 
-    /** Waits for a terminal run only until the given deadline, logging a structured warning on timeout. */
-    private void awaitTerminalBounded(DefaultAgentRun run, Duration timeout) {
-        long timeoutNanos;
+    /**
+     * Resumes a recoverable or {@code READY}-suspended run after pre-claim validation via
+     * {@link RecoveryValidator}, dispatching onto the shared executor under a fresh permit.
+     */
+    void resumeRun(RunKey runKey) {
+        Objects.requireNonNull(runKey, "runKey");
+        if (!key.equals(runKey.sessionKey())) {
+            throw JaException.invalidArgument("Run key does not belong to session " + sessionId());
+        }
+        StoredRun stored = deps.runStore().findRun(runKey)
+                .orElseThrow(() -> JaException.invalidArgument("Unknown run: " + runKey.runId()));
+        RunCheckpoint checkpoint = deps.runStore().findCheckpoint(runKey).orElse(null);
+        SessionSnapshot header = snapshot();
+        SuspensionBatch openSuspension = deps.suspensionStore().findOpen(runKey).orElse(null);
+        RecoveryValidationResult validation =
+                deps.recoveryValidator().validate(stored, checkpoint, header, openSuspension);
+        if (validation instanceof RecoveryValidationResult.Rejected rejected) {
+            throw JaException.suspensionConflict(
+                    "Recovery rejected for run '" + runKey.runId() + "' [" + rejected.code() + "]: "
+                            + rejected.reason());
+        }
+
+        SessionLifecycle.SessionPermit permit =
+                lifecycle.acquire(SessionLifecycle.Operation.RUN);
+        boolean transferred = false;
         try {
-            timeoutNanos = timeout.toNanos();
-        } catch (ArithmeticException error) {
-            timeoutNanos = Long.MAX_VALUE;
-        }
-        try {
-            run.result().toCompletableFuture().get(timeoutNanos, TimeUnit.NANOSECONDS);
-        } catch (TimeoutException error) {
-            LOGGER.warn(
-                    "Session {} close timed out after {} ms while run {} was still active; releasing resources",
-                    sessionId(),
-                    timeout.toMillis(),
-                    run.runId());
-        } catch (InterruptedException error) {
-            Thread.currentThread().interrupt();
-            LOGGER.warn(
-                    "Session {} close was interrupted while waiting for run {}; releasing resources",
-                    sessionId(),
-                    run.runId());
-        } catch (ExecutionException | CancellationException error) {
-            LOGGER.warn(
-                    "Session {} close observed an abnormal run result for run {}: {}",
-                    sessionId(),
-                    run.runId(),
-                    SensitiveDataSanitizer.sanitizeDiagnostic(extractMessage(error), 256));
-        }
-    }
-
-    /** Returns the owning runtime for collaborators composing approval, loops, and sub-runs. */
-    AgentRuntime runtime() {
-        return runtime;
-    }
-
-    /**
-     * Returns the session lifecycle monitor used to serialize suspension publication, claim
-     * handoff, and abort coordination so durable state and in-memory state never diverge.
-     */
-    Object lifecycleLock() {
-        return lock;
-    }
-
-    /**
-     * Returns an explicit structured-output contract bound to a run via
-     * {@link #restoreStructured(String, OutputContract)}, when present.
-     *
-     * <p>Approval recovery prefers this verified explicit contract over the runtime registry so a
-     * caller-supplied matching contract can resume a suspended run even when the contract is not
-     * registered in the current runtime.
-     */
-    Optional<OutputContract<?>> findExplicitContract(String runId) {
-        Objects.requireNonNull(runId, "runId");
-        synchronized (lock) {
-            return Optional.ofNullable(explicitContractsByRunId.get(runId));
-        }
-    }
-
-    /**
-     * Resolves one structured-output contract with strict verification precedence:
-     * verified live handle contract, verified explicit restored contract, then runtime registry.
-     *
-     * @param continuation frozen or checkpoint continuation carrying contract identity/fingerprint
-     * @return verified contract, or null when the continuation is not structured
-     */
-    OutputContract<?> resolveContract(RunContinuation continuation) {
-        Objects.requireNonNull(continuation, "continuation");
-        String runId = continuation.runId();
-        Optional<DefaultAgentRun> live = findLiveOrSuspendedRun(runId);
-        if (live.isPresent()) {
-            OutputContract<?> liveContract = live.get().outputContract();
-            if (liveContract != null) {
-                ensureContractMatches(liveContract, continuation, "Live run");
-                return liveContract;
+            Instant now = deps.clock().instant();
+            Optional<ExecutionFence> claimed = deps.runStore().claim(
+                    runKey, deps.instanceId(), now, now.plus(deps.leaseDuration()));
+            if (claimed.isEmpty()) {
+                return;
+            }
+            ExecutionFence fence = claimed.get();
+            DefaultAgentRun<?> run = reuseOrCreateLiveRun(stored, permit.cancellation());
+            run.fence(fence);
+            run.registerObservers();
+            synchronized (stateLock) {
+                activeRun = run;
+                activePermit = permit;
+            }
+        deps.executor().execute(() -> {
+                try (SessionLifecycle.SessionPermit held = permit) {
+                    deps.runEngine().advance(run, fence);
+                } catch (Throwable error) {
+                    completeFailedUnexpectedly(run, error);
+                } finally {
+                    onSegmentExited(run);
+                }
+            });
+            transferred = true;
+        } finally {
+            if (!transferred) {
+                permit.close();
             }
         }
-        Optional<OutputContract<?>> explicit = findExplicitContract(runId);
-        if (explicit.isPresent()) {
-            OutputContract<?> contract = explicit.get();
-            ensureContractMatches(contract, continuation, "Explicit OutputContract");
-            return contract;
-        }
-        return ApprovalRecovery.resolveAndVerifyContract(runtime, continuation).orElse(null);
     }
 
-    /** Rejects a resolved contract whose identity or fingerprint diverges from the continuation. */
-    private static void ensureContractMatches(
-            OutputContract<?> contract, RunContinuation continuation, String label) {
-        if (continuation.outputContractId() == null
-                || !continuation.outputContractId().equals(contract.id())
-                || !Objects.equals(
-                        continuation.outputContractFingerprint(), contract.fingerprint())) {
-            throw JaException.approvalConflict(
-                    label + " '" + contract.id()
-                            + "' does not match the frozen continuation contract");
+    /**
+     * Dispatches an already-claimed execution fence (for example from {@code RunRecoveryScanner})
+     * under a fresh local session permit.
+     */
+    void advanceClaimedRun(RunKey runKey, ExecutionFence fence) {
+        Objects.requireNonNull(runKey, "runKey");
+        Objects.requireNonNull(fence, "fence");
+        if (!key.equals(runKey.sessionKey())) {
+            throw JaException.invalidArgument("Run key does not belong to session " + sessionId());
+        }
+        Optional<StoredRun> storedOpt = deps.runStore().findRun(runKey);
+        if (storedOpt.isEmpty() || storedOpt.get().state().isTerminal()) {
+            return;
+        }
+        StoredRun stored = storedOpt.get();
+        SessionLifecycle.SessionPermit permit =
+                lifecycle.acquire(SessionLifecycle.Operation.RUN);
+        boolean transferred = false;
+        try {
+            DefaultAgentRun<?> run = reuseOrCreateLiveRun(stored, permit.cancellation());
+            run.fence(fence);
+            run.registerObservers();
+            synchronized (stateLock) {
+                activeRun = run;
+                activePermit = permit;
+            }
+            deps.executor().execute(() -> {
+                try (SessionLifecycle.SessionPermit held = permit) {
+                    deps.runEngine().advance(run, fence);
+                } catch (Throwable error) {
+                    completeFailedUnexpectedly(run, error);
+                } finally {
+                    onSegmentExited(run);
+                }
+            });
+            transferred = true;
+        } finally {
+            if (!transferred) {
+                permit.close();
+            }
         }
     }
 
     /**
-     * Acquires post-tool recovery through one store-level ownership-and-checkpoint CAS.
-     *
-     * <p>No session metadata write precedes the ownership write: independent store instances race
-     * on the same durable run row/log lock, and exactly one generation can win before its lease
-     * expires. The winning token is read back from the same durable run record by the coordinator.
+     * Starts an already-admitted child session run using the caller-provided effective profile,
+     * output contract, and linked cancellation source.
      */
-    boolean tryClaimPostToolRecovery(String runId, RunContinuation continuation) {
-        Objects.requireNonNull(runId, "runId");
-        Objects.requireNonNull(continuation, "continuation");
-        Instant now = runtime.clock().instant();
-        Instant evaluationTime = now;
-        RunOwnership current = store.findRun(key, runId)
-                .map(StoredRun::executionOwnership)
-                .orElse(null);
-        if (current != null
-                && current.leaseExpiresAt() != null
-                && now.isBefore(current.leaseExpiresAt())
-                && AgentRuntime.isInstanceClosed(current.executionOwner())) {
-            // Explicitly closed owners are immediately recoverable, as they are for approval
-            // batches. Evaluate at the old lease boundary and start the winner's new lease there;
-            // this neither waits for the old deadline nor leaves the winner immediately expired.
-            evaluationTime = current.leaseExpiresAt();
+    <T> java.util.concurrent.CompletionStage<io.github.kongweiguang.ja.agent.domain.subrun.ChildRunResult<T>> startChildRun(
+            io.github.kongweiguang.ja.agent.domain.session.ChildRunAdmission admission,
+            UserMessage taskMessage,
+            RunProfileSnapshot effectiveProfile,
+            OutputContract<T> output,
+            CancellationTokenSource childCancellation) {
+        Objects.requireNonNull(admission, "admission");
+        Objects.requireNonNull(taskMessage, "taskMessage");
+        Objects.requireNonNull(effectiveProfile, "effectiveProfile");
+        Objects.requireNonNull(childCancellation, "childCancellation");
+        StoredRun stored = admission.initialRun();
+        RunKey runKey = stored.key();
+        ExecutionFence fence = admission.fence();
+        SessionLifecycle.SessionPermit permit =
+                lifecycle.acquire(SessionLifecycle.Operation.RUN);
+        boolean transferred = false;
+        try {
+            RunProfile profile = resolveProfileOrDefault(effectiveProfile.profileId());
+            DefaultAgentRun<T> run = createLiveRun(
+                    runKey, RunState.ACCEPTED, childCancellation, output, profile, deps.maxTokens(), null);
+            run.fence(fence);
+            run.registerObservers();
+            synchronized (stateLock) {
+                activeRun = run;
+                activePermit = permit;
+            }
+            deps.executor().execute(() -> {
+                try (SessionLifecycle.SessionPermit held = permit) {
+                    deps.runEngine().advance(run, fence);
+                } catch (Throwable error) {
+                    completeFailedUnexpectedly(run, error);
+                } finally {
+                    onSegmentExited(run);
+                }
+            });
+            transferred = true;
+            return run.result().thenApply(result -> new io.github.kongweiguang.ja.agent.domain.subrun.ChildRunResult<>(
+                    runKey,
+                    result.state(),
+                    result.finalMessage() == null ? "" : result.finalMessage().text(),
+                    result.value(),
+                    result.usage(),
+                    result.failure()));
+        } finally {
+            if (!transferred) {
+                permit.close();
+            }
         }
-        return store.claimPostToolRecovery(
+    }
+
+    /** Requests cooperative cancellation of a live, suspended, or durable run in this session. */
+    void abortRun(String runId, String reason) {
+        Objects.requireNonNull(runId, "runId");
+        DefaultAgentRun<?> target;
+        synchronized (stateLock) {
+            target = liveOrSuspendedLocked(runId);
+        }
+        if (target != null) {
+            target.abort(reason);
+            return;
+        }
+        Optional<StoredRun> stored = deps.runStore().findRun(RunKey.of(key, runId));
+        if (stored.isPresent() && !stored.get().state().isTerminal()) {
+            DefaultAgentRun<?> restored = DefaultAgentRun.restoredSnapshot(
+                    stored.get(),
+                    resolveRegisteredContract(stored.get()),
+                    deps.liveEventChannel(),
+                    deps.clock(),
+                    this::abortHandle);
+            abortHandle(restored, reason);
+        }
+    }
+
+    /** Returns the per-session context manager for usage anchoring and pruning. */
+    ContextManager contextManager() {
+        return contextManager;
+    }
+
+    /** Returns the lifecycle coordinator for runtime idle and eviction checks. */
+    SessionLifecycle lifecycle() {
+        return lifecycle;
+    }
+
+    /** Returns the current durable session header or throws {@link SessionNotFoundException}. */
+    SessionSnapshot snapshot() {
+        return deps.sessionStore().find(key)
+                .orElseThrow(() -> new SessionNotFoundException(sessionId()));
+    }
+
+    /** Builds an attachment resolver materializing durable references scoped to this session. */
+    AttachmentResolver attachmentResolver() {
+        return reference -> {
+            StoredAttachment stored = deps.sessionStore().findAttachment(key, reference.attachmentId())
+                    .orElseThrow(() -> JaException.protocolError(
+                            "Stored attachment is missing: " + reference.attachmentId()));
+            if (!stored.reference().equals(reference)) {
+                throw JaException.protocolError(
+                        "Stored attachment metadata mismatch: " + reference.attachmentId());
+            }
+            String base64 = Base64.getEncoder().encodeToString(stored.content());
+            return switch (reference.modality()) {
+                case IMAGE -> new ImageContent(base64, reference.mimeType());
+                case PDF, TEXT_DOCUMENT ->
+                        new DocumentContent(base64, reference.mimeType(), reference.fileName());
+                case TEXT -> throw JaException.protocolError(
+                        "Unsupported persisted attachment modality: " + reference.modality());
+                default -> throw JaException.protocolError(
+                        "Unsupported persisted attachment modality: " + reference.modality());
+            };
+        };
+    }
+
+    /** Dispatches an already-fenced run transitioned back to {@code RUNNING} after manual resolution. */
+    private void dispatchResolvedRun(StoredRun run) {
+        if (run.fence() == null || run.fence().isExpiredAt(deps.clock().instant())) {
+            resumeRun(run.key());
+            return;
+        }
+        SessionLifecycle.SessionPermit permit =
+                lifecycle.acquire(SessionLifecycle.Operation.RUN);
+        boolean transferred = false;
+        try {
+            DefaultAgentRun<?> handle = reuseOrCreateLiveRun(run, permit.cancellation());
+            handle.fence(run.fence());
+            handle.registerObservers();
+            synchronized (stateLock) {
+                activeRun = handle;
+                activePermit = permit;
+            }
+            ExecutionFence fence = run.fence();
+            deps.executor().execute(() -> {
+                try (SessionLifecycle.SessionPermit held = permit) {
+                    deps.runEngine().advance(handle, fence);
+                } catch (Throwable error) {
+                    completeFailedUnexpectedly(handle, error);
+                } finally {
+                    onSegmentExited(handle);
+                }
+            });
+            transferred = true;
+        } finally {
+            if (!transferred) {
+                permit.close();
+            }
+        }
+    }
+
+    /** Commits a manual compaction boundary through the atomic run start and finish protocol. */
+    private void commitManualCompactionEntry(
+            SessionSnapshot expectedSnapshot,
+            CompactionPayload payload,
+            CompactionRequest request) {
+        Instant now = deps.clock().instant();
+        String compactionRunId = UUID.randomUUID().toString();
+        RunKey compactionRunKey = RunKey.of(key, compactionRunId);
+        String compactionEntryId = UUID.randomUUID().toString();
+        SessionEntry entry = SessionEntry.compaction(
+                compactionEntryId,
+                sessionId(),
+                expectedSnapshot.tipEntryId(),
+                Math.addExact(expectedSnapshot.version(), 1L),
+                payload,
+                now);
+        RunProfileSnapshot profileSnapshot = RunProfileSnapshot.fromProfile(
+                deps.defaultProfile(),
+                PROFILE_VERSION,
+                AgentRuntime.profileFingerprint(deps.defaultProfile()),
+                key);
+        ExecutionFence fence = new ExecutionFence(
+                deps.instanceId(), 0L, now.plus(deps.leaseDuration()));
+        StoredRun startRun = new StoredRun(
+                compactionRunKey,
+                RunState.RUNNING,
+                ExecutionPhase.FINALIZE_RUN,
+                0L,
+                fence,
+                compactionEntryId,
+                compactionEntryId,
+                profileSnapshot,
+                RunAccounting.ZERO,
+                null,
+                null,
+                null,
+                null,
+                0,
+                null,
+                null,
+                null,
+                now,
+                now,
+                null);
+        RunCheckpoint checkpoint = new RunCheckpoint(
+                compactionRunKey,
+                0L,
+                ExecutionPhase.FINALIZE_RUN,
+                0,
+                compactionEntryId,
+                null,
+                null,
+                profileSnapshot,
+                TurnSnapshot.initial(0),
+                RunAccounting.ZERO,
+                OutputProgress.none(),
+                PendingQueues.empty());
+        String operationKey = request.operationKey() != null
+                ? OperationKeys.requireValidOperationKey(request.operationKey())
+                : COMPACT_OPERATION_PREFIX + compactionRunId;
+        String fingerprint = sha256Hex(
+                (expectedSnapshot.version() + "|" + expectedSnapshot.tipEntryId() + "|"
+                        + request.trigger().name()).getBytes(StandardCharsets.UTF_8));
+        CommitResult started = deps.runStore().start(new StartRunCommand(
                 key,
-                runId,
-                runtime.instanceId(),
-                evaluationTime,
-                evaluationTime.plus(runtime.executingClaimLease()));
+                expectedSnapshot.version(),
+                expectedSnapshot.tipEntryId(),
+                EntryBatch.single(entry),
+                startRun,
+                checkpoint,
+                operationKey,
+                fingerprint,
+                fence,
+                List.of(new JournalEventDraft(
+                        "context.compaction_ended",
+                        compactionEntryId,
+                        JsonObject.builder()
+                                .put("trigger", request.trigger().name())
+                                .put("status", CompactionStatus.APPLIED.name())
+                                .build()))));
+        if (started.idempotentReplay()) {
+            return;
+        }
+        StoredRun active = started.run();
+        Instant finishTime = deps.clock().instant();
+        StoredRun terminal = new StoredRun(
+                compactionRunKey,
+                RunState.COMPLETED,
+                ExecutionPhase.FINALIZE_RUN,
+                Math.addExact(active.revision(), 1L),
+                null,
+                active.firstEntryId(),
+                compactionEntryId,
+                active.profile(),
+                active.accounting(),
+                null,
+                null,
+                null,
+                null,
+                0,
+                null,
+                null,
+                null,
+                active.createdAt(),
+                finishTime,
+                finishTime);
+        deps.runStore().commit(new RunCommit.FinishRun(
+                compactionRunKey,
+                active.revision(),
+                compactionEntryId,
+                active.fence(),
+                EntryBatch.of(List.of()),
+                terminal,
+                null,
+                null,
+                null,
+                List.of()));
+    }
+
+    /** Creates a live typed run handle wired to session queues, tool catalog, prompt framing, and callbacks. */
+    private <T> DefaultAgentRun<T> createLiveRun(
+            RunKey runKey,
+            RunState initialState,
+            CancellationToken cancellation,
+            OutputContract<T> outputContract,
+            RunProfile profile,
+            Integer maxTokens,
+            Double temperature) {
+        CancellationTokenSource cancellationSource =
+                cancellation instanceof CancellationTokenSource source
+                        ? source
+                        : new CancellationTokenSource();
+        String effectiveSystemPrompt = effectiveSystemPrompt(profile);
+        Supplier<List<PromptSection>> promptSectionsSupplier = () -> resolvePromptSections(profile);
+        return new DefaultAgentRun<>(
+                runKey,
+                initialState,
+                deps.liveEventChannel(),
+                deps.clock(),
+                cancellationSource,
+                outputContract,
+                deps.toolCatalogSupplier(),
+                effectiveSystemPrompt,
+                promptSectionsSupplier,
+                maxTokens,
+                temperature,
+                steeringQueue::drain,
+                followUpQueue::drain,
+                this::abortHandle,
+                this::onRunParked,
+                this::onRunTerminal,
+                deps.middlewares());
     }
 
     /**
-     * Binds an explicit verified contract to a run for the lifetime of this session facade.
-     *
-     * <p>Called from {@code restoreStructuredLocked} after fingerprint verification so subsequent
-     * approval claims resolve the exact caller-supplied contract first.
+     * Reuses a pinned live suspended run handle so callers awaiting the original
+     * {@code AgentRun.result()} and live event stream continue receiving resumed updates seamlessly.
      */
-    void bindExplicitContract(String runId, OutputContract<?> contract) {
-        Objects.requireNonNull(runId, "runId");
-        Objects.requireNonNull(contract, "contract");
-        synchronized (lock) {
-            explicitContractsByRunId.put(runId, contract);
+    private DefaultAgentRun<?> reuseOrCreateLiveRun(
+            StoredRun stored, CancellationToken permitCancellation) {
+        DefaultAgentRun<?> existing;
+        synchronized (stateLock) {
+            existing = suspendedRunsById.remove(stored.runId());
+        }
+        if (existing != null
+                && !existing.state().isTerminal()
+                && !existing.cancellation().isCancelled()) {
+            permitCancellation.onCancel(
+                    () -> existing.cancellationSource().cancel(permitCancellation.reason()));
+            return existing;
+        }
+        OutputContract<?> contract = resolveRegisteredContract(stored);
+        RunProfile profile = resolveProfileOrDefault(stored.profile().profileId());
+        return createWildcardRun(
+                stored.key(),
+                RunState.RUNNING,
+                permitCancellation,
+                contract,
+                profile,
+                deps.maxTokens(),
+                null);
+    }
+
+    /** Bridges wildcard output contract capture cleanly into {@link #createLiveRun}. */
+    private DefaultAgentRun<?> createWildcardRun(
+            RunKey runKey,
+            RunState initialState,
+            CancellationToken cancellation,
+            OutputContract<?> contract,
+            RunProfile profile,
+            Integer maxTokens,
+            Double temperature) {
+        return createLiveRun(runKey, initialState, cancellation, contract, profile, maxTokens, temperature);
+    }
+
+    /** Resolves a registered profile id for resumed or child runs, falling back to the default profile. */
+    private RunProfile resolveProfileOrDefault(String profileId) {
+        if (profileId == null || profileId.isBlank()) {
+            return deps.defaultProfile();
+        }
+        return deps.profileResolver().apply(profileId).orElse(deps.defaultProfile());
+    }
+
+    /** Selects the profile's system prompt when non-blank, otherwise inheriting the runtime default. */
+    private String effectiveSystemPrompt(RunProfile profile) {
+        if (profile != null && !profile.systemPrompt().isBlank()) {
+            return profile.systemPrompt();
+        }
+        return deps.systemPrompt();
+    }
+
+    /**
+     * Merges runtime base and profile prompt sections keyed by name before overlaying the latest
+     * atomic extension snapshot so auto-synthesized default profiles never trigger duplicate errors.
+     */
+    private List<PromptSection> resolvePromptSections(RunProfile profile) {
+        Map<String, PromptSection> merged = new LinkedHashMap<>();
+        for (PromptSection section : deps.basePromptSections()) {
+            merged.put(section.name(), section);
+        }
+        if (profile != null) {
+            for (PromptSection section : profile.promptSections()) {
+                merged.put(section.name(), section);
+            }
+        }
+        return deps.promptSectionsResolver().apply(List.copyOf(merged.values()));
+    }
+
+    /** Updates active/suspended tracking when an execution segment leaves its worker thread. */
+    private void onSegmentExited(DefaultAgentRun<?> run) {
+        SessionLifecycle.SessionPermit toRelease;
+        synchronized (stateLock) {
+            toRelease = detachActivePermitLocked(run);
+            if (run.state() == RunState.SUSPENDED) {
+                suspendedRunsById.put(run.runId(), run);
+            } else if (run.state().isTerminal()) {
+                suspendedRunsById.remove(run.runId());
+                cacheTerminalLocked(run);
+            }
+        }
+        if (toRelease != null) {
+            toRelease.close();
         }
     }
 
-    private static final String STRUCTURED_METADATA_PREFIX = "ja.structured.";
-
     /**
-     * Persists structured-output accounting in session metadata without appending a SessionEntry,
-     * preserving entry counts and tip/finalEntryId semantics while still surviving restart.
+     * Releases the session write slot before publishing {@code SUSPENDED} or
+     * {@code OUTCOME_UNKNOWN} so callers waking up on state changes never hit {@code SessionBusy}.
      */
-    void persistStructuredAccounting(
-            String runId,
-            OutputStrategyMode effectiveStrategy,
-            OutputStrategyMode strategyUsed,
-            int correctionAttempts,
-            boolean nativeFallbackUsed) {
-        Objects.requireNonNull(runId, "runId");
-        synchronized (lock) {
-            try {
-                SessionSnapshot snapshot = snapshot();
-                Map<String, String> metadata = new LinkedHashMap<>(snapshot.metadata());
-                String prefix = STRUCTURED_METADATA_PREFIX + runId + ".";
-                if (effectiveStrategy != null) {
-                    metadata.put(prefix + "effectiveStrategy", effectiveStrategy.name());
-                }
-                if (strategyUsed != null) {
-                    metadata.put(prefix + "strategyUsed", strategyUsed.name());
-                }
-                metadata.put(prefix + "correctionAttempts", Integer.toString(correctionAttempts));
-                metadata.put(prefix + "nativeFallbackUsed", Boolean.toString(nativeFallbackUsed));
-                store.updateMetadata(key, snapshot.version(), snapshot.title(), metadata);
-            } catch (RuntimeException error) {
-                LOGGER.warn(
-                        "Failed to persist structured accounting metadata for run {}: {}",
-                        runId,
-                        SensitiveDataSanitizer.sanitizeDiagnostic(extractMessage(error), 256));
+    private void onRunParked(DefaultAgentRun<?> run) {
+        SessionLifecycle.SessionPermit toRelease;
+        synchronized (stateLock) {
+            toRelease = detachActivePermitLocked(run);
+            if (run.state() == RunState.SUSPENDED || !run.state().isTerminal()) {
+                suspendedRunsById.put(run.runId(), run);
+            }
+        }
+        if (toRelease != null) {
+            toRelease.close();
+        }
+    }
+
+    /** Moves terminal runs into the bounded LRU cache and releases the slot before completing the future. */
+    private void onRunTerminal(DefaultAgentRun<?> run) {
+        SessionLifecycle.SessionPermit toRelease;
+        synchronized (stateLock) {
+            toRelease = detachActivePermitLocked(run);
+            suspendedRunsById.remove(run.runId());
+            cacheTerminalLocked(run);
+        }
+        if (toRelease != null) {
+            toRelease.close();
+        }
+    }
+
+    /** Clears {@code activeRun} and returns its permit for idempotent release outside the monitor. */
+    private SessionLifecycle.SessionPermit detachActivePermitLocked(DefaultAgentRun<?> run) {
+        if (activeRun != run) {
+            return null;
+        }
+        activeRun = null;
+        SessionLifecycle.SessionPermit permit = activePermit;
+        activePermit = null;
+        return permit;
+    }
+
+    /** Inserts one terminal handle and evicts the least-recently-used entries past the cap. */
+    private void cacheTerminalLocked(DefaultAgentRun<?> run) {
+        terminalCache.put(run.runId(), run);
+        Iterator<Map.Entry<String, DefaultAgentRun<?>>> iterator =
+                terminalCache.entrySet().iterator();
+        while (terminalCache.size() > MAX_CACHED_TERMINAL_RUNS && iterator.hasNext()) {
+            iterator.next();
+            iterator.remove();
+        }
+    }
+
+    /** Handles abort requests routed from non-executing handles without leaking active slots. */
+    private void abortHandle(DefaultAgentRun<?> run, String reason) {
+        RunKey runKey = run.runKey();
+        if (run.state().isTerminal()) {
+            return;
+        }
+        if (run.state() == RunState.OUTCOME_UNKNOWN) {
+            throw JaException.runOutcomeUnknown(
+                    "Cannot abort a run in OUTCOME_UNKNOWN; resolve it via "
+                            + "resolveUnknownOutcome(TERMINATE_RUN)");
+        }
+        Optional<StoredRun> storedOpt = deps.runStore().findRun(runKey);
+        if (storedOpt.isEmpty() || storedOpt.get().state().isTerminal()) {
+            return;
+        }
+        StoredRun stored = storedOpt.get();
+        if (stored.state() == RunState.OUTCOME_UNKNOWN) {
+            throw JaException.runOutcomeUnknown(
+                    "Cannot abort a run in OUTCOME_UNKNOWN; resolve it via "
+                            + "resolveUnknownOutcome(TERMINATE_RUN)");
+        }
+        try {
+            Instant now = deps.clock().instant();
+            ExecutionFence effectiveFence = stored.fence();
+            if (effectiveFence == null) {
+                effectiveFence = deps.runStore()
+                        .claim(runKey, deps.instanceId(), now, now.plus(deps.leaseDuration()))
+                        .orElse(null);
+            }
+            if (effectiveFence == null) {
+                return;
+            }
+            String safeReason = SensitiveDataSanitizer.sanitizeDiagnostic(reason, MAX_DIAGNOSTIC_CHARS);
+            String tipEntryId = snapshot().tipEntryId();
+            StoredRun terminal = new StoredRun(
+                    runKey,
+                    RunState.CANCELLED,
+                    ExecutionPhase.FINALIZE_RUN,
+                    Math.addExact(stored.revision(), 1L),
+                    null,
+                    stored.firstEntryId(),
+                    stored.finalEntryId(),
+                    stored.profile(),
+                    stored.accounting(),
+                    stored.outputContractId(),
+                    stored.outputContractFingerprint(),
+                    stored.parentSessionId(),
+                    stored.parentRunId(),
+                    stored.subrunDepth(),
+                    JaException.cancelled(safeReason).code(),
+                    safeReason,
+                    null,
+                    stored.createdAt(),
+                    now,
+                    now);
+            deps.runStore().commit(new RunCommit.FinishRun(
+                    runKey,
+                    stored.revision(),
+                    tipEntryId,
+                    effectiveFence,
+                    EntryBatch.of(List.of()),
+                    terminal,
+                    terminal.errorCode(),
+                    safeReason,
+                    null,
+                    List.of()));
+            AgentResult<Object> result = new AgentResult<>(
+                    runKey,
+                    RunState.CANCELLED,
+                    null,
+                    null,
+                    stored.accounting().consumedUsage(),
+                    stored.accounting(),
+                    stored.accounting().turnCount(),
+                    stored.accounting().activeDuration(),
+                    JaException.cancelled(safeReason),
+                    safeReason);
+            run.complete(result);
+        } catch (RuntimeException error) {
+            LOGGER.warn(
+                    "Failed to durably abort run {} in session {}: {}",
+                    run.runId(),
+                    sessionId(),
+                    SensitiveDataSanitizer.sanitizeDiagnostic(extractMessage(error), MAX_DIAGNOSTIC_CHARS));
+        }
+    }
+
+    /** Completes a run handle as failed when an unexpected exception escapes the engine boundary. */
+    private void completeFailedUnexpectedly(DefaultAgentRun<?> run, Throwable error) {
+        if (run.state().isTerminal()) {
+            return;
+        }
+        JaException failure = error instanceof JaException jaError
+                ? jaError
+                : JaException.internalError(extractMessage(error), error);
+        String safeReason = SensitiveDataSanitizer.sanitizeDiagnostic(
+                extractMessage(failure), MAX_DIAGNOSTIC_CHARS);
+        AgentResult<Object> result = new AgentResult<>(
+                run.runKey(),
+                RunState.FAILED,
+                null,
+                null,
+                Usage.ZERO,
+                RunAccounting.ZERO,
+                0,
+                Duration.ZERO,
+                failure,
+                safeReason);
+        run.complete(result);
+    }
+
+    /** Resolves an idempotent replay against live handles or durable state with contract checks. */
+    @SuppressWarnings("unchecked")
+    private <T> AgentRun<T> resolveReplayRun(StoredRun stored, OutputContract<T> requestedContract) {
+        if (requestedContract != null) {
+            if (!Objects.equals(stored.outputContractId(), requestedContract.id())
+                    || !Objects.equals(
+                            stored.outputContractFingerprint(), requestedContract.fingerprint())) {
+                throw JaException.suspensionConflict(
+                        "OutputContract mismatch for replayed run '" + stored.runId() + "'");
+            }
+        }
+        Optional<AgentRun<?>> existing = findRun(stored.runId());
+        if (existing.isPresent()) {
+            return (AgentRun<T>) existing.get();
+        }
+        OutputContract<T> contract = requestedContract != null
+                ? requestedContract
+                : (OutputContract<T>) resolveRegisteredContract(stored);
+        return DefaultAgentRun.restoredSnapshot(
+                stored, contract, deps.liveEventChannel(), deps.clock(), this::abortHandle);
+    }
+
+    /** Returns a live active or suspended run handle without inspecting the terminal LRU cache. */
+    private DefaultAgentRun<?> liveOrSuspendedLocked(String runId) {
+        if (activeRun != null && activeRun.runId().equals(runId)) {
+            return activeRun;
+        }
+        return suspendedRunsById.get(runId);
+    }
+
+    /** Returns the cooperative cancellation token of a live parent run, or {@link CancellationToken#none()}. */
+    private CancellationToken liveCancellation(String runId) {
+        synchronized (stateLock) {
+            DefaultAgentRun<?> live = liveOrSuspendedLocked(runId);
+            return live == null ? CancellationToken.none() : live.cancellation();
+        }
+    }
+
+    /** Rejects new runs, steering, follow-ups, or compaction while an open suspension owns the session. */
+    private void ensureNoOpenSuspension() {
+        synchronized (stateLock) {
+            if (!suspendedRunsById.isEmpty()) {
+                throw new SessionBusyException(sessionId());
             }
         }
     }
 
-    /** Reads persisted structured accounting metadata for one run, or null when absent. */
-    private StructuredAccounting findStructuredAccounting(String runId) {
-        String prefix = STRUCTURED_METADATA_PREFIX + runId + ".";
-        Map<String, String> metadata = snapshot().metadata();
-        String attempts = metadata.get(prefix + "correctionAttempts");
-        if (attempts == null) {
-            return null;
+    /** Resolves the requested registered profile, falling back to the default profile when null. */
+    private RunProfile resolveProfile(String profileId) {
+        if (profileId == null) {
+            return deps.defaultProfile();
         }
-        OutputStrategyMode effectiveStrategy = parseStrategy(metadata.get(prefix + "effectiveStrategy"));
-        OutputStrategyMode strategyUsed = parseStrategy(metadata.get(prefix + "strategyUsed"));
-        int correctionAttempts;
-        try {
-            correctionAttempts = Integer.parseInt(attempts);
-        } catch (NumberFormatException error) {
-            correctionAttempts = 0;
-        }
-        boolean nativeFallbackUsed =
-                Boolean.parseBoolean(metadata.get(prefix + "nativeFallbackUsed"));
-        return new StructuredAccounting(
-                effectiveStrategy, strategyUsed, correctionAttempts, nativeFallbackUsed);
+        return deps.profileResolver().apply(profileId)
+                .orElseThrow(() -> JaException.invalidArgument("Unknown run profile: " + profileId));
     }
 
-    /** Parses a persisted strategy mode without failing restoration on unknown legacy values. */
-    private static OutputStrategyMode parseStrategy(String value) {
-        if (value == null || value.isBlank()) {
+    /** Resolves a stored structured-output contract only when registered with an exact fingerprint. */
+    private OutputContract<?> resolveRegisteredContract(StoredRun stored) {
+        if (stored.outputContractId() == null) {
             return null;
         }
-        try {
-            return OutputStrategyMode.valueOf(value);
-        } catch (IllegalArgumentException error) {
-            return null;
-        }
-    }
-
-    /** Immutable structured accounting restored from session metadata. */
-    private record StructuredAccounting(
-            OutputStrategyMode effectiveStrategy,
-            OutputStrategyMode strategyUsed,
-            int correctionAttempts,
-            boolean nativeFallbackUsed) {
+        return deps.contractResolver().apply(stored.outputContractId())
+                .filter(contract -> Objects.equals(
+                        contract.fingerprint(), stored.outputContractFingerprint()))
+                .orElse(null);
     }
 
     /**
-     * Finds a durable post-tool crash-recovery checkpoint for a run by scanning custom entries.
-     *
-     * <p>After {@code completeBatch} commits tool results, the loop persists a
-     * {@code ja.run_post_tool_checkpoint} CUSTOM entry carrying the advanced continuation. When a
-     * crash occurs before the next model turn, {@code resumeReady} uses this checkpoint to resume
-     * directly at the next model turn without re-executing any tool.
+     * Merges per-run narrowing options onto the registered profile without ever permitting model
+     * or tool escalation beyond the profile ceiling.
      */
-    Optional<RunContinuation> findPostToolCheckpoint(String runId) {
-        Objects.requireNonNull(runId, "runId");
-        List<SessionEntry> entries = store.loadEntries(key);
-        for (int index = entries.size() - 1; index >= 0; index--) {
-            try {
-                Optional<RunContinuation> checkpoint = PostToolCheckpoint.read(
-                        entries.get(index), runId, attachmentResolver());
-                if (checkpoint.isPresent()) {
-                    return checkpoint;
-                }
-            } catch (RuntimeException error) {
-                LOGGER.warn(
-                        "Ignoring malformed post-tool checkpoint for run {}: {}",
-                        runId,
-                        SensitiveDataSanitizer.sanitizeDiagnostic(extractMessage(error), 256));
+    private RunProfileSnapshot freezeEffectiveProfile(
+            RunProfile profile, RunOptions options, OutputContract<?> output) {
+        RunOptions effectiveOptions = options == null ? RunOptions.empty() : options;
+        ModelRef defaultModel = profile.defaultModel();
+        List<ModelRef> candidateModels = profile.candidateModels();
+        if (effectiveOptions.model() != null) {
+            if (!profile.isModelAllowed(effectiveOptions.model())) {
+                throw JaException.executionRejected(
+                        "Requested model is outside profile '" + profile.id() + "' candidateModels");
             }
+            defaultModel = effectiveOptions.model();
+            candidateModels = List.of(defaultModel);
         }
-        return Optional.empty();
+        Set<String> allowedTools = profile.allowedTools();
+        if (effectiveOptions.toolAllowlist() != null && !effectiveOptions.toolAllowlist().isEmpty()) {
+            if (!profile.allowedTools().isEmpty()) {
+                for (String tool : effectiveOptions.toolAllowlist()) {
+                    if (!profile.allowedTools().contains(tool)) {
+                        throw JaException.executionRejected(
+                                "Requested tool '" + tool + "' is outside profile '"
+                                        + profile.id() + "' allowedTools");
+                    }
+                }
+            }
+            allowedTools = effectiveOptions.toolAllowlist();
+        }
+        String outputContractId = output != null ? output.id() : profile.defaultOutputContractId();
+        RunBudget budget = RunBudget.narrow(profile.defaultBudget(), effectiveOptions.budget());
+        PromptCachePolicy cachePolicy = effectiveOptions.cachePolicy() != null
+                ? effectiveOptions.cachePolicy()
+                : profile.cachePolicy();
+        ThinkingLevel thinkingLevel = effectiveOptions.thinkingLevel() != null
+                ? effectiveOptions.thinkingLevel()
+                : profile.thinkingLevel();
+        String fingerprint = AgentRuntime.profileFingerprint(profile);
+        return new RunProfileSnapshot(
+                profile.id(),
+                PROFILE_VERSION,
+                fingerprint,
+                key,
+                defaultModel,
+                candidateModels,
+                allowedTools,
+                profile.mcpServerIds(),
+                budget,
+                profile.toolExecutionPolicy(),
+                profile.loopGuardPolicy(),
+                cachePolicy,
+                thinkingLevel,
+                profile.subRunPolicy(),
+                outputContractId);
     }
 
-    /** Returns the durable session store. */
-    SessionStore store() {
-        return store;
+    /** Computes a deterministic request fingerprint detecting conflicting idempotent start reuse. */
+    private static String computeStartFingerprint(
+            RunProfileSnapshot profile,
+            String contractId,
+            String contractFingerprint,
+            UserMessage message) {
+        UserMessage canonicalMessage = new UserMessage(message.content(), Instant.EPOCH);
+        String material = profile.fingerprint()
+                + "|" + (contractId == null ? "" : contractId)
+                + "|" + (contractFingerprint == null ? "" : contractFingerprint)
+                + "|" + MessageCodec.toJson(canonicalMessage);
+        return sha256Hex(material.getBytes(StandardCharsets.UTF_8));
     }
 
     /**
-     * Pre-validates incoming message attachments against runtime limits and model capabilities
-     * before any Base64 decode for persistence or any durable write happens.
-     *
-     * <p>Only messages that actually carry attachments trigger provider capability resolution so
-     * plain text prompts keep their existing fast path.
-     */
-    private void validateIncomingMessages(List<Message> messages) {
-        validateAndDecodeAttachments(messages);
-    }
-
-    /**
-     * Validates attachments once and returns their decoded bytes for the immediate persistence encode.
-     *
-     * <p>The map is confined to one start/append call. No decoded attachment body is retained in a
-     * session-field cache after the durable write, while the exact validated bytes and digest are
-     * reused instead of being decoded a second time.
+     * Validates incoming attachments once against runtime policy and model capabilities, skipping
+     * provider capability lookup entirely for plain-text messages.
      */
     private Map<AttachmentContent, ValidatedAttachment> validateAndDecodeAttachments(
-            List<Message> messages) {
+            List<Message> messages, ModelRef model) {
         boolean hasAttachment = false;
         for (Message message : messages) {
             for (ContentBlock block : contentBlocks(message)) {
@@ -1041,170 +1603,25 @@ public final class AgentSession implements AutoCloseable, ApprovalPort {
         if (!hasAttachment) {
             return Map.of();
         }
-        ModelRef model = runtime.model();
-        ModelCapabilities capabilities = runtime.providerRegistry().resolve(model).capabilities(model);
-        return runtime.attachmentPolicy().validateAndDecode(messages, capabilities);
+        ModelCapabilities capabilities = deps.providerRegistry().resolve(model).capabilities(model);
+        return deps.attachmentPolicy().validateAndDecode(messages, capabilities);
     }
 
-    /** Preflights historical attachment references before recovery materializes any bytes. */
-    void preflightRecoveryAttachments(SessionTree tree) {
-        Objects.requireNonNull(tree, "tree");
-        ModelRef model = runtime.model();
-        ModelCapabilities capabilities =
-                runtime.providerRegistry().resolve(model).capabilities(model);
-        preflightHistoricalAttachments(tree, capabilities);
-    }
-
-    /** Extracts content blocks from each sealed message variant; system messages carry none. */
-    private static List<ContentBlock> contentBlocks(Message message) {
-        return switch (message) {
-            case io.github.kongweiguang.ja.ai.domain.model.SystemMessage ignored -> List.of();
-            case UserMessage user -> user.content();
-            case AssistantMessage assistant -> assistant.content();
-            case io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage result -> result.content();
-        };
-    }
-
-    /**
-     * Preflights historical attachment references before materializing their bytes so an oversized
-     * or over-budget request fails before loading every payload into memory.
-     *
-     * <p>Counts and declared byte sizes come from persisted references without decoding base64;
-     * actual integrity (declared length and SHA-256) is still verified when each StoredAttachment
-     * is constructed during materialization.
-     */
-    void preflightHistoricalAttachments(
-            SessionTree tree, ModelCapabilities capabilities) {
-        Objects.requireNonNull(tree, "tree");
-        Objects.requireNonNull(capabilities, "capabilities");
-        AttachmentLimits limits = runtime.attachmentLimits().intersect(capabilities.attachmentLimits());
-        int totalCount = 0;
-        long totalBytes = 0L;
-        for (SessionEntry entry : new ContextProjection().effectiveHistory(tree).effectiveEntries()) {
-            if (entry.type() != EntryType.MESSAGE) {
-                continue;
-            }
-            List<AttachmentRef> references;
-            try {
-                references = MessageCodec.extractAttachmentRefs(entry.payload());
-            } catch (RuntimeException error) {
-                throw error;
-            }
-            int messageCount = 0;
-            for (AttachmentRef reference : references) {
-                if (!capabilities.supportsModality(reference.modality())) {
-                    throw JaException.unsupportedMedia(
-                            "Model capabilities do not support attachment modality "
-                                    + reference.modality() + " for MIME type " + reference.mimeType());
-                }
-                if (!capabilities.supportsMimeType(reference.mimeType())) {
-                    throw JaException.unsupportedMedia(
-                            "Model capabilities do not support attachment MIME type "
-                                    + reference.mimeType());
-                }
-                messageCount++;
-                totalCount++;
-                if (messageCount > limits.maxAttachmentsPerMessage()) {
-                    throw JaException.attachmentTooLarge(
-                            "Message exceeds the maximum attachment count of "
-                                    + limits.maxAttachmentsPerMessage());
-                }
-                if (totalCount > limits.maxAttachmentsPerRequest()) {
-                    throw JaException.attachmentTooLarge(
-                            "Request exceeds the maximum attachment count of "
-                                    + limits.maxAttachmentsPerRequest());
-                }
-                if (reference.sizeBytes() > limits.maxFileBytes()) {
-                    throw JaException.attachmentTooLarge(
-                            "Attachment '" + reference.attachmentId()
-                                    + "' exceeds the maximum file size of "
-                                    + limits.maxFileBytes() + " bytes");
-                }
-                totalBytes = addBytes(totalBytes, reference.sizeBytes(), limits.maxRequestBytes());
-                if (totalBytes > limits.maxRequestBytes()) {
-                    throw JaException.attachmentTooLarge(
-                            "Request exceeds the maximum attachment budget of "
-                                    + limits.maxRequestBytes() + " bytes");
-                }
-            }
-        }
-    }
-
-    /** Adds declared attachment bytes with overflow protection. */
-    private static long addBytes(long current, long delta, long limit) {
-        if (delta < 0) {
-            throw JaException.invalidAttachment("Attachment size cannot be negative");
-        }
-        try {
-            return Math.addExact(current, delta);
-        } catch (ArithmeticException error) {
-            throw JaException.attachmentTooLarge("Attachment byte budget overflow");
-        }
-    }
-
-    /**
-     * Builds a resolver materializing persisted {@code type=attachment} references from the store
-     * into fresh inline image or document content for provider requests and history reads.
-     */
-    AttachmentResolver attachmentResolver() {
-        return reference -> {
-            StoredAttachment stored = store.findAttachment(key, reference.attachmentId())
-                    .orElseThrow(() -> JaException.protocolError(
-                            "Stored attachment is missing: " + reference.attachmentId()));
-            if (!stored.reference().equals(reference)) {
-                throw JaException.protocolError(
-                        "Stored attachment metadata mismatch: " + reference.attachmentId());
-            }
-            String base64 = Base64.getEncoder().encodeToString(stored.content());
-            return switch (reference.modality()) {
-                case IMAGE -> new ImageContent(base64, reference.mimeType());
-                case PDF, TEXT_DOCUMENT ->
-                        new DocumentContent(base64, reference.mimeType(), reference.fileName());
-                case TEXT -> throw JaException.protocolError(
-                        "Unsupported persisted attachment modality: " + reference.modality());
-            };
-        };
-    }
-
-    /**
-     * Encodes messages as linear session entries starting after the supplied parent/version while
-     * externalizing every attachment into its decoded bytes, SHA-256 reference, and stored payload.
-     *
-     * <p>Each attachment payload is decoded exactly once here; Base64 is never retained inside
-     * session history entries, and attachment bytes and references commit with the entries.
-     */
-    EntryBatch encodeMessages(
-            List<Message> messages, String startParentId, long startVersion, Instant timestamp) {
-        return encodeMessages(messages, startParentId, startVersion, timestamp, Map.of());
-    }
-
-    /** Validates message attachments and encodes them with the reused decoded-byte cache. */
-    EntryBatch encodeValidatedMessages(
-            List<Message> messages, String startParentId, long startVersion, Instant timestamp) {
-        Map<AttachmentContent, ValidatedAttachment> validatedBytes =
-                validateAndDecodeAttachments(messages);
-        return encodeMessages(
-                messages, startParentId, startVersion, timestamp, validatedBytes);
-    }
-
-    /** Encodes messages reusing bytes already validated/decoded for the same attachment payload. */
-    EntryBatch encodeMessages(
+    /** Encodes messages into entries while externalizing binary attachments into stored payloads. */
+    private EntryBatch encodeMessages(
             List<Message> messages,
             String startParentId,
             long startVersion,
             Instant timestamp,
             Map<AttachmentContent, ValidatedAttachment> validatedBytes) {
-        Objects.requireNonNull(messages, "messages");
-        Objects.requireNonNull(timestamp, "timestamp");
-        Objects.requireNonNull(validatedBytes, "validatedBytes");
         List<SessionEntry> entries = new ArrayList<>(messages.size());
         List<StoredAttachment> attachments = new ArrayList<>();
         AttachmentWriter writer = content -> {
             ValidatedAttachment validated = validatedBytes.get(content);
-            byte[] bytes = validated != null
-                    ? validated.decodedBytes()
-                    : decodeBase64Once(content);
-            String sha256 = validated != null ? validated.sha256Hex() : sha256Hex(bytes);
+            byte[] bytes = validated != null ? validated.decodedBytes() : decodeBase64Once(content);
+            String sha256 = validated != null
+                    ? validated.sha256Hex()
+                    : sha256Hex(bytes);
             String attachmentId = "att-" + UUID.randomUUID();
             String fileName = content instanceof DocumentContent document ? document.fileName() : null;
             AttachmentRef reference = new AttachmentRef(
@@ -1220,8 +1637,7 @@ public final class AgentSession implements AutoCloseable, ApprovalPort {
         String parentId = startParentId;
         long revision = startVersion;
         for (Message message : messages) {
-            Objects.requireNonNull(message, "message");
-            revision++;
+            revision = Math.addExact(revision, 1L);
             SessionEntry entry = new SessionEntry(
                     UUID.randomUUID().toString(),
                     sessionId(),
@@ -1236,1004 +1652,163 @@ public final class AgentSession implements AutoCloseable, ApprovalPort {
         return new EntryBatch(entries, attachments);
     }
 
-    /** Appends one atomic message batch for the active run, including attachment payloads. */
-    void appendMessages(DefaultAgentRun run, List<Message> messages) {
-        appendMessagesBatch(run, messages);
+    /** Extracts content blocks across sealed message variants. */
+    private static List<ContentBlock> contentBlocks(Message message) {
+        return switch (message) {
+            case SystemMessage ignored -> List.of();
+            case UserMessage user -> user.content();
+            case AssistantMessage assistant -> assistant.content();
+            case ToolResultMessage result -> result.content();
+            default -> List.of();
+        };
+    }
+
+    /** Obtains the fence required for an audited {@code OUTCOME_UNKNOWN} commit. */
+    private ExecutionFence resolveFenceForResolution(
+            StoredRun stored, ToolIntent target, Instant now) {
+        if (stored.fence() != null && !stored.fence().isExpiredAt(now)) {
+            return stored.fence();
+        }
+        long priorGeneration = stored.fence() == null
+                ? target.generation()
+                : Math.max(stored.fence().generation(), target.generation());
+        long nextGeneration = Math.max(1L, Math.addExact(priorGeneration, 1L));
+        return new ExecutionFence(deps.instanceId(), nextGeneration, now.plus(deps.leaseDuration()));
     }
 
     /**
-     * Encodes and atomically appends one message batch for a run, returning the updated snapshot so
-     * callers can chain persistence without re-reading the store.
+     * Probes the store for an idempotent replay of {@code request.operationKey()} when the run or
+     * intent has already moved past {@code OUTCOME_UNKNOWN}. Propagates key-reuse conflicts.
      */
-    SessionSnapshot appendMessagesBatch(DefaultAgentRun run, List<Message> messages) {
-        Objects.requireNonNull(run, "run");
-        Objects.requireNonNull(messages, "messages");
-        if (messages.isEmpty()) {
-            return snapshot();
-        }
-        synchronized (lock) {
-            ensureNotClosedLocked();
-            // P1-10: Validate tool-result/incoming attachments against policy before persisting
-            // any durable history, and reuse the validated decoded bytes in the same encode pass.
-            Map<AttachmentContent, ValidatedAttachment> validatedBytes =
-                    validateAndDecodeAttachments(messages);
-            SessionSnapshot snapshot = snapshot();
-            EntryBatch batch = encodeMessages(
-                    messages,
-                    snapshot.tipEntryId(),
-                    snapshot.version(),
-                    runtime.clock().instant(),
-                    validatedBytes);
-            return store.appendBatchOwned(
-                    key,
-                    snapshot.version(),
-                    snapshot.tipEntryId(),
-                    batch,
-                    run.runId(),
-                    run.executionOwnership());
-        }
-    }
-
-    /**
-     * Executes automatic or overflow compaction for the active loop outside the lifecycle lock,
-     * committing strictly against the captured snapshot and emitting its committed boundary.
-     */
-    CompactionResult compactForRun(
-            DefaultAgentRun run,
-            CompactionRequest request,
-            long fixedRequestTokens,
-            ContextUsage usage) {
-        Objects.requireNonNull(run, "run");
-        Objects.requireNonNull(request, "request");
-        Objects.requireNonNull(usage, "usage");
-        SessionTree tree = tree();
-        SessionSnapshot expectedSnapshot = tree.snapshot();
-        CompactionResult result = runtime.compactionStrategy().compact(
-                tree,
-                runtime.contextPolicy(),
+    private Optional<CommitResult> tryReplayResolution(
+            StoredRun stored,
+            RunCheckpoint existingCheckpoint,
+            ToolIntent target,
+            OutcomeResolutionRequest request,
+            Instant now) {
+        ExecutionFence probeFence = resolveFenceForResolution(stored, target, now);
+        String tipEntryId = existingCheckpoint != null
+                ? existingCheckpoint.expectedTipEntryId()
+                : snapshot().tipEntryId();
+        RunCheckpoint probeCheckpoint = existingCheckpoint != null
+                ? existingCheckpoint
+                : new RunCheckpoint(
+                        stored.key(),
+                        stored.revision(),
+                        ExecutionPhase.FINALIZE_RUN,
+                        0,
+                        tipEntryId,
+                        null,
+                        request.batchId(),
+                        stored.profile(),
+                        TurnSnapshot.initial(0),
+                        stored.accounting(),
+                        OutputProgress.none(),
+                        PendingQueues.empty());
+        RunState targetState = request.disposition() == OutcomeDisposition.TERMINATE_RUN
+                ? RunState.FAILED
+                : RunState.RUNNING;
+        ExecutionPhase nextPhase = request.disposition() == OutcomeDisposition.TERMINATE_RUN
+                ? ExecutionPhase.FINALIZE_RUN
+                : ExecutionPhase.EXECUTE_TOOLS;
+        RunCommit.ResolveUnknownOutcome probe = new RunCommit.ResolveUnknownOutcome(
+                stored.key(),
+                request.expectedRevision(),
+                tipEntryId,
+                probeFence,
                 request,
-                fixedRequestTokens,
-                usage.effectiveInputTokens(),
-                usage.source(),
-                run.cancellation());
-        if (result instanceof CompactionResult.Skipped skipped) {
-            return skipped;
-        }
-        CompactionResult.Applied applied = (CompactionResult.Applied) result;
-        run.cancellation().throwIfCancelled();
-        String compactionEntryId = UUID.randomUUID().toString();
-        synchronized (lock) {
-            ensureNotClosedLocked();
-            run.cancellation().throwIfCancelled();
-            SessionEntry entry = SessionEntry.compaction(
-                    compactionEntryId,
-                    sessionId(),
-                    expectedSnapshot.tipEntryId(),
-                    expectedSnapshot.version() + 1L,
-                    applied.payload(),
-                    runtime.clock().instant());
-            store.appendEntriesOwned(
-                    key,
-                    expectedSnapshot.version(),
-                    expectedSnapshot.tipEntryId(),
-                    List.of(entry),
-                    run.runId(),
-                    run.executionOwnership());
-            contextManager.invalidateAnchor();
-        }
-        run.emit(new io.github.kongweiguang.ja.agent.domain.event.AgentEvent.ContextCompacted(
-                sessionId(), run.runId(), applied.payload()));
-        return new CompactionResult.Applied(
-                compactionEntryId, applied.payload(), applied.trigger());
-    }
-
-    /** Returns the per-session context manager coordinating usage anchors and pruning. */
-    ContextManager contextManager() {
-        return contextManager;
-    }
-
-    /** Counts compaction boundary entries along the active path of the supplied tree. */
-    int compactionCount(SessionTree tree) {
-        Objects.requireNonNull(tree, "tree");
-        return ContextManager.countCompactions(tree);
-    }
-
-    /** Returns the strictly inner-loop queue. */
-    SteeringQueue steeringQueue() {
-        return steeringQueue;
-    }
-
-    /** Returns the strictly outer-loop queue. */
-    FollowUpQueue followUpQueue() {
-        return followUpQueue;
-    }
-
-    /**
-     * Records suspension for one run: releases the execution slot immediately, keeps the live
-     * handle addressable by run id, and wakes idle waiters.
-     */
-    void onRunSuspended(DefaultAgentRun run) {
-        Objects.requireNonNull(run, "run");
-        synchronized (lock) {
-            if (activeRun == run) {
-                activeRun = null;
-            }
-            suspendedRunsById.put(run.runId(), run);
-            runsById.put(run.runId(), run);
-            if (run.operationKey() != null) {
-                operationKeysByRunId.put(run.runId(), run.operationKey());
-            }
-            lastRun = run;
-            lock.notifyAll();
-        }
-    }
-
-    /**
-     * Claims the exclusive execution slot for a suspended run before its resumed segment starts.
-     *
-     * @return {@code true} when the caller owns the slot, {@code false} while another run executes,
-     *     the session is closing, or the run is not a known suspended/active handle
-     */
-    boolean claimExecutionSlot(DefaultAgentRun run) {
-        Objects.requireNonNull(run, "run");
-        synchronized (lock) {
-            if (closing || closed) {
-                return false;
-            }
-            if (activeRun != null && activeRun != run) {
-                return false;
-            }
-            DefaultAgentRun suspended = suspendedRunsById.get(run.runId());
-            if (suspended != run && activeRun != run) {
-                return false;
-            }
-            suspendedRunsById.remove(run.runId());
-            activeRun = run;
-            lastRun = run;
-            lock.notifyAll();
-            return true;
-        }
-    }
-
-    /** Releases the execution slot held by the run without cancelling its durable state. */
-    void releaseExecutionSlot(DefaultAgentRun run) {
-        Objects.requireNonNull(run, "run");
-        synchronized (lock) {
-            if (activeRun == run) {
-                activeRun = null;
-            }
-            lock.notifyAll();
-        }
-    }
-
-    /** Finds a live active or suspended run handle by run id. */
-    Optional<DefaultAgentRun> findLiveOrSuspendedRun(String runId) {
-        Objects.requireNonNull(runId, "runId");
-        synchronized (lock) {
-            return Optional.ofNullable(liveOrSuspendedLocked(runId));
-        }
-    }
-
-    /**
-     * Evicts a stale local suspended handle for a run that is confirmed executing on a different
-     * runtime instance.
-     *
-     * <p>Removes the handle from the suspended map ONLY when it is not actively executing locally
-     * (i.e., it is not the current {@code activeRun}). This prevents a stale {@code WAITING_APPROVAL}
-     * handle cached before a remote runtime claimed the batch from blocking subsequent local
-     * session activity or being returned for duplicate decisions.
-     *
-     * @param runId run identity whose stale suspended handle should be evicted
-     * @return {@code true} when a stale suspended handle was evicted
-     */
-    boolean evictStaleSuspendedRun(String runId) {
-        Objects.requireNonNull(runId, "runId");
-        synchronized (lock) {
-            DefaultAgentRun suspended = suspendedRunsById.get(runId);
-            if (suspended == null) {
-                return false;
-            }
-            // Never evict a handle that is actively executing locally.
-            if (activeRun == suspended) {
-                return false;
-            }
-            suspendedRunsById.remove(runId);
-            // Also remove from the general run cache if it is the same non-terminal handle.
-            AgentRun cached = runsById.get(runId);
-            if (cached == suspended && !suspended.state().isTerminal()) {
-                runsById.remove(runId);
-            }
-            lock.notifyAll();
-            return true;
-        }
-    }
-
-    /**
-     * Returns the live suspended handle for one waiting run, creating it from a durable continuation
-     * when the session facade was rebuilt after restart.
-     */
-    DefaultAgentRun getOrCreateSuspendedRun(
-            String runId, OutputContract<?> contract, RunContinuation continuation) {
-        Objects.requireNonNull(runId, "runId");
-        Objects.requireNonNull(continuation, "continuation");
-        synchronized (lock) {
-            return getOrCreateSuspendedRunLocked(runId, contract, continuation);
-        }
-    }
-
-    /** Returns the public operation key bound to a run when known. */
-    Optional<String> operationKeyForRun(String runId) {
-        Objects.requireNonNull(runId, "runId");
-        synchronized (lock) {
-            String mapped = operationKeysByRunId.get(runId);
-            if (mapped != null) {
-                return Optional.of(mapped);
-            }
-            DefaultAgentRun live = liveOrSuspendedLocked(runId);
-            if (live != null && live.operationKey() != null) {
-                return Optional.of(live.operationKey());
+                target,
+                targetState,
+                nextPhase,
+                probeCheckpoint,
+                List.of());
+        try {
+            CommitResult result = deps.runStore().commit(probe);
+            return result.idempotentReplay() ? Optional.of(result) : Optional.empty();
+        } catch (SessionConflictException conflict) {
+            if (conflict.getMessage() != null
+                    && conflict.getMessage().startsWith("Resolution operationKey '")) {
+                throw conflict;
             }
             return Optional.empty();
         }
     }
 
-    /**
-     * Starts the live handle for an already admitted child aggregate without writing it a second time.
-     *
-     * <p>The store has already committed capacity validation, seed entries, initial task, run row,
-     * operation binding, and ownership. This method only claims the local execution slot and starts
-     * the loop from the exact prepared identities.
-     */
-    AgentRun startCommittedChildRun(
-            ChildRunAdmission admission,
-            UserMessage task,
-            CancellationTokenSource linkedCancellation) {
-        Objects.requireNonNull(admission, "admission");
-        Objects.requireNonNull(task, "task");
-        StoredRun initialRun = admission.initialRun();
-        CancellationTokenSource cancellation =
-                linkedCancellation == null ? new CancellationTokenSource() : linkedCancellation;
-        synchronized (lock) {
-            ensureAvailableLocked();
-            ensureNoActiveOrWaitingRunLocked();
-            DefaultAgentRun run = runtime.loop().createRun(
-                    this,
-                    initialRun.runId(),
-                    List.of(task),
-                    cancellation,
-                    null,
-                    initialRun.firstEntryId(),
-                    null,
-                    initialRun.depth(),
-                    initialRun.parentSessionId(),
-                    initialRun.parentRunId(),
-                    this::onRunTerminal);
-            run.executionOwnership(Objects.requireNonNull(
-                    initialRun.executionOwnership(), "child admission must include an ownership fence"));
-            runsById.put(initialRun.runId(), run);
-            activeRun = run;
-            lastRun = run;
-            run.start();
-            return run;
-        }
-    }
-
-    /**
-     * Starts one child run through the same durable run-start path used by plain and structured
-     * prompts while linking cancellation to the parent chain.
-     */
-    AgentRun startChildRun(
-            UserMessage task,
-            CancellationTokenSource linkedCancellation,
-            int depth,
-            SessionKey parentSessionKey,
-            String parentRunId) {
-        Objects.requireNonNull(task, "task");
-        Objects.requireNonNull(parentSessionKey, "parentSessionKey");
-        if (parentRunId == null || parentRunId.isBlank()) {
-            throw JaException.invalidArgument("parentRunId cannot be blank");
-        }
-        CancellationTokenSource cancellation =
-                linkedCancellation == null ? new CancellationTokenSource() : linkedCancellation;
-        synchronized (lock) {
-            ensureAvailableLocked();
-            ensureNoActiveOrWaitingRunLocked();
-            return startRunInternal(
-                    task,
-                    null,
-                    null,
-                    depth,
-                    parentSessionKey.sessionId(),
-                    parentRunId,
-                    cancellation);
-        }
-    }
-
-    /** Tracks one child handle under its parent run for cascade cancellation. */
-    void registerChildHandle(String parentRunId, ChildRunHandle child) {
-        Objects.requireNonNull(parentRunId, "parentRunId");
-        Objects.requireNonNull(child, "child");
-        synchronized (lock) {
-            List<ChildRunHandle> handles =
-                    activeChildrenByParentRunId.computeIfAbsent(parentRunId, ignored -> new ArrayList<>());
-            if (!handles.contains(child)) {
-                handles.add(child);
+    /** Builds the updated {@link ToolIntent} reflecting an operator disposition. */
+    private static ToolIntent buildResolvedIntent(
+            ToolIntent current,
+            OutcomeResolutionRequest request,
+            ExecutionFence fence,
+            Instant now) {
+        ToolIntentState nextState;
+        ToolResult nextResult;
+        switch (request.disposition()) {
+            case CONFIRM_SUCCEEDED -> {
+                nextState = ToolIntentState.SUCCEEDED;
+                nextResult = request.confirmedResult();
             }
-        }
-    }
-
-    /** Removes a terminal child handle from its parent run's active child set. */
-    void unregisterChildHandle(String parentRunId, ChildRunHandle child) {
-        Objects.requireNonNull(parentRunId, "parentRunId");
-        Objects.requireNonNull(child, "child");
-        synchronized (lock) {
-            List<ChildRunHandle> handles = activeChildrenByParentRunId.get(parentRunId);
-            if (handles == null) {
-                return;
+            case CONFIRM_FAILED -> {
+                nextState = ToolIntentState.FAILED;
+                nextResult = request.confirmedResult();
             }
-            handles.remove(child);
-            if (handles.isEmpty()) {
-                activeChildrenByParentRunId.remove(parentRunId);
+            case AUTHORIZE_RETRY -> {
+                nextState = ToolIntentState.PREPARED;
+                nextResult = null;
             }
-        }
-    }
-
-    /** Returns the active child handles currently registered under one parent run. */
-    List<ChildRunHandle> activeChildren(String parentRunId) {
-        Objects.requireNonNull(parentRunId, "parentRunId");
-        synchronized (lock) {
-            return activeChildrenLocked(parentRunId);
-        }
-    }
-
-    /**
-     * Releases slot/cache state when a run becomes terminal and atomically persists its terminal
-     * durable run record with the final completion fact.
-     */
-    void onRunTerminal(DefaultAgentRun run) {
-        AgentResult result = run.terminalResult();
-        RunState terminalState;
-        String cascadeReason;
-        synchronized (lock) {
-            try {
-                Optional<StoredRun> existing = store.findRun(key, run.runId());
-                if (existing.isEmpty()) {
-                    throw new SessionConflictException(
-                            sessionId(),
-                            "Run id '" + run.runId() + "' does not exist for this session");
-                }
-                // AgentLoop already committed the terminal record on its success/failure path.
-                // Only complete paths without a terminal durable record (e.g. waiting cancellation)
-                // persist here, and persistence failures propagate instead of being swallowed.
-                if (!existing.get().state().isTerminal()) {
-                    persistTerminalLocked(run, result);
-                }
-            } finally {
-                if (activeRun == run) {
-                    activeRun = null;
-                }
-                suspendedRunsById.remove(run.runId());
-                String operationKey = run.operationKey() != null
-                        ? run.operationKey()
-                        : operationKeysByRunId.get(run.runId());
-                if (operationKey != null) {
-                    operationKeysByRunId.putIfAbsent(run.runId(), operationKey);
-                }
-                runsById.put(run.runId(), run);
-                evictOverflowTerminalRunsLocked();
-                lock.notifyAll();
+            case TERMINATE_RUN -> {
+                nextState = ToolIntentState.FAILED;
+                nextResult = new ToolResult(
+                        List.of(TextContent.of(
+                                SensitiveDataSanitizer.sanitizeDiagnostic(
+                                        request.reason(), MAX_DIAGNOSTIC_CHARS))),
+                        null,
+                        true,
+                        true,
+                        Duration.ZERO);
             }
-            terminalState = run.state();
-            cascadeReason = result != null && result.errorMessage() != null
-                    ? result.errorMessage()
-                    : "Parent run was cancelled";
+            default -> throw JaException.invalidArgument(
+                    "Unsupported outcome disposition: " + request.disposition());
         }
-        if (terminalState == RunState.CANCELLED) {
-            cascadeDurableChildrenQuietly(run.runId(), cascadeReason);
-        }
-    }
-
-    /** Persists one exact terminal StoredRun record through the atomic finishRun transaction. */
-    private void persistTerminalLocked(DefaultAgentRun run, AgentResult result) {
-        Optional<StoredRun> existingOpt = store.findRun(key, run.runId());
-        if (existingOpt.isEmpty()) {
-            throw new SessionConflictException(
-                    sessionId(),
-                    "Run id '" + run.runId() + "' does not exist for this session");
-        }
-        StoredRun existing = existingOpt.get();
-        RunState terminalState = result != null ? result.state() : run.state();
-        if (!terminalState.isTerminal()) {
-            terminalState = RunState.FAILED;
-        }
-        String finalEntryId = resolveFinalEntryId(existing, result);
-        OutputContract<?> contract = run.outputContract();
-        String contractId = existing.outputContractId() != null
-                ? existing.outputContractId()
-                : contract == null ? null : contract.id();
-        String contractFingerprint = existing.outputContractFingerprint() != null
-                ? existing.outputContractFingerprint()
-                : contract == null ? null : contract.fingerprint();
-        String parentSessionId = existing.parentSessionId() != null
-                ? existing.parentSessionId()
-                : run.parentSessionId();
-        String parentRunId = existing.parentRunId() != null
-                ? existing.parentRunId()
-                : run.parentRunId();
-        Instant now = runtime.clock().instant();
-        StoredRun terminalRun = new StoredRun(
-                key,
-                run.runId(),
-                terminalState,
-                existing.version() + 1L,
-                existing.firstEntryId() != null ? existing.firstEntryId() : run.firstEntryId(),
-                finalEntryId,
-                result != null ? result.turns() : existing.turns(),
-                result != null ? result.totalUsage() : existing.totalUsage(),
-                result != null ? result.duration() : existing.activeDuration(),
-                contractId,
-                contractFingerprint,
-                parentSessionId,
-                parentRunId,
-                existing.depth(),
-                existing.errorCode(),
-                result != null ? result.errorMessage() : existing.errorMessage(),
-                existing.createdAt(),
-                now,
+        current.state().transitionTo(nextState);
+        return new ToolIntent(
+                current.run(),
+                current.batchId(),
+                current.callIndex(),
+                current.toolCallId(),
+                current.toolName(),
+                current.arguments(),
+                current.toolFingerprint(),
+                current.replayPolicy(),
+                current.executionKey(),
+                nextState,
+                current.attempt(),
+                fence.generation(),
+                nextResult,
+                request.actor(),
+                request.reason(),
                 now);
-        SessionSnapshot snapshot = snapshot();
-        String operationKey = run.operationKey() != null
-                ? run.operationKey()
-                : operationKeysByRunId.get(run.runId());
-        String storeOperationKey =
-                operationKey != null ? operationKey : syntheticOperationKey(run.runId());
-        store.finishRunOwned(
-                key,
-                snapshot.version(),
-                snapshot.tipEntryId(),
-                EntryBatch.of(List.of()),
-                terminalRun,
-                storeOperationKey,
-                run.executionOwnership());
     }
 
-    /** Resolves the final assistant entry owned by a run without loading attachment payloads. */
-    private String resolveFinalEntryId(StoredRun existing, AgentResult result) {
-        if (result == null || result.finalMessage() == null) {
-            return existing.finalEntryId();
-        }
-        String firstEntryId = existing.firstEntryId();
-        boolean started = firstEntryId == null;
-        String lastAssistantId = existing.finalEntryId();
-        for (SessionEntry entry : store.loadEntries(key)) {
-            if (!started) {
-                if (entry.id().equals(firstEntryId)) {
-                    started = true;
-                } else {
-                    continue;
-                }
-            }
-            if (entry.type() == EntryType.MESSAGE && isAssistantPayload(entry)) {
-                lastAssistantId = entry.id();
+    /** Locates the exact {@link ToolIntent} matching {@code callIndex} when present. */
+    private static Optional<ToolIntent> findIntentOptional(List<ToolIntent> intents, int callIndex) {
+        for (ToolIntent intent : intents) {
+            if (intent.callIndex() == callIndex) {
+                return Optional.of(intent);
             }
         }
-        return lastAssistantId;
+        return Optional.empty();
     }
 
-    /** Returns whether one message entry carries an assistant payload without decoding bodies. */
-    private static boolean isAssistantPayload(SessionEntry entry) {
-        return entry.payload() instanceof JsonObject object
-                && object.get("type") instanceof JsonString type
-                && "assistant".equals(type.value());
-    }
-
-    /** Restores a plain or structured operation result without re-executing recorded work. */
-    private AgentRun existingRunForOperationLocked(String runId, String operationKey) {
-        DefaultAgentRun live = liveOrSuspendedLocked(runId);
-        if (live != null) {
-            return live;
-        }
-        AgentRun cached = runsById.get(runId);
-        if (cached != null) {
-            return cached;
-        }
-        Optional<StoredRun> storedOpt = store.findRun(key, runId);
-        if (storedOpt.isPresent()) {
-            StoredRun stored = storedOpt.get();
-            if (stored.state() == RunState.WAITING_APPROVAL) {
-                Optional<StoredApprovalBatch> openBatch = store.findOpenBatch(key)
-                        .filter(batch -> runId.equals(batch.batch().continuation().runId()));
-                if (openBatch.isPresent()) {
-                    OutputContract<?> contract = resolveRegisteredContract(stored);
-                    return getOrCreateSuspendedRunLocked(
-                            runId, contract, openBatch.get().batch().continuation());
-                }
-            }
-            // P1-04: An idempotent operation retry after a crash between completeBatch and the next
-            // model turn can resume from committed tool results instead of reporting unknown outcome.
-            if (stored.state() == RunState.RUNNING && findPostToolCheckpoint(runId).isPresent()) {
-                return runtime.approvalCoordinator().resumeReady(this, runId);
-            }
-            if (!stored.state().isTerminal()) {
-                return RestoredAgentRun.unknownOutcome(
-                        this,
-                        runId,
-                        "Run state after restart is not terminal: " + stored.state());
-            }
-            return new RestoredAgentRun(this, stored);
-        }
-        boolean completed = operationKey != null
-                && store.findRunIdByOperationKey(key, OperationKeys.completedKey(operationKey))
-                        .map(runId::equals)
-                        .orElse(false);
-        return new RestoredAgentRun(this, runId, completed);
-    }
-
-    /**
-     * Resolves a stored contract only when it is registered with the exact persisted fingerprint,
-     * never loading classes from durable strings.
-     */
-    private OutputContract<?> resolveRegisteredContract(StoredRun stored) {
-        if (stored.outputContractId() == null) {
-            return null;
-        }
-        return runtime.findOutputContract(stored.outputContractId())
-                .filter(contract -> contract.fingerprint().equals(stored.outputContractFingerprint()))
-                .orElse(null);
-    }
-
-    /** Restores a structured handle from live suspended/active state or a durable terminal record. */
-    private <T> StructuredAgentRun<T> restoreStructuredLocked(
-            String runId, OutputContract<T> contract) {
-        DefaultAgentRun live = liveOrSuspendedLocked(runId);
-        if (live != null) {
-            verifyLiveContract(live, contract);
-            bindExplicitContract(runId, contract);
-            return DefaultStructuredAgentRun.wrap(live, contract);
-        }
-        StoredRun stored = store.findRun(key, runId)
-                .orElseThrow(() -> JaException.invalidArgument("Unknown run: " + runId));
-        verifyStoredContract(stored, contract);
-        bindExplicitContract(runId, contract);
-        if (stored.state() == RunState.WAITING_APPROVAL) {
-            StoredApprovalBatch openBatch = store.findOpenBatch(key)
-                    .filter(batch -> runId.equals(batch.batch().continuation().runId()))
-                    .orElseThrow(() -> JaException.approvalConflict(
-                            "Run '" + runId + "' is waiting for approval without an open batch"));
-            DefaultAgentRun suspended = getOrCreateSuspendedRunLocked(
-                    runId, contract, openBatch.batch().continuation());
-            return DefaultStructuredAgentRun.wrap(suspended, contract);
-        }
-        if (stored.state() == RunState.RUNNING && !stored.state().isTerminal()) {
-            // P1-09: A nonterminal RUNNING run with a committed post-tool checkpoint is recoverable
-            // and may bind an explicit contract before scheduling its resumed segment.
-            AgentRun resumed;
-            try {
-                resumed = runtime.approvalCoordinator().resumeReady(this, runId);
-            } catch (RuntimeException error) {
-                throw JaException.approvalConflict(
-                        "Run '" + runId + "' is not recoverable in state RUNNING: "
-                                + SensitiveDataSanitizer.sanitizeDiagnostic(
-                                        extractMessage(error), 256));
-            }
-            if (resumed instanceof DefaultAgentRun defaultRun) {
-                return DefaultStructuredAgentRun.wrap(defaultRun, contract);
-            }
-            throw JaException.approvalConflict(
-                    "Run '" + runId + "' could not be restored as a live recoverable structured run");
-        }
-        if (!stored.state().isTerminal()) {
-            throw JaException.approvalConflict(
-                    "Run '" + runId + "' is not terminal or suspended in state " + stored.state());
-        }
-        return restoredStructuredFromStored(stored, contract);
-    }
-
-    /** Builds a non-executing structured restored handle from a terminal durable run record. */
-    private <T> StructuredAgentRun<T> restoredStructuredFromStored(
-            StoredRun stored, OutputContract<T> contract) {
-        RestoredAgentRun delegate = new RestoredAgentRun(this, stored);
-        AgentResult agentResult = delegate.result().toCompletableFuture().join();
-        StructuredAccounting persisted = findStructuredAccounting(stored.runId());
-        RunContinuation checkpoint =
-                persisted == null ? findLatestCheckpointContinuation(stored.runId()) : null;
-        int correctionAttempts = persisted != null
-                ? persisted.correctionAttempts()
-                : checkpoint == null ? 0 : checkpoint.correctionAttempts();
-        OutputStrategyMode effectiveStrategy = persisted != null
-                ? persisted.effectiveStrategy()
-                : checkpoint == null ? null : checkpoint.effectiveStrategy();
-        if (effectiveStrategy == null
-                && persisted != null
-                && persisted.nativeFallbackUsed()) {
-            effectiveStrategy = OutputStrategyMode.TOOL_FALLBACK;
-        }
-        OutputStrategyMode recordedStrategyUsed =
-                persisted == null ? null : persisted.strategyUsed();
-        if (stored.state() == RunState.COMPLETED) {
-            String rawJson = finalAssistantJson(stored);
-            ValidationOutcome<T> outcome = structuredOutputValidator.validate(contract, rawJson);
-            if (!(outcome instanceof ValidationOutcome.Valid<?> valid)) {
-                throw JaException.outputValidationFailed(
-                        "Stored structured run '" + stored.runId()
-                                + "' failed strict validation: " + violationSummary(outcome));
-            }
-            @SuppressWarnings("unchecked")
-            T restoredValue = (T) valid.value();
-            OutputStrategyMode strategyUsed = recordedStrategyUsed != null
-                    ? recordedStrategyUsed
-                    : effectiveStrategy != null
-                            ? effectiveStrategy
-                            : (contract.strategy() == OutputStrategyMode.AUTO
-                                    ? OutputStrategyMode.NATIVE_JSON_SCHEMA
-                                    : contract.strategy());
-            StructuredResult<T> structuredResult =
-                    new StructuredResult<>(agentResult, restoredValue, correctionAttempts, strategyUsed);
-            return DefaultStructuredAgentRun.restored(delegate, contract, structuredResult);
-        }
-        if (stored.state() == RunState.FAILED || stored.state() == RunState.CANCELLED) {
-            OutputStrategyMode strategyUsed = recordedStrategyUsed != null
-                    ? recordedStrategyUsed
-                    : effectiveStrategy;
-            StructuredResult<T> structuredResult =
-                    new StructuredResult<>(agentResult, null, correctionAttempts, strategyUsed);
-            return DefaultStructuredAgentRun.restored(delegate, contract, structuredResult);
-        }
-        throw JaException.approvalConflict(
-                "Run '" + stored.runId() + "' cannot restore structured result from state "
-                        + stored.state());
-    }
-
-    /** Finds the latest persisted continuation checkpoint for accounting/metadata restoration. */
-    private RunContinuation findLatestCheckpointContinuation(String runId) {
-        List<SessionEntry> entries = store.loadEntries(key);
-        for (int index = entries.size() - 1; index >= 0; index--) {
-            SessionEntry entry = entries.get(index);
-            if (entry.type() != EntryType.CUSTOM) {
-                continue;
-            }
-            if (!(entry.payload() instanceof JsonObject object)) {
-                continue;
-            }
-            try {
-                Optional<RunContinuation> checkpoint = PostToolCheckpoint.read(
-                        entry, runId, attachmentResolver());
-                if (checkpoint.isPresent()) {
-                    return checkpoint.get();
-                }
-            } catch (RuntimeException ignored) {
-                // Ignore malformed checkpoints and keep scanning older entries.
-            }
-        }
-        return null;
-    }
-
-    /** Reads the persisted canonical final assistant JSON for one completed structured run. */
-    private String finalAssistantJson(StoredRun stored) {
-        List<SessionEntry> entries = store.loadEntries(key);
-        SessionEntry target = null;
-        SessionEntry lastAssistant = null;
-        boolean started = stored.firstEntryId() == null;
-        for (SessionEntry entry : entries) {
-            if (!started) {
-                if (entry.id().equals(stored.firstEntryId())) {
-                    started = true;
-                } else {
-                    continue;
-                }
-            }
-            if (entry.type() == EntryType.MESSAGE && isAssistantPayload(entry)) {
-                lastAssistant = entry;
-                if (entry.id().equals(stored.finalEntryId())) {
-                    target = entry;
-                }
-            }
-        }
-        if (target == null && stored.finalEntryId() != null) {
-            for (SessionEntry entry : entries) {
-                if (entry.id().equals(stored.finalEntryId()) && isAssistantPayload(entry)) {
-                    target = entry;
-                    break;
-                }
-            }
-        }
-        if (target == null) {
-            target = lastAssistant;
-        }
-        if (target == null) {
-            throw JaException.outputValidationFailed(
-                    "Stored structured run '" + stored.runId()
-                            + "' has no final assistant message to restore");
-        }
-        Message decoded = MessageCodec.fromJson(target.payload(), attachmentResolver());
-        if (decoded instanceof AssistantMessage assistant) {
-            return assistant.text();
-        }
-        throw JaException.outputValidationFailed(
-                "Stored structured run '" + stored.runId()
-                        + "' final entry is not an assistant message");
-    }
-
-    /** Formats one bounded safe validation violation for restored failure diagnostics. */
-    private static String violationSummary(ValidationOutcome<?> outcome) {
-        if (outcome instanceof ValidationOutcome.Invalid<?> invalid) {
-            List<OutputViolation> violations = invalid.violations();
-            if (!violations.isEmpty()) {
-                OutputViolation first = violations.getFirst();
-                return first.path() + " " + first.code() + ": " + first.message();
-            }
-        }
-        return "validation failed";
-    }
-
-    /** Verifies a live run was created for the exact contract shape being restored. */
-    private static void verifyLiveContract(DefaultAgentRun run, OutputContract<?> contract) {
-        OutputContract<?> existing = run.outputContract();
-        if (existing == null
-                || !existing.id().equals(contract.id())
-                || !existing.fingerprint().equals(contract.fingerprint())) {
-            throw JaException.approvalConflict(
-                    "OutputContract mismatch for run '" + run.runId() + "' and contract '"
-                            + contract.id() + "'");
-        }
-    }
-
-    /** Verifies durable contract identity and fingerprint before restoring a structured run. */
-    private static void verifyStoredContract(StoredRun stored, OutputContract<?> contract) {
-        if (stored.outputContractId() == null
-                || stored.outputContractFingerprint() == null
-                || !stored.outputContractId().equals(contract.id())
-                || !stored.outputContractFingerprint().equals(contract.fingerprint())) {
-            throw JaException.approvalConflict(
-                    "OutputContract mismatch for stored run '" + stored.runId() + "' and contract '"
-                            + contract.id() + "'");
-        }
-    }
-
-    /**
-     * Unified durable run-start path shared by plain prompts, structured prompts, and child runs.
-     *
-     * <p>The initial user message (with durable attachment references), operation binding, and
-     * accepted StoredRun commit atomically through {@link SessionStore#startRun}. The caller must
-     * hold {@link #lock} and have verified the execution slot and waiting-approval constraints.
-     */
-    private <T> AgentRun startRunInternal(
-            UserMessage message,
-            String operationKey,
-            OutputContract<T> contract,
-            int depth,
-            String parentSessionId,
-            String parentRunId,
-            CancellationTokenSource cancellation) {
-        String proposedRunId = UUID.randomUUID().toString();
-        Instant now = runtime.clock().instant();
-        // P1-10: Reject invalid or oversized attachments before any Base64 decode for persistence
-        // and before store.startRun persists anything.
-        SessionSnapshot snapshot = snapshot();
-        Map<AttachmentContent, ValidatedAttachment> validatedBytes =
-                validateAndDecodeAttachments(List.of(message));
-        EntryBatch initialBatch = encodeMessages(
-                List.of(message),
-                snapshot.tipEntryId(),
-                snapshot.version(),
-                now,
-                validatedBytes);
-        String firstEntryId = initialBatch.entries().getFirst().id();
-        StoredRun initialRun = new StoredRun(
-                key,
-                proposedRunId,
-                RunState.ACCEPTED,
-                0L,
-                firstEntryId,
-                null,
-                0,
-                Usage.ZERO,
-                Duration.ZERO,
-                contract == null ? null : contract.id(),
-                contract == null ? null : contract.fingerprint(),
-                parentSessionId,
-                parentRunId,
-                depth,
-                null,
-                null,
-                now,
-                now,
-                null);
-        String storeOperationKey =
-                operationKey != null ? operationKey : syntheticOperationKey(proposedRunId);
-        SessionStore.OperationAppendResult appended = store.startRunOwned(
-                key,
-                snapshot.version(),
-                snapshot.tipEntryId(),
-                initialBatch,
-                initialRun,
-                storeOperationKey,
-                runtime.instanceId(),
-                now.plus(runtime.executingClaimLease()));
-        if (appended.existingOperation()) {
-            if (contract != null) {
-                return restoreStructuredLocked(appended.runId(), contract);
-            }
-            return existingRunForOperationLocked(appended.runId(), operationKey);
-        }
-        String runId = appended.runId();
-        if (contract != null) {
-            // P1-09: Live structured runs immediately bind their verified contract so recovery uses
-            // the exact same resolution precedence as explicitly restored runs.
-            bindExplicitContract(runId, contract);
-        }
-        CancellationTokenSource effectiveCancellation =
-                cancellation == null ? new CancellationTokenSource() : cancellation;
-        DefaultAgentRun run = runtime.loop().createRun(
-                this,
-                runId,
-                List.of(message),
-                effectiveCancellation,
-                contract,
-                firstEntryId,
-                operationKey,
-                depth,
-                parentSessionId,
-                parentRunId,
-                this::onRunTerminal);
-        run.executionOwnership(Objects.requireNonNull(
-                appended.executionOwnership(), "startRunOwned must return a fencing token"));
-        runsById.put(runId, run);
-        if (operationKey != null) {
-            operationKeysByRunId.put(runId, operationKey);
-        }
-        activeRun = run;
-        lastRun = run;
-        run.start();
-        if (contract != null) {
-            return DefaultStructuredAgentRun.wrap(run, contract);
-        }
-        return run;
-    }
-
-    /** Returns the live active or suspended handle matching a run id, if any. */
-    private DefaultAgentRun liveOrSuspendedLocked(String runId) {
-        if (activeRun != null && activeRun.runId().equals(runId)) {
-            return activeRun;
-        }
-        DefaultAgentRun suspended = suspendedRunsById.get(runId);
-        if (suspended != null) {
-            return suspended;
-        }
-        AgentRun cached = runsById.get(runId);
-        if (cached instanceof DefaultAgentRun cachedRun && !cachedRun.state().isTerminal()) {
-            return cachedRun;
-        }
-        return null;
-    }
-
-    /** Creates or returns a suspended handle for one waiting run while rejecting a busy slot. */
-    private DefaultAgentRun getOrCreateSuspendedRunLocked(
-            String runId, OutputContract<?> contract, RunContinuation continuation) {
-        DefaultAgentRun existing = liveOrSuspendedLocked(runId);
-        if (existing != null) {
-            return existing;
-        }
-        if (closed || closing) {
-            throw JaException.invalidArgument("Session is closed: " + sessionId());
-        }
-        if (activeRun != null && !activeRun.runId().equals(runId)) {
-            throw new SessionBusyException(sessionId());
-        }
-        DefaultAgentRun suspended = runtime.loop().createSuspendedRun(
-                this, runId, contract, continuation, this::onRunTerminal);
-        suspendedRunsById.put(runId, suspended);
-        runsById.put(runId, suspended);
-        if (continuation.operationKey() != null) {
-            operationKeysByRunId.put(runId, continuation.operationKey());
-        }
-        lastRun = suspended;
-        lock.notifyAll();
-        return suspended;
-    }
-
-    /** Evicts least-recently-used terminal runs beyond the fixed bound while preserving active and suspended runs. */
-    private void evictOverflowTerminalRunsLocked() {
-        int terminalCount = 0;
-        for (AgentRun cached : runsById.values()) {
-            if (isEvictableTerminalRunLocked(cached)) {
-                terminalCount++;
-            }
-        }
-        if (terminalCount <= MAX_CACHED_TERMINAL_RUNS) {
-            return;
-        }
-        Iterator<Map.Entry<String, AgentRun>> iterator = runsById.entrySet().iterator();
-        while (terminalCount > MAX_CACHED_TERMINAL_RUNS && iterator.hasNext()) {
-            Map.Entry<String, AgentRun> entry = iterator.next();
-            if (!isEvictableTerminalRunLocked(entry.getValue())) {
-                continue;
-            }
-            iterator.remove();
-            operationKeysByRunId.remove(entry.getKey());
-            terminalCount--;
-        }
-    }
-
-    /** Active, suspended, and non-terminal runs stay pinned until terminal bookkeeping releases them. */
-    private boolean isEvictableTerminalRunLocked(AgentRun cached) {
-        if (cached == activeRun) {
-            return false;
-        }
-        if (cached instanceof DefaultAgentRun run && suspendedRunsById.get(run.runId()) == run) {
-            return false;
-        }
-        return cached.state().isTerminal();
-    }
-
-    /** Rejects new public work while closing or closed. */
-    private void ensureAvailableLocked() {
-        if (closing || closed) {
-            throw JaException.invalidArgument("Session is closed: " + sessionId());
-        }
-    }
-
-    /** Allows an active run to close tool pairs while session closure is waiting for it. */
-    private void ensureNotClosedLocked() {
-        if (closed) {
-            throw JaException.invalidArgument("Session is closed: " + sessionId());
-        }
-    }
-
-    /** Rejects work while an approval checkpoint owns the session's history-write boundary. */
-    private void ensureNotWaitingApprovalLocked() {
-        if (!suspendedRunsById.isEmpty() || store.findOpenBatch(key).isPresent()) {
-            throw new SessionBusyException(sessionId());
-        }
-    }
-
-    /** Rejects overlapping new runs and branch/compaction while a run, manual compact, or wait is active. */
-    private void ensureNoActiveOrWaitingRunLocked() {
-        if (activeRun != null || manualCompacting) {
-            throw new SessionBusyException(sessionId());
-        }
-        ensureNotWaitingApprovalLocked();
-    }
-
-    /** Verifies no active run or approval wait raced ahead while the current call owns manual compact. */
-    private void ensureNoActiveOrWaitingRunDuringManualCompactLocked() {
-        if (activeRun != null) {
-            throw new SessionBusyException(sessionId());
-        }
-        ensureNotWaitingApprovalLocked();
-    }
-
-    /** Snapshots active children under one parent run while the caller holds {@link #lock}. */
-    private List<ChildRunHandle> activeChildrenLocked(String parentRunId) {
-        List<ChildRunHandle> handles = activeChildrenByParentRunId.get(parentRunId);
-        return handles == null ? List.of() : List.copyOf(handles);
-    }
-
-    /** Aborts cascade children without letting one failing child block parent cancellation. */
-    private static void abortChildrenQuietly(List<ChildRunHandle> children, String reason) {
-        for (ChildRunHandle child : children) {
-            try {
-                child.abort(reason);
-            } catch (RuntimeException error) {
-                LOGGER.warn(
-                        "Failed to cascade abort to child session {}: {}",
-                        child.sessionKey().sessionId(),
-                        SensitiveDataSanitizer.sanitizeDiagnostic(extractMessage(error), 256));
-            }
-        }
-    }
-
-    /** Decodes one attachment payload once with strict standard Base64 semantics. */
+    /** Decodes one attachment payload strictly with standard Base64 semantics. */
     private static byte[] decodeBase64Once(AttachmentContent content) {
         try {
             return Base64.getDecoder().decode(content.base64Data());
         } catch (IllegalArgumentException error) {
-            throw JaException.invalidAttachment(
-                    "Attachment base64Data is not valid strict base64");
+            throw JaException.invalidAttachment("Attachment base64Data is not valid strict base64");
         }
     }
 
-    /** Computes the lowercase SHA-256 hex digest of one decoded attachment payload. */
+    /** Computes a lowercase hexadecimal SHA-256 digest. */
     private static String sha256Hex(byte[] bytes) {
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
@@ -2242,12 +1817,7 @@ public final class AgentSession implements AutoCloseable, ApprovalPort {
         }
     }
 
-    /** Builds the deterministic private store operation key for a run without a public key. */
-    private static String syntheticOperationKey(String runId) {
-        return SYNTHETIC_OPERATION_PREFIX + runId;
-    }
-
-    /** Extracts a safe exception message for warning logs without dumping raw arguments. */
+    /** Extracts a non-blank safe message for diagnostics. */
     private static String extractMessage(Throwable error) {
         Throwable current = error;
         while (current.getCause() != null
@@ -2257,19 +1827,5 @@ public final class AgentSession implements AutoCloseable, ApprovalPort {
         return current.getMessage() == null || current.getMessage().isBlank()
                 ? current.getClass().getSimpleName()
                 : current.getMessage();
-    }
-
-    /** Rejects invalid operation keys while preserving null as "no idempotency key" for this facade. */
-    private static String normalizeOperationKey(String operationKey) {
-        if (operationKey == null) {
-            return null;
-        }
-        return OperationKeys.requireValidOperationKey(operationKey);
-    }
-
-    /** Reads a nullable string field from a JSON object without throwing on absent keys. */
-    private static String stringField(JsonObject object, String name) {
-        JsonValue value = object.get(name);
-        return value instanceof JsonString string ? string.value() : null;
     }
 }

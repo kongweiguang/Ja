@@ -1,29 +1,35 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.mcp.application;
 
-import io.github.kongweiguang.ja.ai.domain.error.JaException;
-import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
-import io.github.kongweiguang.ja.ai.domain.model.ToolDefinition;
-import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.domain.tool.ReplayPolicy;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolFlags;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolUpdateSink;
+import io.github.kongweiguang.ja.agent.domain.trace.ExecutionTraceBridge;
+import io.github.kongweiguang.ja.agent.domain.trace.TraceContext;
+import io.github.kongweiguang.ja.agent.domain.trace.TraceScope;
+import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
+import io.github.kongweiguang.ja.ai.domain.model.ToolDefinition;
+import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import io.github.kongweiguang.ja.mcp.domain.McpCallResult;
 import io.github.kongweiguang.ja.mcp.domain.McpClient;
+import io.github.kongweiguang.ja.mcp.domain.McpRequestContext;
 import io.github.kongweiguang.ja.mcp.domain.McpServerConfig;
 import io.github.kongweiguang.ja.mcp.domain.McpToolDescriptor;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
 /**
- * Adapter from one remote MCP tool to the core AgentTool strategy.
+ * Adapter from one remote MCP tool to the 1.0 {@link AgentTool} strategy, forwarding explicit
+ * tenant session keys and captured W3C trace contexts into the MCP client.
  *
  * @author kongweiguang
  */
@@ -34,15 +40,34 @@ public final class McpToolAdapter implements AgentTool {
     private final McpServerConfig config;
     private final McpToolDescriptor descriptor;
     private final McpClient client;
+    private final ExecutionTraceBridge traceBridge;
     private final ToolDefinition definition;
     private final ToolFlags flags;
 
-    /** Creates an adapter while keeping the remote name separate from its model-facing name. */
+    /** Creates an adapter using a no-op trace propagation bridge. */
     public McpToolAdapter(
             McpServerConfig config, McpToolDescriptor descriptor, McpClient client) {
+        this(config, descriptor, client, ExecutionTraceBridge.noop());
+    }
+
+    /**
+     * Creates an adapter keeping the remote tool name separate from its model-facing name and
+     * capturing active trace context through {@code traceBridge}.
+     *
+     * @param config server policy governing naming and approval defaults
+     * @param descriptor remote MCP tool metadata
+     * @param client target MCP client port
+     * @param traceBridge framework-neutral trace bridge; {@code null} defaults to no-op
+     */
+    public McpToolAdapter(
+            McpServerConfig config,
+            McpToolDescriptor descriptor,
+            McpClient client,
+            ExecutionTraceBridge traceBridge) {
         this.config = Objects.requireNonNull(config, "config");
         this.descriptor = Objects.requireNonNull(descriptor, "descriptor");
         this.client = Objects.requireNonNull(client, "client");
+        this.traceBridge = traceBridge == null ? ExecutionTraceBridge.noop() : traceBridge;
         this.definition = new ToolDefinition(
                 adaptedToolName(config, descriptor.name()),
                 descriptor.description(),
@@ -58,18 +83,6 @@ public final class McpToolAdapter implements AgentTool {
                 .build();
     }
 
-    /** Creates an adapter using the alternative config/client/descriptor argument order. */
-    public McpToolAdapter(
-            McpServerConfig config, McpClient client, McpToolDescriptor descriptor) {
-        this(config, descriptor, client);
-    }
-
-    /** Creates an adapter using the descriptor/client/config argument order. */
-    public McpToolAdapter(
-            McpToolDescriptor descriptor, McpClient client, McpServerConfig config) {
-        this(config, descriptor, client);
-    }
-
     /** Returns the immutable model-facing tool definition. */
     @Override
     public ToolDefinition definition() {
@@ -83,9 +96,8 @@ public final class McpToolAdapter implements AgentTool {
     }
 
     /**
-     * Executes on a virtual thread so a blocking MCP response does not block the core cancellation waiter.
-     * Transport failures remain exceptional here; the core tool boundary converts them to model-visible
-     * ToolResult errors and preserves cancellation semantics.
+     * Captures the caller's trace context before hopping to a virtual thread so blocking MCP I/O
+     * never stalls the core cancellation waiter while keeping tenant and trace correlation intact.
      */
     @Override
     public CompletionStage<ToolResult> execute(
@@ -97,12 +109,15 @@ public final class McpToolAdapter implements AgentTool {
         Objects.requireNonNull(arguments, "arguments");
         Objects.requireNonNull(cancellation, "cancellation");
         Objects.requireNonNull(updates, "updates");
+        TraceContext capturedTrace = traceBridge.capture();
+        McpRequestContext requestContext =
+                new McpRequestContext(config.id(), context.sessionKey(), capturedTrace);
         return CompletableFuture.supplyAsync(
-                () -> invoke(arguments, cancellation),
-                command -> Thread.startVirtualThread(command));
+                () -> invoke(arguments, requestContext, capturedTrace, cancellation),
+                Thread::startVirtualThread);
     }
 
-    /** Returns the original remote name used for tools/call rather than the adapted catalog name. */
+    /** Returns the original remote name used for {@code tools/call} rather than the adapted name. */
     public String remoteToolName() {
         return descriptor.name();
     }
@@ -128,15 +143,22 @@ public final class McpToolAdapter implements AgentTool {
         return name.substring(0, prefixLength) + "_" + hash;
     }
 
-    /** Invokes the remote client and projects only bounded metadata into ToolResult details. */
-    private ToolResult invoke(JsonObject arguments, CancellationToken cancellation) {
-        McpCallResult result = client.callTool(descriptor.name(), arguments, cancellation);
-        if (result == null) {
-            throw JaException.internalError("MCP client returned a null tool result", null);
+    /** Invokes the remote client under the captured trace scope and projects bounded metadata. */
+    private ToolResult invoke(
+            JsonObject arguments,
+            McpRequestContext requestContext,
+            TraceContext capturedTrace,
+            CancellationToken cancellation) {
+        try (TraceScope ignored = traceBridge.activate(capturedTrace)) {
+            McpCallResult result =
+                    client.callTool(descriptor.name(), arguments, requestContext, cancellation);
+            if (result == null) {
+                throw JaException.internalError("MCP client returned a null tool result", null);
+            }
+            JsonObject details = McpCallResult.safeDetails(
+                    config.id(), descriptor.name(), result.isError(), result.content());
+            return ToolResult.of(result.content(), details, result.isError());
         }
-        JsonObject details = McpCallResult.safeDetails(
-                config.id(), descriptor.name(), result.isError(), result.content());
-        return ToolResult.of(result.content(), details, result.isError());
     }
 
     /** Normalizes a custom prefix to exactly one separating underscore before the remote name. */
@@ -160,11 +182,7 @@ public final class McpToolAdapter implements AgentTool {
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256")
                     .digest(value.getBytes(StandardCharsets.UTF_8));
-            StringBuilder hexadecimal = new StringBuilder(digest.length * 2);
-            for (byte item : digest) {
-                hexadecimal.append(String.format("%02x", item & 0xff));
-            }
-            return hexadecimal.toString();
+            return HexFormat.of().formatHex(digest);
         } catch (NoSuchAlgorithmException error) {
             throw JaException.internalError("SHA-256 is unavailable for MCP tool naming", error);
         }

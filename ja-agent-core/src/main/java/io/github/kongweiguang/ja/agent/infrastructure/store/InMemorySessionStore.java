@@ -1,27 +1,30 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.infrastructure.store;
 
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchStatus;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalStatus;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalSubmission;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalView;
-import io.github.kongweiguang.ja.agent.domain.approval.SuspendedToolBatch;
-import io.github.kongweiguang.ja.agent.domain.session.ApprovalClaim;
+import io.github.kongweiguang.ja.agent.domain.execution.RunCheckpoint;
+import io.github.kongweiguang.ja.agent.domain.intent.ToolIntent;
+import io.github.kongweiguang.ja.agent.domain.run.ExecutionFence;
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
+import io.github.kongweiguang.ja.agent.domain.session.AgentStore;
 import io.github.kongweiguang.ja.agent.domain.session.ChildRunAdmission;
-import io.github.kongweiguang.ja.agent.domain.session.DecisionWriteResult;
-import io.github.kongweiguang.ja.agent.domain.session.EntryBatch;
-import io.github.kongweiguang.ja.agent.domain.session.ExpiredApprovalRef;
-import io.github.kongweiguang.ja.agent.domain.session.RunOwnership;
+import io.github.kongweiguang.ja.agent.domain.session.CommitResult;
+import io.github.kongweiguang.ja.agent.domain.session.JournalEvent;
+import io.github.kongweiguang.ja.agent.domain.session.RunCommit;
 import io.github.kongweiguang.ja.agent.domain.session.SessionConflictException;
-import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
 import io.github.kongweiguang.ja.agent.domain.session.SessionNotFoundException;
+import io.github.kongweiguang.ja.agent.domain.session.SessionReadView;
 import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
-import io.github.kongweiguang.ja.agent.domain.session.SessionStore;
-import io.github.kongweiguang.ja.agent.domain.session.StoredApprovalBatch;
+import io.github.kongweiguang.ja.agent.domain.session.SessionTree;
+import io.github.kongweiguang.ja.agent.domain.session.StartRunCommand;
 import io.github.kongweiguang.ja.agent.domain.session.StoredAttachment;
+import io.github.kongweiguang.ja.agent.domain.session.StoredOperation;
 import io.github.kongweiguang.ja.agent.domain.session.StoredRun;
+import io.github.kongweiguang.ja.agent.domain.session.SuspensionSubmitResult;
 import io.github.kongweiguang.ja.agent.domain.subrun.InitialContextSeed;
+import io.github.kongweiguang.ja.agent.domain.suspension.DueSuspension;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionBatch;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionSubmission;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -31,68 +34,403 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
- * Thread-safe in-memory session store keyed by complete tenant-scoped session identities.
+ * Thread-safe in-memory {@link AgentStore} implementing all five Ja 1.0 persistence ports.
  *
- * <p>All tree, attachment, approval, and run state for one session lives behind its
- * {@link SessionState} monitor so compound mutations are atomic without global locking.
+ * <p>Each session delegates mutations to its monitor-guarded {@link SessionState}. Cross-session
+ * {@link #admitChildRun(ChildRunAdmission)} acquires striped locks in ascending index order so
+ * concurrent parent/child admissions serialize cleanly without risking deadlocks or leaking locks
+ * for deleted sessions.
  *
  * @author kongweiguang
  */
-public final class InMemorySessionStore implements SessionStore {
-    private final ConcurrentHashMap<SessionKey, SessionState> sessions = new ConcurrentHashMap<>();
-    private final Object childAdmissionLock = new Object();
+public final class InMemorySessionStore implements AgentStore {
+    private static final int LOCK_STRIPES = 64;
+    private static final Comparator<SessionSnapshot> SESSION_ORDER = Comparator
+            .comparing(SessionSnapshot::updatedAt)
+            .reversed()
+            .thenComparing(snapshot -> snapshot.key().tenantId())
+            .thenComparing(snapshot -> snapshot.key().userId())
+            .thenComparing(SessionSnapshot::sessionId);
 
-    /** Creates an empty store. */
+    private final ConcurrentHashMap<SessionKey, SessionState> sessions = new ConcurrentHashMap<>();
+    private final Object[] admissionLocks = createLocks();
+
+    /** Creates an empty in-memory agent store. */
     public InMemorySessionStore() {
     }
 
-    /** Creates one version-zero tree or rejects a duplicate identity. */
+    /** Creates an empty session tree or rejects a duplicate identity. */
     @Override
-    public SessionSnapshot createSession(SessionKey key, String title, Map<String, String> metadata) {
+    public SessionSnapshot create(SessionKey key, String title, Map<String, String> metadata) {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(metadata, "metadata");
-        SessionState newState = SessionState.create(key, title, metadata);
+        SessionState created = SessionState.create(key, title, metadata);
         sessions.compute(key, (ignored, existing) -> {
             if (existing != null) {
                 throw new SessionConflictException(key.sessionId(), 0L, existing.snapshot().version());
             }
-            return newState;
+            return created;
         });
-        return newState.snapshot();
+        return created.snapshot();
     }
 
-    /** Returns an immutable header snapshot when the full identity exists. */
+    /** Finds a session header by its full tenant-scoped identity. */
     @Override
-    public Optional<SessionSnapshot> findSession(SessionKey key) {
+    public Optional<SessionSnapshot> find(SessionKey key) {
         Objects.requireNonNull(key, "key");
         return Optional.ofNullable(sessions.get(key)).map(SessionState::snapshot);
     }
 
-    /** Lists a bounded partition page ordered by most recently updated session. */
+    /** Reads the session header and effective active path in one consistent snapshot. */
+    @Override
+    public SessionReadView readActive(SessionKey key) {
+        return requireState(key).readActive();
+    }
+
+    /** Loads the complete session tree including inactive branches. */
+    @Override
+    public SessionTree readTree(SessionKey key) {
+        return requireState(key).readTree();
+    }
+
+    /** Moves only the active tip pointer without copying history. */
+    @Override
+    public SessionSnapshot branch(SessionKey key, long expectedVersion, String targetEntryId) {
+        return mutate(key, state -> state.branch(expectedVersion, targetEntryId));
+    }
+
+    /** Updates session title and metadata using optimistic-lock compare-and-set. */
+    @Override
+    public SessionSnapshot updateMetadata(
+            SessionKey key, long expectedVersion, String title, Map<String, String> metadata) {
+        return mutate(key, state -> state.updateMetadata(expectedVersion, title, metadata));
+    }
+
+    /** Finds one stored attachment payload scoped by session and attachment identity. */
+    @Override
+    public Optional<StoredAttachment> findAttachment(SessionKey key, String attachmentId) {
+        Objects.requireNonNull(key, "key");
+        Objects.requireNonNull(attachmentId, "attachmentId");
+        SessionState state = sessions.get(key);
+        return state == null ? Optional.empty() : state.findAttachment(attachmentId);
+    }
+
+    /** Deletes an idle session while rejecting active, suspended, or unknown-outcome sessions. */
+    @Override
+    public void delete(SessionKey key) {
+        Objects.requireNonNull(key, "key");
+        sessions.compute(key, (ignored, state) -> {
+            if (state == null) {
+                return null;
+            }
+            state.ensureIdleForMaintenance();
+            return null;
+        });
+    }
+
+    /** Atomically creates a seeded child session with frozen messages and attachments. */
+    @Override
+    public SessionSnapshot createSeededSession(
+            SessionKey childKey,
+            String title,
+            Map<String, String> metadata,
+            InitialContextSeed seed,
+            List<StoredAttachment> attachments) {
+        Objects.requireNonNull(childKey, "childKey");
+        Objects.requireNonNull(metadata, "metadata");
+        Objects.requireNonNull(seed, "seed");
+        Objects.requireNonNull(attachments, "attachments");
+        seed.validateTargetSession(childKey);
+        SessionState existingBefore = sessions.get(childKey);
+        if (existingBefore != null) {
+            throw new SessionConflictException(
+                    childKey.sessionId(), 0L, existingBefore.snapshot().version());
+        }
+        SessionState.SeededBuildResult seeded = SessionState.seeded(
+                childKey, title, metadata, seed, attachments);
+        sessions.compute(childKey, (ignored, existing) -> {
+            if (existing != null) {
+                throw new SessionConflictException(
+                        childKey.sessionId(), 0L, existing.snapshot().version());
+            }
+            return seeded.state();
+        });
+        return seeded.state().snapshot();
+    }
+
+    /** Atomically starts a new run or replays an already-bound idempotent operation. */
+    @Override
+    public CommitResult start(StartRunCommand command) {
+        Objects.requireNonNull(command, "command");
+        return mutate(command.sessionKey(), state -> state.start(command).result());
+    }
+
+    /** Attempts to claim execution ownership of a recoverable run with a new fencing generation. */
+    @Override
+    public Optional<ExecutionFence> claim(
+            RunKey runKey, String ownerId, Instant now, Instant leaseUntil) {
+        Objects.requireNonNull(runKey, "runKey");
+        SessionState state = sessions.get(runKey.sessionKey());
+        if (state == null) {
+            return Optional.empty();
+        }
+        return state.claim(runKey, ownerId, now, leaseUntil).map(StoredRun::fence);
+    }
+
+    /** Renews an active execution lease only when {@code fence} matches owner and generation. */
+    @Override
+    public boolean renew(RunKey runKey, ExecutionFence fence, Instant newLeaseUntil) {
+        Objects.requireNonNull(runKey, "runKey");
+        SessionState state = sessions.get(runKey.sessionKey());
+        return state != null && state.renew(runKey, fence, newLeaseUntil).isPresent();
+    }
+
+    /** Executes one atomic {@link RunCommit} transaction under its execution fence. */
+    @Override
+    public CommitResult commit(RunCommit commit) {
+        Objects.requireNonNull(commit, "commit");
+        return mutate(commit.runKey().sessionKey(), state -> state.commit(commit).result());
+    }
+
+    /** Finds one durable run record by full tenant-scoped run identity. */
+    @Override
+    public Optional<StoredRun> findRun(RunKey runKey) {
+        Objects.requireNonNull(runKey, "runKey");
+        SessionState state = sessions.get(runKey.sessionKey());
+        return state == null ? Optional.empty() : state.findRun(runKey.runId());
+    }
+
+    /** Looks up a persisted start-operation binding scoped to {@code sessionKey}. */
+    @Override
+    public Optional<StoredOperation> findOperation(SessionKey sessionKey, String operationKey) {
+        Objects.requireNonNull(sessionKey, "sessionKey");
+        Objects.requireNonNull(operationKey, "operationKey");
+        SessionState state = sessions.get(sessionKey);
+        if (state == null) {
+            return Optional.empty();
+        }
+        return state.findOperation(operationKey)
+                .map(op -> new StoredOperation(operationKey, op.requestFingerprint(), op.runId()));
+    }
+
+    /** Lists durable runs belonging to one session in deterministic creation order. */
+    @Override
+    public List<StoredRun> listRuns(SessionKey sessionKey) {
+        Objects.requireNonNull(sessionKey, "sessionKey");
+        SessionState state = sessions.get(sessionKey);
+        return state == null ? List.of() : state.listRuns();
+    }
+
+    /** Lists child runs spawned by {@code parentRun} in deterministic creation order. */
+    @Override
+    public List<StoredRun> findChildren(RunKey parentRun) {
+        Objects.requireNonNull(parentRun, "parentRun");
+        SessionKey parentKey = parentRun.sessionKey();
+        List<StoredRun> matches = new ArrayList<>();
+        for (SessionState state : sessions.values()) {
+            SessionSnapshot snapshot = state.snapshot();
+            if (!snapshot.key().tenantId().equals(parentKey.tenantId())
+                    || !snapshot.key().userId().equals(parentKey.userId())) {
+                continue;
+            }
+            for (StoredRun run : state.runs()) {
+                if (parentKey.sessionId().equals(run.parentSessionId())
+                        && parentRun.runId().equals(run.parentRunId())) {
+                    matches.add(run);
+                }
+            }
+        }
+        matches.sort(Comparator.comparing(StoredRun::createdAt).thenComparing(StoredRun::runId));
+        return List.copyOf(matches);
+    }
+
+    /** Finds the latest durable checkpoint for {@code runKey}, if any. */
+    @Override
+    public Optional<RunCheckpoint> findCheckpoint(RunKey runKey) {
+        Objects.requireNonNull(runKey, "runKey");
+        SessionState state = sessions.get(runKey.sessionKey());
+        return state == null ? Optional.empty() : state.findCheckpoint(runKey.runId());
+    }
+
+    /** Lists frozen tool intents for one batch in original call order. */
+    @Override
+    public List<ToolIntent> findIntents(RunKey runKey, String batchId) {
+        Objects.requireNonNull(runKey, "runKey");
+        Objects.requireNonNull(batchId, "batchId");
+        SessionState state = sessions.get(runKey.sessionKey());
+        return state == null ? List.of() : state.findIntents(runKey.runId(), batchId);
+    }
+
+    /** Lists all tool intents persisted for {@code runKey}. */
+    @Override
+    public List<ToolIntent> findAllIntents(RunKey runKey) {
+        Objects.requireNonNull(runKey, "runKey");
+        SessionState state = sessions.get(runKey.sessionKey());
+        return state == null ? List.of() : state.findAllIntents(runKey.runId());
+    }
+
+    /** Scans recoverable runs ordered deterministically by {@code runId} with keyset pagination. */
+    @Override
+    public List<StoredRun> findRecoverable(Instant now, int limit, String afterRunId) {
+        Objects.requireNonNull(now, "now");
+        if (limit < 0) {
+            throw JaException.invalidArgument("limit cannot be negative");
+        }
+        if (limit == 0) {
+            return List.of();
+        }
+        List<StoredRun> candidates = new ArrayList<>();
+        for (SessionState state : sessions.values()) {
+            candidates.addAll(state.findRecoverable(now, afterRunId));
+        }
+        candidates.sort(Comparator.comparing(StoredRun::runId));
+        if (candidates.size() > limit) {
+            return List.copyOf(candidates.subList(0, limit));
+        }
+        return List.copyOf(candidates);
+    }
+
+    /**
+     * Atomically checks durable active-child capacity under deterministic parent/child lock order
+     * and publishes the prepared child aggregate.
+     */
+    @Override
+    public Optional<CommitResult> admitChildRun(ChildRunAdmission admission) {
+        Objects.requireNonNull(admission, "admission");
+        return withOrderedLocks(admission.parentKey(), admission.childKey(), () -> {
+            SessionKey childKey = admission.childKey();
+            SessionState existingChild = sessions.get(childKey);
+            if (existingChild != null) {
+                Optional<SessionState.OperationBinding> binding =
+                        existingChild.findOperation(admission.operationKey());
+                if (binding.isPresent()
+                        && binding.get().requestFingerprint().equals(admission.requestFingerprint())) {
+                    return Optional.of(existingChild.replayResult(binding.get().runId()));
+                }
+                throw new SessionConflictException(
+                        childKey.sessionId(), 0L, existingChild.snapshot().version());
+            }
+            int active = countActiveChildren(admission.parentKey(), admission.parentRunId());
+            if (active >= admission.maxConcurrentChildren()) {
+                return Optional.empty();
+            }
+            SessionState.ChildBuildResult built = SessionState.fromChildAdmission(admission);
+            SessionState prior = sessions.putIfAbsent(childKey, built.state());
+            if (prior != null) {
+                throw new SessionConflictException(
+                        childKey.sessionId(), 0L, prior.snapshot().version());
+            }
+            return Optional.of(new CommitResult(
+                    built.state().snapshot(),
+                    admission.initialRun(),
+                    admission.initialCheckpoint(),
+                    built.state().highWatermark(admission.initialRun().runId()),
+                    false));
+        });
+    }
+
+    /** Finds the run's currently open ({@code OPEN} or {@code READY}) suspension batch, if any. */
+    @Override
+    public Optional<SuspensionBatch> findOpen(RunKey runKey) {
+        Objects.requireNonNull(runKey, "runKey");
+        SessionState state = sessions.get(runKey.sessionKey());
+        return state == null ? Optional.empty() : state.findOpenSuspension(runKey.runId());
+    }
+
+    /** Finds one suspension batch by run and batch identity in any lifecycle state. */
+    @Override
+    public Optional<SuspensionBatch> findBatch(RunKey runKey, String batchId) {
+        Objects.requireNonNull(runKey, "runKey");
+        Objects.requireNonNull(batchId, "batchId");
+        SessionState state = sessions.get(runKey.sessionKey());
+        return state == null ? Optional.empty() : state.findBatch(runKey.runId(), batchId);
+    }
+
+    /** Atomically records one submission or expiry against {@code batchId}. */
+    @Override
+    public SuspensionSubmitResult submit(
+            RunKey runKey, String batchId, SuspensionSubmission submission, Instant now) {
+        Objects.requireNonNull(runKey, "runKey");
+        return mutate(
+                runKey.sessionKey(),
+                state -> state.submit(runKey, batchId, submission, now));
+    }
+
+    /** Scans expired pending suspension items ordered deterministically by {@code itemId}. */
+    @Override
+    public List<DueSuspension> findDue(Instant now, int limit, String afterItemId) {
+        Objects.requireNonNull(now, "now");
+        if (limit < 0) {
+            throw JaException.invalidArgument("limit cannot be negative");
+        }
+        if (limit == 0) {
+            return List.of();
+        }
+        List<DueSuspension> due = new ArrayList<>();
+        for (SessionState state : sessions.values()) {
+            due.addAll(state.findDue(now, afterItemId));
+        }
+        due.sort(Comparator.comparing(DueSuspension::itemId));
+        if (due.size() > limit) {
+            return List.copyOf(due.subList(0, limit));
+        }
+        return List.copyOf(due);
+    }
+
+    /** Reads up to {@code limit} milestone journal events strictly after {@code afterCursor}. */
+    @Override
+    public List<JournalEvent> readAfter(RunKey runKey, long afterCursor, int limit) {
+        Objects.requireNonNull(runKey, "runKey");
+        SessionState state = sessions.get(runKey.sessionKey());
+        if (state == null) {
+            if (afterCursor < 0L || limit < 0) {
+                throw JaException.invalidArgument("afterCursor and limit cannot be negative");
+            }
+            return List.of();
+        }
+        return state.readJournalAfter(runKey.runId(), afterCursor, limit);
+    }
+
+    /** Returns the highest committed journal cursor for {@code runKey}, or {@code 0L} when absent. */
+    @Override
+    public long highWatermark(RunKey runKey) {
+        Objects.requireNonNull(runKey, "runKey");
+        SessionState state = sessions.get(runKey.sessionKey());
+        return state == null ? 0L : state.highWatermark(runKey.runId());
+    }
+
+    /** Returns the latest persisted {@link StoredRun} snapshot for reconnect reconciliation. */
+    @Override
+    public Optional<StoredRun> snapshot(RunKey runKey) {
+        return findRun(runKey);
+    }
+
+    /** Lists sessions within one tenant/user partition using bounded pagination. */
     @Override
     public List<SessionSnapshot> listSessions(String tenantId, String userId, int limit, int offset) {
         if (limit < 0 || offset < 0) {
             throw JaException.invalidArgument("limit and offset cannot be negative");
         }
+        if (limit == 0) {
+            return List.of();
+        }
         String normalizedTenant = normalize(tenantId, SessionKey.DEFAULT_TENANT);
         String normalizedUser = normalize(userId, SessionKey.DEFAULT_USER);
         return sessions.values().stream()
                 .map(SessionState::snapshot)
-                .filter(snapshot -> snapshot.key().tenantId().equals(normalizedTenant))
-                .filter(snapshot -> snapshot.key().userId().equals(normalizedUser))
-                .sorted(Comparator.comparing(SessionSnapshot::updatedAt)
-                        .reversed()
-                        .thenComparing(SessionSnapshot::sessionId))
+                .filter(item -> item.key().tenantId().equals(normalizedTenant))
+                .filter(item -> item.key().userId().equals(normalizedUser))
+                .sorted(SESSION_ORDER)
                 .skip(offset)
                 .limit(limit)
                 .toList();
     }
 
-    /** Lists all sessions across every partition with bounded pagination for partition discovery. */
+    /** Lists all sessions across every partition using bounded pagination. */
     @Override
     public List<SessionSnapshot> listAllSessions(int limit, int offset) {
         if (limit < 0 || offset < 0) {
@@ -103,44 +441,24 @@ public final class InMemorySessionStore implements SessionStore {
         }
         return sessions.values().stream()
                 .map(SessionState::snapshot)
-                .sorted(Comparator.comparing(SessionSnapshot::updatedAt)
-                        .reversed()
-                        .thenComparing(snapshot -> snapshot.key().tenantId())
-                        .thenComparing(snapshot -> snapshot.key().userId())
-                        .thenComparing(SessionSnapshot::sessionId))
+                .sorted(SESSION_ORDER)
                 .skip(offset)
                 .limit(limit)
                 .toList();
     }
 
-    /**
-     * Atomically counts durable children and publishes the prepared aggregate under a private lock,
-     * avoiding external monitor access to the concurrent map itself.
-     */
+    /** Marks an idle session as archived at {@code now}. */
     @Override
-    public Optional<OperationAppendResult> admitChildRun(ChildRunAdmission admission) {
-        Objects.requireNonNull(admission, "admission");
-        synchronized (childAdmissionLock) {
-            int active = countActiveChildren(admission.parentKey(), admission.parentRunId());
-            if (active >= admission.maxConcurrentChildren()) {
-                return Optional.empty();
-            }
-            SessionKey childKey = admission.childKey();
-            SessionState state = SessionState.fromChildAdmission(admission);
-            SessionState existing = sessions.putIfAbsent(childKey, state);
-            if (existing != null) {
-                throw new SessionConflictException(
-                        childKey.sessionId(), 0L, existing.snapshot().version());
-            }
-            return Optional.of(new OperationAppendResult(
-                    state.snapshot(),
-                    admission.initialRun().runId(),
-                    false,
-                    admission.initialRun().executionOwnership()));
-        }
+    public SessionSnapshot archive(SessionKey key, Instant now) {
+        return mutate(key, state -> state.archive(now));
     }
 
-    /** Counts only the durable states which consume child admission capacity. */
+    /** Permanently deletes an idle or archived session and all dependent records. */
+    @Override
+    public void purge(SessionKey key) {
+        delete(key);
+    }
+
     private int countActiveChildren(SessionKey parentKey, String parentRunId) {
         int count = 0;
         for (SessionState state : sessions.values()) {
@@ -160,634 +478,10 @@ public final class InMemorySessionStore implements SessionStore {
         return count;
     }
 
-    /** Deletes all in-memory state for exactly one identity while rejecting busy sessions. */
-    @Override
-    public void deleteSession(SessionKey key) {
-        Objects.requireNonNull(key, "key");
-        sessions.compute(key, (ignored, state) -> {
-            if (state == null) {
-                return null;
-            }
-            if (state.hasOpenBatch()) {
-                throw JaException.approvalConflict(
-                        "Cannot delete session '" + key.sessionId() + "' with an open approval batch");
-            }
-            return null;
-        });
+    private <T> T mutate(SessionKey key, Function<SessionState, T> action) {
+        return action.apply(requireState(key));
     }
 
-    /** Appends one atomic batch after version and tip comparison. */
-    @Override
-    public SessionSnapshot appendEntries(
-            SessionKey key,
-            long expectedVersion,
-            String expectedTipEntryId,
-            List<SessionEntry> entries) {
-        return mutate(key, state -> state.appendEntries(expectedVersion, expectedTipEntryId, entries));
-    }
-
-    /** Appends entries with durable active-run ownership fencing. */
-    @Override
-    public SessionSnapshot appendEntriesOwned(
-            SessionKey key,
-            long expectedVersion,
-            String expectedTipEntryId,
-            List<SessionEntry> entries,
-            String expectedRunId,
-            String ownerId) {
-        return mutate(
-                key,
-                state -> state.appendEntriesOwned(
-                        expectedVersion, expectedTipEntryId, entries, expectedRunId, ownerId));
-    }
-
-    /** Appends entries under the exact owner-and-generation fence. */
-    @Override
-    public SessionSnapshot appendEntriesOwned(
-            SessionKey key,
-            long expectedVersion,
-            String expectedTipEntryId,
-            List<SessionEntry> entries,
-            String expectedRunId,
-            RunOwnership ownership) {
-        return mutate(
-                key,
-                state -> state.appendEntriesOwned(
-                        expectedVersion, expectedTipEntryId, entries, expectedRunId, ownership));
-    }
-
-    /** Appends entries and records an operation key atomically under the session state lock. */
-    @Override
-    public OperationAppendResult appendEntriesWithOperation(
-            SessionKey key,
-            long expectedVersion,
-            String expectedTipEntryId,
-            List<SessionEntry> entries,
-            String operationKey,
-            String proposedRunId) {
-        return mutate(
-                key,
-                state -> state.appendEntriesWithOperation(
-                        expectedVersion, expectedTipEntryId, entries, operationKey, proposedRunId));
-    }
-
-    /** Switches only the active tip pointer. */
-    @Override
-    public SessionSnapshot switchTip(SessionKey key, long expectedVersion, String targetEntryId) {
-        return mutate(key, state -> state.switchTip(expectedVersion, targetEntryId));
-    }
-
-    /** Updates title and metadata with optimistic locking. */
-    @Override
-    public SessionSnapshot updateMetadata(
-            SessionKey key, long expectedVersion, String title, Map<String, String> metadata) {
-        return mutate(key, state -> state.updateMetadata(expectedVersion, title, metadata));
-    }
-
-    /** Returns every entry, including inactive branches. */
-    @Override
-    public List<SessionEntry> loadEntries(SessionKey key) {
-        return requireState(key).entries();
-    }
-
-    /** Finds an idempotency-key binding within the target session identity. */
-    @Override
-    public Optional<String> findRunIdByOperationKey(SessionKey key, String operationKey) {
-        return requireState(key).findRunId(operationKey);
-    }
-
-    /** Records an idempotency-key binding without replacing an existing different run. */
-    @Override
-    public void recordRunOperation(SessionKey key, String operationKey, String runId) {
-        mutate(key, state -> {
-            state.recordRunOperation(operationKey, runId);
-            return null;
-        });
-    }
-
-    /** Records an internal completion marker through the validated internal store path. */
-    @Override
-    public void recordCompletedOperation(SessionKey key, String operationKey, String runId) {
-        mutate(key, state -> {
-            state.recordCompletedOperation(operationKey, runId);
-            return null;
-        });
-    }
-
-    /** Atomically appends entries and attachments with compare-and-set validation. */
-    @Override
-    public SessionSnapshot appendBatch(
-            SessionKey key,
-            long expectedVersion,
-            String expectedTipEntryId,
-            EntryBatch batch) {
-        return mutate(key, state -> state.appendBatch(expectedVersion, expectedTipEntryId, batch));
-    }
-
-    /** Appends an attachment batch with durable active-run ownership fencing. */
-    @Override
-    public SessionSnapshot appendBatchOwned(
-            SessionKey key,
-            long expectedVersion,
-            String expectedTipEntryId,
-            EntryBatch batch,
-            String expectedRunId,
-            String ownerId) {
-        return mutate(
-                key,
-                state -> state.appendBatchOwned(
-                        expectedVersion, expectedTipEntryId, batch, expectedRunId, ownerId));
-    }
-
-    /** Appends an attachment batch under the exact owner-and-generation fence. */
-    @Override
-    public SessionSnapshot appendBatchOwned(
-            SessionKey key,
-            long expectedVersion,
-            String expectedTipEntryId,
-            EntryBatch batch,
-            String expectedRunId,
-            RunOwnership ownership) {
-        return mutate(
-                key,
-                state -> state.appendBatchOwned(
-                        expectedVersion, expectedTipEntryId, batch, expectedRunId, ownership));
-    }
-
-    /** Atomically appends an entry batch, stores attachments, and binds an operation key. */
-    @Override
-    public OperationAppendResult appendBatchWithOperation(
-            SessionKey key,
-            long expectedVersion,
-            String expectedTipEntryId,
-            EntryBatch batch,
-            String operationKey,
-            String proposedRunId) {
-        return mutate(
-                key,
-                state -> state.appendBatchWithOperation(
-                        expectedVersion, expectedTipEntryId, batch, operationKey, proposedRunId));
-    }
-
-    /** Finds one stored attachment by full tenant-scoped session and attachment identity. */
-    @Override
-    public Optional<StoredAttachment> findAttachment(SessionKey key, String attachmentId) {
-        Objects.requireNonNull(key, "key");
-        Objects.requireNonNull(attachmentId, "attachmentId");
-        SessionState state = sessions.get(key);
-        return state == null ? Optional.empty() : state.findAttachment(attachmentId);
-    }
-
-    /** Finds one durable run record by full tenant-scoped session and run identity. */
-    @Override
-    public Optional<StoredRun> findRun(SessionKey key, String runId) {
-        Objects.requireNonNull(key, "key");
-        Objects.requireNonNull(runId, "runId");
-        SessionState state = sessions.get(key);
-        return state == null ? Optional.empty() : state.findRun(runId);
-    }
-
-    /** Lists all durable runs owned by one session, ordered by creation time then run identity. */
-    @Override
-    public List<StoredRun> listRuns(SessionKey key) {
-        Objects.requireNonNull(key, "key");
-        SessionState state = sessions.get(key);
-        if (state == null) {
-            return List.of();
-        }
-        return state.runs().stream()
-                .sorted(Comparator.comparing(StoredRun::createdAt).thenComparing(StoredRun::runId))
-                .toList();
-    }
-
-    /** Lists child runs ordered by creation time then run identity. */
-    @Override
-    public List<StoredRun> findChildRuns(SessionKey parentKey, String parentRunId) {
-        Objects.requireNonNull(parentKey, "parentKey");
-        Objects.requireNonNull(parentRunId, "parentRunId");
-        List<StoredRun> matches = new ArrayList<>();
-        for (SessionState state : sessions.values()) {
-            SessionSnapshot snapshot = state.snapshot();
-            if (!snapshot.key().tenantId().equals(parentKey.tenantId())
-                    || !snapshot.key().userId().equals(parentKey.userId())) {
-                continue;
-            }
-            for (StoredRun run : state.runs()) {
-                if (parentKey.sessionId().equals(run.parentSessionId())
-                        && parentRunId.equals(run.parentRunId())) {
-                    matches.add(run);
-                }
-            }
-        }
-        return matches.stream()
-                .sorted(Comparator.comparing(StoredRun::createdAt).thenComparing(StoredRun::runId))
-                .toList();
-    }
-
-    /** Atomically starts a run with initial entries, attachments, binding, and record. */
-    @Override
-    public OperationAppendResult startRun(
-            SessionKey key,
-            long expectedVersion,
-            String expectedTipEntryId,
-            EntryBatch initialBatch,
-            StoredRun run,
-            String operationKey) {
-        return mutate(
-                key,
-                state -> state.startRun(
-                        expectedVersion, expectedTipEntryId, initialBatch, run, operationKey));
-    }
-
-    /** Starts a run bound to one runtime execution owner identity. */
-    @Override
-    public OperationAppendResult startRunOwned(
-            SessionKey key,
-            long expectedVersion,
-            String expectedTipEntryId,
-            EntryBatch initialBatch,
-            StoredRun run,
-            String operationKey,
-            String ownerId) {
-        return mutate(
-                key,
-                state -> state.startRun(
-                        expectedVersion,
-                        expectedTipEntryId,
-                        initialBatch,
-                        run,
-                        operationKey,
-                        ownerId));
-    }
-
-    /** Starts a run with an explicit absolute ownership lease deadline. */
-    @Override
-    public OperationAppendResult startRunOwned(
-            SessionKey key,
-            long expectedVersion,
-            String expectedTipEntryId,
-            EntryBatch initialBatch,
-            StoredRun run,
-            String operationKey,
-            String ownerId,
-            Instant leaseExpiresAt) {
-        return mutate(
-                key,
-                state -> state.startRun(
-                        expectedVersion,
-                        expectedTipEntryId,
-                        initialBatch,
-                        run,
-                        operationKey,
-                        ownerId,
-                        leaseExpiresAt));
-    }
-
-    /** Atomically finishes a run with final entries, attachments, terminal record, and marker. */
-    @Override
-    public SessionSnapshot finishRun(
-            SessionKey key,
-            long expectedVersion,
-            String expectedTipEntryId,
-            EntryBatch finalBatch,
-            StoredRun terminalRun,
-            String operationKey) {
-        return mutate(
-                key,
-                state -> state.finishRun(
-                        expectedVersion, expectedTipEntryId, finalBatch, terminalRun, operationKey));
-    }
-
-    /** Claims durable execution ownership for a recoverable nonterminal run. */
-    @Override
-    public boolean claimRunExecutionOwner(SessionKey key, String runId, String ownerId) {
-        return mutate(key, state -> state.claimRunExecutionOwner(runId, ownerId));
-    }
-
-    /** Claims the next execution generation with an explicit lease deadline. */
-    @Override
-    public boolean claimRunExecutionOwner(
-            SessionKey key,
-            String runId,
-            String ownerId,
-            Instant now,
-            Instant leaseExpiresAt) {
-        return mutate(
-                key,
-                state -> state.claimRunExecutionOwnership(runId, ownerId, now, leaseExpiresAt)
-                        .isPresent());
-    }
-
-    /** Atomically claims a durable post-tool checkpoint and its next execution generation. */
-    @Override
-    public boolean claimPostToolRecovery(
-            SessionKey key, String runId, String ownerId, Instant now) {
-        return claimPostToolRecovery(
-                key, runId, ownerId, now, now.plus(RunOwnership.DEFAULT_LEASE));
-    }
-
-    /** Atomically claims post-tool recovery with an explicit absolute lease deadline. */
-    @Override
-    public boolean claimPostToolRecovery(
-            SessionKey key,
-            String runId,
-            String ownerId,
-            Instant now,
-            Instant leaseExpiresAt) {
-        return mutate(
-                key,
-                state -> state.claimPostToolRecovery(runId, ownerId, now, leaseExpiresAt)
-                        .isPresent());
-    }
-
-    /** Renews a non-terminal RUNNING run's execution lease under the owner-and-generation fence. */
-    @Override
-    public boolean renewRunExecutionLease(
-            SessionKey key,
-            String runId,
-            String ownerId,
-            long generation,
-            Instant newLeaseExpiresAt) {
-        return mutate(
-                key,
-                state -> state.renewRunExecutionLease(
-                        runId, ownerId, generation, newLeaseExpiresAt));
-    }
-
-    /** Finishes a run while fencing terminal publication to its durable owner. */
-    @Override
-    public SessionSnapshot finishRunOwned(
-            SessionKey key,
-            long expectedVersion,
-            String expectedTipEntryId,
-            EntryBatch finalBatch,
-            StoredRun terminalRun,
-            String operationKey,
-            String ownerId) {
-        return mutate(
-                key,
-                state -> state.finishRun(
-                        expectedVersion,
-                        expectedTipEntryId,
-                        finalBatch,
-                        terminalRun,
-                        operationKey,
-                        ownerId));
-    }
-
-    /** Finishes a run under the exact owner-and-generation fence. */
-    @Override
-    public SessionSnapshot finishRunOwned(
-            SessionKey key,
-            long expectedVersion,
-            String expectedTipEntryId,
-            EntryBatch finalBatch,
-            StoredRun terminalRun,
-            String operationKey,
-            RunOwnership ownership) {
-        return mutate(
-                key,
-                state -> state.finishRun(
-                        expectedVersion,
-                        expectedTipEntryId,
-                        finalBatch,
-                        terminalRun,
-                        operationKey,
-                        ownership));
-    }
-
-    /** Atomically creates a seeded child session with frozen messages, source record, and attachments. */
-    @Override
-    public SessionSnapshot createSeededSession(
-            SessionKey childKey,
-            String title,
-            Map<String, String> metadata,
-            InitialContextSeed seed,
-            List<StoredAttachment> attachments) {
-        Objects.requireNonNull(childKey, "childKey");
-        Objects.requireNonNull(metadata, "metadata");
-        Objects.requireNonNull(seed, "seed");
-        Objects.requireNonNull(attachments, "attachments");
-        seed.validateTargetSession(childKey);
-        SessionState existingBeforeCreate = sessions.get(childKey);
-        if (existingBeforeCreate != null) {
-            throw new SessionConflictException(
-                    childKey.sessionId(), 0L, existingBeforeCreate.snapshot().version());
-        }
-        SessionState.SeededState seeded = SessionState.seeded(
-                childKey, title, metadata, seed, attachments);
-        SessionState newState = seeded.state();
-        sessions.compute(childKey, (ignored, existing) -> {
-            if (existing != null) {
-                throw new SessionConflictException(
-                        childKey.sessionId(), 0L, existing.snapshot().version());
-            }
-            return newState;
-        });
-        return newState.snapshot();
-    }
-
-    /** Finds the current non-terminal approval batch for one session. */
-    @Override
-    public Optional<StoredApprovalBatch> findOpenBatch(SessionKey key) {
-        Objects.requireNonNull(key, "key");
-        SessionState state = sessions.get(key);
-        return state == null ? Optional.empty() : state.findOpenBatch();
-    }
-
-    /** Finds one approval batch in any state by full session and batch identities. */
-    @Override
-    public Optional<StoredApprovalBatch> findBatch(SessionKey key, String batchId) {
-        Objects.requireNonNull(key, "key");
-        Objects.requireNonNull(batchId, "batchId");
-        SessionState state = sessions.get(key);
-        return state == null ? Optional.empty() : state.findBatch(batchId);
-    }
-
-    /** Atomically appends the assistant entry and freezes the suspended tool batch. */
-    @Override
-    public SessionSnapshot suspendBatch(
-            SessionKey key,
-            long expectedVersion,
-            String expectedTipEntryId,
-            SessionEntry assistantEntry,
-            SuspendedToolBatch batch) {
-        return mutate(
-                key,
-                state -> state.suspendBatch(
-                        expectedVersion, expectedTipEntryId, assistantEntry, batch));
-    }
-
-    /** Suspends a batch while fencing its owning run. */
-    @Override
-    public SessionSnapshot suspendBatchOwned(
-            SessionKey key,
-            long expectedVersion,
-            String expectedTipEntryId,
-            SessionEntry assistantEntry,
-            SuspendedToolBatch batch,
-            String ownerId) {
-        return mutate(
-                key,
-                state -> state.suspendBatch(
-                        expectedVersion, expectedTipEntryId, assistantEntry, batch, ownerId));
-    }
-
-    /** Suspends a batch under the exact owner-and-generation fence. */
-    @Override
-    public SessionSnapshot suspendBatchOwned(
-            SessionKey key,
-            long expectedVersion,
-            String expectedTipEntryId,
-            SessionEntry assistantEntry,
-            SuspendedToolBatch batch,
-            RunOwnership ownership) {
-        return mutate(
-                key,
-                state -> state.suspendBatch(
-                        expectedVersion, expectedTipEntryId, assistantEntry, batch, ownership));
-    }
-
-    /** Records one approval decision atomically and advances the batch version on first write. */
-    @Override
-    public DecisionWriteResult recordDecision(
-            SessionKey key, ApprovalSubmission submission, String decidedBy, Instant now) {
-        return mutate(key, state -> state.recordDecision(submission, decidedBy, now));
-    }
-
-    /** Claims a ready batch for execution at most once. */
-    @Override
-    public Optional<ApprovalClaim> claimReadyBatch(
-            SessionKey key,
-            String batchId,
-            long expectedBatchVersion,
-            String claimId,
-            Instant now) {
-        return mutate(
-                key,
-                state -> state.claimReadyBatch(batchId, expectedBatchVersion, claimId, now));
-    }
-
-    /** Atomically appends tool results and closes the executing batch. */
-    @Override
-    public SessionSnapshot completeBatch(SessionKey key, ApprovalClaim claim, EntryBatch toolResultBatch) {
-        return mutate(key, state -> state.completeBatch(claim, toolResultBatch));
-    }
-
-    /** Commits tool results, batch completion, and the post-tool checkpoint atomically. */
-    @Override
-    public SessionSnapshot completeBatch(
-            SessionKey key,
-            ApprovalClaim claim,
-            EntryBatch toolResultBatch,
-            io.github.kongweiguang.ja.agent.domain.approval.RunContinuation postToolContinuation) {
-        return mutate(
-                key,
-                state -> state.completeBatch(claim, toolResultBatch, postToolContinuation));
-    }
-
-    /** Cancels a not-yet-executing batch and appends its cancellation entries. */
-    @Override
-    public SessionSnapshot cancelWaitingBatch(
-            SessionKey key,
-            String batchId,
-            long expectedBatchVersion,
-            List<SessionEntry> cancellationEntries,
-            Instant now) {
-        return mutate(
-                key,
-                state -> state.cancelWaitingBatch(
-                        batchId, expectedBatchVersion, cancellationEntries, now));
-    }
-
-    /** Marks an executing batch outcome unknown while retaining its claim identity. */
-    @Override
-    public void markBatchOutcomeUnknown(
-            SessionKey key, String batchId, String claimId, Instant now) {
-        mutate(key, state -> {
-            state.markBatchOutcomeUnknown(batchId, claimId, now);
-            return null;
-        });
-    }
-
-    /** Atomically transitions a still-expired executing claim to OUTCOME_UNKNOWN. */
-    @Override
-    public boolean markExpiredBatchOutcomeUnknown(
-            SessionKey key,
-            String batchId,
-            String claimId,
-            long expectedGeneration,
-            Instant now) {
-        return mutate(
-                key,
-                state -> state.markExpiredBatchOutcomeUnknown(
-                        batchId, claimId, expectedGeneration, now));
-    }
-
-    /** Renews the executing batch lease under the session state monitor. */
-    @Override
-    public void renewBatchClaimLease(
-            SessionKey key, String batchId, String claimId, Instant newLeaseExpiresAt) {
-        mutate(key, state -> {
-            state.renewBatchClaimLease(batchId, claimId, newLeaseExpiresAt);
-            return null;
-        });
-    }
-
-    /** Returns the renewable executing lease deadline for the batch when present. */
-    @Override
-    public Optional<Instant> findBatchClaimLeaseExpiresAt(SessionKey key, String batchId) {
-        Objects.requireNonNull(key, "key");
-        Objects.requireNonNull(batchId, "batchId");
-        SessionState state = sessions.get(key);
-        return state == null ? Optional.empty() : state.findBatchClaimLeaseExpiresAt(batchId);
-    }
-
-    /** Scans only the requested tenant/user partition for due pending approvals. */
-    @Override
-    public List<ExpiredApprovalRef> findExpiredApprovals(
-            String tenantId, String userId, Instant now, int limit) {
-        if (limit < 0) {
-            throw JaException.invalidArgument("limit cannot be negative");
-        }
-        Objects.requireNonNull(now, "now");
-        if (limit == 0) {
-            return List.of();
-        }
-        String normalizedTenant = normalize(tenantId, SessionKey.DEFAULT_TENANT);
-        String normalizedUser = normalize(userId, SessionKey.DEFAULT_USER);
-        List<DueApproval> due = new ArrayList<>();
-        for (SessionState state : sessions.values()) {
-            SessionSnapshot snapshot = state.snapshot();
-            if (!snapshot.key().tenantId().equals(normalizedTenant)
-                    || !snapshot.key().userId().equals(normalizedUser)) {
-                continue;
-            }
-            state.findOpenBatch().ifPresent(batch -> {
-                if (batch.state() != ApprovalBatchStatus.WAITING) {
-                    return;
-                }
-                for (ApprovalView view : batch.approvals()) {
-                    if (view.status() == ApprovalStatus.PENDING
-                            && !now.isBefore(view.request().expiresAt())) {
-                        due.add(new DueApproval(
-                                view.request().expiresAt(),
-                                new ExpiredApprovalRef(
-                                        snapshot.key(),
-                                        batch.batch().batchId(),
-                                        view.request().approvalId())));
-                    }
-                }
-            });
-        }
-        return due.stream()
-                .sorted(DueApproval.ORDER)
-                .limit(limit)
-                .map(DueApproval::reference)
-                .toList();
-    }
-
-    /** Returns the required state or translates absence into the domain exception. */
     private SessionState requireState(SessionKey key) {
         Objects.requireNonNull(key, "key");
         SessionState state = sessions.get(key);
@@ -797,36 +491,35 @@ public final class InMemorySessionStore implements SessionStore {
         return state;
     }
 
-    /**
-     * Serializes one mutating lifecycle operation with deletion for the exact key under the map's
-     * per-key compute lock so no caller can ever mutate a detached removed state instance.
-     */
-    private <T> T mutate(SessionKey key, Function<SessionState, T> action) {
-        Objects.requireNonNull(key, "key");
-        Objects.requireNonNull(action, "action");
-        AtomicReference<T> result = new AtomicReference<>();
-        sessions.compute(key, (ignored, state) -> {
-            if (state == null) {
-                throw new SessionNotFoundException(key.sessionId());
+    /** Acquires two lock stripes strictly in ascending index order to prevent deadlocks. */
+    private <T> T withOrderedLocks(SessionKey first, SessionKey second, Supplier<T> action) {
+        int firstStripe = stripeFor(first);
+        int secondStripe = stripeFor(second);
+        int low = Math.min(firstStripe, secondStripe);
+        int high = Math.max(firstStripe, secondStripe);
+        synchronized (admissionLocks[low]) {
+            if (low == high) {
+                return action.get();
             }
-            result.set(action.apply(state));
-            return state;
-        });
-        return result.get();
+            synchronized (admissionLocks[high]) {
+                return action.get();
+            }
+        }
     }
 
-    /** Normalizes a nullable partition value consistently with {@link SessionKey}. */
-    private static String normalize(String value, String defaultValue) {
-        return value == null || value.isBlank() ? defaultValue : value;
+    private static int stripeFor(SessionKey key) {
+        return Math.floorMod(key.hashCode(), LOCK_STRIPES);
     }
 
-    /** Intermediate due-approval record carrying the fixed expiry used for deterministic ordering. */
-    private record DueApproval(Instant expiresAt, ExpiredApprovalRef reference) {
-        private static final Comparator<DueApproval> ORDER = Comparator.comparing(DueApproval::expiresAt)
-                .thenComparing(item -> item.reference().sessionKey().tenantId())
-                .thenComparing(item -> item.reference().sessionKey().userId())
-                .thenComparing(item -> item.reference().sessionKey().sessionId())
-                .thenComparing(item -> item.reference().batchId())
-                .thenComparing(item -> item.reference().approvalId());
+    private static Object[] createLocks() {
+        Object[] locks = new Object[LOCK_STRIPES];
+        for (int index = 0; index < locks.length; index++) {
+            locks[index] = new Object();
+        }
+        return locks;
+    }
+
+    private static String normalize(String value, String fallback) {
+        return value == null || value.isBlank() ? fallback : value;
     }
 }

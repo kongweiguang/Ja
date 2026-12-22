@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.infrastructure.tool;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.JavaType;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.domain.json.JsonNull;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
 import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
@@ -90,6 +92,10 @@ public final class ReflectiveToolRegistrar implements ToolObjectScanner {
             JsonObject arguments,
             CancellationToken cancellation,
             ToolUpdateSink updates) {
+        CancellationToken effectiveCancellation =
+                cancellation == null ? context.cancellation() : cancellation;
+        ToolUpdateSink effectiveUpdates =
+                updates == null ? context.updateSink() : updates;
         Parameter[] parameters = method.getParameters();
         Object[] bound = new Object[parameters.length];
         for (int index = 0; index < parameters.length; index++) {
@@ -100,24 +106,38 @@ public final class ReflectiveToolRegistrar implements ToolObjectScanner {
                 continue;
             }
             if (CancellationToken.class.isAssignableFrom(type)) {
-                bound[index] = cancellation;
+                bound[index] = effectiveCancellation;
                 continue;
             }
             if (ToolUpdateSink.class.isAssignableFrom(type)) {
-                bound[index] = updates;
+                bound[index] = effectiveUpdates;
                 continue;
             }
-            JsonValue value = arguments.get(parameter.getName());
-            if (value == null || value instanceof io.github.kongweiguang.ja.ai.domain.json.JsonNull) {
+            // Match JavaTypeSchemaGenerator so @JsonProperty aliases bind to the advertised schema name.
+            String name = parameterName(parameter);
+            JsonValue value = arguments.get(name);
+            if (value == null || value instanceof JsonNull) {
                 if (type.isPrimitive()) {
-                    throw JaException.invalidArgument("Missing primitive parameter: " + parameter.getName());
+                    throw JaException.invalidArgument("Missing primitive parameter: " + name);
                 }
                 bound[index] = null;
                 continue;
             }
-            bound[index] = convert(value, parameter.getParameterizedType(), parameter.getName());
+            bound[index] = convert(value, parameter.getParameterizedType(), name);
         }
         return bound;
+    }
+
+    /** Resolves a non-blank {@link JsonProperty} override or falls back to the compiled parameter name. */
+    private static String parameterName(Parameter parameter) {
+        JsonProperty annotation = parameter.getAnnotation(JsonProperty.class);
+        if (annotation != null) {
+            String value = annotation.value();
+            if (value != null && !value.isBlank()) {
+                return value;
+            }
+        }
+        return parameter.getName();
     }
 
     /** Uses Jackson 2 only at the reflection boundary for Records, POJOs, and scalar values. */
@@ -214,6 +234,8 @@ public final class ReflectiveToolRegistrar implements ToolObjectScanner {
                 CancellationToken cancellation,
                 ToolUpdateSink updates) {
             try {
+                Objects.requireNonNull(context, "context");
+                Objects.requireNonNull(arguments, "arguments");
                 Object[] bound = bindArguments(method, context, arguments, cancellation, updates);
                 return toResultStage(method.invoke(bean, bound));
             } catch (InvocationTargetException error) {

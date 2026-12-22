@@ -19,6 +19,7 @@ import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
 import io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities;
 import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
+import io.github.kongweiguang.ja.ai.domain.model.PromptCachePolicy;
 import io.github.kongweiguang.ja.ai.domain.model.ResponseFormat;
 import io.github.kongweiguang.ja.ai.domain.model.StopReason;
 import io.github.kongweiguang.ja.ai.domain.model.SystemMessage;
@@ -91,22 +92,31 @@ public final class OpenAiCompletionsProvider extends AbstractStreamingProvider {
                 request, capabilities(request.model()), api());
     }
 
-    /** Builds a chat/completions request and applies compatibility extensions last. */
+    /**
+     * Builds a chat/completions request, keeping the stable prefix ahead of dynamic context and
+     * applying compatibility extensions last.
+     */
     @Override
     protected HttpRequestSpec buildRequest(CompletionRequest request, String credential) {
         CompatibilityProfile compatibility = request.model().compatibility();
+        PromptCachePolicy cachePolicy = ProviderRequestSupport.cachePolicy(request);
         JsonObject.Builder body = JsonObject.builder()
                 .put("model", request.model().model())
                 .put("stream", true);
 
+        // Trailing system/developer placement keeps both systemPrompt and prior history byte-stable
+        // across turns so prefix caches are not invalidated by volatile per-turn context.
+        String systemRole = compatibility.useDeveloperRole() ? "developer" : "system";
         List<JsonValue> messages = new ArrayList<>();
         if (request.systemPrompt() != null) {
-            messages.add(systemMessage(
-                    compatibility.useDeveloperRole() ? "developer" : "system",
-                    request.systemPrompt()));
+            messages.add(systemMessage(systemRole, request.systemPrompt()));
         }
         for (Message message : request.messages()) {
             messages.add(toMessage(message, compatibility));
+        }
+        String dynamicContext = request.dynamicContextPrompt();
+        if (dynamicContext != null && !dynamicContext.isBlank()) {
+            messages.add(systemMessage(systemRole, dynamicContext));
         }
         body.put("messages", new JsonArray(messages));
 
@@ -151,6 +161,14 @@ public final class OpenAiCompletionsProvider extends AbstractStreamingProvider {
         if (compatibility.supportsReasoningEffort()
                 && request.thinkingLevel() != ThinkingLevel.OFF) {
             body.put("reasoning_effort", request.thinkingLevel().name().toLowerCase(Locale.ROOT));
+        }
+        if (cachePolicy.isEnabled()) {
+            if (cachePolicy.cacheKey() != null) {
+                body.put("prompt_cache_key", cachePolicy.cacheKey());
+            }
+            if (cachePolicy.retention() != null) {
+                body.put("prompt_cache_retention", cachePolicy.retention());
+            }
         }
         ProviderRequestSupport.applyExtraBody(body, compatibility, codec());
 

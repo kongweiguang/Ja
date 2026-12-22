@@ -100,7 +100,7 @@ class CompactionEngineTest {
         String previousCompactionId = null;
         for (int round = 1; round <= 3; round++) {
             SessionTree tree = treeOf(entries, rev, parent);
-            CompactionResult result = strategy.compact(
+            CompactionOutcome result = strategy.compact(
                     tree,
                     policy,
                     CompactionRequest.manual("focus round " + round),
@@ -108,19 +108,21 @@ class CompactionEngineTest {
                     1_000L,
                     EstimateSource.HEURISTIC,
                     CancellationToken.none());
-            assertTrue(result instanceof CompactionResult.Applied,
+            assertEquals(CompactionStatus.APPLIED, result.status(),
                     "Expected round " + round + " to compact, got " + result);
-            CompactionResult.Applied applied = (CompactionResult.Applied) result;
-            assertEquals(CompactionDetails.CURRENT_VERSION, applied.payload().details().version());
-            assertEquals("MANUAL", applied.payload().details().trigger());
-            assertEquals("model", applied.payload().details().strategy());
-            assertEquals(previousCompactionId, applied.payload().details().previousCompactionId());
-            assertEquals("focus round " + round, applied.payload().details().customInstructions());
-            assertTrue(applied.payload().tokensAfter() < applied.payload().tokensBefore());
+            assertNotNull(result.payload());
+            CompactionPayload payload = result.payload();
+            assertEquals(CompactionDetails.CURRENT_VERSION, payload.details().version());
+            assertEquals("MANUAL", payload.details().trigger());
+            assertEquals("model", payload.details().strategy());
+            assertEquals(previousCompactionId, payload.details().previousCompactionId());
+            assertEquals("focus round " + round, payload.details().customInstructions());
+            assertTrue(payload.tokensAfter() < payload.tokensBefore());
+            assertTrue(result.summaryUsage().totalTokens() > 0L);
 
             String cId = "c" + round;
             entries.add(SessionEntry.compaction(
-                    cId, "s", parent, ++rev, applied.payload(), NOW.plusSeconds(rev)));
+                    cId, "s", parent, ++rev, payload, NOW.plusSeconds(rev)));
             parent = cId;
             previousCompactionId = cId;
 
@@ -251,7 +253,7 @@ class CompactionEngineTest {
         CompactionPlanner.PlanOutcome manual = planner.plan(
                 tree, policy, estimator, CompactionTrigger.MANUAL, 0L, 1_000L, EstimateSource.HEURISTIC);
         assertEquals(
-                new CompactionPlanner.PlanOutcome.NoPlan(CompactionResult.SkipReason.ALREADY_COMPACTED),
+                new CompactionPlanner.PlanOutcome.NoPlan(CompactionOutcome.SkipReason.ALREADY_COMPACTED),
                 manual);
 
         CompactionPlanner.PlanOutcome overflow = planner.plan(
@@ -511,7 +513,7 @@ class CompactionEngineTest {
         DefaultCompactionStrategy strategy = new DefaultCompactionStrategy(estimator, bloated);
 
         for (CompactionTrigger trigger : CompactionTrigger.values()) {
-            CompactionResult result = strategy.compact(
+            CompactionOutcome result = strategy.compact(
                     tree,
                     policy,
                     new CompactionRequest(trigger, null, null),
@@ -519,17 +521,17 @@ class CompactionEngineTest {
                     500L,
                     EstimateSource.HEURISTIC,
                     CancellationToken.none());
-            assertTrue(result instanceof CompactionResult.Skipped);
-            CompactionResult.Skipped skipped = (CompactionResult.Skipped) result;
-            assertEquals(CompactionResult.SkipReason.NO_TOKEN_GAIN, skipped.reason());
-            assertNotNull(skipped.usage());
+            assertEquals(CompactionStatus.SKIPPED, result.status());
+            assertEquals(CompactionOutcome.SkipReason.NO_TOKEN_GAIN.name(), result.reason());
+            assertNull(result.payload());
+            assertNotNull(result.summaryUsage());
         }
     }
 
     /** Builds a session tree rooted at session {@code s}. */
     private static SessionTree treeOf(List<SessionEntry> entries, long version, String tipId) {
         return new SessionTree(
-                new SessionSnapshot(SessionKey.of("s"), version, tipId, "title", Map.of(), NOW, NOW),
+                new SessionSnapshot(SessionKey.of("s"), version, tipId, null, "title", Map.of(), NOW, NOW, null),
                 entries);
     }
 

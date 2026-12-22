@@ -2,12 +2,24 @@
 package io.github.kongweiguang.ja.solon.properties;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import io.github.kongweiguang.ja.agent.application.AgentRuntime;
+import io.github.kongweiguang.ja.agent.domain.context.ContextBudget;
+import io.github.kongweiguang.ja.agent.domain.context.ContextPolicy;
+import io.github.kongweiguang.ja.agent.domain.delivery.RuntimeSettings;
+import io.github.kongweiguang.ja.agent.domain.governance.ExecutionAdmissionPolicy;
+import io.github.kongweiguang.ja.agent.domain.governance.LoopGuardPolicy;
+import io.github.kongweiguang.ja.agent.domain.governance.MoneyAmount;
+import io.github.kongweiguang.ja.agent.domain.governance.RunBudget;
 import io.github.kongweiguang.ja.agent.domain.session.QueueDrainMode;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionMode;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionPolicy;
 import io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits;
+import io.github.kongweiguang.ja.ai.domain.model.PromptCachePolicy;
 import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
+import java.math.BigDecimal;
 import java.net.URI;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -16,26 +28,39 @@ import org.noear.solon.core.Props;
 import org.noear.solon.core.util.ConvertUtil;
 
 /**
- * External configuration for the Ja agent runtime in Solon applications.
+ * External configuration for the Ja 1.0 agent runtime in Solon applications.
  *
  * <p>Binding runs explicitly over Solon {@link Props} so camelCase and kebab-case keys work
  * identically even when applications depend only on bare {@code org.noear:solon} without an
- * optional JSON/YAML object-mapping module. The API key is intentionally only a local-development
- * convenience; it is never included in diagnostic strings or logs.
+ * optional JSON/YAML object-mapping module. {@link #toRuntimeSettings()} maps bound values into
+ * core's immutable {@link RuntimeSettings} so defaults, validation, and redaction stay shared
+ * across Spring Boot and Solon.
  *
  * @author kongweiguang
  */
 public class JaAgentProperties {
+    private static final int DEFAULT_MAX_TOKENS = 4_096;
+
     private boolean enabled = true;
     private final ModelProperties model = new ModelProperties();
     private String systemPrompt = "";
+    private String defaultProfile;
     private int maxTurns = 16;
-    private Duration shutdownTimeout = Duration.ofSeconds(5);
-    private ToolExecutionMode toolExecutionMode = ToolExecutionMode.PARALLEL;
+    private Duration shutdownTimeout = Duration.ofSeconds(15L);
+    private Duration executingClaimLease = Duration.ofSeconds(60L);
+    private boolean autoRecovery;
+    private Duration recoveryInterval = AgentRuntime.DEFAULT_RECOVERY_INTERVAL;
+    private int maxCachedSessions = AgentRuntime.DEFAULT_MAX_CACHED_SESSIONS;
     private QueueDrainMode steeringMode = QueueDrainMode.ONE_AT_A_TIME;
     private QueueDrainMode followUpMode = QueueDrainMode.ONE_AT_A_TIME;
     private final StoreProperties store = new StoreProperties();
     private final CompactionProperties compaction = new CompactionProperties();
+    private final BudgetProperties budget = new BudgetProperties();
+    private final ToolExecutionProperties toolExecution = new ToolExecutionProperties();
+    private final LoopGuardProperties loopGuard = new LoopGuardProperties();
+    private final PromptCacheProperties promptCache = new PromptCacheProperties();
+    private final AdmissionProperties admission = new AdmissionProperties();
+    private final SseProperties sse = new SseProperties();
     private final RetryProperties retry = new RetryProperties();
     private final ObservabilityProperties observability = new ObservabilityProperties();
     private final ApprovalProperties approval = new ApprovalProperties();
@@ -69,10 +94,20 @@ public class JaAgentProperties {
         properties.setEnabled(readBoolean(jaProps, properties.isEnabled(), "enabled"));
         properties.setSystemPrompt(readString(jaProps, properties.getSystemPrompt(),
                 "systemPrompt", "system-prompt"));
+        properties.setDefaultProfile(readString(jaProps, properties.getDefaultProfile(),
+                "defaultProfile", "default-profile"));
         properties.setMaxTurns(readInt(jaProps, properties.getMaxTurns(),
                 "maxTurns", "max-turns"));
         properties.setShutdownTimeout(readDuration(jaProps, properties.getShutdownTimeout(),
                 "shutdownTimeout", "shutdown-timeout"));
+        properties.setExecutingClaimLease(readDuration(jaProps, properties.getExecutingClaimLease(),
+                "executingClaimLease", "executing-claim-lease"));
+        properties.setAutoRecovery(readBoolean(jaProps, properties.isAutoRecovery(),
+                "autoRecovery", "auto-recovery"));
+        properties.setRecoveryInterval(readDuration(jaProps, properties.getRecoveryInterval(),
+                "recoveryInterval", "recovery-interval"));
+        properties.setMaxCachedSessions(readInt(jaProps, properties.getMaxCachedSessions(),
+                "maxCachedSessions", "max-cached-sessions"));
         properties.setToolExecutionMode(readEnum(jaProps, ToolExecutionMode.class,
                 properties.getToolExecutionMode(), "toolExecutionMode", "tool-execution-mode"));
         properties.setSteeringMode(readEnum(jaProps, QueueDrainMode.class,
@@ -83,12 +118,99 @@ public class JaAgentProperties {
         bindModel(jaProps.getProp("model"), properties.getModel());
         bindStore(jaProps.getProp("store"), properties.getStore());
         bindCompaction(jaProps.getProp("compaction"), properties.getCompaction());
+        bindBudget(jaProps.getProp("budget"), properties.getBudget());
+        bindToolExecution(jaProps.getProp("tool-execution"), properties.getToolExecution());
+        bindToolExecution(jaProps.getProp("toolExecution"), properties.getToolExecution());
+        bindLoopGuard(jaProps.getProp("loop-guard"), properties.getLoopGuard());
+        bindLoopGuard(jaProps.getProp("loopGuard"), properties.getLoopGuard());
+        bindPromptCache(jaProps.getProp("prompt-cache"), properties.getPromptCache());
+        bindPromptCache(jaProps.getProp("promptCache"), properties.getPromptCache());
+        bindAdmission(jaProps.getProp("admission"), properties.getAdmission());
+        bindSse(jaProps.getProp("sse"), properties.getSse());
         bindRetry(jaProps.getProp("retry"), properties.getRetry());
         bindObservability(jaProps.getProp("observability"), properties.getObservability());
         bindApproval(jaProps.getProp("approval"), properties.getApproval());
         bindSubrun(jaProps.getProp("subrun"), properties.getSubrun());
         bindAttachments(jaProps.getProp("attachments"), properties.getAttachments());
         return properties;
+    }
+
+    /**
+     * Converts bound Solon properties into core's immutable validated {@link RuntimeSettings}.
+     *
+     * @return validated runtime settings snapshot with redacted {@code toString()}
+     */
+    public RuntimeSettings toRuntimeSettings() {
+        ContextPolicy contextPolicy = toContextPolicy();
+        int effectiveMaxTokens = model.getMaxTokens() != null
+                ? model.getMaxTokens()
+                : DEFAULT_MAX_TOKENS;
+        return RuntimeSettings.builder()
+                .model(model.getName())
+                .baseUrl(model.getEndpoint() == null ? null : model.getEndpoint().toString())
+                .apiKey(model.getApiKey())
+                .apiProtocol(model.getApi())
+                .systemPrompt(systemPrompt)
+                .thinkingLevel(model.getThinkingLevel())
+                .maxTokens(effectiveMaxTokens)
+                .maxTurns(maxTurns)
+                .contextBudget(contextPolicy.budget())
+                .contextPolicy(contextPolicy)
+                .runBudget(budget.toRunBudget())
+                .toolExecutionPolicy(toolExecution.toToolExecutionPolicy())
+                .loopGuardPolicy(loopGuard.toLoopGuardPolicy())
+                .promptCachePolicy(promptCache.toPromptCachePolicy())
+                .admissionPolicy(admission.toAdmissionPolicy())
+                .shutdownTimeout(shutdownTimeout)
+                .executingClaimLease(executingClaimLease)
+                .sseBufferSize(sse.getBufferSize())
+                .sseHeartbeatInterval(sse.getHeartbeatInterval())
+                .sseMaxTimeout(sse.getMaxTimeout())
+                .build();
+    }
+
+    /**
+     * Builds the unified {@link ContextPolicy} while clamping token reserves so small test windows
+     * satisfy compaction invariants without throwing.
+     */
+    public ContextPolicy toContextPolicy() {
+        ContextBudget contextBudget = new ContextBudget(
+                compaction.getContextWindowTokens(),
+                compaction.getOutputReserveTokens(),
+                compaction.getAutoCompactThreshold(),
+                compaction.getKeepRecentTurns());
+        int usable = contextBudget.usableInputTokens();
+        int safetyMargin = compaction.getSafetyMarginTokens() < 0
+                ? compaction.getSafetyMarginTokens()
+                : Math.min(compaction.getSafetyMarginTokens(), usable / 10);
+        int keepRecent = compaction.getKeepRecentTokens() <= 0
+                ? compaction.getKeepRecentTokens()
+                : Math.min(compaction.getKeepRecentTokens(), Math.max(1, usable / 2));
+        double rawTarget = compaction.getTargetUtilization();
+        double targetUtil = Double.isFinite(rawTarget) && rawTarget > 0.0 && rawTarget <= 1.0
+                ? Math.min(rawTarget, contextBudget.autoCompactThreshold())
+                : rawTarget;
+        int rawProtected = compaction.getPruning().getProtectRecentTokens();
+        int protectedTools = rawProtected < 0
+                ? rawProtected
+                : Math.min(rawProtected, usable / 4);
+        int rawMaxSummary = compaction.getSummary().getMaxTokens();
+        int maxSummaryCap = Math.max(1, Math.max(contextBudget.outputReserveTokens(), usable / 4));
+        int maxSummary = rawMaxSummary <= 0
+                ? rawMaxSummary
+                : Math.max(1, Math.min(rawMaxSummary, maxSummaryCap));
+        return new ContextPolicy(
+                contextBudget,
+                compaction.isEnabled(),
+                safetyMargin,
+                keepRecent,
+                targetUtil,
+                protectedTools,
+                maxSummary,
+                compaction.getSummary().getMaxCalls(),
+                compaction.getPruning().isEnabled(),
+                compaction.getOverflowRecovery().isEnabled(),
+                compaction.getOverflowRecovery().getMaxAttempts());
     }
 
     /** Binds {@code ja.agent.model.*} settings without exposing credentials. */
@@ -201,6 +323,106 @@ public class JaAgentProperties {
                 "maxAttempts", "max-attempts"));
     }
 
+    /** Binds {@code ja.agent.budget.*} settings. */
+    private static void bindBudget(Props props, BudgetProperties target) {
+        if (props == null || props.isEmpty()) {
+            return;
+        }
+        target.setMaxModelCalls(readNullableInt(props, target.getMaxModelCalls(),
+                "maxModelCalls", "max-model-calls"));
+        target.setMaxToolCalls(readNullableInt(props, target.getMaxToolCalls(),
+                "maxToolCalls", "max-tool-calls"));
+        target.setMaxInputTokens(readNullableLong(props, target.getMaxInputTokens(),
+                "maxInputTokens", "max-input-tokens"));
+        target.setMaxOutputTokens(readNullableLong(props, target.getMaxOutputTokens(),
+                "maxOutputTokens", "max-output-tokens"));
+        target.setMaxTotalTokens(readNullableLong(props, target.getMaxTotalTokens(),
+                "maxTotalTokens", "max-total-tokens"));
+        target.setMaxActiveDuration(readDuration(props, target.getMaxActiveDuration(),
+                "maxActiveDuration", "max-active-duration"));
+        target.setDeadline(readInstant(props, target.getDeadline(), "deadline"));
+        target.setMaxCostAmount(readBigDecimal(props, target.getMaxCostAmount(),
+                "maxCostAmount", "max-cost-amount"));
+        target.setMaxCostCurrency(readString(props, target.getMaxCostCurrency(),
+                "maxCostCurrency", "max-cost-currency"));
+    }
+
+    /** Binds {@code ja.agent.tool-execution.*} settings. */
+    private static void bindToolExecution(Props props, ToolExecutionProperties target) {
+        if (props == null || props.isEmpty()) {
+            return;
+        }
+        target.setTimeout(readDuration(props, target.getTimeout(), "timeout"));
+        target.setMode(readEnum(props, ToolExecutionMode.class, target.getMode(), "mode"));
+        target.setMaxConcurrent(readInt(props, target.getMaxConcurrent(),
+                "maxConcurrent", "max-concurrent"));
+        target.setMaxReplayAttempts(readInt(props, target.getMaxReplayAttempts(),
+                "maxReplayAttempts", "max-replay-attempts"));
+    }
+
+    /** Binds {@code ja.agent.loop-guard.*} settings. */
+    private static void bindLoopGuard(Props props, LoopGuardProperties target) {
+        if (props == null || props.isEmpty()) {
+            return;
+        }
+        target.setEnabled(readBoolean(props, target.isEnabled(), "enabled"));
+        target.setWindowSize(readInt(props, target.getWindowSize(),
+                "windowSize", "window-size"));
+        target.setRepeatThreshold(readInt(props, target.getRepeatThreshold(),
+                "repeatThreshold", "repeat-threshold"));
+        target.setConsecutiveFailureThreshold(readInt(props, target.getConsecutiveFailureThreshold(),
+                "consecutiveFailureThreshold", "consecutive-failure-threshold"));
+        Set<String> exempt = readSet(props, "exemptTools", "exempt-tools");
+        if (exempt != null) {
+            target.setExemptTools(exempt);
+        }
+    }
+
+    /** Binds {@code ja.agent.prompt-cache.*} settings. */
+    private static void bindPromptCache(Props props, PromptCacheProperties target) {
+        if (props == null || props.isEmpty()) {
+            return;
+        }
+        target.setMode(readEnum(props, PromptCachePolicy.Mode.class, target.getMode(), "mode"));
+        target.setCacheKey(readString(props, target.getCacheKey(), "cacheKey", "cache-key"));
+        target.setRetention(readString(props, target.getRetention(), "retention"));
+        target.setCacheSystemPrompt(readNullableBoolean(props, target.getCacheSystemPrompt(),
+                "cacheSystemPrompt", "cache-system-prompt"));
+        target.setCacheTools(readNullableBoolean(props, target.getCacheTools(),
+                "cacheTools", "cache-tools"));
+        target.setCacheHistoryBreakpoint(readNullableBoolean(props, target.getCacheHistoryBreakpoint(),
+                "cacheHistoryBreakpoint", "cache-history-breakpoint"));
+    }
+
+    /** Binds {@code ja.agent.admission.*} settings. */
+    private static void bindAdmission(Props props, AdmissionProperties target) {
+        if (props == null || props.isEmpty()) {
+            return;
+        }
+        target.setMaxGlobalConcurrentRuns(readInt(props, target.getMaxGlobalConcurrentRuns(),
+                "maxGlobalConcurrentRuns", "max-global-concurrent-runs"));
+        target.setMaxTenantConcurrentRuns(readInt(props, target.getMaxTenantConcurrentRuns(),
+                "maxTenantConcurrentRuns", "max-tenant-concurrent-runs"));
+        target.setMaxConcurrentToolsPerRun(readInt(props, target.getMaxConcurrentToolsPerRun(),
+                "maxConcurrentToolsPerRun", "max-concurrent-tools-per-run"));
+        target.setMaxGlobalConcurrentTools(readInt(props, target.getMaxGlobalConcurrentTools(),
+                "maxGlobalConcurrentTools", "max-global-concurrent-tools"));
+        target.setAcquireTimeout(readDuration(props, target.getAcquireTimeout(),
+                "acquireTimeout", "acquire-timeout"));
+    }
+
+    /** Binds {@code ja.agent.sse.*} settings. */
+    private static void bindSse(Props props, SseProperties target) {
+        if (props == null || props.isEmpty()) {
+            return;
+        }
+        target.setBufferSize(readInt(props, target.getBufferSize(), "bufferSize", "buffer-size"));
+        target.setHeartbeatInterval(readDuration(props, target.getHeartbeatInterval(),
+                "heartbeatInterval", "heartbeat-interval"));
+        target.setMaxTimeout(readDuration(props, target.getMaxTimeout(),
+                "maxTimeout", "max-timeout"));
+    }
+
     /** Binds {@code ja.agent.retry.*} settings. */
     private static void bindRetry(Props props, RetryProperties target) {
         if (props == null || props.isEmpty()) {
@@ -248,6 +470,10 @@ public class JaAgentProperties {
         target.setTimeout(readDuration(props, target.getTimeout(), "timeout"));
         target.setPolicyRevision(readString(props, target.getPolicyRevision(),
                 "policyRevision", "policy-revision"));
+        Set<String> requiredTools = readSet(props, "requiredTools", "required-tools");
+        if (requiredTools != null) {
+            target.setRequiredTools(requiredTools);
+        }
     }
 
     /** Binds {@code ja.agent.subrun.*} settings. */
@@ -309,6 +535,15 @@ public class JaAgentProperties {
         return Boolean.parseBoolean(value.trim());
     }
 
+    /** Reads an optional boolean setting, leaving it unchanged when absent or blank. */
+    private static Boolean readNullableBoolean(Props props, Boolean defaultValue, String... keys) {
+        String value = readRaw(props, keys);
+        if (value == null || value.isBlank()) {
+            return defaultValue;
+        }
+        return Boolean.valueOf(value.trim());
+    }
+
     /** Reads a required integer setting across alternate key spellings. */
     private static int readInt(Props props, int defaultValue, String... keys) {
         String value = readRaw(props, keys);
@@ -336,6 +571,15 @@ public class JaAgentProperties {
         return Long.parseLong(value.trim());
     }
 
+    /** Reads an optional long setting, leaving it unchanged when absent or blank. */
+    private static Long readNullableLong(Props props, Long defaultValue, String... keys) {
+        String value = readRaw(props, keys);
+        if (value == null || value.isBlank()) {
+            return defaultValue;
+        }
+        return Long.valueOf(value.trim());
+    }
+
     /** Reads a required double setting across alternate key spellings. */
     private static double readDouble(Props props, double defaultValue, String... keys) {
         String value = readRaw(props, keys);
@@ -352,6 +596,24 @@ public class JaAgentProperties {
             return defaultValue;
         }
         return Double.valueOf(value.trim());
+    }
+
+    /** Reads an optional ISO-8601 instant, leaving it unchanged when absent or blank. */
+    private static Instant readInstant(Props props, Instant defaultValue, String... keys) {
+        String value = readRaw(props, keys);
+        if (value == null || value.isBlank()) {
+            return defaultValue;
+        }
+        return Instant.parse(value.trim());
+    }
+
+    /** Reads an optional decimal amount, leaving it unchanged when absent or blank. */
+    private static BigDecimal readBigDecimal(Props props, BigDecimal defaultValue, String... keys) {
+        String value = readRaw(props, keys);
+        if (value == null || value.isBlank()) {
+            return defaultValue;
+        }
+        return new BigDecimal(value.trim());
     }
 
     /**
@@ -476,6 +738,16 @@ public class JaAgentProperties {
         this.systemPrompt = systemPrompt;
     }
 
+    /** Returns the optional default registered profile identifier. */
+    public String getDefaultProfile() {
+        return defaultProfile;
+    }
+
+    /** Sets the optional default registered profile identifier. */
+    public void setDefaultProfile(String defaultProfile) {
+        this.defaultProfile = defaultProfile;
+    }
+
     /** Returns the maximum number of model turns in one run. */
     public int getMaxTurns() {
         return maxTurns;
@@ -496,14 +768,54 @@ public class JaAgentProperties {
         this.shutdownTimeout = shutdownTimeout;
     }
 
-    /** Returns the tool execution policy. */
-    public ToolExecutionMode getToolExecutionMode() {
-        return toolExecutionMode;
+    /** Returns the lease duration for active execution claims. */
+    public Duration getExecutingClaimLease() {
+        return executingClaimLease;
     }
 
-    /** Sets the tool execution policy. */
+    /** Sets the lease duration for active execution claims. */
+    public void setExecutingClaimLease(Duration executingClaimLease) {
+        this.executingClaimLease = executingClaimLease;
+    }
+
+    /** Returns whether automatic background recovery scanning starts on build. */
+    public boolean isAutoRecovery() {
+        return autoRecovery;
+    }
+
+    /** Sets whether automatic background recovery scanning starts on build. */
+    public void setAutoRecovery(boolean autoRecovery) {
+        this.autoRecovery = autoRecovery;
+    }
+
+    /** Returns the sweep interval for automatic recovery scanning. */
+    public Duration getRecoveryInterval() {
+        return recoveryInterval;
+    }
+
+    /** Sets the sweep interval for automatic recovery scanning. */
+    public void setRecoveryInterval(Duration recoveryInterval) {
+        this.recoveryInterval = recoveryInterval;
+    }
+
+    /** Returns the maximum number of idle session facades retained in memory. */
+    public int getMaxCachedSessions() {
+        return maxCachedSessions;
+    }
+
+    /** Sets the maximum number of idle session facades retained in memory. */
+    public void setMaxCachedSessions(int maxCachedSessions) {
+        this.maxCachedSessions = maxCachedSessions;
+    }
+
+    /** Returns the tool execution mode, delegating to {@link #getToolExecution()}. */
+    public ToolExecutionMode getToolExecutionMode() {
+        return toolExecution.getMode();
+    }
+
+    /** Sets the tool execution mode, delegating to {@link #getToolExecution()}. */
     public void setToolExecutionMode(ToolExecutionMode toolExecutionMode) {
-        this.toolExecutionMode = toolExecutionMode;
+        toolExecution.setMode(toolExecutionMode);
     }
 
     /** Returns the inner-loop steering queue policy. */
@@ -534,6 +846,36 @@ public class JaAgentProperties {
     /** Returns compaction settings. */
     public CompactionProperties getCompaction() {
         return compaction;
+    }
+
+    /** Returns default cumulative run budget settings. */
+    public BudgetProperties getBudget() {
+        return budget;
+    }
+
+    /** Returns tool execution timeout, concurrency, and replay settings. */
+    public ToolExecutionProperties getToolExecution() {
+        return toolExecution;
+    }
+
+    /** Returns loop-guard detection settings. */
+    public LoopGuardProperties getLoopGuard() {
+        return loopGuard;
+    }
+
+    /** Returns provider-neutral prompt-cache settings. */
+    public PromptCacheProperties getPromptCache() {
+        return promptCache;
+    }
+
+    /** Returns concurrency admission settings. */
+    public AdmissionProperties getAdmission() {
+        return admission;
+    }
+
+    /** Returns SSE buffer, heartbeat, and timeout settings. */
+    public SseProperties getSse() {
+        return sse;
     }
 
     /** Returns provider retry settings. */
@@ -723,6 +1065,475 @@ public class JaAgentProperties {
     }
 
     /**
+     * Default cumulative run budget caps converted to {@link RunBudget}.
+     *
+     * @author kongweiguang
+     */
+    public static class BudgetProperties {
+        private Integer maxModelCalls;
+        private Integer maxToolCalls;
+        private Long maxInputTokens;
+        private Long maxOutputTokens;
+        private Long maxTotalTokens;
+        private Duration maxActiveDuration;
+        private Instant deadline;
+        private BigDecimal maxCostAmount;
+        private String maxCostCurrency;
+
+        /** Converts configured caps to an immutable {@link RunBudget}. */
+        public RunBudget toRunBudget() {
+            MoneyAmount maxCost = null;
+            if (maxCostAmount != null) {
+                if (maxCostCurrency == null || maxCostCurrency.isBlank()) {
+                    throw new IllegalArgumentException(
+                            "ja.agent.budget.max-cost-currency must be set when max-cost-amount is configured");
+                }
+                maxCost = new MoneyAmount(maxCostAmount, maxCostCurrency);
+            }
+            return RunBudget.builder()
+                    .maxModelCalls(maxModelCalls)
+                    .maxToolCalls(maxToolCalls)
+                    .maxInputTokens(maxInputTokens)
+                    .maxOutputTokens(maxOutputTokens)
+                    .maxTotalTokens(maxTotalTokens)
+                    .maxActiveDuration(maxActiveDuration)
+                    .deadline(deadline)
+                    .maxCost(maxCost)
+                    .build();
+        }
+
+        /** Returns the maximum model calls per run, or {@code null} when uncapped. */
+        public Integer getMaxModelCalls() {
+            return maxModelCalls;
+        }
+
+        /** Sets the maximum model calls per run. */
+        public void setMaxModelCalls(Integer maxModelCalls) {
+            this.maxModelCalls = maxModelCalls;
+        }
+
+        /** Returns the maximum tool calls per run, or {@code null} when uncapped. */
+        public Integer getMaxToolCalls() {
+            return maxToolCalls;
+        }
+
+        /** Sets the maximum tool calls per run. */
+        public void setMaxToolCalls(Integer maxToolCalls) {
+            this.maxToolCalls = maxToolCalls;
+        }
+
+        /** Returns the maximum input tokens per run, or {@code null} when uncapped. */
+        public Long getMaxInputTokens() {
+            return maxInputTokens;
+        }
+
+        /** Sets the maximum input tokens per run. */
+        public void setMaxInputTokens(Long maxInputTokens) {
+            this.maxInputTokens = maxInputTokens;
+        }
+
+        /** Returns the maximum output tokens per run, or {@code null} when uncapped. */
+        public Long getMaxOutputTokens() {
+            return maxOutputTokens;
+        }
+
+        /** Sets the maximum output tokens per run. */
+        public void setMaxOutputTokens(Long maxOutputTokens) {
+            this.maxOutputTokens = maxOutputTokens;
+        }
+
+        /** Returns the maximum total tokens per run, or {@code null} when uncapped. */
+        public Long getMaxTotalTokens() {
+            return maxTotalTokens;
+        }
+
+        /** Sets the maximum total tokens per run. */
+        public void setMaxTotalTokens(Long maxTotalTokens) {
+            this.maxTotalTokens = maxTotalTokens;
+        }
+
+        /** Returns the maximum active duration excluding suspension waits. */
+        public Duration getMaxActiveDuration() {
+            return maxActiveDuration;
+        }
+
+        /** Sets the maximum active duration excluding suspension waits. */
+        public void setMaxActiveDuration(Duration maxActiveDuration) {
+            this.maxActiveDuration = maxActiveDuration;
+        }
+
+        /** Returns the absolute wall-clock deadline. */
+        public Instant getDeadline() {
+            return deadline;
+        }
+
+        /** Sets the absolute wall-clock deadline. */
+        public void setDeadline(Instant deadline) {
+            this.deadline = deadline;
+        }
+
+        /** Returns the maximum estimated monetary cost amount. */
+        public BigDecimal getMaxCostAmount() {
+            return maxCostAmount;
+        }
+
+        /** Sets the maximum estimated monetary cost amount. */
+        public void setMaxCostAmount(BigDecimal maxCostAmount) {
+            this.maxCostAmount = maxCostAmount;
+        }
+
+        /** Returns the three-letter ISO currency code for {@link #getMaxCostAmount()}. */
+        public String getMaxCostCurrency() {
+            return maxCostCurrency;
+        }
+
+        /** Sets the three-letter ISO currency code for {@link #getMaxCostAmount()}. */
+        public void setMaxCostCurrency(String maxCostCurrency) {
+            this.maxCostCurrency = maxCostCurrency;
+        }
+    }
+
+    /**
+     * Tool execution timeout, mode, concurrency, and replay settings.
+     *
+     * @author kongweiguang
+     */
+    public static class ToolExecutionProperties {
+        private Duration timeout = Duration.ofSeconds(30L);
+        private ToolExecutionMode mode = ToolExecutionMode.PARALLEL;
+        private int maxConcurrent = 8;
+        private int maxReplayAttempts = 1;
+
+        /** Converts bound settings to core's immutable {@link ToolExecutionPolicy}. */
+        public ToolExecutionPolicy toToolExecutionPolicy() {
+            return new ToolExecutionPolicy(timeout, mode, maxConcurrent, maxReplayAttempts);
+        }
+
+        /** Returns the per-tool invocation timeout. */
+        public Duration getTimeout() {
+            return timeout;
+        }
+
+        /** Sets the per-tool invocation timeout. */
+        public void setTimeout(Duration timeout) {
+            this.timeout = timeout;
+        }
+
+        /** Returns the batch tool execution mode. */
+        public ToolExecutionMode getMode() {
+            return mode;
+        }
+
+        /** Sets the batch tool execution mode. */
+        public void setMode(ToolExecutionMode mode) {
+            this.mode = mode;
+        }
+
+        /** Returns the maximum concurrent tool calls per batch. */
+        public int getMaxConcurrent() {
+            return maxConcurrent;
+        }
+
+        /** Sets the maximum concurrent tool calls per batch. */
+        public void setMaxConcurrent(int maxConcurrent) {
+            this.maxConcurrent = maxConcurrent;
+        }
+
+        /** Returns the maximum automated replay attempts for safe intents. */
+        public int getMaxReplayAttempts() {
+            return maxReplayAttempts;
+        }
+
+        /** Sets the maximum automated replay attempts for safe intents. */
+        public void setMaxReplayAttempts(int maxReplayAttempts) {
+            this.maxReplayAttempts = maxReplayAttempts;
+        }
+    }
+
+    /**
+     * Repeated-call and consecutive-failure loop detection settings.
+     *
+     * @author kongweiguang
+     */
+    public static class LoopGuardProperties {
+        private boolean enabled = true;
+        private int windowSize = 8;
+        private int repeatThreshold = 3;
+        private int consecutiveFailureThreshold = 3;
+        private Set<String> exemptTools = Set.of("ask_user", "wait_subtasks");
+
+        /** Converts bound settings to core's immutable {@link LoopGuardPolicy}. */
+        public LoopGuardPolicy toLoopGuardPolicy() {
+            if (!enabled) {
+                return LoopGuardPolicy.disabled();
+            }
+            return new LoopGuardPolicy(
+                    true, windowSize, repeatThreshold, consecutiveFailureThreshold, exemptTools);
+        }
+
+        /** Returns whether loop detection is enabled. */
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        /** Sets whether loop detection is enabled. */
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        /** Returns the sliding observation window size. */
+        public int getWindowSize() {
+            return windowSize;
+        }
+
+        /** Sets the sliding observation window size. */
+        public void setWindowSize(int windowSize) {
+            this.windowSize = windowSize;
+        }
+
+        /** Returns the repeated identical call threshold. */
+        public int getRepeatThreshold() {
+            return repeatThreshold;
+        }
+
+        /** Sets the repeated identical call threshold. */
+        public void setRepeatThreshold(int repeatThreshold) {
+            this.repeatThreshold = repeatThreshold;
+        }
+
+        /** Returns the consecutive tool failure threshold. */
+        public int getConsecutiveFailureThreshold() {
+            return consecutiveFailureThreshold;
+        }
+
+        /** Sets the consecutive tool failure threshold. */
+        public void setConsecutiveFailureThreshold(int consecutiveFailureThreshold) {
+            this.consecutiveFailureThreshold = consecutiveFailureThreshold;
+        }
+
+        /** Returns tool names excluded from loop detection. */
+        public Set<String> getExemptTools() {
+            return exemptTools;
+        }
+
+        /** Sets tool names excluded from loop detection. */
+        public void setExemptTools(Set<String> exemptTools) {
+            this.exemptTools = copySet(exemptTools);
+        }
+    }
+
+    /**
+     * Provider-neutral prompt caching configuration.
+     *
+     * @author kongweiguang
+     */
+    public static class PromptCacheProperties {
+        private PromptCachePolicy.Mode mode = PromptCachePolicy.Mode.OFF;
+        private String cacheKey;
+        private String retention;
+        private Boolean cacheSystemPrompt;
+        private Boolean cacheTools;
+        private Boolean cacheHistoryBreakpoint;
+
+        /** Converts bound settings to core's immutable {@link PromptCachePolicy}. */
+        public PromptCachePolicy toPromptCachePolicy() {
+            if (mode == null || mode == PromptCachePolicy.Mode.OFF) {
+                return PromptCachePolicy.off();
+            }
+            PromptCachePolicy preset = switch (mode) {
+                case AUTO -> PromptCachePolicy.auto(cacheKey);
+                case EPHEMERAL -> PromptCachePolicy.ephemeral(cacheKey);
+                case EXTENDED -> PromptCachePolicy.extended(cacheKey, retention);
+                case OFF -> PromptCachePolicy.off();
+                default -> throw new IllegalArgumentException("Unsupported prompt cache mode: " + mode);
+            };
+            return new PromptCachePolicy(
+                    preset.mode(),
+                    cacheKey,
+                    retention,
+                    cacheSystemPrompt != null ? cacheSystemPrompt : preset.cacheSystemPrompt(),
+                    cacheTools != null ? cacheTools : preset.cacheTools(),
+                    cacheHistoryBreakpoint != null
+                            ? cacheHistoryBreakpoint
+                            : preset.cacheHistoryBreakpoint());
+        }
+
+        /** Returns the prompt-cache mode. */
+        public PromptCachePolicy.Mode getMode() {
+            return mode;
+        }
+
+        /** Sets the prompt-cache mode. */
+        public void setMode(PromptCachePolicy.Mode mode) {
+            this.mode = mode;
+        }
+
+        /** Returns the optional routing cache key. */
+        public String getCacheKey() {
+            return cacheKey;
+        }
+
+        /** Sets the optional routing cache key. */
+        public void setCacheKey(String cacheKey) {
+            this.cacheKey = cacheKey;
+        }
+
+        /** Returns the optional cache retention hint. */
+        public String getRetention() {
+            return retention;
+        }
+
+        /** Sets the optional cache retention hint. */
+        public void setRetention(String retention) {
+            this.retention = retention;
+        }
+
+        /** Returns the optional override for caching system prompts. */
+        public Boolean getCacheSystemPrompt() {
+            return cacheSystemPrompt;
+        }
+
+        /** Sets the optional override for caching system prompts. */
+        public void setCacheSystemPrompt(Boolean cacheSystemPrompt) {
+            this.cacheSystemPrompt = cacheSystemPrompt;
+        }
+
+        /** Returns the optional override for caching tool definitions. */
+        public Boolean getCacheTools() {
+            return cacheTools;
+        }
+
+        /** Sets the optional override for caching tool definitions. */
+        public void setCacheTools(Boolean cacheTools) {
+            this.cacheTools = cacheTools;
+        }
+
+        /** Returns the optional override for placing a history cache breakpoint. */
+        public Boolean getCacheHistoryBreakpoint() {
+            return cacheHistoryBreakpoint;
+        }
+
+        /** Sets the optional override for placing a history cache breakpoint. */
+        public void setCacheHistoryBreakpoint(Boolean cacheHistoryBreakpoint) {
+            this.cacheHistoryBreakpoint = cacheHistoryBreakpoint;
+        }
+    }
+
+    /**
+     * Concurrency admission limits converted to {@link ExecutionAdmissionPolicy}.
+     *
+     * @author kongweiguang
+     */
+    public static class AdmissionProperties {
+        private int maxGlobalConcurrentRuns = 64;
+        private int maxTenantConcurrentRuns = 16;
+        private int maxConcurrentToolsPerRun = 4;
+        private int maxGlobalConcurrentTools = 32;
+        private Duration acquireTimeout = Duration.ofSeconds(10L);
+
+        /** Converts bound settings to core's immutable {@link ExecutionAdmissionPolicy}. */
+        public ExecutionAdmissionPolicy toAdmissionPolicy() {
+            return new ExecutionAdmissionPolicy(
+                    maxGlobalConcurrentRuns,
+                    maxTenantConcurrentRuns,
+                    maxConcurrentToolsPerRun,
+                    maxGlobalConcurrentTools,
+                    acquireTimeout);
+        }
+
+        /** Returns the maximum global concurrent runs. */
+        public int getMaxGlobalConcurrentRuns() {
+            return maxGlobalConcurrentRuns;
+        }
+
+        /** Sets the maximum global concurrent runs. */
+        public void setMaxGlobalConcurrentRuns(int maxGlobalConcurrentRuns) {
+            this.maxGlobalConcurrentRuns = maxGlobalConcurrentRuns;
+        }
+
+        /** Returns the maximum concurrent runs per tenant. */
+        public int getMaxTenantConcurrentRuns() {
+            return maxTenantConcurrentRuns;
+        }
+
+        /** Sets the maximum concurrent runs per tenant. */
+        public void setMaxTenantConcurrentRuns(int maxTenantConcurrentRuns) {
+            this.maxTenantConcurrentRuns = maxTenantConcurrentRuns;
+        }
+
+        /** Returns the maximum concurrent tool calls per run. */
+        public int getMaxConcurrentToolsPerRun() {
+            return maxConcurrentToolsPerRun;
+        }
+
+        /** Sets the maximum concurrent tool calls per run. */
+        public void setMaxConcurrentToolsPerRun(int maxConcurrentToolsPerRun) {
+            this.maxConcurrentToolsPerRun = maxConcurrentToolsPerRun;
+        }
+
+        /** Returns the maximum global concurrent tool calls. */
+        public int getMaxGlobalConcurrentTools() {
+            return maxGlobalConcurrentTools;
+        }
+
+        /** Sets the maximum global concurrent tool calls. */
+        public void setMaxGlobalConcurrentTools(int maxGlobalConcurrentTools) {
+            this.maxGlobalConcurrentTools = maxGlobalConcurrentTools;
+        }
+
+        /** Returns the admission permit wait timeout. */
+        public Duration getAcquireTimeout() {
+            return acquireTimeout;
+        }
+
+        /** Sets the admission permit wait timeout. */
+        public void setAcquireTimeout(Duration acquireTimeout) {
+            this.acquireTimeout = acquireTimeout;
+        }
+    }
+
+    /**
+     * SSE delivery buffering, heartbeat, and maximum lifetime settings.
+     *
+     * @author kongweiguang
+     */
+    public static class SseProperties {
+        private int bufferSize = 256;
+        private Duration heartbeatInterval = Duration.ofSeconds(15L);
+        private Duration maxTimeout = Duration.ofMinutes(10L);
+
+        /** Returns the per-subscriber live event buffer capacity. */
+        public int getBufferSize() {
+            return bufferSize;
+        }
+
+        /** Sets the per-subscriber live event buffer capacity. */
+        public void setBufferSize(int bufferSize) {
+            this.bufferSize = bufferSize;
+        }
+
+        /** Returns the interval between keep-alive heartbeat frames. */
+        public Duration getHeartbeatInterval() {
+            return heartbeatInterval;
+        }
+
+        /** Sets the interval between keep-alive heartbeat frames. */
+        public void setHeartbeatInterval(Duration heartbeatInterval) {
+            this.heartbeatInterval = heartbeatInterval;
+        }
+
+        /** Returns the maximum lifetime for an SSE subscription. */
+        public Duration getMaxTimeout() {
+            return maxTimeout;
+        }
+
+        /** Sets the maximum lifetime for an SSE subscription. */
+        public void setMaxTimeout(Duration maxTimeout) {
+            this.maxTimeout = maxTimeout;
+        }
+    }
+
+    /**
      * Context-window and automatic compaction policy.
      *
      * @author kongweiguang
@@ -730,7 +1541,7 @@ public class JaAgentProperties {
     public static class CompactionProperties {
         private boolean enabled = true;
         private int contextWindowTokens = 128_000;
-        private int outputReserveTokens = 8_192;
+        private int outputReserveTokens = 4_096;
         private double autoCompactThreshold = 0.80;
         private int keepRecentTurns = 4;
         private int keepRecentTokens = 16_384;
@@ -1020,8 +1831,8 @@ public class JaAgentProperties {
      */
     public static class RetryProperties {
         private int maxAttempts = 3;
-        private Duration initialDelay = Duration.ofMillis(300);
-        private Duration maxDelay = Duration.ofSeconds(10);
+        private Duration initialDelay = Duration.ofMillis(300L);
+        private Duration maxDelay = Duration.ofSeconds(10L);
 
         /** Returns the maximum attempts including the initial request. */
         public int getMaxAttempts() {
@@ -1064,7 +1875,7 @@ public class JaAgentProperties {
         private boolean metricsEnabled = true;
         private boolean tracingEnabled;
         private boolean histogramEnabled;
-        private Set<String> allowedProviders = Set.of("openai", "anthropic", "mock");
+        private Set<String> allowedProviders = Set.of("openai", "anthropic", "google", "mock");
         private Set<String> allowedModels = Set.of();
         private Set<String> allowedToolNames = Set.of();
 
@@ -1140,13 +1951,14 @@ public class JaAgentProperties {
     }
 
     /**
-     * Approval policy timeout and policy revision identity.
+     * Approval policy timeout, policy revision identity, and extra required-approval tool names.
      *
      * @author kongweiguang
      */
     public static class ApprovalProperties {
-        private Duration timeout = Duration.ofHours(24);
+        private Duration timeout = Duration.ofHours(24L);
         private String policyRevision = "v1";
+        private Set<String> requiredTools = Set.of();
 
         /** Returns the lifetime applied to newly created approval requests. */
         public Duration getTimeout() {
@@ -1166,6 +1978,16 @@ public class JaAgentProperties {
         /** Sets the persisted approval policy revision. */
         public void setPolicyRevision(String policyRevision) {
             this.policyRevision = policyRevision;
+        }
+
+        /** Returns tool names forced to require approval by policy. */
+        public Set<String> getRequiredTools() {
+            return requiredTools;
+        }
+
+        /** Sets tool names forced to require approval by policy. */
+        public void setRequiredTools(Set<String> requiredTools) {
+            this.requiredTools = copySet(requiredTools);
         }
     }
 

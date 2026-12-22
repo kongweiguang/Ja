@@ -6,7 +6,7 @@
 
     <groupId>io.github.kongweiguang</groupId>
     <artifactId>ja-parent</artifactId>
-    <version>0.3.2</version>
+    <version>1.0.0</version>
     <packaging>pom</packaging>
 
     <name>Ja Parent</name>
@@ -37,7 +37,7 @@
         <connection>scm:git:https://github.com/kongweiguang/Ja.git</connection>
         <developerConnection>scm:git:ssh://git@github.com/kongweiguang/Ja.git</developerConnection>
         <url>https://github.com/kongweiguang/Ja</url>
-        <tag>v0.3.2</tag>
+        <tag>v1.0.0</tag>
     </scm>
 
     <properties>
@@ -55,6 +55,7 @@
         <json-schema-validator.version>1.5.9</json-schema-validator.version>
         <h2.version>2.3.232</h2.version>
         <okhttp.version>4.12.0</okhttp.version>
+        <opentelemetry.version>1.48.0</opentelemetry.version>
         <skipUTs>false</skipUTs>
 
         <!-- Empty defaults keep offline Failsafe runs skippable; CI overrides these with -D. -->
@@ -121,6 +122,12 @@
             </dependency>
 
             <dependency>
+                <groupId>io.opentelemetry</groupId>
+                <artifactId>opentelemetry-api</artifactId>
+                <version>${opentelemetry.version}</version>
+            </dependency>
+
+            <dependency>
                 <groupId>org.noear</groupId>
                 <artifactId>solon</artifactId>
                 <version>${solon.version}</version>
@@ -170,6 +177,17 @@
                 <groupId>io.github.kongweiguang</groupId>
                 <artifactId>ja-agent-solon-starter</artifactId>
                 <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.github.kongweiguang</groupId>
+                <artifactId>ja-agent-testkit</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.github.kongweiguang</groupId>
+                <artifactId>ja-bom</artifactId>
+                <version>${project.version}</version>
+                <type>pom</type>
             </dependency>
         </dependencies>
     </dependencyManagement>
@@ -371,6 +389,7 @@
     </build>
 
     <modules>
+        <module>ja-bom</module>
         <module>ja-ai</module>
         <module>ja-agent-core</module>
         <module>ja-agent-mcp</module>
@@ -379,6 +398,7 @@
         <module>ja-agent-observability</module>
         <module>ja-agent-spring-boot-starter</module>
         <module>ja-agent-solon-starter</module>
+        <module>ja-agent-testkit</module>
     </modules>
 
     <profiles>

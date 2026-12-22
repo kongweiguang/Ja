@@ -1,18 +1,21 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.application;
 
-import io.github.kongweiguang.ja.ai.domain.error.JaException;
-import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
-import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
-import io.github.kongweiguang.ja.ai.domain.spi.CredentialResolver;
-import io.github.kongweiguang.ja.ai.domain.spi.Credentials;
-import io.github.kongweiguang.ja.ai.domain.spi.ProviderRegistry;
-import io.github.kongweiguang.ja.ai.application.media.AttachmentPolicy;
-import io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits;
+import io.github.kongweiguang.ja.agent.application.delivery.EventDelivery;
+import io.github.kongweiguang.ja.agent.application.delivery.InMemoryLiveEventChannel;
+import io.github.kongweiguang.ja.agent.application.governance.ExecutionAdmissionController;
 import io.github.kongweiguang.ja.agent.application.output.ToolFallbackStrategy;
+import io.github.kongweiguang.ja.agent.application.planning.BudgetReserver;
+import io.github.kongweiguang.ja.agent.application.planning.RequestPlanner;
+import io.github.kongweiguang.ja.agent.application.recovery.RecoveryValidator;
+import io.github.kongweiguang.ja.agent.application.recovery.RunRecoveryScanner;
+import io.github.kongweiguang.ja.agent.application.subrun.CancelSubtaskTool;
 import io.github.kongweiguang.ja.agent.application.subrun.DelegateSubtaskTool;
 import io.github.kongweiguang.ja.agent.application.subrun.GetSubtaskResultTool;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalPolicy;
+import io.github.kongweiguang.ja.agent.application.subrun.SubRunParentScope;
+import io.github.kongweiguang.ja.agent.application.subrun.WaitSubtasksTool;
+import io.github.kongweiguang.ja.agent.application.suspension.AskUserTool;
+import io.github.kongweiguang.ja.agent.application.suspension.SuspensionService;
 import io.github.kongweiguang.ja.agent.domain.context.CompactionStrategy;
 import io.github.kongweiguang.ja.agent.domain.context.ContextBudget;
 import io.github.kongweiguang.ja.agent.domain.context.ContextPolicy;
@@ -20,30 +23,78 @@ import io.github.kongweiguang.ja.agent.domain.context.DefaultCompactionStrategy;
 import io.github.kongweiguang.ja.agent.domain.context.DefaultTokenEstimator;
 import io.github.kongweiguang.ja.agent.domain.context.PromptSection;
 import io.github.kongweiguang.ja.agent.domain.context.TokenEstimator;
+import io.github.kongweiguang.ja.agent.domain.delivery.RuntimeSettings;
+import io.github.kongweiguang.ja.agent.domain.execution.RecoveryValidationResult;
+import io.github.kongweiguang.ja.agent.domain.execution.RunCheckpoint;
 import io.github.kongweiguang.ja.agent.domain.extension.AgentExtension;
+import io.github.kongweiguang.ja.agent.domain.governance.CostEstimator;
+import io.github.kongweiguang.ja.agent.domain.governance.ExecutionAdmissionPolicy;
+import io.github.kongweiguang.ja.agent.domain.governance.LoopGuardPolicy;
+import io.github.kongweiguang.ja.agent.domain.governance.RunBudget;
 import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
+import io.github.kongweiguang.ja.agent.domain.middleware.ContextContributor;
 import io.github.kongweiguang.ja.agent.domain.middleware.ToolGuardrail;
+import io.github.kongweiguang.ja.agent.domain.middleware.TurnPlanner;
 import io.github.kongweiguang.ja.agent.domain.output.OutputContract;
+import io.github.kongweiguang.ja.agent.domain.profile.RunProfile;
+import io.github.kongweiguang.ja.agent.domain.profile.RunProfileSnapshot;
+import io.github.kongweiguang.ja.agent.domain.profile.RuntimeDescription;
+import io.github.kongweiguang.ja.agent.domain.profile.ValidationIssue;
+import io.github.kongweiguang.ja.agent.domain.profile.ValidationReport;
+import io.github.kongweiguang.ja.agent.domain.run.ExecutionFence;
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
+import io.github.kongweiguang.ja.agent.domain.session.AgentStore;
+import io.github.kongweiguang.ja.agent.domain.session.ChildRunAdmission;
+import io.github.kongweiguang.ja.agent.domain.session.LiveEventChannel;
 import io.github.kongweiguang.ja.agent.domain.session.QueueDrainMode;
 import io.github.kongweiguang.ja.agent.domain.session.SessionConflictException;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
 import io.github.kongweiguang.ja.agent.domain.session.SessionNotFoundException;
 import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
-import io.github.kongweiguang.ja.agent.domain.session.SessionStore;
+import io.github.kongweiguang.ja.agent.domain.session.StoredRun;
+import io.github.kongweiguang.ja.agent.domain.subrun.ChildRunResult;
 import io.github.kongweiguang.ja.agent.domain.subrun.SubRunPolicy;
+import io.github.kongweiguang.ja.agent.domain.suspension.ApprovalPolicy;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionBatch;
 import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.domain.tool.DefaultToolOutputProjector;
 import io.github.kongweiguang.ja.agent.domain.tool.JsonSchemaValidator;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolCatalog;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionMode;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionPolicy;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolOutputProjector;
+import io.github.kongweiguang.ja.agent.domain.trace.ExecutionTraceBridge;
 import io.github.kongweiguang.ja.agent.infrastructure.schema.NetworkntJsonSchemaValidator;
 import io.github.kongweiguang.ja.agent.infrastructure.store.InMemorySessionStore;
+import io.github.kongweiguang.ja.agent.infrastructure.wire.AgentEventWireCodec;
+import io.github.kongweiguang.ja.ai.application.media.AttachmentPolicy;
+import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
+import io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits;
+import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
+import io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities;
+import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
+import io.github.kongweiguang.ja.ai.domain.model.PromptCachePolicy;
+import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
+import io.github.kongweiguang.ja.ai.domain.model.ToolDefinition;
+import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
+import io.github.kongweiguang.ja.ai.domain.spi.CredentialResolver;
+import io.github.kongweiguang.ja.ai.domain.spi.Credentials;
+import io.github.kongweiguang.ja.ai.domain.spi.FallbackModelRouter;
+import io.github.kongweiguang.ja.ai.domain.spi.ModelRouter;
+import io.github.kongweiguang.ja.ai.domain.spi.ProviderRegistry;
+import io.github.kongweiguang.ja.ai.domain.stream.CancellationTokenSource;
+import io.github.kongweiguang.ja.ai.infrastructure.json.JacksonJsonCodec;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -51,48 +102,90 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Immutable shared runtime configuration and composition root for concurrent isolated sessions.
+ * Immutable shared composition root wiring the Ja 1.0 execution engine, unified store ports,
+ * dual-cursor event delivery, atomic extension registry, governance policies, and bounded
+ * session lifecycle across concurrent isolated sessions.
+ *
+ * <p>Framework-specific starters (Spring Boot, Solon) bind configuration into
+ * {@link RuntimeSettings} and reuse {@link #eventDelivery()} and {@link #wireCodec()} directly,
+ * keeping zero Spring, Solon, Micrometer, or OpenTelemetry dependencies inside core.
  *
  * @author kongweiguang
  */
 public final class AgentRuntime implements AutoCloseable {
+    /** Runtime version reported by diagnostic snapshots. */
+    public static final String VERSION = "1.0.0";
+    /** Identifier assigned to the auto-synthesized default profile when none is registered. */
+    public static final String DEFAULT_PROFILE_ID = "default";
+    /** Default upper bound on cached idle session facades. */
+    public static final int DEFAULT_MAX_CACHED_SESSIONS = 1_024;
+    /** Default recovery scanner sweep interval when {@link Builder#autoRecovery(boolean)} is enabled. */
+    public static final Duration DEFAULT_RECOVERY_INTERVAL = Duration.ofSeconds(30L);
+
     private static final Logger LOGGER = LoggerFactory.getLogger(AgentRuntime.class);
     private static final int MAX_CONCURRENT_RUNS = 10_000;
     private static final long EXECUTOR_TERMINATION_WAIT_MILLIS = 500L;
-    private static final Duration APPROVAL_SCAN_INTERVAL = Duration.ofSeconds(30);
     private static final String DEFAULT_TITLE = "New session";
     private static final int MAX_CLOSED_INSTANCES = 1_024;
+    private static final int MAX_DIAGNOSTIC_CHARS = 256;
+    private static final String SETTINGS_CREDENTIAL_ID = "JA_SETTINGS_API_KEY";
+    private static final Set<String> BUILTIN_TOOL_NAMES = Set.of(
+            AskUserTool.TOOL_NAME,
+            DelegateSubtaskTool.TOOL_NAME,
+            GetSubtaskResultTool.TOOL_NAME,
+            WaitSubtasksTool.TOOL_NAME,
+            CancelSubtaskTool.TOOL_NAME);
+    private static final Set<String> STORE_CAPABILITIES =
+            Set.of("session", "execution", "suspension", "journal", "maintenance");
     /** Tracks runtime instances currently open in this JVM for cross-instance claim ownership. */
     private static final Set<String> OPEN_INSTANCES = ConcurrentHashMap.newKeySet();
     /** Bounded record of recently closed runtime instances for confirmed-owner-loss detection. */
     private static final Set<String> CLOSED_INSTANCES = ConcurrentHashMap.newKeySet();
 
+    private final RuntimeSettings settings;
     private final ModelRef model;
     private final ProviderRegistry providerRegistry;
     private final CredentialResolver credentialResolver;
     private final String systemPrompt;
-    private final List<PromptSection> promptSections;
-    private final ToolCatalog tools;
+    private final List<PromptSection> basePromptSections;
+    private final Map<String, RunProfile> profiles;
+    private final String defaultProfileId;
+    private final ExtensionRegistry extensionRegistry;
+    private final ToolCatalog baseTools;
     private final List<AgentMiddleware> middlewares;
     private final List<ToolGuardrail> guardrails;
-    private final List<AgentExtension> extensions;
-    private final SessionStore sessionStore;
+    private final List<ContextContributor> contextContributors;
+    private final TurnPlanner turnPlanner;
+    private final ModelRouter modelRouter;
+    private final CostEstimator costEstimator;
+    private final ExecutionTraceBridge traceBridge;
+    private final AgentStore store;
+    private final LiveEventChannel liveEventChannel;
+    private final AgentEventWireCodec wireCodec;
+    private final EventDelivery eventDelivery;
     private final ContextBudget contextBudget;
     private final ContextPolicy contextPolicy;
     private final TokenEstimator tokenEstimator;
     private final Integer maxTokens;
     private final CompactionStrategy compactionStrategy;
-    private final ToolExecutionMode toolExecutionMode;
+    private final RunBudget defaultBudget;
+    private final ToolExecutionPolicy toolExecutionPolicy;
+    private final LoopGuardPolicy loopGuardPolicy;
+    private final PromptCachePolicy promptCachePolicy;
+    private final ExecutionAdmissionPolicy admissionPolicy;
+    private final ExecutionAdmissionController admissionController;
     private final QueueDrainMode steeringMode;
     private final QueueDrainMode followUpMode;
     private final int maxTurns;
@@ -102,43 +195,68 @@ public final class AgentRuntime implements AutoCloseable {
     private final ApprovalPolicy approvalPolicy;
     private final Clock clock;
     private final AttachmentLimits attachmentLimits;
+    private final AttachmentPolicy attachmentPolicy;
     private final Map<String, OutputContract<?>> outputContracts;
     private final SubRunPolicy subRunPolicy;
+    private final boolean askUserToolEnabled;
     private final boolean subtaskToolEnabled;
-    private final AttachmentPolicy attachmentPolicy;
-    private final ExecutorService executor;
-    private final ExecutorService toolExecutor;
+    private final boolean autoRecovery;
+    private final Duration recoveryInterval;
+    private final int maxCachedSessions;
     private final Duration shutdownTimeout;
     private final String instanceId;
     private final Duration executingClaimLease;
-    private final ConcurrentHashMap<SessionKey, AgentSession> sessions = new ConcurrentHashMap<>();
-    private final AtomicBoolean closed = new AtomicBoolean();
-    private final AgentLoop loop;
-    private final ApprovalCoordinator approvalCoordinator;
+    private final ExecutorService executor;
+    private final ExecutorService toolExecutor;
     private final SubRunExecutor subRunExecutor;
-    private final ApprovalExpiryScheduler expiryScheduler;
+    private final ToolBatchPreflight toolBatchPreflight;
+    private final ToolBatchExecutor toolBatchExecutor;
+    private final SuspensionService suspensionService;
+    private final RecoveryValidator recoveryValidator;
+    private final RunRecoveryScanner recoveryScanner;
+    private final RunEngine runEngine;
+    private final ConcurrentHashMap<SessionKey, AgentSession> sessions = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<SessionKey, Long> sessionAccessOrder =
+            new ConcurrentHashMap<>();
+    private final AtomicLong accessSequence = new AtomicLong();
+    private final Object evictionLock = new Object();
+    private final AtomicBoolean closed = new AtomicBoolean();
 
-    /** Freezes builder state, registers built-ins, and creates shared named-virtual-thread executors. */
-    private AgentRuntime(Builder builder) {
-        model = builder.model;
-        credentialResolver = builder.credentialResolver;
+    /** Freezes builder state, wires the 1.0 runtime graph, and starts optional recovery scanning. */
+    private AgentRuntime(Builder builder, ProfileResolution resolution) {
+        settings = builder.settings;
+        model = resolution.defaultModel();
+        profiles = resolution.profiles();
+        defaultProfileId = resolution.defaultProfileId();
+        credentialResolver = resolution.credentialResolver();
         providerRegistry = builder.providerRegistry == null
                 ? ProviderRegistry.createDefault(credentialResolver)
                 : builder.providerRegistry;
         systemPrompt = builder.systemPrompt;
-        promptSections = sortedPromptSections(builder.promptSections);
-        approvalPolicy = builder.approvalPolicy;
-        clock = builder.clock;
-        attachmentLimits = builder.attachmentLimits;
-        outputContracts = Map.copyOf(builder.outputContracts);
-        subRunPolicy = builder.subRunPolicy;
-        subtaskToolEnabled = builder.enableSubtaskTool;
-        attachmentPolicy = new AttachmentPolicy(attachmentLimits);
-        tools = buildFrozenTools(builder, this);
+        basePromptSections = sortedPromptSections(builder.promptSections);
         middlewares = sortedMiddlewares(builder.middlewares);
         guardrails = List.copyOf(builder.guardrails);
-        extensions = List.copyOf(builder.extensions);
-        sessionStore = builder.sessionStore;
+        contextContributors = List.copyOf(builder.contextContributors);
+        turnPlanner = builder.turnPlanner;
+        modelRouter = builder.modelRouter == null
+                ? FallbackModelRouter.defaults()
+                : builder.modelRouter;
+        costEstimator = builder.costEstimator == null
+                ? CostEstimator.none()
+                : builder.costEstimator;
+        traceBridge = builder.traceBridge == null
+                ? ExecutionTraceBridge.noop()
+                : builder.traceBridge;
+        store = builder.store;
+        liveEventChannel = builder.liveEventChannel == null
+                ? new InMemoryLiveEventChannel()
+                : builder.liveEventChannel;
+        wireCodec = new AgentEventWireCodec(new JacksonJsonCodec());
+        int bufferSize = settings != null
+                ? settings.sseBufferSize()
+                : EventDelivery.DEFAULT_SUBSCRIBER_BUFFER_SIZE;
+        eventDelivery = new EventDelivery(
+                store, liveEventChannel, wireCodec, bufferSize, Math.max(1L, System.currentTimeMillis()));
         contextBudget = builder.contextBudget;
         contextPolicy = builder.contextPolicy == null
                 ? ContextPolicy.fromBudget(builder.contextBudget)
@@ -146,20 +264,40 @@ public final class AgentRuntime implements AutoCloseable {
         tokenEstimator = builder.tokenEstimator;
         maxTokens = builder.maxTokens;
         compactionStrategy = builder.compactionStrategy;
-        toolExecutionMode = builder.toolExecutionMode;
+        defaultBudget = builder.defaultBudget;
+        toolExecutionPolicy = builder.toolExecutionPolicy;
+        loopGuardPolicy = builder.loopGuardPolicy;
+        promptCachePolicy = builder.promptCachePolicy;
+        admissionPolicy = builder.admissionPolicy;
+        admissionController = new ExecutionAdmissionController(admissionPolicy);
         steeringMode = builder.steeringMode;
         followUpMode = builder.followUpMode;
         maxTurns = builder.maxTurns;
         toolOutputProjector = builder.toolOutputProjector;
         thinkingLevel = builder.thinkingLevel;
         schemaValidator = builder.schemaValidator;
+        approvalPolicy = builder.approvalPolicy;
+        clock = builder.clock;
+        attachmentLimits = builder.attachmentLimits;
+        attachmentPolicy = new AttachmentPolicy(attachmentLimits);
+        outputContracts = Map.copyOf(builder.outputContracts);
+        subRunPolicy = builder.subRunPolicy;
+        askUserToolEnabled = builder.enableAskUserTool;
+        subtaskToolEnabled = builder.enableSubtaskTool;
+        autoRecovery = builder.autoRecovery;
+        recoveryInterval = builder.recoveryInterval;
+        maxCachedSessions = builder.maxCachedSessions;
         shutdownTimeout = builder.shutdownTimeout;
         instanceId = builder.instanceId != null
                 ? builder.instanceId
                 : "rt-" + UUID.randomUUID();
         executingClaimLease = builder.executingClaimLease;
-        OPEN_INSTANCES.add(instanceId);
-        CLOSED_INSTANCES.remove(instanceId);
+
+        extensionRegistry = new ExtensionRegistry();
+        for (AgentExtension extension : builder.extensions) {
+            extensionRegistry.register(extension);
+        }
+
         executor = new ThreadPoolExecutor(
                 0,
                 MAX_CONCURRENT_RUNS,
@@ -174,31 +312,113 @@ public final class AgentRuntime implements AutoCloseable {
                 TimeUnit.SECONDS,
                 new SynchronousQueue<>(),
                 new NamedVirtualThreadFactory("ja-tool-invoke-"));
-        loop = new AgentLoop(this);
-        approvalCoordinator = new ApprovalCoordinator(this);
-        subRunExecutor = new DefaultSubRunExecutor(this);
-        expiryScheduler = new ApprovalExpiryScheduler(this, APPROVAL_SCAN_INTERVAL);
-        expiryScheduler.start();
+        subRunExecutor = new DefaultSubRunExecutor(
+                store,
+                store,
+                createSubRunAdapter(),
+                clock,
+                instanceId,
+                executingClaimLease);
+        baseTools = buildFrozenBaseTools(builder, this);
+        // Validate initial base + extension catalogs and prompt sections before publishing instance id.
+        extensionRegistry.currentToolCatalog(baseTools);
+        extensionRegistry.currentPromptSections(basePromptSections);
+
+        toolBatchPreflight = new ToolBatchPreflight(
+                schemaValidator,
+                approvalPolicy,
+                guardrails,
+                middlewares,
+                clock,
+                call -> Optional.empty());
+        toolBatchExecutor = new ToolBatchExecutor(
+                toolOutputProjector,
+                approvalPolicy,
+                middlewares,
+                traceBridge,
+                null,
+                clock);
+        recoveryValidator = new RecoveryValidator(
+                this::findProfile,
+                AgentRuntime::profileFingerprint,
+                this::findOutputContract,
+                this::isModelRegistered,
+                null);
+        suspensionService = new SuspensionService(
+                store, schemaValidator, clock, this::onSuspensionReady);
+        ContextManager runContextManager = new ContextManager(tokenEstimator);
+        runEngine = new RunEngine(new RunEngine.Dependencies(
+                store,
+                store,
+                store,
+                providerRegistry,
+                modelRouter,
+                newRequestPlanner(runContextManager, null),
+                runContextManager,
+                compactionStrategy,
+                contextPolicy,
+                toolBatchPreflight,
+                toolBatchExecutor,
+                new io.github.kongweiguang.ja.agent.application.output.StructuredOutputCoordinator(),
+                middlewares,
+                approvalPolicy,
+                costEstimator,
+                admissionController,
+                traceBridge,
+                clock,
+                executingClaimLease,
+                maxTurns,
+                steeringMode,
+                followUpMode));
+        recoveryScanner = new RunRecoveryScanner(
+                store,
+                store,
+                store,
+                suspensionService,
+                recoveryValidator,
+                instanceId,
+                executingClaimLease,
+                recoveryInterval,
+                shutdownTimeout,
+                128,
+                clock,
+                this::dispatchAdvance,
+                this::logRecoveryRejection);
+
+        OPEN_INSTANCES.add(instanceId);
+        CLOSED_INSTANCES.remove(instanceId);
+        if (autoRecovery) {
+            recoveryScanner.start();
+        }
+    }
+
+    /** Creates a runtime builder populated with deterministic local defaults. */
+    public static Builder builder() {
+        return new Builder();
     }
 
     /**
-     * Copies user-registered tools, appends enabled built-in delegation tools, and freezes the catalog.
-     *
-     * <p>Copying prevents a rebuilt or reused builder from receiving duplicate built-in registrations
-     * while keeping the published catalog immutable for all sessions sharing this runtime.
+     * Computes a deterministic SHA-256 fingerprint for a {@link RunProfile} matching the format
+     * persisted on admitted runs and child-run snapshots.
      */
-    private static ToolCatalog buildFrozenTools(Builder builder, AgentRuntime runtime) {
-        ToolCatalog catalog = builder.tools.copy();
-        if (builder.enableSubtaskTool) {
-            catalog.register(new DelegateSubtaskTool(runtime));
-            catalog.register(new GetSubtaskResultTool(runtime));
-        }
-        return catalog.freeze();
-    }
-
-    /** Creates a runtime builder with local deterministic infrastructure defaults. */
-    public static Builder builder() {
-        return new Builder();
+    public static String profileFingerprint(RunProfile profile) {
+        Objects.requireNonNull(profile, "profile");
+        List<String> sortedTools = profile.allowedTools().stream()
+                .sorted(Comparator.naturalOrder())
+                .toList();
+        List<String> sortedMcp = profile.mcpServerIds().stream()
+                .sorted(Comparator.naturalOrder())
+                .toList();
+        String material = String.join(
+                "|",
+                profile.id(),
+                "v1",
+                formatModelRef(profile.defaultModel()),
+                profile.candidateModels().stream().map(AgentRuntime::formatModelRef).toList().toString(),
+                sortedTools.toString(),
+                sortedMcp.toString(),
+                profile.defaultOutputContractId() == null ? "" : profile.defaultOutputContractId());
+        return sha256Hex(material);
     }
 
     /** Opens a new session in the default tenant and user partitions. */
@@ -206,22 +426,29 @@ public final class AgentRuntime implements AutoCloseable {
         return openSession(SessionKey.of(UUID.randomUUID().toString()));
     }
 
-    /** Opens or creates one session and caches only its facade, while the store remains the state owner. */
+    /**
+     * Opens or creates one session and caches its facade under {@link #maxCachedSessions()},
+     * evicting only idle facades while pinning active, suspended, unknown, or compacting sessions.
+     */
     public AgentSession openSession(SessionKey key) {
         ensureOpen();
         Objects.requireNonNull(key, "key");
-        return sessions.computeIfAbsent(key, requested -> {
-            Optional<SessionSnapshot> existing = sessionStore.findSession(requested);
+        AgentSession session = sessions.computeIfAbsent(key, requested -> {
+            Optional<SessionSnapshot> existing = store.find(requested);
             if (existing.isEmpty()) {
-                sessionStore.createSession(requested, DEFAULT_TITLE, Map.of());
-                return new AgentSession(this, requested, this::removeSession);
+                store.create(requested, DEFAULT_TITLE, Map.of());
+                return new AgentSession(requested, sessionDependencies());
             }
             if (!existing.get().key().equals(requested)) {
                 throw new SessionConflictException(
-                        requested.sessionId(), "Session identity is already bound to a different tenant or user");
+                        requested.sessionId(),
+                        "Session identity is already bound to a different tenant or user");
             }
-            return new AgentSession(this, existing.get().key(), this::removeSession);
+            return new AgentSession(existing.get().key(), sessionDependencies());
         });
+        touchSession(key);
+        evictIdleSessionsIfNeeded(key);
+        return session;
     }
 
     /** Returns an existing session facade by full tenant-scoped identity. */
@@ -230,16 +457,20 @@ public final class AgentRuntime implements AutoCloseable {
         Objects.requireNonNull(key, "key");
         AgentSession cached = sessions.get(key);
         if (cached != null) {
+            touchSession(key);
             return cached;
         }
-        SessionSnapshot snapshot = sessionStore.findSession(key)
+        SessionSnapshot snapshot = store.find(key)
                 .orElseThrow(() -> new SessionNotFoundException(key.sessionId()));
         if (!snapshot.key().equals(key)) {
             throw new SessionConflictException(
                     key.sessionId(), "Session identity mismatch for requested tenant or user");
         }
-        return sessions.computeIfAbsent(
-                key, ignored -> new AgentSession(this, snapshot.key(), this::removeSession));
+        AgentSession session = sessions.computeIfAbsent(
+                key, ignored -> new AgentSession(snapshot.key(), sessionDependencies()));
+        touchSession(key);
+        evictIdleSessionsIfNeeded(key);
+        return session;
     }
 
     /** Returns an existing session facade by default-tenant session id only. */
@@ -254,7 +485,7 @@ public final class AgentRuntime implements AutoCloseable {
         if (sessions.containsKey(key)) {
             return Optional.of(getSession(key));
         }
-        Optional<SessionSnapshot> snapshot = sessionStore.findSession(key);
+        Optional<SessionSnapshot> snapshot = store.find(key);
         if (snapshot.isEmpty()) {
             return Optional.empty();
         }
@@ -262,8 +493,11 @@ public final class AgentRuntime implements AutoCloseable {
             throw new SessionConflictException(
                     key.sessionId(), "Session identity mismatch for requested tenant or user");
         }
-        return Optional.of(sessions.computeIfAbsent(
-                key, ignored -> new AgentSession(this, snapshot.get().key(), this::removeSession)));
+        AgentSession session = sessions.computeIfAbsent(
+                key, ignored -> new AgentSession(snapshot.get().key(), sessionDependencies()));
+        touchSession(key);
+        evictIdleSessionsIfNeeded(key);
+        return Optional.of(session);
     }
 
     /** Returns an existing session facade by default-tenant session id only. */
@@ -271,21 +505,28 @@ public final class AgentRuntime implements AutoCloseable {
         return findSession(SessionKey.of(sessionId));
     }
 
-    /** Lists session headers through the configured store. */
+    /** Lists session headers within one tenant/user partition through the configured store. */
     public List<SessionSnapshot> listSessions(String tenantId, String userId, int limit, int offset) {
         ensureOpen();
-        return sessionStore.listSessions(tenantId, userId, limit, offset);
+        return store.listSessions(tenantId, userId, limit, offset);
     }
 
-    /** Closes a cached facade and deletes the durable session by full tenant-scoped identity. */
+    /** Lists session headers across all partitions through the maintenance store port. */
+    public List<SessionSnapshot> listAllSessions(int limit, int offset) {
+        ensureOpen();
+        return store.listAllSessions(limit, offset);
+    }
+
+    /** Closes a cached facade and permanently purges the idle session from the durable store. */
     public void deleteSession(SessionKey key) {
         ensureOpen();
         Objects.requireNonNull(key, "key");
         AgentSession session = sessions.remove(key);
+        sessionAccessOrder.remove(key);
         if (session != null) {
             session.close();
         }
-        sessionStore.deleteSession(key);
+        store.purge(key);
     }
 
     /** Closes and deletes only the default-tenant session with this id. */
@@ -293,39 +534,207 @@ public final class AgentRuntime implements AutoCloseable {
         deleteSession(SessionKey.of(sessionId));
     }
 
-    /** Returns the frozen tool catalog. */
+    /** Atomically refreshes one registered extension snapshot for subsequent turns. */
+    public void refreshExtension(String extensionId) {
+        ensureOpen();
+        extensionRegistry.refresh(extensionId);
+    }
+
+    /** Atomically refreshes all registered extension snapshots for subsequent turns. */
+    public void refreshAllExtensions() {
+        ensureOpen();
+        extensionRegistry.refreshAll();
+    }
+
+    /**
+     * Builds a redacted, read-only diagnostic snapshot of profiles, tools, extensions, store and
+     * model capabilities, and active session/run counts without leaking credentials or prompts.
+     */
+    public RuntimeDescription describe() {
+        ExtensionRegistry.CatalogView view = extensionRegistry.currentView();
+        List<RuntimeDescription.ProfileSummary> profileSummaries = profiles.values().stream()
+                .map(profile -> new RuntimeDescription.ProfileSummary(
+                        profile.id(),
+                        profile.displayName(),
+                        profile.defaultModel().provider(),
+                        profile.defaultModel().model(),
+                        profile.candidateModels().stream()
+                                .map(ref -> ref.provider() + ":" + ref.model())
+                                .toList(),
+                        profile.allowedTools(),
+                        profile.mcpServerIds(),
+                        profile.defaultOutputContractId() != null))
+                .toList();
+
+        List<RuntimeDescription.ToolSummary> toolSummaries = new ArrayList<>();
+        for (AgentTool tool : baseTools.tools()) {
+            String name = tool.definition().name();
+            String source = BUILTIN_TOOL_NAMES.contains(name) ? "builtin" : "local";
+            toolSummaries.add(new RuntimeDescription.ToolSummary(
+                    name,
+                    tool.definition().description(),
+                    source,
+                    tool.flags().requiresApproval(),
+                    tool.flags().readOnly()));
+        }
+        for (AgentTool tool : view.tools()) {
+            String name = tool.definition().name();
+            toolSummaries.add(new RuntimeDescription.ToolSummary(
+                    name,
+                    tool.definition().description(),
+                    "extension",
+                    tool.flags().requiresApproval(),
+                    tool.flags().readOnly()));
+        }
+
+        Map<String, String> modelCapabilities = new LinkedHashMap<>();
+        recordModelCapabilities(modelCapabilities, model);
+        for (RunProfile profile : profiles.values()) {
+            recordModelCapabilities(modelCapabilities, profile.defaultModel());
+            for (ModelRef candidate : profile.candidateModels()) {
+                recordModelCapabilities(modelCapabilities, candidate);
+            }
+        }
+
+        int activeSessions = 0;
+        for (AgentSession session : sessions.values()) {
+            if (!session.isIdle()) {
+                activeSessions++;
+            }
+        }
+        int activeRuns = admissionController.activeGlobalRuns();
+
+        return new RuntimeDescription(
+                instanceId,
+                VERSION,
+                profileSummaries,
+                toolSummaries,
+                extensionRegistry.summaries(),
+                STORE_CAPABILITIES,
+                modelCapabilities,
+                activeSessions,
+                activeRuns);
+    }
+
+    /**
+     * Validates local runtime configuration, providers, profiles, tool catalogs, and contracts
+     * without making any remote or paid model calls.
+     */
+    public ValidationReport validate() {
+        List<ValidationIssue> issues = new ArrayList<>();
+        if (closed.get()) {
+            issues.add(ValidationIssue.error(
+                    "RUNTIME_CLOSED",
+                    "runtime",
+                    "Agent runtime is already closed",
+                    "Build a new AgentRuntime instance before starting runs"));
+            return new ValidationReport(issues);
+        }
+        if (!profiles.containsKey(defaultProfileId)) {
+            issues.add(ValidationIssue.error(
+                    "DEFAULT_PROFILE_MISSING",
+                    "defaultProfileId",
+                    "Default profile '" + defaultProfileId + "' is not registered",
+                    "Register the profile or update defaultProfile(...)"));
+        }
+        Set<String> availableTools = new HashSet<>();
+        try {
+            ToolCatalog merged = extensionRegistry.currentToolCatalog(baseTools);
+            for (AgentTool tool : merged.tools()) {
+                availableTools.add(tool.definition().name());
+            }
+        } catch (RuntimeException error) {
+            issues.add(ValidationIssue.error(
+                    "TOOL_CATALOG_INVALID",
+                    "tools",
+                    safeMessage(error),
+                    "Resolve duplicate or reserved tool names across base and extension catalogs"));
+        }
+        try {
+            extensionRegistry.currentPromptSections(basePromptSections);
+        } catch (RuntimeException error) {
+            issues.add(ValidationIssue.error(
+                    "PROMPT_SECTION_DUPLICATE",
+                    "promptSections",
+                    safeMessage(error),
+                    "Assign unique names to all base and extension prompt sections"));
+        }
+        for (RunProfile profile : profiles.values()) {
+            validateProfile(profile, availableTools, issues);
+        }
+        if (shutdownTimeout.isZero()) {
+            issues.add(ValidationIssue.warning(
+                    "SHUTDOWN_TIMEOUT_ZERO",
+                    "shutdownTimeout",
+                    "shutdownTimeout is zero; active sessions will be detached immediately on close",
+                    "Configure a positive shutdownTimeout for graceful termination"));
+        }
+        return new ValidationReport(issues);
+    }
+
+    /** Creates a {@link RequestPlanner} bound to a session's context manager and run budget reserver. */
+    public RequestPlanner newRequestPlanner(
+            ContextManager contextManager, BudgetReserver budgetReserver) {
+        Objects.requireNonNull(contextManager, "contextManager");
+        return new RequestPlanner(
+                providerRegistry,
+                attachmentPolicy,
+                tokenEstimator,
+                contextManager,
+                contextPolicy,
+                sessionKey -> reference -> {
+                    io.github.kongweiguang.ja.agent.domain.session.StoredAttachment stored = store
+                            .findAttachment(sessionKey, reference.attachmentId())
+                            .orElseThrow(() -> JaException.protocolError(
+                                    "Stored attachment is missing: " + reference.attachmentId()));
+                    String base64 = java.util.Base64.getEncoder().encodeToString(stored.content());
+                    return switch (reference.modality()) {
+                        case IMAGE -> new io.github.kongweiguang.ja.ai.domain.model.ImageContent(
+                                base64, reference.mimeType());
+                        case PDF, TEXT_DOCUMENT ->
+                                new io.github.kongweiguang.ja.ai.domain.model.DocumentContent(
+                                        base64, reference.mimeType(), reference.fileName());
+                        default -> throw JaException.protocolError(
+                                "Unsupported stored attachment modality: " + reference.modality());
+                    };
+                },
+                turnPlanner,
+                contextContributors,
+                middlewares,
+                modelRouter,
+                budgetReserver,
+                null);
+    }
+
+    /** Returns the merged tool catalog reflecting the latest atomic extension snapshot. */
     public ToolCatalog tools() {
-        return tools;
+        return extensionRegistry.currentToolCatalog(baseTools);
+    }
+
+    /** Returns the immutable base tool catalog containing local and built-in tools. */
+    public ToolCatalog baseTools() {
+        return baseTools;
     }
 
     /**
      * Returns the run-scoped effective tool definitions after applying the sub-run allowlist.
      *
-     * <p>Child runs ({@code depth > 0}) only see business tools permitted by
-     * {@link SubRunPolicy#isToolAllowed(String)}; top-level runs see the full catalog. The synthetic
-     * structured-output tool is governed separately by the active output contract and is never
-     * filtered here.
-     *
-     * @param depth sub-run nesting depth of the requesting run
-     * @return immutable tool definitions visible to a run at the given depth
+     * <p>Child runs ({@code depth > 0}) only see tools allowed by {@link SubRunPolicy}; top-level
+     * runs see the full merged catalog snapshot captured once for the request.
      */
-    public List<io.github.kongweiguang.ja.ai.domain.model.ToolDefinition> effectiveToolDefinitions(int depth) {
+    public List<ToolDefinition> effectiveToolDefinitions(int depth) {
+        ToolCatalog snapshot = tools();
         if (depth <= 0) {
-            return tools.definitions();
+            return snapshot.definitions();
         }
         SubRunPolicy policy = subRunPolicy;
-        return tools.tools().stream()
+        return snapshot.tools().stream()
                 .filter(tool -> policy.isToolAllowed(tool.definition().name()))
                 .map(AgentTool::definition)
                 .toList();
     }
 
-    /**
-     * Returns whether a tool name is permitted for a run at the given sub-run depth.
-     *
-     * <p>Used at preflight and dispatch boundaries to enforce the child tool allowlist even when
-     * a provider hallucinates a call for a tool omitted from the request schema.
-     */
+    /** Returns whether {@code toolName} is permitted for a run at the given sub-run depth. */
     public boolean isToolAllowedForDepth(String toolName, int depth) {
         if (depth <= 0) {
             return true;
@@ -333,9 +742,42 @@ public final class AgentRuntime implements AutoCloseable {
         return subRunPolicy.isToolAllowed(toolName);
     }
 
+    /** Returns the atomic extension registry backing dynamic catalog refreshes and cleanup. */
+    public ExtensionRegistry extensionRegistry() {
+        return extensionRegistry;
+    }
+
     /** Returns registered extensions in composition order. */
     public List<AgentExtension> extensions() {
-        return extensions;
+        return extensionRegistry.extensions();
+    }
+
+    /** Returns the immutable framework-neutral settings snapshot, when configured. */
+    public RuntimeSettings settings() {
+        return settings;
+    }
+
+    /** Returns the immutable registered profile map keyed by profile identifier. */
+    public Map<String, RunProfile> profiles() {
+        return profiles;
+    }
+
+    /** Returns the identifier of the default profile used when a run omits {@code profileId}. */
+    public String defaultProfileId() {
+        return defaultProfileId;
+    }
+
+    /** Returns the default registered {@link RunProfile}. */
+    public RunProfile defaultProfile() {
+        return profiles.get(defaultProfileId);
+    }
+
+    /** Resolves a registered {@link RunProfile} by identifier. */
+    public Optional<RunProfile> findProfile(String profileId) {
+        if (profileId == null || profileId.isBlank()) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(profiles.get(profileId));
     }
 
     /** Returns the default model route. */
@@ -348,7 +790,7 @@ public final class AgentRuntime implements AutoCloseable {
         return providerRegistry;
     }
 
-    /** Returns the credential port used by the default composition. */
+    /** Returns the credential resolution port. */
     public CredentialResolver credentialResolver() {
         return credentialResolver;
     }
@@ -358,9 +800,14 @@ public final class AgentRuntime implements AutoCloseable {
         return systemPrompt;
     }
 
-    /** Returns ordered named prompt sections. */
+    /** Returns merged named prompt sections reflecting the latest atomic extension snapshot. */
     public List<PromptSection> promptSections() {
-        return promptSections;
+        return extensionRegistry.currentPromptSections(basePromptSections);
+    }
+
+    /** Returns immutable base prompt sections registered directly on the runtime builder. */
+    public List<PromptSection> basePromptSections() {
+        return basePromptSections;
     }
 
     /** Returns the stably sorted middleware chain. */
@@ -368,14 +815,54 @@ public final class AgentRuntime implements AutoCloseable {
         return middlewares;
     }
 
-    /** Returns guardrails in registration order. */
+    /** Returns preflight guardrails in registration order. */
     public List<ToolGuardrail> guardrails() {
         return guardrails;
     }
 
-    /** Returns the session storage port. */
-    public SessionStore sessionStore() {
-        return sessionStore;
+    /** Returns registered dynamic context contributors in registration order. */
+    public List<ContextContributor> contextContributors() {
+        return contextContributors;
+    }
+
+    /** Returns the optional per-turn planning hook. */
+    public Optional<TurnPlanner> turnPlanner() {
+        return Optional.ofNullable(turnPlanner);
+    }
+
+    /** Returns the configured model router. */
+    public ModelRouter modelRouter() {
+        return modelRouter;
+    }
+
+    /** Returns the configured cost estimator. */
+    public CostEstimator costEstimator() {
+        return costEstimator;
+    }
+
+    /** Returns the framework-neutral execution trace propagation bridge. */
+    public ExecutionTraceBridge traceBridge() {
+        return traceBridge;
+    }
+
+    /** Returns the unified durable agent store implementing all five persistence ports. */
+    public AgentStore store() {
+        return store;
+    }
+
+    /** Returns the transient live event channel backing real-time streaming subscribers. */
+    public LiveEventChannel liveEventChannel() {
+        return liveEventChannel;
+    }
+
+    /** Returns the shared redacted wire codec reused directly by Spring and Solon starters. */
+    public AgentEventWireCodec wireCodec() {
+        return wireCodec;
+    }
+
+    /** Returns the shared dual-cursor event delivery engine reused by Spring and Solon starters. */
+    public EventDelivery eventDelivery() {
+        return eventDelivery;
     }
 
     /** Returns the context budget. */
@@ -383,17 +870,17 @@ public final class AgentRuntime implements AutoCloseable {
         return contextBudget;
     }
 
-    /** Returns the unified context-management policy derived from or replacing the budget. */
+    /** Returns the unified context-management policy. */
     public ContextPolicy contextPolicy() {
         return contextPolicy;
     }
 
-    /** Returns the configured token estimator used for context budgeting and compaction. */
+    /** Returns the configured token estimator. */
     public TokenEstimator tokenEstimator() {
         return tokenEstimator;
     }
 
-    /** Returns the optional explicit model output token cap, or null when left to the provider. */
+    /** Returns the optional explicit model output token cap. */
     public Integer maxTokens() {
         return maxTokens;
     }
@@ -403,17 +890,42 @@ public final class AgentRuntime implements AutoCloseable {
         return compactionStrategy;
     }
 
-    /** Returns the global tool execution mode. */
-    public ToolExecutionMode toolExecutionMode() {
-        return toolExecutionMode;
+    /** Returns the default cumulative run budget. */
+    public RunBudget defaultBudget() {
+        return defaultBudget;
     }
 
-    /** Returns the inner-loop queue drain mode. */
+    /** Returns the default tool execution policy. */
+    public ToolExecutionPolicy toolExecutionPolicy() {
+        return toolExecutionPolicy;
+    }
+
+    /** Returns the default loop-guard policy. */
+    public LoopGuardPolicy loopGuardPolicy() {
+        return loopGuardPolicy;
+    }
+
+    /** Returns the default provider-neutral prompt-cache policy. */
+    public PromptCachePolicy promptCachePolicy() {
+        return promptCachePolicy;
+    }
+
+    /** Returns the execution concurrency admission policy. */
+    public ExecutionAdmissionPolicy admissionPolicy() {
+        return admissionPolicy;
+    }
+
+    /** Returns the runtime-scoped concurrency admission controller. */
+    public ExecutionAdmissionController admissionController() {
+        return admissionController;
+    }
+
+    /** Returns the inner-loop steering drain mode. */
     public QueueDrainMode steeringMode() {
         return steeringMode;
     }
 
-    /** Returns the outer-loop queue drain mode. */
+    /** Returns the outer-loop follow-up drain mode. */
     public QueueDrainMode followUpMode() {
         return followUpMode;
     }
@@ -423,7 +935,7 @@ public final class AgentRuntime implements AutoCloseable {
         return maxTurns;
     }
 
-    /** Returns the model-output protection strategy. */
+    /** Returns the tool output projection strategy. */
     public ToolOutputProjector toolOutputProjector() {
         return toolOutputProjector;
     }
@@ -433,39 +945,34 @@ public final class AgentRuntime implements AutoCloseable {
         return thinkingLevel;
     }
 
-    /** Returns the Schema validation port. */
+    /** Returns the JSON Schema validation port. */
     public JsonSchemaValidator schemaValidator() {
         return schemaValidator;
     }
 
-    /** Returns the frozen approval policy shared by suspension and resume validation. */
+    /** Returns the frozen approval policy. */
     public ApprovalPolicy approvalPolicy() {
         return approvalPolicy;
     }
 
-    /** Returns the server clock used for durable approval and entry timestamps. */
+    /** Returns the server clock used for durable timestamps and leases. */
     public Clock clock() {
         return clock;
     }
 
-    /** Returns the configured attachment limits used for request validation. */
+    /** Returns configured attachment limits. */
     public AttachmentLimits attachmentLimits() {
         return attachmentLimits;
     }
 
-    /** Returns the immutable registered structured-output contracts keyed by contract identity. */
+    /** Returns the attachment validation policy. */
+    public AttachmentPolicy attachmentPolicy() {
+        return attachmentPolicy;
+    }
+
+    /** Returns the immutable registered structured-output contracts. */
     public Map<String, OutputContract<?>> outputContracts() {
         return outputContracts;
-    }
-
-    /** Returns the frozen sub-run policy controlling depth, concurrency, and tool inheritance. */
-    public SubRunPolicy subRunPolicy() {
-        return subRunPolicy;
-    }
-
-    /** Returns whether the built-in delegation tools are exposed in the frozen tool catalog. */
-    public boolean subtaskToolEnabled() {
-        return subtaskToolEnabled;
     }
 
     /** Resolves one registered structured-output contract by its stable identity. */
@@ -476,9 +983,34 @@ public final class AgentRuntime implements AutoCloseable {
         return Optional.ofNullable(outputContracts.get(contractId));
     }
 
-    /** Returns the runtime-scoped approval coordinator. */
-    public ApprovalCoordinator approvalCoordinator() {
-        return approvalCoordinator;
+    /** Returns the frozen sub-run policy. */
+    public SubRunPolicy subRunPolicy() {
+        return subRunPolicy;
+    }
+
+    /** Returns whether the built-in {@code ask_user} tool is exposed. */
+    public boolean askUserToolEnabled() {
+        return askUserToolEnabled;
+    }
+
+    /** Returns whether the built-in subtask tools are exposed. */
+    public boolean subtaskToolEnabled() {
+        return subtaskToolEnabled;
+    }
+
+    /** Returns whether background recovery scanning starts automatically. */
+    public boolean autoRecovery() {
+        return autoRecovery;
+    }
+
+    /** Returns the configured recovery scan interval. */
+    public Duration recoveryInterval() {
+        return recoveryInterval;
+    }
+
+    /** Returns the maximum number of idle session facades retained in memory. */
+    public int maxCachedSessions() {
+        return maxCachedSessions;
     }
 
     /** Returns the runtime-scoped sub-run executor. */
@@ -486,95 +1018,410 @@ public final class AgentRuntime implements AutoCloseable {
         return subRunExecutor;
     }
 
-    /** Returns the attachment validation policy configured for this runtime. */
-    public AttachmentPolicy attachmentPolicy() {
-        return attachmentPolicy;
+    /** Returns the runtime-scoped suspension service. */
+    public SuspensionService suspensionService() {
+        return suspensionService;
     }
 
-    /** Returns the shared expiry scheduler scanning open sessions. */
-    public ApprovalExpiryScheduler expiryScheduler() {
-        return expiryScheduler;
+    /** Returns the single pre-claim recovery validator shared across all resume paths. */
+    public RecoveryValidator recoveryValidator() {
+        return recoveryValidator;
     }
 
-    /** Returns a snapshot of currently cached open session facades for expiry scanning. */
+    /** Returns the optional background recovery scanner (usable directly via {@code scanOnce()}). */
+    public RunRecoveryScanner recoveryScanner() {
+        return recoveryScanner;
+    }
+
+    /** Returns the shared preflight evaluator for tool batches. */
+    public ToolBatchPreflight toolBatchPreflight() {
+        return toolBatchPreflight;
+    }
+
+    /** Returns the shared tool batch executor. */
+    public ToolBatchExecutor toolBatchExecutor() {
+        return toolBatchExecutor;
+    }
+
+    /** Returns a snapshot of currently cached open session facades. */
     public List<AgentSession> cachedSessions() {
         return List.copyOf(sessions.values());
     }
 
-    /** Returns the finite shutdown deadline applied by runtime and session closure. */
+    /** Returns the finite shutdown deadline applied by runtime closure. */
     public Duration shutdownTimeout() {
         return shutdownTimeout;
     }
 
-    /** Returns the immutable identity uniquely distinguishing this runtime instance across a store. */
+    /** Returns the immutable identity uniquely distinguishing this runtime instance. */
     public String instanceId() {
         return instanceId;
     }
 
-    /** Returns the lease duration after which a remote owner's executing claim is considered orphaned. */
+    /** Returns the lease duration after which an unrenewed claim is considered orphaned. */
     public Duration executingClaimLease() {
         return executingClaimLease;
     }
 
-    /**
-     * Returns whether another runtime instance with this identity is currently open in this JVM.
-     *
-     * <p>Used by approval recovery to avoid marking a live peer runtime's executing batch as
-     * orphaned when both runtimes share one store inside the same process.
-     */
+    /** Returns whether another runtime instance with this identity is open in this JVM. */
     public static boolean isInstanceOpen(String ownerId) {
         return ownerId != null && OPEN_INSTANCES.contains(ownerId);
     }
 
-    /**
-     * Returns whether a runtime instance with this identity was explicitly closed in this JVM.
-     *
-     * <p>A closed owner is confirmed lost, so its executing claims may be transitioned to
-     * {@code OUTCOME_UNKNOWN} without waiting for the remote lease to elapse.
-     */
+    /** Returns whether a runtime instance with this identity was explicitly closed in this JVM. */
     public static boolean isInstanceClosed(String ownerId) {
         return ownerId != null && CLOSED_INSTANCES.contains(ownerId);
     }
 
     /**
-     * Aborts every session, waits only up to {@link #shutdownTimeout()}, then releases shared executors.
-     *
-     * <p>A worker which ignores cancellation cannot make runtime closure hang forever: the bounded wait
-     * logs a structured warning and forcibly shuts down the virtual-thread executors before returning.
+     * Closes the runtime using {@link #shutdownTimeout()} as the finite shutdown deadline.
      */
     @Override
     public void close() {
+        close(shutdownTimeout);
+    }
+
+    /**
+     * Stops recovery scanning, detaches cached sessions, shuts down shared executors, and closes
+     * {@code OWNED} extensions within a single finite deadline.
+     *
+     * <p>{@code BORROWED} extensions are left open so host containers remain in control of their
+     * lifecycle. Peer-instance loss is published only after local sessions finish shutting down.
+     */
+    public void close(Duration timeout) {
+        Objects.requireNonNull(timeout, "timeout");
+        if (timeout.isNegative()) {
+            throw JaException.invalidArgument("timeout cannot be negative");
+        }
         if (!closed.compareAndSet(false, true)) {
             return;
         }
+        long startNanos = System.nanoTime();
+        long budgetNanos = nanosSaturated(timeout);
         try {
-            expiryScheduler.close();
+            closeQuietly("recoveryScanner", recoveryScanner::close);
             List<AgentSession> openSessions = List.copyOf(sessions.values());
-            long startNanos = System.nanoTime();
-            long budgetNanos = nanosSaturated(shutdownTimeout);
             for (AgentSession session : openSessions) {
                 long elapsed = Math.max(0L, System.nanoTime() - startNanos);
                 long remaining = Math.max(0L, budgetNanos - elapsed);
-                session.closeForShutdown(Duration.ofNanos(remaining), "Runtime shutting down");
+                try {
+                    session.closeForShutdown(Duration.ofNanos(remaining), "Runtime shutting down");
+                } catch (RuntimeException error) {
+                    LOGGER.warn(
+                            "Failed closing session {} during shutdown: {}",
+                            session.key().sessionId(),
+                            safeMessage(error));
+                }
             }
             sessions.clear();
+            sessionAccessOrder.clear();
             executor.shutdownNow();
             toolExecutor.shutdownNow();
             awaitExecutorTermination("ja-run", executor, startNanos, budgetNanos);
             awaitExecutorTermination("ja-tool-invoke", toolExecutor, startNanos, budgetNanos);
+            closeQuietly("extensionRegistry", extensionRegistry::closeOwned);
         } finally {
-            // P1-01/P1-02: Only after every active session has finished shutting down do we
-            // publish owner loss so peers cannot orphan or steal still-closing execution work.
             OPEN_INSTANCES.remove(instanceId);
             CLOSED_INSTANCES.add(instanceId);
             trimClosedInstances();
         }
     }
 
+    /** Returns the unified 1.0 execution engine. */
+    RunEngine runEngine() {
+        return runEngine;
+    }
+
+    /** Returns the shared run executor. */
+    ExecutorService executor() {
+        return executor;
+    }
+
+    /** Returns the dedicated tool invocation executor. */
+    ExecutorService toolExecutor() {
+        return toolExecutor;
+    }
+
+    /** Builds the frozen base tool catalog containing local and enabled built-in tools. */
+    private static ToolCatalog buildFrozenBaseTools(Builder builder, AgentRuntime runtime) {
+        ToolCatalog catalog = builder.tools.copy();
+        if (builder.enableAskUserTool && catalog.find(AskUserTool.TOOL_NAME).isEmpty()) {
+            catalog.register(AskUserTool.instance());
+        }
+        if (builder.enableSubtaskTool) {
+            catalog.register(new DelegateSubtaskTool(
+                    runtime.subRunExecutor, runtime::resolveParentScope));
+            catalog.register(new GetSubtaskResultTool(runtime.subRunExecutor, runtime.store));
+            catalog.register(new WaitSubtasksTool(runtime.subRunExecutor, runtime.store));
+            catalog.register(new CancelSubtaskTool(runtime.subRunExecutor, runtime.store));
+        }
+        return catalog.freeze();
+    }
+
+    /** Builds the narrow runtime adapter keeping {@link DefaultSubRunExecutor} decoupled. */
+    private DefaultSubRunExecutor.SubRunRuntimeAdapter createSubRunAdapter() {
+        return new DefaultSubRunExecutor.SubRunRuntimeAdapter() {
+            @Override
+            public Optional<RunProfile> resolveProfile(String profileId) {
+                return findProfile(profileId);
+            }
+
+            @Override
+            public <T> CompletionStage<ChildRunResult<T>> startChildSessionRun(
+                    ChildRunAdmission admission,
+                    UserMessage taskMessage,
+                    RunProfileSnapshot effectiveProfile,
+                    OutputContract<T> output,
+                    CancellationTokenSource childCancellation) {
+                AgentSession childSession = openSession(admission.snapshot().key());
+                return childSession.startChildRun(
+                        admission, taskMessage, effectiveProfile, output, childCancellation);
+            }
+
+            @Override
+            public Optional<StoredRun> findRun(RunKey runKey) {
+                return store.findRun(runKey);
+            }
+
+            @Override
+            public void abortRun(RunKey runKey, String reason) {
+                AgentSession cached = sessions.get(runKey.sessionKey());
+                if (cached != null) {
+                    cached.abortRun(runKey.runId(), reason);
+                }
+            }
+        };
+    }
+
+    /** Resolves parent profile and depth for built-in delegation tools. */
+    private Optional<SubRunParentScope> resolveParentScope(RunKey parentRun) {
+        return store.findRun(parentRun)
+                .map(run -> new SubRunParentScope(run.profile(), run.subrunDepth()));
+    }
+
+    /** Validates, claims, and dispatches a run whose suspension batch transitioned to READY. */
+    private void onSuspensionReady(RunKey runKey) {
+        if (closed.get()) {
+            return;
+        }
+        Optional<StoredRun> storedRun = store.findRun(runKey);
+        if (storedRun.isEmpty()) {
+            return;
+        }
+        Optional<SessionSnapshot> session = store.find(runKey.sessionKey());
+        if (session.isEmpty()) {
+            return;
+        }
+        RunCheckpoint checkpoint = store.findCheckpoint(runKey).orElse(null);
+        SuspensionBatch openBatch = store.findOpen(runKey).orElse(null);
+        RecoveryValidationResult validation =
+                recoveryValidator.validate(storedRun.get(), checkpoint, session.get(), openBatch);
+        if (validation instanceof RecoveryValidationResult.Rejected rejected) {
+            logRecoveryRejection(runKey, rejected);
+            return;
+        }
+        Instant now = clock.instant();
+        Optional<ExecutionFence> claimed =
+                store.claim(runKey, instanceId, now, now.plus(executingClaimLease));
+        claimed.ifPresent(fence -> dispatchAdvance(runKey, fence));
+    }
+
+    /** Submits one fenced {@code RunEngine.advance} execution onto the virtual-thread executor. */
+    private void dispatchAdvance(RunKey runKey, ExecutionFence fence) {
+        if (closed.get()) {
+            return;
+        }
+        try {
+            AgentSession session = openSession(runKey.sessionKey());
+            session.advanceClaimedRun(runKey, fence);
+        } catch (RuntimeException error) {
+            LOGGER.warn(
+                    "Run advance failed for {}: {}",
+                    runKey,
+                    safeMessage(error));
+        }
+    }
+
+    /** Builds the decoupled collaborator bundle passed into each {@link AgentSession}. */
+    private AgentSession.SessionDependencies sessionDependencies() {
+        return new AgentSession.SessionDependencies(
+                store,
+                store,
+                store,
+                liveEventChannel,
+                suspensionService,
+                recoveryValidator,
+                subRunExecutor,
+                runEngine,
+                compactionStrategy,
+                contextPolicy,
+                tokenEstimator,
+                providerRegistry,
+                attachmentPolicy,
+                this::findProfile,
+                defaultProfile(),
+                this::findOutputContract,
+                this::tools,
+                systemPrompt,
+                basePromptSections,
+                extensionRegistry::currentPromptSections,
+                maxTokens,
+                middlewares,
+                executor,
+                clock,
+                instanceId,
+                executingClaimLease,
+                shutdownTimeout,
+                this::removeSession);
+    }
+
+    /** Logs pre-claim recovery rejections with sanitized diagnostics. */
+    private void logRecoveryRejection(
+            RunKey runKey, RecoveryValidationResult.Rejected rejected) {
+        LOGGER.debug(
+                "Skipping recovery for {}: code={}, terminal={}, reason={}",
+                runKey,
+                rejected.code(),
+                rejected.terminal(),
+                SensitiveDataSanitizer.sanitizeDiagnostic(rejected.reason(), MAX_DIAGNOSTIC_CHARS));
+    }
+
+    /** Checks whether a model route is resolvable by the configured provider registry. */
+    private boolean isModelRegistered(ModelRef modelRef) {
+        try {
+            providerRegistry.resolve(modelRef);
+            return true;
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    /** Validates one profile locally without invoking remote providers. */
+    private void validateProfile(
+            RunProfile profile,
+            Set<String> availableTools,
+            List<ValidationIssue> issues) {
+        String prefix = "profiles." + profile.id();
+        validateModel(profile.defaultModel(), prefix + ".defaultModel", issues);
+        for (int index = 0; index < profile.candidateModels().size(); index++) {
+            ModelRef candidate = profile.candidateModels().get(index);
+            if (!candidate.equals(profile.defaultModel())) {
+                validateModel(candidate, prefix + ".candidateModels[" + index + "]", issues);
+            }
+        }
+        if (profile.defaultOutputContractId() != null
+                && !outputContracts.containsKey(profile.defaultOutputContractId())) {
+            issues.add(ValidationIssue.error(
+                    "OUTPUT_CONTRACT_NOT_FOUND",
+                    prefix + ".defaultOutputContractId",
+                    "Output contract '" + profile.defaultOutputContractId() + "' is not registered",
+                    "Register the contract via outputContract(...) or clear defaultOutputContractId"));
+        }
+        for (String toolName : profile.allowedTools()) {
+            if (!availableTools.contains(toolName)) {
+                issues.add(ValidationIssue.warning(
+                        "UNKNOWN_ALLOWED_TOOL",
+                        prefix + ".allowedTools",
+                        "Allowed tool '" + toolName + "' is not currently registered",
+                        "Register the tool or refresh the extension supplying it"));
+            }
+        }
+    }
+
+    /** Validates provider resolution and local credential availability for one model reference. */
+    private void validateModel(ModelRef modelRef, String field, List<ValidationIssue> issues) {
+        try {
+            providerRegistry.resolve(modelRef);
+        } catch (RuntimeException error) {
+            issues.add(ValidationIssue.error(
+                    "PROVIDER_NOT_FOUND",
+                    field,
+                    "No provider registered for api '" + modelRef.api() + "'",
+                    "Register a matching ModelProvider in providerRegistry"));
+        }
+        if (!ModelApi.MOCK.equals(modelRef.api())
+                && modelRef.credentialId() != null
+                && !modelRef.credentialId().isBlank()) {
+            Optional<String> secret = credentialResolver.resolve(modelRef.credentialId());
+            if (secret.isEmpty() || secret.get().isBlank()) {
+                issues.add(ValidationIssue.warning(
+                        "CREDENTIAL_MISSING",
+                        field + ".credentialId",
+                        "Credential '" + modelRef.credentialId() + "' is not resolved locally",
+                        "Provide the credential via environment or CredentialResolver"));
+            }
+        }
+    }
+
+    /** Records a redacted capability summary for one model route. */
+    private static void recordModelCapabilities(Map<String, String> target, ModelRef modelRef) {
+        String key = formatModelRef(modelRef);
+        if (target.containsKey(key)) {
+            return;
+        }
+        ModelCapabilities caps = modelRef.capabilities();
+        target.put(
+                key,
+                "tools=" + caps.tools()
+                        + ",nativeJsonSchema=" + caps.nativeJsonSchema()
+                        + ",nativeJsonSchemaWithTools=" + caps.nativeJsonSchemaWithTools()
+                        + ",namedToolChoice=" + caps.namedToolChoice()
+                        + ",modalities=" + caps.inputModalities());
+    }
+
+    /** Records the latest access sequence for LRU idle-session eviction. */
+    private void touchSession(SessionKey key) {
+        sessionAccessOrder.put(key, accessSequence.incrementAndGet());
+    }
+
     /**
-     * Waits briefly within the remaining shutdown budget for one executor to terminate and logs a
-     * structured warning when worker threads still have not exited, keeping closure observable.
+     * Evicts least-recently-used idle session facades when the cache exceeds
+     * {@link #maxCachedSessions()}, leaving active, suspended, unknown, or compacting sessions pinned.
      */
+    private void evictIdleSessionsIfNeeded(SessionKey protectedKey) {
+        if (sessions.size() <= maxCachedSessions) {
+            return;
+        }
+        List<AgentSession> evicted = new ArrayList<>();
+        synchronized (evictionLock) {
+            int excess = sessions.size() - maxCachedSessions;
+            if (excess <= 0) {
+                return;
+            }
+            List<Map.Entry<SessionKey, AgentSession>> candidates = new ArrayList<>(sessions.entrySet());
+            candidates.sort(Comparator.comparingLong(
+                    entry -> sessionAccessOrder.getOrDefault(entry.getKey(), 0L)));
+            for (Map.Entry<SessionKey, AgentSession> entry : candidates) {
+                if (excess <= 0) {
+                    break;
+                }
+                SessionKey candidateKey = entry.getKey();
+                if (candidateKey.equals(protectedKey)) {
+                    continue;
+                }
+                AgentSession candidate = entry.getValue();
+                if (!candidate.isIdle()) {
+                    continue;
+                }
+                if (sessions.remove(candidateKey, candidate)) {
+                    sessionAccessOrder.remove(candidateKey);
+                    evicted.add(candidate);
+                    excess--;
+                }
+            }
+        }
+        for (AgentSession session : evicted) {
+            closeQuietly("evictedSession:" + session.key().sessionId(), session::close);
+        }
+    }
+
+    /** Removes a closed facade without affecting durable store state. */
+    private void removeSession(AgentSession session) {
+        sessions.remove(session.key(), session);
+        sessionAccessOrder.remove(session.key());
+    }
+
+    /** Waits briefly within the remaining shutdown budget for an executor to terminate. */
     private static void awaitExecutorTermination(
             String executorName, ExecutorService service, long startNanos, long budgetNanos) {
         long elapsed = Math.max(0L, System.nanoTime() - startNanos);
@@ -603,32 +1450,21 @@ public final class AgentRuntime implements AutoCloseable {
         }
     }
 
-    /** Reports currently active worker threads when the executor exposes a thread pool. */
+    /** Reports active worker threads when the executor exposes a thread pool. */
     private static int activeExecutorThreads(ExecutorService service) {
         return service instanceof ThreadPoolExecutor pool ? pool.getActiveCount() : -1;
     }
 
-    /** Returns the internal loop factory used by session facades. */
-    AgentLoop loop() {
-        return loop;
+    /** Executes one cleanup step while isolating runtime exceptions so shutdown always proceeds. */
+    private static void closeQuietly(String label, Runnable action) {
+        try {
+            action.run();
+        } catch (RuntimeException error) {
+            LOGGER.warn("Failed closing {} during runtime shutdown: {}", label, safeMessage(error));
+        }
     }
 
-    /** Returns the shared run executor. */
-    ExecutorService executor() {
-        return executor;
-    }
-
-    /** Returns the separate invocation executor so synchronous tools cannot block cancellation waiters. */
-    ExecutorService toolExecutor() {
-        return toolExecutor;
-    }
-
-    /** Removes a closed facade without affecting the durable store. */
-    private void removeSession(AgentSession session) {
-        sessions.remove(session.key(), session);
-    }
-
-    /** Converts a timeout to nanos with saturation for very large caller-configured durations. */
+    /** Converts a duration to nanoseconds with saturation for very large caller timeouts. */
     private static long nanosSaturated(Duration timeout) {
         try {
             return timeout.toNanos();
@@ -637,10 +1473,7 @@ public final class AgentRuntime implements AutoCloseable {
         }
     }
 
-    /**
-     * Bounds the closed-instance registry so long-running processes do not accumulate unbounded
-     * identity strings; the oldest entries are dropped once the cap is exceeded.
-     */
+    /** Bounds the closed-instance registry so long-running processes do not leak ids. */
     private static void trimClosedInstances() {
         while (CLOSED_INSTANCES.size() > MAX_CLOSED_INSTANCES) {
             var iterator = CLOSED_INSTANCES.iterator();
@@ -653,17 +1486,17 @@ public final class AgentRuntime implements AutoCloseable {
         }
     }
 
-    /** Rejects new work after runtime closure. */
+    /** Rejects new operations after runtime closure. */
     private void ensureOpen() {
         if (closed.get()) {
             throw JaException.invalidArgument("Agent runtime is closed");
         }
     }
 
-    /** Validates unique section names and stably sorts by ascending order. */
+    /** Validates unique section names and stably sorts by {@code (order, name)}. */
     private static List<PromptSection> sortedPromptSections(List<PromptSection> sections) {
         List<PromptSection> sorted = new ArrayList<>(sections);
-        sorted.sort(Comparator.comparingInt(PromptSection::order));
+        sorted.sort(Comparator.comparingInt(PromptSection::order).thenComparing(PromptSection::name));
         Set<String> names = new HashSet<>();
         for (PromptSection section : sorted) {
             if (!names.add(section.name())) {
@@ -673,54 +1506,148 @@ public final class AgentRuntime implements AutoCloseable {
         return List.copyOf(sorted);
     }
 
-    /** Uses Java's stable list sort to preserve registration order for equal middleware orders. */
+    /** Stably sorts middleware by ascending order while preserving registration order on ties. */
     private static List<AgentMiddleware> sortedMiddlewares(List<AgentMiddleware> middlewares) {
         List<AgentMiddleware> sorted = new ArrayList<>(middlewares);
         sorted.sort(Comparator.comparingInt(AgentMiddleware::order));
         return List.copyOf(sorted);
     }
 
+    /** Formats a model reference without endpoint secrets. */
+    private static String formatModelRef(ModelRef modelRef) {
+        return modelRef.provider() + ":" + modelRef.api() + ":" + modelRef.model();
+    }
+
+    /** Returns lowercase hexadecimal SHA-256 digest of UTF-8 input. */
+    private static String sha256Hex(String material) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            return HexFormat.of().formatHex(digest.digest(material.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException error) {
+            throw JaException.internalError("SHA-256 is unavailable", error);
+        }
+    }
+
+    /** Sanitizes throwable diagnostics before logging or reporting in validation issues. */
+    private static String safeMessage(Throwable error) {
+        String raw = error.getMessage() == null || error.getMessage().isBlank()
+                ? error.getClass().getSimpleName()
+                : error.getMessage();
+        return SensitiveDataSanitizer.sanitizeDiagnostic(raw, MAX_DIAGNOSTIC_CHARS);
+    }
+
+    /** Internal result of normalizing builder profiles, default model, and settings credentials. */
+    private record ProfileResolution(
+            Map<String, RunProfile> profiles,
+            String defaultProfileId,
+            ModelRef defaultModel,
+            CredentialResolver credentialResolver) {
+    }
+
     /**
-     * Mutable composition builder which becomes immutable after {@link #build()}.
+     * Mutable composition builder producing an immutable {@link AgentRuntime}.
      *
      * @author kongweiguang
      */
     public static final class Builder {
+        private RuntimeSettings settings;
         private ModelRef model;
         private ProviderRegistry providerRegistry;
         private CredentialResolver credentialResolver = Credentials.fromEnvironment();
+        private boolean customCredentialResolver;
         private String systemPrompt = "";
         private final List<PromptSection> promptSections = new ArrayList<>();
+        private final Map<String, RunProfile> profiles = new LinkedHashMap<>();
+        private String defaultProfileId;
         private final ToolCatalog tools = new ToolCatalog();
         private final List<AgentMiddleware> middlewares = new ArrayList<>();
         private final List<ToolGuardrail> guardrails = new ArrayList<>();
+        private final List<ContextContributor> contextContributors = new ArrayList<>();
+        private TurnPlanner turnPlanner;
+        private ModelRouter modelRouter;
+        private CostEstimator costEstimator;
+        private ExecutionTraceBridge traceBridge;
         private final List<AgentExtension> extensions = new ArrayList<>();
         private final Set<String> extensionIds = new HashSet<>();
-        private SessionStore sessionStore = new InMemorySessionStore();
+        private AgentStore store = new InMemorySessionStore();
+        private LiveEventChannel liveEventChannel;
         private ContextBudget contextBudget = ContextBudget.defaults();
         private ContextPolicy contextPolicy;
         private TokenEstimator tokenEstimator = new DefaultTokenEstimator();
         private Integer maxTokens;
         private CompactionStrategy compactionStrategy = new DefaultCompactionStrategy();
-        private ToolExecutionMode toolExecutionMode = ToolExecutionMode.PARALLEL;
+        private RunBudget defaultBudget = RunBudget.unlimited();
+        private ToolExecutionPolicy toolExecutionPolicy = ToolExecutionPolicy.defaults();
+        private LoopGuardPolicy loopGuardPolicy = LoopGuardPolicy.defaults();
+        private PromptCachePolicy promptCachePolicy = PromptCachePolicy.off();
+        private ExecutionAdmissionPolicy admissionPolicy = ExecutionAdmissionPolicy.defaults();
         private QueueDrainMode steeringMode = QueueDrainMode.ONE_AT_A_TIME;
         private QueueDrainMode followUpMode = QueueDrainMode.ONE_AT_A_TIME;
         private int maxTurns = Integer.MAX_VALUE;
         private ToolOutputProjector toolOutputProjector = new DefaultToolOutputProjector();
         private ThinkingLevel thinkingLevel = ThinkingLevel.OFF;
         private JsonSchemaValidator schemaValidator = new NetworkntJsonSchemaValidator();
-        private Duration shutdownTimeout = Duration.ofSeconds(5);
+        private Duration shutdownTimeout = Duration.ofSeconds(5L);
         private ApprovalPolicy approvalPolicy = ApprovalPolicy.defaults();
         private Clock clock = Clock.systemUTC();
         private AttachmentLimits attachmentLimits = AttachmentLimits.defaults();
         private final Map<String, OutputContract<?>> outputContracts = new LinkedHashMap<>();
         private SubRunPolicy subRunPolicy = SubRunPolicy.defaults();
+        private boolean enableAskUserTool = true;
         private boolean enableSubtaskTool;
+        private boolean autoRecovery;
+        private Duration recoveryInterval = DEFAULT_RECOVERY_INTERVAL;
+        private int maxCachedSessions = DEFAULT_MAX_CACHED_SESSIONS;
         private String instanceId;
-        private Duration executingClaimLease = Duration.ofMinutes(5);
+        private Duration executingClaimLease = Duration.ofMinutes(5L);
 
-        /** Creates an empty builder. */
+        /** Creates an empty builder with local deterministic defaults. */
         private Builder() {
+        }
+
+        /**
+         * Applies a validated {@link RuntimeSettings} snapshot onto this builder.
+         *
+         * <p>Starters bind Spring or Solon properties into {@link RuntimeSettings} first, then call
+         * this method once before applying explicit bean overrides.
+         */
+        public Builder settings(RuntimeSettings value) {
+            settings = Objects.requireNonNull(value, "settings");
+            if (value.systemPrompt() != null) {
+                systemPrompt = value.systemPrompt();
+            }
+            thinkingLevel = value.thinkingLevel();
+            maxTokens = value.maxTokens();
+            maxTurns = value.maxTurns();
+            contextBudget = value.contextBudget();
+            contextPolicy = value.contextPolicy();
+            defaultBudget = value.runBudget();
+            toolExecutionPolicy = value.toolExecutionPolicy();
+            loopGuardPolicy = value.loopGuardPolicy();
+            promptCachePolicy = value.promptCachePolicy();
+            admissionPolicy = value.admissionPolicy();
+            shutdownTimeout = value.shutdownTimeout();
+            executingClaimLease = value.executingClaimLease();
+            return this;
+        }
+
+        /** Registers a server-owned {@link RunProfile} by its unique identifier. */
+        public Builder profile(RunProfile value) {
+            Objects.requireNonNull(value, "profile");
+            if (profiles.containsKey(value.id())) {
+                throw JaException.invalidArgument("Duplicate profile id: " + value.id());
+            }
+            profiles.put(value.id(), value);
+            return this;
+        }
+
+        /** Selects which registered profile serves as the default for runs omitting {@code profileId}. */
+        public Builder defaultProfile(String profileId) {
+            if (profileId == null || profileId.isBlank()) {
+                throw JaException.invalidArgument("defaultProfile cannot be blank");
+            }
+            defaultProfileId = profileId.strip();
+            return this;
         }
 
         /** Sets the default model route. */
@@ -729,7 +1656,7 @@ public final class AgentRuntime implements AutoCloseable {
             return this;
         }
 
-        /** Sets an explicit provider registry, bypassing default provider construction. */
+        /** Sets an explicit provider registry, bypassing default provider discovery. */
         public Builder providerRegistry(ProviderRegistry value) {
             providerRegistry = Objects.requireNonNull(value, "providerRegistry");
             return this;
@@ -738,10 +1665,11 @@ public final class AgentRuntime implements AutoCloseable {
         /** Sets the credential resolution port used by default providers. */
         public Builder credentialResolver(CredentialResolver value) {
             credentialResolver = Objects.requireNonNull(value, "credentialResolver");
+            customCredentialResolver = true;
             return this;
         }
 
-        /** Sets the base system prompt without replacing extension sections. */
+        /** Sets the base system prompt without replacing extension prompt sections. */
         public Builder systemPrompt(String value) {
             systemPrompt = Objects.requireNonNull(value, "systemPrompt");
             return this;
@@ -766,9 +1694,24 @@ public final class AgentRuntime implements AutoCloseable {
             return this;
         }
 
-        /** Scans and registers all annotated methods on an object. */
+        /** Scans and registers all {@code @JaTool}-annotated methods on an object. */
         public Builder toolsFromObject(Object bean) {
             tools.registerObject(bean);
+            return this;
+        }
+
+        /**
+         * Registers a dynamic extension whose snapshot tools and prompt sections are managed
+         * atomically by {@link ExtensionRegistry} rather than copied statically at build time.
+         */
+        public Builder extension(AgentExtension value) {
+            Objects.requireNonNull(value, "extension");
+            var snapshot = Objects.requireNonNull(value.snapshot(), "extension snapshot");
+            String id = snapshot.extensionId();
+            if (!extensionIds.add(id)) {
+                throw JaException.invalidArgument("Duplicate extension id: " + id);
+            }
+            extensions.add(value);
             return this;
         }
 
@@ -784,35 +1727,79 @@ public final class AgentRuntime implements AutoCloseable {
             return this;
         }
 
-        /** Adds an extension and all of its contributed capabilities exactly once. */
-        public Builder extension(AgentExtension value) {
-            Objects.requireNonNull(value, "extension");
-            if (value.id() == null || value.id().isBlank() || !extensionIds.add(value.id())) {
-                throw JaException.invalidArgument("Duplicate or blank extension id: " + value.id());
-            }
-            extensions.add(value);
-            tools.registerAll(Objects.requireNonNull(value.tools(), "extension tools"));
-            middlewares.addAll(Objects.requireNonNull(value.middlewares(), "extension middlewares"));
-            guardrails.addAll(Objects.requireNonNull(value.guardrails(), "extension guardrails"));
-            promptSections.addAll(Objects.requireNonNull(value.promptSections(), "extension prompt sections"));
+        /** Registers a dynamic token-budgeted context contributor. */
+        public Builder contextContributor(ContextContributor value) {
+            contextContributors.add(Objects.requireNonNull(value, "contextContributor"));
             return this;
         }
 
-        /** Sets the versioned session storage port. */
-        public Builder sessionStore(SessionStore value) {
-            sessionStore = Objects.requireNonNull(value, "sessionStore");
+        /** Sets the optional per-turn planning hook constrained by frozen run profiles. */
+        public Builder turnPlanner(TurnPlanner value) {
+            turnPlanner = Objects.requireNonNull(value, "turnPlanner");
             return this;
         }
 
-        /** Sets the complete compaction policy derived from the supplied budget. */
-        public Builder compaction(ContextBudget budget, CompactionStrategy strategy) {
-            contextBudget = Objects.requireNonNull(budget, "contextBudget");
-            contextPolicy = ContextPolicy.fromBudget(contextBudget);
-            compactionStrategy = Objects.requireNonNull(strategy, "compactionStrategy");
+        /** Sets the model router ordering candidate fallback models. */
+        public Builder modelRouter(ModelRouter value) {
+            modelRouter = Objects.requireNonNull(value, "modelRouter");
             return this;
         }
 
-        /** Sets an explicit context policy and compaction strategy. */
+        /** Sets the cost estimator used for monetary budget accounting. */
+        public Builder costEstimator(CostEstimator value) {
+            costEstimator = Objects.requireNonNull(value, "costEstimator");
+            return this;
+        }
+
+        /** Sets the framework-neutral trace propagation bridge. */
+        public Builder traceBridge(ExecutionTraceBridge value) {
+            traceBridge = Objects.requireNonNull(value, "traceBridge");
+            return this;
+        }
+
+        /** Sets the unified durable {@link AgentStore} implementing all five storage ports. */
+        public Builder store(AgentStore value) {
+            store = Objects.requireNonNull(value, "store");
+            return this;
+        }
+
+        /** Sets the transient live event channel backing real-time streaming delivery. */
+        public Builder liveEventChannel(LiveEventChannel value) {
+            liveEventChannel = Objects.requireNonNull(value, "liveEventChannel");
+            return this;
+        }
+
+        /** Sets the default cumulative run budget. */
+        public Builder budget(RunBudget value) {
+            defaultBudget = Objects.requireNonNull(value, "budget");
+            return this;
+        }
+
+        /** Sets the default tool execution timeout, concurrency, and replay policy. */
+        public Builder toolExecutionPolicy(ToolExecutionPolicy value) {
+            toolExecutionPolicy = Objects.requireNonNull(value, "toolExecutionPolicy");
+            return this;
+        }
+
+        /** Sets the default loop-detection policy. */
+        public Builder loopGuardPolicy(LoopGuardPolicy value) {
+            loopGuardPolicy = Objects.requireNonNull(value, "loopGuardPolicy");
+            return this;
+        }
+
+        /** Sets the default provider-neutral prompt-cache policy. */
+        public Builder promptCachePolicy(PromptCachePolicy value) {
+            promptCachePolicy = Objects.requireNonNull(value, "promptCachePolicy");
+            return this;
+        }
+
+        /** Sets the concurrency admission policy governing runs and tool invocations. */
+        public Builder admissionPolicy(ExecutionAdmissionPolicy value) {
+            admissionPolicy = Objects.requireNonNull(value, "admissionPolicy");
+            return this;
+        }
+
+        /** Sets the explicit context policy and compaction strategy. */
         public Builder compaction(ContextPolicy policy, CompactionStrategy strategy) {
             contextPolicy = Objects.requireNonNull(policy, "contextPolicy");
             contextBudget = policy.budget();
@@ -820,103 +1807,19 @@ public final class AgentRuntime implements AutoCloseable {
             return this;
         }
 
-        /** Sets the token estimator used for request budgeting and compaction decisions. */
-        public Builder tokenEstimator(TokenEstimator value) {
-            tokenEstimator = Objects.requireNonNull(value, "tokenEstimator");
-            return this;
-        }
-
-        /**
-         * Sets an explicit model output token cap forwarded to providers; distinct from
-         * {@link ContextBudget#outputReserveTokens()}, which only reserves context budget.
-         */
-        public Builder maxTokens(Integer value) {
-            if (value != null && value <= 0) {
-                throw JaException.invalidArgument("maxTokens must be positive");
-            }
-            maxTokens = value;
-            return this;
-        }
-
-        /** Sets the global parallel/sequential tool policy. */
-        public Builder toolExecutionMode(ToolExecutionMode value) {
-            toolExecutionMode = Objects.requireNonNull(value, "toolExecutionMode");
-            return this;
-        }
-
-        /** Sets the inner-loop steering drain policy. */
-        public Builder steeringMode(QueueDrainMode value) {
-            steeringMode = Objects.requireNonNull(value, "steeringMode");
-            return this;
-        }
-
-        /** Sets the outer-loop follow-up drain policy. */
-        public Builder followUpMode(QueueDrainMode value) {
-            followUpMode = Objects.requireNonNull(value, "followUpMode");
-            return this;
-        }
-
-        /** Sets an explicit fail-fast circuit breaker; the default does not impose a practical turn cap. */
-        public Builder maxTurns(int value) {
-            if (value <= 0) {
-                throw JaException.invalidArgument("maxTurns must be positive");
-            }
-            maxTurns = value;
-            return this;
-        }
-
-        /** Sets the tool output projection strategy. */
-        public Builder toolOutputProjector(ToolOutputProjector value) {
-            toolOutputProjector = Objects.requireNonNull(value, "toolOutputProjector");
-            return this;
-        }
-
-        /** Sets the default reasoning level. */
-        public Builder thinkingLevel(ThinkingLevel value) {
-            thinkingLevel = Objects.requireNonNull(value, "thinkingLevel");
-            return this;
-        }
-
-        /** Sets the replaceable JSON Schema validator port. */
-        public Builder schemaValidator(JsonSchemaValidator value) {
-            schemaValidator = Objects.requireNonNull(value, "schemaValidator");
-            return this;
-        }
-
-        /** Sets the finite shutdown deadline applied by session and runtime closure. */
-        public Builder shutdownTimeout(Duration value) {
-            Objects.requireNonNull(value, "shutdownTimeout");
-            if (value.isNegative()) {
-                throw JaException.invalidArgument("shutdownTimeout cannot be negative");
-            }
-            shutdownTimeout = value;
-            return this;
-        }
-
-        /** Sets the approval lifetime, argument projection, and policy revision. */
+        /** Sets the approval timeout, argument projection, and policy revision. */
         public Builder approvalPolicy(ApprovalPolicy policy) {
             approvalPolicy = Objects.requireNonNull(policy, "approvalPolicy");
             return this;
         }
 
-        /** Sets the server clock used for durable entry and approval timestamps. */
-        public Builder clock(Clock value) {
-            clock = Objects.requireNonNull(value, "clock");
+        /** Sets the child-run depth, concurrency, inheritance, and tool allow-list policy. */
+        public Builder subRunPolicy(SubRunPolicy policy) {
+            subRunPolicy = Objects.requireNonNull(policy, "subRunPolicy");
             return this;
         }
 
-        /** Sets the attachment byte and count budget enforced before model requests. */
-        public Builder attachmentLimits(AttachmentLimits limits) {
-            attachmentLimits = Objects.requireNonNull(limits, "attachmentLimits");
-            return this;
-        }
-
-        /**
-         * Registers one structured-output contract by its stable identity.
-         *
-         * <p>Re-registering the same shape fingerprint is an idempotent no-op; reusing an identity with
-         * a different result type or schema is rejected so persisted runs cannot bind the wrong type.
-         */
+        /** Registers one structured-output contract by its stable identity. */
         public Builder outputContract(OutputContract<?> contract) {
             Objects.requireNonNull(contract, "outputContract");
             OutputContract<?> existing = outputContracts.get(contract.id());
@@ -932,36 +1835,54 @@ public final class AgentRuntime implements AutoCloseable {
             return this;
         }
 
-        /** Sets the child-run depth, concurrency, inheritance, and tool allow-list policy. */
-        public Builder subRunPolicy(SubRunPolicy policy) {
-            subRunPolicy = Objects.requireNonNull(policy, "subRunPolicy");
-            return this;
-        }
-
-        /** Enables the built-in delegate_subtask and get_subtask_result tools when true. */
+        /** Enables the built-in delegation, result, wait, and cancel subtask tools when true. */
         public Builder enableSubtaskTool(boolean enabled) {
             enableSubtaskTool = enabled;
             return this;
         }
 
-        /**
-         * Sets an explicit stable identity for this runtime instance used in durable claim ownership.
-         *
-         * <p>When unset, a random {@code rt-<uuid>} identity is generated at build time. Supplying a
-         * stable identity allows operators to correlate claims across restarts in logs and stores.
-         */
-        public Builder instanceId(String value) {
-            if (value != null && value.isBlank()) {
-                throw JaException.invalidArgument("instanceId cannot be blank");
-            }
-            instanceId = value;
+        /** Enables the built-in interactive {@code ask_user} tool (enabled by default). */
+        public Builder enableAskUserTool(boolean enabled) {
+            enableAskUserTool = enabled;
             return this;
         }
 
-        /**
-         * Sets the lease after which an executing claim owned by an unknown remote runtime is
-         * considered orphaned and may be transitioned to {@code OUTCOME_UNKNOWN}.
-         */
+        /** Enables automatic periodic background recovery scanning on build. */
+        public Builder autoRecovery(boolean enabled) {
+            autoRecovery = enabled;
+            return this;
+        }
+
+        /** Sets the positive sweep interval used by the background recovery scanner. */
+        public Builder recoveryInterval(Duration value) {
+            Objects.requireNonNull(value, "recoveryInterval");
+            if (value.isZero() || value.isNegative()) {
+                throw JaException.invalidArgument("recoveryInterval must be positive");
+            }
+            recoveryInterval = value;
+            return this;
+        }
+
+        /** Sets the maximum number of idle session facades retained in memory. */
+        public Builder maxCachedSessions(int value) {
+            if (value <= 0) {
+                throw JaException.invalidArgument("maxCachedSessions must be positive");
+            }
+            maxCachedSessions = value;
+            return this;
+        }
+
+        /** Sets the finite shutdown deadline applied by runtime closure. */
+        public Builder shutdownTimeout(Duration value) {
+            Objects.requireNonNull(value, "shutdownTimeout");
+            if (value.isNegative()) {
+                throw JaException.invalidArgument("shutdownTimeout cannot be negative");
+            }
+            shutdownTimeout = value;
+            return this;
+        }
+
+        /** Sets the positive lease duration for active execution claims. */
         public Builder executingClaimLease(Duration value) {
             Objects.requireNonNull(value, "executingClaimLease");
             if (value.isNegative() || value.isZero()) {
@@ -971,18 +1892,215 @@ public final class AgentRuntime implements AutoCloseable {
             return this;
         }
 
-        /** Validates required state, rejects reserved tool names, and builds an immutable runtime. */
-        public AgentRuntime build() {
-            if (model == null) {
-                throw JaException.invalidArgument("model is required");
+        /** Sets an explicit stable identity for this runtime instance. */
+        public Builder instanceId(String value) {
+            if (value != null && value.isBlank()) {
+                throw JaException.invalidArgument("instanceId cannot be blank");
             }
+            instanceId = value;
+            return this;
+        }
+
+        /** Sets the server clock used for durable timestamps and leases. */
+        public Builder clock(Clock value) {
+            clock = Objects.requireNonNull(value, "clock");
+            return this;
+        }
+
+        /** Sets the attachment byte and count budget enforced before model requests. */
+        public Builder attachmentLimits(AttachmentLimits limits) {
+            attachmentLimits = Objects.requireNonNull(limits, "attachmentLimits");
+            return this;
+        }
+
+        /** Sets the token estimator used for context budgeting and compaction decisions. */
+        public Builder tokenEstimator(TokenEstimator value) {
+            tokenEstimator = Objects.requireNonNull(value, "tokenEstimator");
+            return this;
+        }
+
+        /** Sets the replaceable JSON Schema validator port. */
+        public Builder schemaValidator(JsonSchemaValidator value) {
+            schemaValidator = Objects.requireNonNull(value, "schemaValidator");
+            return this;
+        }
+
+        /** Sets the tool output projection strategy. */
+        public Builder toolOutputProjector(ToolOutputProjector value) {
+            toolOutputProjector = Objects.requireNonNull(value, "toolOutputProjector");
+            return this;
+        }
+
+        /** Sets the inner-loop steering drain policy. */
+        public Builder steeringMode(QueueDrainMode value) {
+            steeringMode = Objects.requireNonNull(value, "steeringMode");
+            return this;
+        }
+
+        /** Sets the outer-loop follow-up drain policy. */
+        public Builder followUpMode(QueueDrainMode value) {
+            followUpMode = Objects.requireNonNull(value, "followUpMode");
+            return this;
+        }
+
+        /** Sets an explicit fail-fast circuit-breaker turn cap. */
+        public Builder maxTurns(int value) {
+            if (value <= 0) {
+                throw JaException.invalidArgument("maxTurns must be positive");
+            }
+            maxTurns = value;
+            return this;
+        }
+
+        /** Sets an optional explicit model output token cap forwarded to providers. */
+        public Builder maxTokens(Integer value) {
+            if (value != null && value <= 0) {
+                throw JaException.invalidArgument("maxTokens must be positive");
+            }
+            maxTokens = value;
+            return this;
+        }
+
+        /** Sets the default reasoning effort level. */
+        public Builder thinkingLevel(ThinkingLevel value) {
+            thinkingLevel = Objects.requireNonNull(value, "thinkingLevel");
+            return this;
+        }
+
+        /** Validates required state, synthesizes the default profile when needed, and builds. */
+        public AgentRuntime build() {
             for (AgentTool tool : tools.tools()) {
                 rejectReservedToolName(tool.definition().name());
             }
-            return new AgentRuntime(this);
+            ProfileResolution resolution = resolveProfiles();
+            return new AgentRuntime(this, resolution);
         }
 
-        /** Rejects user tools which collide with the synthetic structured-output protocol tool. */
+        /** Resolves explicit profiles, settings-derived model, and the auto-created default profile. */
+        private ProfileResolution resolveProfiles() {
+            ModelRef resolvedModel = model;
+            CredentialResolver resolvedCredentials = credentialResolver;
+            if (resolvedModel == null && settings != null && settings.model() != null) {
+                resolvedModel = modelFromSettings(settings);
+                if (!customCredentialResolver && settings.apiKey() != null) {
+                    String apiKey = settings.apiKey();
+                    CredentialResolver fallback = credentialResolver;
+                    resolvedCredentials = id -> SETTINGS_CREDENTIAL_ID.equals(id)
+                            ? Optional.of(apiKey)
+                            : fallback.resolve(id);
+                }
+            }
+
+            Map<String, RunProfile> resolvedProfiles = new LinkedHashMap<>(profiles);
+            String resolvedDefaultId = defaultProfileId;
+            if (resolvedDefaultId != null) {
+                RunProfile selected = resolvedProfiles.get(resolvedDefaultId);
+                if (selected == null) {
+                    throw JaException.invalidArgument(
+                            "Default profile '" + resolvedDefaultId + "' is not registered");
+                }
+                if (resolvedModel == null) {
+                    resolvedModel = selected.defaultModel();
+                }
+            } else if (resolvedProfiles.containsKey(DEFAULT_PROFILE_ID)) {
+                resolvedDefaultId = DEFAULT_PROFILE_ID;
+                if (resolvedModel == null) {
+                    resolvedModel = resolvedProfiles.get(DEFAULT_PROFILE_ID).defaultModel();
+                }
+            } else if (resolvedModel == null && !resolvedProfiles.isEmpty()) {
+                RunProfile first = resolvedProfiles.values().iterator().next();
+                resolvedDefaultId = first.id();
+                resolvedModel = first.defaultModel();
+            } else {
+                if (resolvedModel == null) {
+                    throw JaException.invalidArgument("model or profile is required");
+                }
+                resolvedDefaultId = DEFAULT_PROFILE_ID;
+                RunProfile defaultProfile = RunProfile.builder(DEFAULT_PROFILE_ID, resolvedModel)
+                        .displayName("Default")
+                        .systemPrompt(systemPrompt)
+                        .promptSections(promptSections)
+                        .defaultBudget(defaultBudget)
+                        .toolExecutionPolicy(toolExecutionPolicy)
+                        .loopGuardPolicy(loopGuardPolicy)
+                        .cachePolicy(promptCachePolicy)
+                        .thinkingLevel(thinkingLevel)
+                        .subRunPolicy(subRunPolicy)
+                        .build();
+                resolvedProfiles.put(DEFAULT_PROFILE_ID, defaultProfile);
+            }
+            return new ProfileResolution(
+                    Map.copyOf(resolvedProfiles),
+                    resolvedDefaultId,
+                    resolvedModel,
+                    resolvedCredentials);
+        }
+
+        /** Derives a {@link ModelRef} from {@link RuntimeSettings} without embedding raw secrets. */
+        private static ModelRef modelFromSettings(RuntimeSettings value) {
+            String protocol = value.apiProtocol();
+            String modelName = value.model();
+            String baseUrl = value.baseUrl();
+            String credentialId = value.apiKey() != null ? SETTINGS_CREDENTIAL_ID : null;
+            return switch (protocol) {
+                case ModelApi.MOCK -> ModelRef.mock(modelName);
+                case ModelApi.ANTHROPIC_MESSAGES -> {
+                    ModelRef ref = ModelRef.anthropic(modelName);
+                    if (baseUrl != null) {
+                        ref = ref.withEndpoint(parseUri(baseUrl));
+                    }
+                    yield withCredentialId(ref, credentialId);
+                }
+                case ModelApi.OPENAI_RESPONSES -> {
+                    ModelRef ref = ModelRef.openAiResponses(modelName);
+                    if (baseUrl != null) {
+                        ref = ref.withEndpoint(parseUri(baseUrl));
+                    }
+                    yield withCredentialId(ref, credentialId);
+                }
+                case ModelApi.GOOGLE_GEMINI -> {
+                    ModelRef ref = baseUrl == null
+                            ? ModelRef.gemini(modelName)
+                            : ModelRef.gemini(modelName, parseUri(baseUrl));
+                    yield withCredentialId(ref, credentialId);
+                }
+                case ModelApi.OPENAI_COMPLETIONS -> baseUrl == null
+                        ? withCredentialId(ModelRef.openAi(modelName), credentialId)
+                        : ModelRef.openAiCompatible(
+                                "openai-compatible",
+                                modelName,
+                                parseUri(baseUrl),
+                                credentialId == null ? "OPENAI_API_KEY" : credentialId);
+                default -> throw JaException.invalidArgument(
+                        "Unsupported apiProtocol in RuntimeSettings: " + protocol);
+            };
+        }
+
+        /** Replaces a model reference's credential lookup key when settings supplied an API key. */
+        private static ModelRef withCredentialId(ModelRef ref, String credentialId) {
+            if (credentialId == null) {
+                return ref;
+            }
+            return new ModelRef(
+                    ref.provider(),
+                    ref.model(),
+                    ref.api(),
+                    ref.endpoint(),
+                    credentialId,
+                    ref.compatibility(),
+                    ref.capabilities());
+        }
+
+        /** Parses a settings endpoint URI and reports syntax errors as invalid arguments. */
+        private static URI parseUri(String raw) {
+            try {
+                return URI.create(raw);
+            } catch (IllegalArgumentException error) {
+                throw JaException.invalidArgument("Invalid baseUrl in RuntimeSettings: " + raw);
+            }
+        }
+
+        /** Rejects user tools colliding with the synthetic structured-output protocol tool. */
         private static void rejectReservedToolName(String name) {
             if (ToolFallbackStrategy.isSyntheticTool(name)) {
                 throw JaException.invalidArgument(

@@ -290,10 +290,12 @@ class InvalidToolCallReplayProjectionTest {
                 SessionKey.of("s"),
                 list.size(),
                 list.getLast().id(),
+                null,
                 "title",
                 Map.of(),
                 NOW,
-                NOW.plusSeconds(list.size()));
+                NOW.plusSeconds(list.size()),
+                null);
         return new SessionTree(snapshot, list);
     }
 }

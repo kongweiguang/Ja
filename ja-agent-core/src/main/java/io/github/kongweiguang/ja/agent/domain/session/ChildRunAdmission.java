@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.domain.session;
 
+import io.github.kongweiguang.ja.agent.domain.execution.RunCheckpoint;
+import io.github.kongweiguang.ja.agent.domain.run.ExecutionFence;
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
 import io.github.kongweiguang.ja.agent.domain.subrun.InitialContextSeed;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
@@ -11,6 +14,7 @@ import io.github.kongweiguang.ja.ai.domain.model.Message;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -22,52 +26,63 @@ import java.util.UUID;
 import java.util.function.Function;
 
 /**
- * Fully prepared child aggregate whose capacity check and durable publication are one store transaction.
+ * Prepared child aggregate whose durable capacity check and publication execute in one transaction.
  *
- * <p>Preparation is side-effect free and determines every entry/attachment/run identity up front.
- * Each store then locks its parent boundary, counts active children from durable state, and either
- * publishes this entire aggregate or returns empty. No JVM-local reservation map is involved.
+ * <p>Preparation is side-effect free and computes every entry, attachment, run, checkpoint, and
+ * operation binding up front. Stores lock the parent run boundary, count active children from
+ * durable state, and either commit the entire aggregate atomically or return empty.
  *
  * @author kongweiguang
- * @param parentKey full parent session identity
- * @param parentRunId parent run admitting the child
- * @param maxConcurrentChildren maximum active children for this parent run
- * @param snapshot final child header after seed and initial task entries
- * @param entries seed entries, source marker, and initial task entries in linear order
- * @param attachments every payload referenced by those entries
- * @param initialRun initial ACCEPTED child run with its first entry and ownership fence
- * @param operationKey idempotency binding committed with the child run
+ * @param parentRun full tenant-scoped parent run admitting this child
+ * @param maxConcurrentChildren maximum active children permitted for {@code parentRun}
+ * @param snapshot final child session header after seed and initial task entries
+ * @param initialBatch seed entries, source marker, initial task entries, and their attachments
+ * @param initialRun initial durable child run record with its first entry and execution fence
+ * @param initialCheckpoint initial child {@link RunCheckpoint} committed alongside the run
+ * @param operationKey idempotency key bound to the child run
+ * @param requestFingerprint fingerprint detecting conflicting reuse of {@code operationKey}
+ * @param fence execution fence granted to the newly admitted child run
+ * @param events milestone journal drafts committed atomically with admission
  */
 public record ChildRunAdmission(
-        SessionKey parentKey,
-        String parentRunId,
+        RunKey parentRun,
         int maxConcurrentChildren,
         SessionSnapshot snapshot,
-        List<SessionEntry> entries,
-        List<StoredAttachment> attachments,
+        EntryBatch initialBatch,
         StoredRun initialRun,
-        String operationKey) {
-    /** Validates and defensively freezes the prepared aggregate. */
+        RunCheckpoint initialCheckpoint,
+        String operationKey,
+        String requestFingerprint,
+        ExecutionFence fence,
+        List<JournalEventDraft> events) {
+    /** Validates and defensively freezes the prepared child admission aggregate. */
     public ChildRunAdmission {
-        Objects.requireNonNull(parentKey, "parentKey");
-        Objects.requireNonNull(parentRunId, "parentRunId");
-        if (parentRunId.isBlank()) {
-            throw new IllegalArgumentException("parentRunId cannot be blank");
-        }
+        parentRun = Objects.requireNonNull(parentRun, "parentRun");
         if (maxConcurrentChildren < 1) {
             throw new IllegalArgumentException("maxConcurrentChildren must be positive");
         }
-        Objects.requireNonNull(snapshot, "snapshot");
-        entries = List.copyOf(Objects.requireNonNull(entries, "entries"));
-        attachments = List.copyOf(Objects.requireNonNull(attachments, "attachments"));
-        Objects.requireNonNull(initialRun, "initialRun");
-        Objects.requireNonNull(operationKey, "operationKey");
+        snapshot = Objects.requireNonNull(snapshot, "snapshot");
+        initialBatch = Objects.requireNonNull(initialBatch, "initialBatch");
+        initialRun = Objects.requireNonNull(initialRun, "initialRun");
+        initialCheckpoint = Objects.requireNonNull(initialCheckpoint, "initialCheckpoint");
+        operationKey = OperationKeys.requireValidOperationKey(operationKey);
+        if (requestFingerprint == null || requestFingerprint.isBlank()) {
+            throw new IllegalArgumentException("requestFingerprint cannot be blank");
+        }
+        fence = Objects.requireNonNull(fence, "fence");
+        events = List.copyOf(Objects.requireNonNull(events, "events"));
         if (!snapshot.key().equals(initialRun.sessionKey())) {
             throw new IllegalArgumentException("Child snapshot and run session identities differ");
         }
-        if (!parentKey.sessionId().equals(initialRun.parentSessionId())
-                || !parentRunId.equals(initialRun.parentRunId())) {
+        if (!initialRun.key().equals(initialCheckpoint.key())) {
+            throw new IllegalArgumentException("Child run and checkpoint identities differ");
+        }
+        if (!parentRun.sessionKey().sessionId().equals(initialRun.parentSessionId())
+                || !parentRun.runId().equals(initialRun.parentRunId())) {
             throw new IllegalArgumentException("Child run does not reference the admission parent");
+        }
+        if (!fence.equals(initialRun.fence())) {
+            throw new IllegalArgumentException("Child run fence must match the admission fence");
         }
     }
 
@@ -76,24 +91,38 @@ public record ChildRunAdmission(
         return snapshot.key();
     }
 
-    /** Returns whether a durable run state consumes an admission slot. */
+    /** Returns the child run identity. */
+    public RunKey childRunKey() {
+        return initialRun.key();
+    }
+
+    /** Returns the parent session identity. */
+    public SessionKey parentKey() {
+        return parentRun.sessionKey();
+    }
+
+    /** Returns the parent run identifier. */
+    public String parentRunId() {
+        return parentRun.runId();
+    }
+
+    /** Returns whether a durable run state consumes a child-admission slot. */
     public static boolean isAdmissionActive(RunState state) {
         return state == RunState.ACCEPTED
                 || state == RunState.RUNNING
-                || state == RunState.WAITING_APPROVAL
+                || state == RunState.SUSPENDED
+                || state == RunState.OUTCOME_UNKNOWN
                 || state == RunState.CANCEL_REQUESTED;
     }
 
     /**
      * Prepares the complete child aggregate without performing any store write.
      *
-     * <p>The decoder allows the caller to reuse bytes already validated by AttachmentPolicy for the
-     * initial task. Seed attachments use the same decoder fallback, and every payload is externalized
-     * through MessageCodec's writer rather than retained inline in entry JSON.
+     * <p>The {@code checkpointFactory} receives the generated child tip entry identity so callers
+     * can construct a consistent {@link RunCheckpoint} without duplicating entry-id generation.
      */
     public static ChildRunAdmission prepare(
-            SessionKey parentKey,
-            String parentRunId,
+            RunKey parentRun,
             int maxConcurrentChildren,
             SessionKey childKey,
             String title,
@@ -102,37 +131,43 @@ public record ChildRunAdmission(
             List<StoredAttachment> explicitAttachments,
             List<Message> initialMessages,
             StoredRun initialRun,
+            Function<String, RunCheckpoint> checkpointFactory,
             String operationKey,
-            String ownerId,
-            Instant leaseExpiresAt,
+            String requestFingerprint,
+            ExecutionFence fence,
+            List<JournalEventDraft> events,
             Instant now,
             Function<AttachmentContent, DecodedPayload> decoder) {
-        Objects.requireNonNull(parentKey, "parentKey");
-        Objects.requireNonNull(parentRunId, "parentRunId");
+        Objects.requireNonNull(parentRun, "parentRun");
         Objects.requireNonNull(childKey, "childKey");
         Objects.requireNonNull(metadata, "metadata");
         Objects.requireNonNull(seed, "seed");
         Objects.requireNonNull(initialMessages, "initialMessages");
         Objects.requireNonNull(initialRun, "initialRun");
-        Objects.requireNonNull(operationKey, "operationKey");
-        Objects.requireNonNull(ownerId, "ownerId");
+        Objects.requireNonNull(checkpointFactory, "checkpointFactory");
+        Objects.requireNonNull(fence, "fence");
+        Objects.requireNonNull(events, "events");
         Objects.requireNonNull(now, "now");
         Objects.requireNonNull(decoder, "decoder");
+        Instant effectiveNow = now.truncatedTo(ChronoUnit.MILLIS);
         if (maxConcurrentChildren < 1) {
             throw JaException.invalidArgument("maxConcurrentChildren must be positive");
         }
         if (initialMessages.isEmpty()) {
             throw JaException.invalidArgument("A child admission requires an initial task message");
         }
+        if (requestFingerprint == null || requestFingerprint.isBlank()) {
+            throw JaException.invalidArgument("requestFingerprint cannot be blank");
+        }
         seed.validateTargetSession(childKey);
-        if (!parentKey.equals(seed.sourceSessionKey())
-                || !parentRunId.equals(seed.parentRunId())) {
+        if (!parentRun.sessionKey().equals(seed.sourceSessionKey())
+                || !parentRun.runId().equals(seed.parentRunId())) {
             throw JaException.invalidArgument("Child seed does not match the admission parent");
         }
         if (!childKey.equals(initialRun.sessionKey())
-                || !parentKey.sessionId().equals(initialRun.parentSessionId())
-                || !parentRunId.equals(initialRun.parentRunId())
-                || initialRun.depth() != seed.depth()) {
+                || !parentRun.sessionKey().sessionId().equals(initialRun.parentSessionId())
+                || !parentRun.runId().equals(initialRun.parentRunId())
+                || initialRun.subrunDepth() != seed.depth()) {
             throw JaException.invalidArgument("Initial child run does not match the prepared seed");
         }
         String validOperationKey = OperationKeys.requireValidOperationKey(operationKey);
@@ -171,8 +206,7 @@ public record ChildRunAdmission(
                     fileName,
                     bytes.length,
                     digest);
-            StoredAttachment stored = new StoredAttachment(created, bytes);
-            collected.add(stored);
+            collected.add(new StoredAttachment(created, bytes));
             return created;
         };
 
@@ -230,7 +264,7 @@ public record ChildRunAdmission(
                     revision,
                     EntryType.MESSAGE,
                     MessageCodec.toJson(message, writer),
-                    now));
+                    effectiveNow));
             parentId = entryId;
         }
         for (int index = 0; index < explicit.size(); index++) {
@@ -244,42 +278,46 @@ public record ChildRunAdmission(
                 childKey,
                 revision,
                 parentId,
+                initialRun.runId(),
                 title,
                 metadata,
-                now,
-                now);
-        StoredRun ownedRun = new StoredRun(
-                initialRun.sessionKey(),
-                initialRun.runId(),
+                effectiveNow,
+                effectiveNow,
+                null);
+        StoredRun fencedRun = new StoredRun(
+                initialRun.key(),
                 initialRun.state(),
-                initialRun.version(),
+                initialRun.phase(),
+                initialRun.revision(),
+                fence,
                 firstEntryId,
                 initialRun.finalEntryId(),
-                initialRun.turns(),
-                initialRun.totalUsage(),
-                initialRun.activeDuration(),
+                initialRun.profile(),
+                initialRun.accounting(),
                 initialRun.outputContractId(),
                 initialRun.outputContractFingerprint(),
                 initialRun.parentSessionId(),
                 initialRun.parentRunId(),
-                initialRun.depth(),
+                initialRun.subrunDepth(),
                 initialRun.errorCode(),
                 initialRun.errorMessage(),
+                initialRun.terminalResultJson(),
                 initialRun.createdAt(),
                 initialRun.updatedAt(),
-                initialRun.completedAt(),
-                ownerId,
-                1L,
-                leaseExpiresAt);
+                initialRun.completedAt());
+        RunCheckpoint checkpoint = Objects.requireNonNull(
+                checkpointFactory.apply(parentId), "initialCheckpoint");
         return new ChildRunAdmission(
-                parentKey,
-                parentRunId,
+                parentRun,
                 maxConcurrentChildren,
                 snapshot,
-                entries,
-                collected,
-                ownedRun,
-                validOperationKey);
+                new EntryBatch(entries, collected),
+                fencedRun,
+                checkpoint,
+                validOperationKey,
+                requestFingerprint,
+                fence,
+                events);
     }
 
     /** Decodes one attachment when the caller has no already-validated bytes to reuse. */

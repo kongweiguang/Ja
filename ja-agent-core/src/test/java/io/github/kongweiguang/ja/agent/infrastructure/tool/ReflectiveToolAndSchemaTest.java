@@ -6,17 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
-import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
-import io.github.kongweiguang.ja.ai.domain.json.JsonString;
-import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
-import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
-import io.github.kongweiguang.ja.agent.application.AgentRuntime;
-import io.github.kongweiguang.ja.agent.application.AgentSession;
-import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
-import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
-import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
-import io.github.kongweiguang.ja.agent.domain.run.RunState;
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
+import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
 import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.domain.tool.JaParam;
 import io.github.kongweiguang.ja.agent.domain.tool.JaTool;
@@ -24,21 +15,28 @@ import io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolCatalog;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolUpdateSink;
-import io.github.kongweiguang.ja.agent.support.AgentTestSupport;
-import io.github.kongweiguang.ja.agent.support.ScriptedMockProvider;
+import io.github.kongweiguang.ja.agent.infrastructure.schema.NetworkntJsonSchemaValidator;
+import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
+import io.github.kongweiguang.ja.ai.domain.json.JsonString;
+import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
+import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
+import io.github.kongweiguang.ja.ai.domain.stream.CancellationTokenSource;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 /**
- * Verifies reflective tool schemas, runtime injection, invocation, and NetworkNT error feedback.
+ * Verifies reflective tool schemas, Ja 1.0 {@link ToolCallContext} injection, invocation, and
+ * NetworkNT Draft 2020-12 argument validation.
  *
  * @author kongweiguang
  */
 class ReflectiveToolAndSchemaTest {
-    /** Verifies Record schema generation, excluded runtime parameters, flags, updates, and invocation. */
+    /** Verifies Record schema generation, excluded runtime parameters, flags, updates, and 1.0 context binding. */
     @Test
-    void recordToolGeneratesSchemaAndBindsRuntimeArguments() throws Exception {
+    void recordToolGeneratesSchemaAndBindsV1ContextArguments() throws Exception {
         CalculatorTools bean = new CalculatorTools();
         ToolCatalog catalog = new ToolCatalog().registerObject(bean);
         AgentTool tool = catalog.get("sum");
@@ -59,49 +57,55 @@ class ReflectiveToolAndSchemaTest {
         assertTrue(tool.flags().readOnly());
         assertFalse(tool.flags().concurrencySafe());
 
-        ScriptedMockProvider provider = new ScriptedMockProvider()
-                .enqueueToolCall("call-1", "sum", sumArguments("2", "3"))
-                .enqueueText("done");
-        try (AgentRuntime runtime = AgentTestSupport.runtime(provider).toolsFromObject(bean).build()) {
-            AgentSession session = runtime.openSession();
-            AgentRun run = session.prompt("start");
-            AgentResult result = AgentTestSupport.await(run);
+        NetworkntJsonSchemaValidator validator = new NetworkntJsonSchemaValidator();
+        JsonObject arguments = sumArguments("2", "3");
+        assertTrue(validator.isValid(tool.definition().parameters(), arguments));
 
-            assertEquals(RunState.COMPLETED, result.state());
-            assertEquals(1, bean.invocations.get());
-            assertEquals("5", AgentTestSupport.text(AgentTestSupport.toolResults(session).getFirst()));
-            assertNotNull(bean.context);
-            assertEquals(session.sessionId(), bean.context.sessionId());
-            assertEquals(result.runId(), bean.context.runId());
-            assertNotNull(bean.cancellation);
-            assertFalse(bean.cancellation.isCancelled());
-            List<AgentEvent> events = run.events().historySince(0).stream()
-                    .map(sequenced -> sequenced.event())
-                    .toList();
-            assertTrue(events.stream().anyMatch(event -> event instanceof AgentEvent.ToolExecutionUpdate update
-                    && update.partial().text().equals("progress")));
-        }
+        SessionKey sessionKey = new SessionKey("tenant-a", "user-1", "session-tool");
+        RunKey runKey = RunKey.of(sessionKey, "run-tool");
+        CancellationTokenSource cancellationSource = new CancellationTokenSource();
+        List<ToolResult> updates = new ArrayList<>();
+        ToolUpdateSink sink = updates::add;
+        ToolCallContext callContext = new ToolCallContext(
+                sessionKey,
+                runKey,
+                "call-1",
+                "exec-key-1",
+                2,
+                cancellationSource,
+                sink);
+
+        ToolResult result = tool.execute(callContext, arguments, cancellationSource, sink)
+                .toCompletableFuture()
+                .get(10, TimeUnit.SECONDS);
+
+        assertEquals("5", result.text());
+        assertEquals(1, bean.invocations.get());
+        assertNotNull(bean.context);
+        assertEquals(sessionKey, bean.context.sessionKey());
+        assertEquals(runKey, bean.context.runKey());
+        assertEquals(sessionKey.sessionId(), bean.context.sessionId());
+        assertEquals(runKey.runId(), bean.context.runId());
+        assertEquals("call-1", bean.context.toolCallId());
+        assertEquals("exec-key-1", bean.context.executionKey());
+        assertEquals(2, bean.context.attempt());
+        assertNotNull(bean.cancellation);
+        assertFalse(bean.cancellation.isCancelled());
+        assertEquals(1, updates.size());
+        assertEquals("progress", updates.getFirst().text());
     }
 
-    /** Verifies NetworkNT rejects a wrong Record component type before reflective invocation. */
+    /** Verifies NetworkNT rejects wrong Record component types before reflective invocation. */
     @Test
-    void invalidRecordArgumentsReturnSchemaErrorToModel() throws Exception {
+    void invalidRecordArgumentsFailSchemaValidation() {
         CalculatorTools bean = new CalculatorTools();
-        ScriptedMockProvider provider = new ScriptedMockProvider()
-                .enqueueToolCall("call-1", "sum", sumArguments("wrong", "3"))
-                .enqueueText("invalid-feedback");
-        try (AgentRuntime runtime = AgentTestSupport.runtime(provider).toolsFromObject(bean).build()) {
-            AgentSession session = runtime.openSession();
-            AgentResult result = AgentTestSupport.await(session.prompt("start"));
+        AgentTool tool = new ToolCatalog().registerObject(bean).get("sum");
+        NetworkntJsonSchemaValidator validator = new NetworkntJsonSchemaValidator();
 
-            assertEquals(RunState.COMPLETED, result.state());
-            assertEquals(2, result.turns());
-            assertEquals(0, bean.invocations.get());
-            assertTrue(AgentTestSupport.toolResults(session).getFirst().isError());
-            assertTrue(AgentTestSupport.text(AgentTestSupport.toolResults(session).getFirst())
-                    .contains("Schema validation"));
-            assertEquals("invalid-feedback", result.finalMessage().text());
-        }
+        List<String> errors = validator.validate(
+                tool.definition().parameters(), sumArguments("wrong", "3"));
+        assertFalse(errors.isEmpty());
+        assertEquals(0, bean.invocations.get());
     }
 
     /** Builds nested Record arguments with numeric values represented as JSON strings only when requested. */

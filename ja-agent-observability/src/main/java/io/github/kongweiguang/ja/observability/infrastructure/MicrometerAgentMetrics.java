@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.observability.infrastructure;
 
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalView;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionStatus;
+import io.github.kongweiguang.ja.agent.domain.intent.OutcomeDisposition;
+import io.github.kongweiguang.ja.agent.domain.suspension.ItemState;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionItem;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionKind;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.observability.JaObservabilityOptions;
 import io.micrometer.core.instrument.Counter;
@@ -9,6 +13,7 @@ import io.micrometer.core.instrument.DistributionSummary;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
+import java.math.BigDecimal;
 import java.time.Duration;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
@@ -16,12 +21,14 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Owns Ja Micrometer metrics (runs, turns, models, tools, approvals, compactions, context usage,
- * structured output corrections, sub-runs) and the atomic active/waiting run gauges.
+ * Owns Ja Micrometer metrics (runs, turns, models, tools, suspensions/approvals, compactions,
+ * context usage, draft resets, budget cost attribution, loop guard interventions, unknown tool
+ * outcomes, structured output corrections, sub-runs) and the atomic active/waiting run gauges.
  *
  * <p>Every registry interaction is guarded so a broken exporter or meter registry can never throw
  * into the agent runtime. Metric tags are always restricted to {@link LowCardinalityTags}; raw
- * identities, payloads, exception messages, and arbitrary tool names never reach the registry.
+ * identities ({@code sessionId}, {@code runId}, {@code toolCallId}, {@code contractId}), payloads,
+ * exception messages, and arbitrary tool names never reach the registry.
  *
  * @author kongweiguang
  */
@@ -30,11 +37,11 @@ public final class MicrometerAgentMetrics {
 
     /** Counter of terminal runs tagged by outcome. */
     public static final String RUN = "ja.agent.run";
-    /** Timer of active run execution excluding approval wait time. */
+    /** Timer of active run execution excluding suspension wait time. */
     public static final String RUN_DURATION = "ja.agent.run.duration";
     /** Gauge of actively executing runs. */
     public static final String RUN_ACTIVE = "ja.agent.run.active";
-    /** Gauge of runs waiting for approval. */
+    /** Gauge of runs waiting on a suspension batch. */
     public static final String RUN_WAITING = "ja.agent.run.waiting";
     /** Counter of completed turns tagged by outcome. */
     public static final String TURN = "ja.agent.turn";
@@ -46,16 +53,34 @@ public final class MicrometerAgentMetrics {
     public static final String MODEL_DURATION = "ja.agent.model.duration";
     /** Counter of token usage by provider and kind. */
     public static final String MODEL_TOKENS = "ja.agent.model.tokens";
+    /** Counter of draft resets emitted before retrying a superseded model attempt. */
+    public static final String DRAFT_RESET = "ja.agent.draft.reset";
     /** Counter of tool calls tagged by allowlisted tool and outcome. */
     public static final String TOOL_CALL = "ja.agent.tool.call";
     /** Timer of tool calls tagged by allowlisted tool and outcome. */
     public static final String TOOL_DURATION = "ja.agent.tool.duration";
+    /** Counter of tool calls entering {@code OUTCOME_UNKNOWN}, tagged by allowlisted tool. */
+    public static final String TOOL_OUTCOME_UNKNOWN = "ja.agent.tool.outcome.unknown";
+    /** Counter of resolved unknown tool outcomes tagged by disposition. */
+    public static final String TOOL_OUTCOME_RESOLVED = "ja.agent.tool.outcome.resolved";
     /** Counter of approval requests tagged by allowlisted tool. */
     public static final String APPROVAL_REQUESTED = "ja.agent.approval.requested";
     /** Counter of resolved approvals tagged by decision. */
     public static final String APPROVAL_RESOLVED = "ja.agent.approval.resolved";
     /** Timer of approval waiting time tagged by decision. */
     public static final String APPROVAL_WAIT_DURATION = "ja.agent.approval.wait.duration";
+    /** Counter of opened suspension items tagged by suspension kind. */
+    public static final String SUSPENSION_OPENED = "ja.agent.suspension.opened";
+    /** Counter of resolved suspension items tagged by kind and decision. */
+    public static final String SUSPENSION_RESOLVED = "ja.agent.suspension.resolved";
+    /** Timer of suspension item wait time tagged by kind and decision. */
+    public static final String SUSPENSION_WAIT_DURATION = "ja.agent.suspension.wait.duration";
+    /** Counter of budget update events tagged by whether unknown usage was observed. */
+    public static final String BUDGET_UPDATED = "ja.agent.budget.updated";
+    /** Counter of incremental estimated monetary cost in major units, tagged by currency. */
+    public static final String BUDGET_COST = "ja.agent.budget.cost";
+    /** Counter of {@code LoopGuard} interventions tagged by bounded action. */
+    public static final String LOOP_GUARD_TRIGGERED = "ja.agent.loop_guard.triggered";
     /** Counter of structured-output correction attempts. */
     public static final String OUTPUT_CORRECTION = "ja.agent.output.correction";
     /** Counter of delegated child-run outcomes. */
@@ -64,7 +89,7 @@ public final class MicrometerAgentMetrics {
     public static final String COMPACTIONS_TOTAL = "ja.agent.compactions.total";
     /** Counter of net input tokens saved by applied compactions. */
     public static final String COMPACTIONS_TOKENS_SAVED = "ja.agent.compactions.tokens.saved";
-    /** Timer of context compaction wall-clock duration when reported in compaction details. */
+    /** Timer of context compaction wall-clock duration across all compaction statuses. */
     public static final String COMPACTIONS_DURATION = "ja.agent.compactions.duration";
     /** Dedicated counter of summary-generation tokens, kept separate from model turn billing. */
     public static final String COMPACTIONS_SUMMARY_TOKENS = "ja.agent.compactions.summary.tokens";
@@ -150,7 +175,7 @@ public final class MicrometerAgentMetrics {
     }
 
     /**
-     * Seeds the waiting gauge from a durable restart snapshot so recovered approvals are visible
+     * Seeds the waiting gauge from a durable restart snapshot so recovered suspensions are visible
      * without creating synthetic RunStarted/RunSuspended transitions. Negative counts clamp to zero.
      */
     public void initializeWaitingRuns(long count) {
@@ -171,7 +196,7 @@ public final class MicrometerAgentMetrics {
                     .increment();
             timerBuilder(RUN_DURATION)
                     .tag("outcome", normalizedOutcome)
-                    .description("Active agent run execution time excluding approval waits")
+                    .description("Active agent run execution time excluding suspension waits")
                     .register(registry)
                     .record(nonNegative(duration));
         } catch (Throwable failure) {
@@ -256,6 +281,22 @@ public final class MicrometerAgentMetrics {
         }
     }
 
+    /** Records one draft reset event bucketed by a bounded reset reason. */
+    public void recordDraftReset(String reason) {
+        try {
+            if (!metricsEnabled) {
+                return;
+            }
+            Counter.builder(DRAFT_RESET)
+                    .tag("reason", tags.draftResetReason(reason))
+                    .description("Model draft resets before retry attempts by reason bucket")
+                    .register(registry)
+                    .increment();
+        } catch (Throwable failure) {
+            LOGGER.debug("Failed to record Ja draft reset metrics", failure);
+        }
+    }
+
     /** Records one non-zero token dimension for a normalized provider. */
     private void recordToken(String provider, String kind, long amount) {
         if (amount <= 0L) {
@@ -292,6 +333,93 @@ public final class MicrometerAgentMetrics {
                     .record(nonNegative(duration));
         } catch (Throwable failure) {
             LOGGER.debug("Failed to record Ja tool metrics", failure);
+        }
+    }
+
+    /** Records one tool call transitioning to {@code OUTCOME_UNKNOWN}. */
+    public void recordToolOutcomeUnknown(String toolName) {
+        try {
+            if (!metricsEnabled) {
+                return;
+            }
+            Counter.builder(TOOL_OUTCOME_UNKNOWN)
+                    .tag("tool", tags.tool(toolName))
+                    .description("Tool calls entering OUTCOME_UNKNOWN by allowlisted tool")
+                    .register(registry)
+                    .increment();
+        } catch (Throwable failure) {
+            LOGGER.debug("Failed to record Ja unknown tool outcome metrics", failure);
+        }
+    }
+
+    /** Records one operator resolution of an unknown tool outcome. */
+    public void recordToolOutcomeResolved(OutcomeDisposition disposition) {
+        try {
+            if (!metricsEnabled) {
+                return;
+            }
+            Counter.builder(TOOL_OUTCOME_RESOLVED)
+                    .tag("disposition", tags.disposition(disposition))
+                    .description("Resolved unknown tool outcomes by disposition")
+                    .register(registry)
+                    .increment();
+        } catch (Throwable failure) {
+            LOGGER.debug("Failed to record Ja resolved tool outcome metrics", failure);
+        }
+    }
+
+    /** Records one opened suspension item, also incrementing approval metrics for approval items. */
+    public void recordSuspensionOpened(SuspensionKind kind, String approvalToolName) {
+        try {
+            if (!metricsEnabled) {
+                return;
+            }
+            Counter.builder(SUSPENSION_OPENED)
+                    .tag("kind", tags.suspensionKind(kind))
+                    .description("Opened suspension items by kind")
+                    .register(registry)
+                    .increment();
+            if (kind == SuspensionKind.APPROVAL) {
+                recordApprovalRequested(approvalToolName);
+            }
+        } catch (Throwable failure) {
+            LOGGER.debug("Failed to record Ja suspension opened metrics", failure);
+        }
+    }
+
+    /** Records one resolved suspension item, also incrementing approval metrics for approval items. */
+    public void recordSuspensionItemResolved(SuspensionItem item, Duration waitDuration) {
+        if (item == null) {
+            return;
+        }
+        recordSuspensionItemResolved(item.kind(), item.state(), waitDuration);
+    }
+
+    /** Records one resolved suspension item by kind, item state, and wait duration. */
+    public void recordSuspensionItemResolved(
+            SuspensionKind kind, ItemState state, Duration waitDuration) {
+        try {
+            if (!metricsEnabled) {
+                return;
+            }
+            String normalizedKind = tags.suspensionKind(kind);
+            String normalizedDecision = tags.decision(kind, state);
+            Duration boundedWait = nonNegative(waitDuration);
+            Counter.builder(SUSPENSION_RESOLVED)
+                    .tags("kind", normalizedKind, "decision", normalizedDecision)
+                    .description("Resolved suspension items by kind and decision")
+                    .register(registry)
+                    .increment();
+            timerBuilder(SUSPENSION_WAIT_DURATION)
+                    .tags("kind", normalizedKind, "decision", normalizedDecision)
+                    .description("Suspension item wait duration by kind and decision")
+                    .register(registry)
+                    .record(boundedWait);
+            if (kind == SuspensionKind.APPROVAL) {
+                recordApprovalResolved(normalizedDecision, boundedWait);
+            }
+        } catch (Throwable failure) {
+            LOGGER.debug("Failed to record Ja suspension resolution metrics", failure);
         }
     }
 
@@ -333,9 +461,50 @@ public final class MicrometerAgentMetrics {
         }
     }
 
-    /** Records one resolved approval view using its low-cardinality decision mapping. */
-    public void recordApprovalResolved(ApprovalView view, Duration waitDuration) {
-        recordApprovalResolved(tags.decision(view), waitDuration);
+    /**
+     * Records a budget update and optional positive incremental cost in major currency units.
+     *
+     * <p>When pricing is absent ({@code currency} or {@code costDelta} is {@code null}), no cost
+     * counter is fabricated so the registry never reports synthetic USD values.
+     */
+    public void recordBudgetUpdated(
+            boolean unknownUsagePresent, String currency, BigDecimal costDelta) {
+        try {
+            if (!metricsEnabled) {
+                return;
+            }
+            Counter.builder(BUDGET_UPDATED)
+                    .tag("unknown_usage", Boolean.toString(unknownUsagePresent))
+                    .description("Run budget accounting updates by unknown usage presence")
+                    .register(registry)
+                    .increment();
+            if (currency != null && costDelta != null && costDelta.signum() > 0) {
+                Counter.builder(BUDGET_COST)
+                        .tag("currency", tags.currency(currency))
+                        .baseUnit("major")
+                        .description("Estimated run cost in major currency units")
+                        .register(registry)
+                        .increment(costDelta.doubleValue());
+            }
+        } catch (Throwable failure) {
+            LOGGER.debug("Failed to record Ja budget metrics", failure);
+        }
+    }
+
+    /** Records one {@code LoopGuard} intervention tagged by its bounded action vocabulary. */
+    public void recordLoopGuardTriggered(String action) {
+        try {
+            if (!metricsEnabled) {
+                return;
+            }
+            Counter.builder(LOOP_GUARD_TRIGGERED)
+                    .tag("action", tags.loopGuardAction(action))
+                    .description("LoopGuard interventions by action")
+                    .register(registry)
+                    .increment();
+        } catch (Throwable failure) {
+            LOGGER.debug("Failed to record Ja loop guard metrics", failure);
+        }
     }
 
     /** Records one structured-output correction request by normalized strategy and reason bucket. */
@@ -375,15 +544,14 @@ public final class MicrometerAgentMetrics {
     }
 
     /**
-     * Records one committed compaction boundary without mixing summary-generation tokens into the
-     * main {@link #MODEL_TOKENS} billing series.
-     *
-     * <p>A {@code null} duration skips the latency timer so legacy boundaries without extended
-     * details do not skew duration statistics with synthetic zero-millisecond samples.
+     * Records a compaction outcome across all four terminal statuses ({@code APPLIED},
+     * {@code SKIPPED}, {@code FAILED}, {@code CANCELLED}), preserving elapsed duration and any
+     * summary-generation tokens already consumed even when no boundary is committed.
      */
-    public void recordCompactionApplied(
+    public void recordCompactionEnded(
             String trigger,
             String strategy,
+            CompactionStatus status,
             long tokensBefore,
             long tokensAfter,
             Duration duration,
@@ -394,6 +562,7 @@ public final class MicrometerAgentMetrics {
             }
             String normalizedTrigger = tags.compactionTrigger(trigger);
             String normalizedStrategy = tags.compactionStrategy(strategy);
+            String normalizedOutcome = tags.compactionStatus(status);
             Counter.builder(COMPACTIONS_TOTAL)
                     .tags(
                             "trigger",
@@ -401,16 +570,18 @@ public final class MicrometerAgentMetrics {
                             "strategy",
                             normalizedStrategy,
                             "outcome",
-                            "applied")
+                            normalizedOutcome)
                     .description("Context compaction attempts by trigger, strategy, and outcome")
                     .register(registry)
                     .increment();
-            long saved = Math.max(0L, tokensBefore - tokensAfter);
-            Counter.builder(COMPACTIONS_TOKENS_SAVED)
-                    .tags("trigger", normalizedTrigger, "strategy", normalizedStrategy)
-                    .description("Estimated tokens saved by applied context compactions")
-                    .register(registry)
-                    .increment((double) saved);
+            if (status == CompactionStatus.APPLIED) {
+                long saved = Math.max(0L, tokensBefore - tokensAfter);
+                Counter.builder(COMPACTIONS_TOKENS_SAVED)
+                        .tags("trigger", normalizedTrigger, "strategy", normalizedStrategy)
+                        .description("Estimated tokens saved by applied context compactions")
+                        .register(registry)
+                        .increment((double) saved);
+            }
             if (duration != null) {
                 timerBuilder(COMPACTIONS_DURATION)
                         .tags("trigger", normalizedTrigger, "strategy", normalizedStrategy)
@@ -442,30 +613,32 @@ public final class MicrometerAgentMetrics {
                         normalizedTrigger, normalizedStrategy, "total", summaryUsage.totalTokens());
             }
         } catch (Throwable failure) {
-            LOGGER.debug("Failed to record Ja compaction applied metrics", failure);
+            LOGGER.debug("Failed to record Ja compaction outcome metrics", failure);
         }
+    }
+
+    /** Records one committed compaction boundary without mixing summary tokens into turn billing. */
+    public void recordCompactionApplied(
+            String trigger,
+            String strategy,
+            long tokensBefore,
+            long tokensAfter,
+            Duration duration,
+            Usage summaryUsage) {
+        recordCompactionEnded(
+                trigger,
+                strategy,
+                CompactionStatus.APPLIED,
+                tokensBefore,
+                tokensAfter,
+                duration,
+                summaryUsage);
     }
 
     /** Records one failed compaction attempt under the bounded compaction counter. */
     public void recordCompactionFailed(String trigger, String strategy) {
-        try {
-            if (!metricsEnabled) {
-                return;
-            }
-            Counter.builder(COMPACTIONS_TOTAL)
-                    .tags(
-                            "trigger",
-                            tags.compactionTrigger(trigger),
-                            "strategy",
-                            tags.compactionStrategy(strategy),
-                            "outcome",
-                            "failed")
-                    .description("Context compaction attempts by trigger, strategy, and outcome")
-                    .register(registry)
-                    .increment();
-        } catch (Throwable failure) {
-            LOGGER.debug("Failed to record Ja compaction failure metrics", failure);
-        }
+        recordCompactionEnded(
+                trigger, strategy, CompactionStatus.FAILED, 0L, 0L, null, null);
     }
 
     /** Records one context utilization ratio sample grouped by estimate provenance. */

@@ -4,25 +4,20 @@ package io.github.kongweiguang.ja.solon.autoconfigure;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.kongweiguang.ja.agent.application.AgentRuntime;
-import io.github.kongweiguang.ja.agent.domain.context.CompactionRequest;
-import io.github.kongweiguang.ja.agent.domain.context.CompactionResult;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionOutcome;
 import io.github.kongweiguang.ja.agent.domain.context.CompactionStrategy;
-import io.github.kongweiguang.ja.agent.domain.context.ContextBudget;
 import io.github.kongweiguang.ja.agent.domain.context.ContextPolicy;
-import io.github.kongweiguang.ja.agent.domain.context.ContextUsage;
 import io.github.kongweiguang.ja.agent.domain.context.DefaultCompactionStrategy;
 import io.github.kongweiguang.ja.agent.domain.context.DeterministicSummaryGenerator;
-import io.github.kongweiguang.ja.agent.domain.context.EstimateSource;
 import io.github.kongweiguang.ja.agent.domain.context.ModelSummaryGenerator;
 import io.github.kongweiguang.ja.agent.domain.context.SummaryGenerator;
 import io.github.kongweiguang.ja.agent.domain.context.TokenEstimator;
-import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
-import io.github.kongweiguang.ja.agent.domain.session.SessionTree;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
 import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
+import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
 import io.github.kongweiguang.ja.ai.domain.spi.ModelProvider;
 import io.github.kongweiguang.ja.ai.domain.stream.AssistantMessageEvent;
@@ -32,8 +27,8 @@ import io.github.kongweiguang.ja.ai.infrastructure.provider.MockModelProvider;
 import io.github.kongweiguang.ja.solon.JaAgentSolonPlugin;
 import io.github.kongweiguang.ja.solon.properties.JaAgentProperties;
 import java.net.URI;
+import java.time.Duration;
 import java.util.List;
-import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
@@ -42,13 +37,13 @@ import org.noear.solon.core.Props;
 
 /**
  * Verifies Solon compaction property binding, context-policy clamping, summary-mode routing,
- * optional compaction bean injection, and {@code model.maxTokens} forwarding.
+ * optional compaction bean injection, and {@code model.maxTokens} forwarding ({@code SP01, SP08}).
  *
  * @author kongweiguang
  */
 class JaAgentCompactionSolonTest {
 
-    /** Binds all new compaction, pruning, summary, and overflow-recovery keys in kebab and camelCase. */
+    /** Binds all compaction, pruning, summary, and overflow-recovery keys in kebab and camelCase. */
     @Test
     void bindsAllCompactionPropertiesInKebabAndCamelCase() {
         Props props = new Props();
@@ -175,7 +170,6 @@ class JaAgentCompactionSolonTest {
         AtomicBoolean sawSummaryModel = new AtomicBoolean();
         MockModelProvider mockProvider = new MockModelProvider()
                 .enqueueText("## Goal\nSummarized cleanly");
-        // Wrap MockModelProvider to capture the resolved summary model name.
         ModelProvider recordingProvider = new ModelProvider() {
             @Override
             public String api() {
@@ -229,25 +223,9 @@ class JaAgentCompactionSolonTest {
             }
         };
         SummaryGenerator customSummary = messages -> "custom-summary";
-        CompactionStrategy customStrategy = new CompactionStrategy() {
-            @Override
-            public Optional<CompactionPayload> compact(SessionTree tree, ContextBudget budget) {
-                return Optional.empty();
-            }
-
-            @Override
-            public CompactionResult compact(
-                    SessionTree tree,
-                    ContextPolicy policy,
-                    CompactionRequest request,
-                    long fixedRequestTokens,
-                    long currentEffectiveTokens,
-                    EstimateSource estimateSource,
-                    CancellationToken cancellation) {
-                return new CompactionResult.Skipped(
-                        CompactionResult.SkipReason.BELOW_THRESHOLD, ContextUsage.empty(policy));
-            }
-        };
+        CompactionStrategy customStrategy = (tree, policy, request, fixed, current, source, cancel) ->
+                CompactionOutcome.skipped(
+                        CompactionOutcome.SkipReason.BELOW_THRESHOLD, Usage.ZERO, Duration.ZERO);
 
         AppContext ctx = new AppContext(new Props());
         JaAgentSolonPlugin plugin = new JaAgentSolonPlugin();
@@ -281,7 +259,6 @@ class JaAgentCompactionSolonTest {
         ctx.wrapAndPut(SummaryGenerator.class, customSummary);
         ctx.start();
         try {
-            // If defaultSummaryGenerator had executed, resolving "unregistered-api" would have thrown.
             assertThat(ctx.getBean(SummaryGenerator.class)).isSameAs(customSummary);
             assertThat(ctx.getBean(CompactionStrategy.class))
                     .isInstanceOf(DefaultCompactionStrategy.class);

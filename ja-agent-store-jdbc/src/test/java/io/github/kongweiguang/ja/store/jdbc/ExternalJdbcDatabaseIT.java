@@ -4,21 +4,49 @@ package io.github.kongweiguang.ja.store.jdbc;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalDecision;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalSubmission;
+import io.github.kongweiguang.ja.agent.domain.execution.ExecutionPhase;
+import io.github.kongweiguang.ja.agent.domain.execution.RunCheckpoint;
+import io.github.kongweiguang.ja.agent.domain.governance.RunAccounting;
+import io.github.kongweiguang.ja.agent.domain.intent.OutcomeDisposition;
+import io.github.kongweiguang.ja.agent.domain.intent.OutcomeResolutionRequest;
+import io.github.kongweiguang.ja.agent.domain.intent.ToolIntent;
+import io.github.kongweiguang.ja.agent.domain.intent.ToolIntentState;
+import io.github.kongweiguang.ja.agent.domain.run.ExecutionFence;
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
+import io.github.kongweiguang.ja.agent.domain.session.CommitResult;
+import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
 import io.github.kongweiguang.ja.agent.domain.session.EntryBatch;
 import io.github.kongweiguang.ja.agent.domain.session.EntryType;
+import io.github.kongweiguang.ja.agent.domain.session.JournalEvent;
+import io.github.kongweiguang.ja.agent.domain.session.JournalEventDraft;
 import io.github.kongweiguang.ja.agent.domain.session.MessageCodec;
+import io.github.kongweiguang.ja.agent.domain.session.RunCommit;
+import io.github.kongweiguang.ja.agent.domain.session.SessionBusyException;
 import io.github.kongweiguang.ja.agent.domain.session.SessionConflictException;
 import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
+import io.github.kongweiguang.ja.agent.domain.session.SessionReadView;
 import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.domain.session.SessionTree;
+import io.github.kongweiguang.ja.agent.domain.session.StartRunCommand;
 import io.github.kongweiguang.ja.agent.domain.session.StoredAttachment;
-import io.github.kongweiguang.ja.agent.domain.session.StoredRun;
+import io.github.kongweiguang.ja.agent.domain.session.SuspensionSubmitResult;
+import io.github.kongweiguang.ja.agent.domain.suspension.ApprovalAnswer;
+import io.github.kongweiguang.ja.agent.domain.suspension.ApprovalRequest;
+import io.github.kongweiguang.ja.agent.domain.suspension.DueSuspension;
+import io.github.kongweiguang.ja.agent.domain.suspension.InputRequest;
+import io.github.kongweiguang.ja.agent.domain.suspension.ItemState;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionBatch;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionItem;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionState;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionSubmission;
+import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
@@ -29,8 +57,8 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -42,23 +70,24 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * Exercises the JDBC store against the real PostgreSQL and MySQL servers used by release CI.
+ * Exercises the clean-slate 10-table Ja 1.0 JDBC store against real PostgreSQL 16 and MySQL 8.4
+ * instances configured through Maven properties or environment variables (DB03, DB04).
  *
- * <p>Local builds skip these checks unless a JDBC URL is supplied. Each test drops only Ja-owned
- * tables in dependency order, then installs and verifies the production schema before exercising
- * public store APIs.
+ * <p>Requires explicit {@code -Dja.jdbc.it.allowReset=true} on disposable test databases. Each test
+ * drops only Ja-owned tables in reverse FK order, installs and verifies the 1.0 schema, and runs
+ * against the live database connection.
  *
  * @author kongweiguang
  */
 class ExternalJdbcDatabaseIT {
-    private static final Instant BASE_TIME = Instant.parse("2026-12-01T00:00:00Z");
+    private static final Instant BASE_TIME = JdbcV1TestFixtures.BASE_TIME;
 
     private DataSource dataSource;
     private JdbcSessionStore store;
     private JdbcDialect expectedDialect;
     private JdbcDialect actualDialect;
 
-    /** Skips offline runs and verifies reset permission and dialect before touching the schema. */
+    /** Skips offline runs and validates reset permission and dialect before resetting tables. */
     @BeforeEach
     void prepareDatabase() throws SQLException {
         ExternalJdbcDatabaseSettings settings = ExternalJdbcDatabaseSettings.read();
@@ -84,7 +113,7 @@ class ExternalJdbcDatabaseIT {
         store = new JdbcSessionStore(dataSource);
     }
 
-    /** Checks live dialect detection and repeatable production schema installation. */
+    /** 1. Confirms idempotent 10-table schema installation and metadata verification. */
     @Test
     void schemaInstallAndVerifyIsIdempotentAndMatchesExpectedDialect() {
         if (expectedDialect != null) {
@@ -94,38 +123,74 @@ class ExternalJdbcDatabaseIT {
         assertTrue(JdbcSessionSchema.verify(dataSource));
     }
 
-    /** Checks tenant isolation, branching, pagination, deletion cascades, and exact SQL identity. */
+    /** 2. Verifies multi-tenant isolation, branching, binary round-trip, and exact NO PAD identity. */
     @Test
-    void multiTenantSessionTreeAndExactIdentitySemantics() throws SQLException {
+    void multiTenantSessionTreeAttachmentAndExactIdentitySemantics() throws SQLException {
         SessionKey primary = new SessionKey("tenant-pad", "user-a", "tree-a");
         SessionKey sibling = new SessionKey("tenant-pad", "user-a", "tree-b");
         SessionKey otherTenant = new SessionKey("tenant-other", "user-a", "tree-a");
-        store.createSession(primary, "primary", Map.of());
-        store.createSession(sibling, "sibling", Map.of());
-        store.createSession(otherTenant, "other tenant", Map.of());
-        SessionEntry first = JdbcTestSupport.entry("tree-a", "entry-1", null, 1);
-        SessionEntry second = JdbcTestSupport.entry("tree-a", "entry-2", "entry-1", 2);
-        store.appendEntries(primary, 0L, null, List.of(first, second));
+        store.create(primary, "primary", Map.of());
+        store.create(sibling, "sibling", Map.of());
+        store.create(otherTenant, "other tenant", Map.of());
 
-        SessionSnapshot branched = store.switchTip(primary, 2L, "entry-1");
-        SessionEntry branch = JdbcTestSupport.entry("tree-a", "entry-3", "entry-1", 4);
-        store.appendEntries(primary, branched.version(), "entry-1", List.of(branch));
-        SessionTree tree = new SessionTree(store.findSession(primary).orElseThrow(), store.loadEntries(primary));
+        byte[] bytes = JdbcV1TestFixtures.bytes(131_071, 19);
+        StoredAttachment attachment = JdbcV1TestFixtures.imageAttachment("binary-image", bytes);
+        ImageContent image = new ImageContent(Base64.getEncoder().encodeToString(bytes), "image/png");
+        UserMessage msg = new UserMessage(List.of(TextContent.of("binary payload"), image), BASE_TIME);
+        JsonObject payload = MessageCodec.toJson(msg, ignored -> attachment.reference());
+        SessionEntry attachmentEntry = new SessionEntry(
+                "binary-entry", primary.sessionId(), null, 1L, EntryType.MESSAGE, payload, BASE_TIME);
+        RunKey runKey = new RunKey(primary, "run-bin");
+        ExecutionFence fence = new ExecutionFence("owner", 1L, Instant.now().plusSeconds(60));
+        CommitResult started = store.start(new StartRunCommand(
+                primary,
+                0L,
+                null,
+                new EntryBatch(List.of(attachmentEntry), List.of(attachment)),
+                JdbcV1TestFixtures.run(
+                        runKey, RunState.RUNNING, ExecutionPhase.PREPARE_TURN, 0L, fence,
+                        attachmentEntry.id(), null, 0, BASE_TIME),
+                JdbcV1TestFixtures.checkpoint(
+                        runKey, 0L, ExecutionPhase.PREPARE_TURN, 0, attachmentEntry.id(), null, null),
+                "op-bin",
+                "fp-bin",
+                fence,
+                List.of()));
 
-        assertEquals(List.of("entry-1", "entry-3"), tree.activePath().stream()
-                .map(SessionEntry::id)
-                .toList());
+        StoredAttachment loaded = store.findAttachment(primary, "binary-image").orElseThrow();
+        assertArrayEquals(bytes, loaded.content());
+        assertEquals(attachment.reference().sha256(), loaded.reference().sha256());
+
+        SessionEntry second = JdbcTestSupport.entry(primary.sessionId(), "entry-2", attachmentEntry.id(), 2L);
+        SessionEntry third = JdbcTestSupport.entry(primary.sessionId(), "entry-3", second.id(), 3L);
+        store.commit(new RunCommit.FinishRun(
+                runKey,
+                started.run().revision(),
+                started.session().tipEntryId(),
+                fence,
+                EntryBatch.of(List.of(second, third)),
+                JdbcV1TestFixtures.run(
+                        runKey, RunState.COMPLETED, ExecutionPhase.FINALIZE_RUN, 0L, null,
+                        attachmentEntry.id(), null, 0, BASE_TIME),
+                null,
+                null,
+                null,
+                List.of()));
+
+        SessionSnapshot branched = store.branch(primary, 3L, attachmentEntry.id());
+        assertEquals(attachmentEntry.id(), branched.tipEntryId());
+        SessionTree tree = store.readTree(primary);
         assertEquals(3, tree.allEntries().size());
-        assertEquals(2, store.listSessions("tenant-pad", "user-a", 1, 0).size()
-                + store.listSessions("tenant-pad", "user-a", 1, 1).size());
-        assertTrue(store.findSession(otherTenant).isPresent());
+        assertTrue(store.find(otherTenant).isPresent());
 
-        store.deleteSession(primary);
-        assertTrue(store.findSession(primary).isEmpty());
-        assertTrue(store.findSession(sibling).isPresent());
-        assertTrue(store.findSession(otherTenant).isPresent());
+        store.delete(primary);
+        assertTrue(store.find(primary).isEmpty());
+        assertTrue(store.find(sibling).isPresent());
+        assertTrue(store.find(otherTenant).isPresent());
         assertEquals(0, JdbcTestSupport.count(dataSource, JdbcSessionSchema.ENTRY_TABLE));
+        assertEquals(0, JdbcTestSupport.count(dataSource, JdbcSessionSchema.ATTACHMENT_TABLE));
         assertEquals(2, JdbcTestSupport.count(dataSource, JdbcSessionSchema.SESSION_TABLE));
+
         ExternalJdbcDatabaseSupport.assertSqlIdentityValuesAreDistinct(
                 dataSource, actualDialect, "tenant-pad", "tenant-pad ");
         if (actualDialect == JdbcDialect.MYSQL) {
@@ -133,143 +198,303 @@ class ExternalJdbcDatabaseIT {
         }
     }
 
-    /** Checks owned run start, idempotent operation keys, lease renewal, finish, and durable ordering. */
+    /** 3. Races concurrent CAS updates and expired-lease claims on real DB row locks. */
     @Test
-    void durableRunLifecycleLeaseHeartbeatAndListRunsOrdering() {
-        SessionKey key = SessionKey.of("durable-runs");
-        store.createSession(key, "runs", Map.of());
-        List<String> persistedIds = new ArrayList<>();
-        persistedIds.add(ExternalJdbcDatabaseSupport.finishOwnedRun(
-                store, key, "run-z", BASE_TIME));
-        persistedIds.add(ExternalJdbcDatabaseSupport.finishOwnedRun(
-                store, key, "run-b", BASE_TIME.plusSeconds(1)));
-        persistedIds.add(ExternalJdbcDatabaseSupport.finishOwnedRun(
-                store, key, "run-a", BASE_TIME.plusSeconds(1)));
-
-        JdbcSessionStore reopened = new JdbcSessionStore(dataSource);
-        assertEquals(List.of("run-z", "run-a", "run-b"), reopened.listRuns(key).stream()
-                .map(StoredRun::runId)
-                .toList());
-        assertEquals(3, persistedIds.size());
-    }
-
-    /** Checks the complete approval state machine and a binary payload's durable digest round trip. */
-    @Test
-    void approvalBatchAndBinaryAttachmentRoundTrip() {
-        SessionKey approvalKey = SessionKey.of("approval-lifecycle");
-        JdbcApprovalTestFixtures.Suspension suspension = JdbcApprovalTestFixtures.suspend(
-                store,
-                approvalKey,
-                "approval-batch",
-                "approval-run",
-                1,
-                BASE_TIME.plusSeconds(3_600));
-        var request = suspension.batch().approvals().getFirst();
-        var decision = store.recordDecision(
-                approvalKey,
-                new ApprovalSubmission(
-                        request.approvalId(),
-                        suspension.snapshot().version(),
-                        ApprovalDecision.APPROVE,
-                        "reviewed"),
-                "reviewer",
-                BASE_TIME.plusSeconds(10));
-        assertTrue(decision.ready());
-        var claim = store.claimReadyBatch(
-                        approvalKey,
-                        suspension.batch().batchId(),
-                        decision.batch().batchVersion(),
-                        "claim-external-db",
-                        BASE_TIME.plusSeconds(20))
-                .orElseThrow();
-        SessionEntry toolResult = JdbcApprovalTestFixtures.toolResultEntry(
-                "approval-tool-result",
-                approvalKey,
-                suspension.assistantEntry().id(),
-                suspension.snapshot().version() + 1,
-                suspension.batch().calls().getFirst().originalCall().id(),
-                "refund_order",
-                false,
-                BASE_TIME.plusSeconds(30));
-        store.completeBatch(approvalKey, claim, EntryBatch.single(toolResult));
-        assertEquals(
-                io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchStatus.COMPLETED,
-                store.findBatch(approvalKey, suspension.batch().batchId()).orElseThrow().state());
-
-        SessionKey attachmentKey = SessionKey.of("binary-round-trip");
-        byte[] bytes = JdbcApprovalTestFixtures.bytes(131_071, 19);
-        StoredAttachment attachment = JdbcApprovalTestFixtures.imageAttachment("binary-image", bytes);
-        ImageContent image = new ImageContent(Base64.getEncoder().encodeToString(bytes), "image/png");
-        UserMessage message = new UserMessage(
-                List.of(TextContent.of("binary payload"), image), BASE_TIME);
-        JsonObject payload = MessageCodec.toJson(message, ignored -> attachment.reference());
-        SessionEntry attachmentEntry = new SessionEntry(
-                "binary-entry",
-                attachmentKey.sessionId(),
-                null,
-                1L,
-                EntryType.MESSAGE,
-                payload,
-                BASE_TIME);
-        store.createSession(attachmentKey, "binary", Map.of());
-        store.appendBatch(
-                attachmentKey,
-                0L,
-                null,
-                new EntryBatch(List.of(attachmentEntry), List.of(attachment)));
-
-        StoredAttachment loaded = store.findAttachment(attachmentKey, "binary-image").orElseThrow();
-        assertArrayEquals(bytes, loaded.content());
-        assertEquals(JdbcApprovalTestFixtures.sha256Hex(bytes), loaded.reference().sha256());
-    }
-
-    /** Races eight independent JDBC connections against one version and counts the exact CAS result. */
-    @Test
-    void concurrentCasContentionProducesSingleWinnerPerVersion() throws Exception {
+    void concurrentCasAndClaimRaceProduceSingleWinner() throws Exception {
         SessionKey key = SessionKey.of("concurrent-cas");
-        store.createSession(key, "contention", Map.of());
+        store.create(key, "contention", Map.of());
+        Instant t0 = Instant.parse("2026-12-01T00:00:00Z");
+        ExecutionFence expired = new ExecutionFence("owner-0", 1L, t0.minusSeconds(5));
         int writers = 8;
-        CountDownLatch ready = new CountDownLatch(writers);
-        CountDownLatch start = new CountDownLatch(1);
-        ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
-        List<Future<Boolean>> outcomes = new ArrayList<>();
-        try {
+        CountDownLatch startReady = new CountDownLatch(writers);
+        CountDownLatch startGo = new CountDownLatch(1);
+        List<Future<Boolean>> startOutcomes = new ArrayList<>();
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
             for (int index = 0; index < writers; index++) {
                 int writer = index;
-                outcomes.add(executor.submit(() -> {
-                    ready.countDown();
-                    start.await();
+                startOutcomes.add(executor.submit(() -> {
+                    startReady.countDown();
+                    startGo.await();
                     try {
-                        store.appendEntries(
-                                key,
-                                0L,
-                                null,
-                                List.of(JdbcTestSupport.entry(
-                                        key.sessionId(), "contender-" + writer, null, 1L)));
+                        store.start(JdbcV1TestFixtures.startCommand(
+                                key, 0L, null, "run-c-" + writer,
+                                "op-c-" + writer, "fp-c-" + writer, expired, t0));
                         return true;
-                    } catch (SessionConflictException expected) {
+                    } catch (SessionBusyException | SessionConflictException expected) {
                         return false;
                     }
                 }));
             }
-            assertTrue(ready.await(20, TimeUnit.SECONDS), "CAS writers did not become ready");
-            start.countDown();
+            assertTrue(startReady.await(20, TimeUnit.SECONDS));
+            startGo.countDown();
             int winners = 0;
-            int conflicts = 0;
-            for (Future<Boolean> outcome : outcomes) {
+            for (Future<Boolean> outcome : startOutcomes) {
                 if (outcome.get(30, TimeUnit.SECONDS)) {
                     winners++;
-                } else {
-                    conflicts++;
                 }
             }
             assertEquals(1, winners);
-            assertEquals(writers - 1, conflicts);
-            assertEquals(1, store.loadEntries(key).size());
-            assertEquals(1L, store.findSession(key).orElseThrow().version());
-        } finally {
-            start.countDown();
-            executor.shutdownNow();
         }
+
+        RunKey winningRun = store.listRuns(key).getFirst().key();
+        CountDownLatch claimReady = new CountDownLatch(writers);
+        CountDownLatch claimGo = new CountDownLatch(1);
+        List<Future<Optional<ExecutionFence>>> claimOutcomes = new ArrayList<>();
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int index = 0; index < writers; index++) {
+                String owner = "claimer-" + index;
+                claimOutcomes.add(executor.submit(() -> {
+                    claimReady.countDown();
+                    claimGo.await();
+                    return store.claim(winningRun, owner, t0, t0.plusSeconds(120));
+                }));
+            }
+            assertTrue(claimReady.await(20, TimeUnit.SECONDS));
+            claimGo.countDown();
+            List<ExecutionFence> claimed = new ArrayList<>();
+            for (Future<Optional<ExecutionFence>> future : claimOutcomes) {
+                future.get(30, TimeUnit.SECONDS).ifPresent(claimed::add);
+            }
+            assertEquals(1, claimed.size());
+            assertEquals(2L, claimed.getFirst().generation());
+        }
+    }
+
+    /** 4. Confirms active heartbeat prevents lease stealing and late owner writes are rejected. */
+    @Test
+    void heartbeatRenewalBlocksStealAndLateOwnerRejected() {
+        SessionKey key = SessionKey.of("heartbeat-fence");
+        store.create(key, "heartbeat", Map.of());
+        Instant t0 = Instant.parse("2026-12-01T00:00:00Z");
+        ExecutionFence owner1 = new ExecutionFence("owner-1", 1L, t0.plusSeconds(15));
+        CommitResult started = store.start(JdbcV1TestFixtures.startCommand(
+                key, 0L, null, "run-hb", "op-hb", "fp-hb", owner1, t0));
+        RunKey runKey = started.run().key();
+
+        assertTrue(store.renew(runKey, owner1, t0.plusSeconds(300)));
+        assertTrue(store.claim(runKey, "owner-2", t0.plusSeconds(60), t0.plusSeconds(600)).isEmpty());
+
+        ExecutionFence owner2 = store.claim(
+                        runKey, "owner-2", t0.plusSeconds(301), t0.plusSeconds(600))
+                .orElseThrow();
+        assertEquals(2L, owner2.generation());
+        assertFalse(store.renew(runKey, owner1, t0.plusSeconds(900)));
+
+        RunCheckpoint cp = JdbcV1TestFixtures.checkpoint(
+                runKey, 1L, ExecutionPhase.CALL_MODEL, 0, started.session().tipEntryId(), null, null);
+        assertThrows(
+                SessionConflictException.class,
+                () -> store.commit(new RunCommit.AdvancePhase(
+                        runKey,
+                        started.run().revision(),
+                        started.session().tipEntryId(),
+                        owner1,
+                        ExecutionPhase.CALL_MODEL,
+                        RunState.RUNNING,
+                        cp,
+                        List.of())));
+    }
+
+    /** 5. Confirms ResolveUnknownOutcome succeeds after reopening the store with no live lease. */
+    @Test
+    void resolveUnknownOutcomeSucceedsAfterRestartWithoutLiveLease() {
+        SessionKey key = SessionKey.of("resolve-unknown");
+        store.create(key, "unknown", Map.of());
+        ExecutionFence fence = new ExecutionFence("owner-1", 1L, Instant.now().plusSeconds(60));
+        CommitResult started = store.start(JdbcV1TestFixtures.startCommand(
+                key, 0L, null, "run-unk", "op-unk", "fp-unk", fence, BASE_TIME));
+        RunKey runKey = started.run().key();
+        RunCheckpoint cpRunning = JdbcV1TestFixtures.checkpoint(
+                runKey, 1L, ExecutionPhase.CALL_MODEL, 0, started.session().tipEntryId(), null, null);
+        CommitResult running = store.commit(new RunCommit.AdvancePhase(
+                runKey, 0L, started.session().tipEntryId(), fence,
+                ExecutionPhase.CALL_MODEL, RunState.RUNNING, cpRunning, List.of()));
+        ToolIntent intent = JdbcV1TestFixtures.intent(
+                runKey, "b-unk", 0, "tc-unk", "refund_order", "exec-unk-1",
+                ToolIntentState.OUTCOME_UNKNOWN, 1, 1L, null, BASE_TIME);
+        SuspensionItem item = new SuspensionItem(
+                "item-unk", 0, intent.intentId(),
+                new ApprovalRequest("tc-unk", "refund_order", JsonObject.empty(), "review"),
+                Instant.now().plusSeconds(300), ItemState.PENDING, null, null, null, null);
+        SuspensionBatch batch = new SuspensionBatch(
+                "b-unk", runKey, 0L, SuspensionState.OPEN, List.of(item), BASE_TIME, null);
+        RunCheckpoint cp = JdbcV1TestFixtures.checkpoint(
+                runKey, 2L, ExecutionPhase.PREPARE_TOOLS, 0, running.session().tipEntryId(), null, "b-unk");
+        CommitResult suspended = store.commit(new RunCommit.OpenSuspension(
+                runKey, running.run().revision(), running.session().tipEntryId(), fence,
+                EntryBatch.of(List.of()), List.of(intent), batch, cp, List.of()));
+        assertEquals(RunState.SUSPENDED, suspended.run().state());
+
+        store.submit(
+                runKey,
+                "b-unk",
+                new SuspensionSubmission(
+                        "item-unk", 0L, "op-unk-app", "alice", new ApprovalAnswer(true, "ok")),
+                Instant.now());
+        ExecutionFence resumedFence = store.claim(
+                        runKey, "owner-2", Instant.now(), Instant.now().plusSeconds(60))
+                .orElseThrow();
+        CommitResult unknownState = store.commit(new RunCommit.AdvancePhase(
+                runKey,
+                suspended.run().revision(),
+                suspended.session().tipEntryId(),
+                resumedFence,
+                ExecutionPhase.EXECUTE_TOOLS,
+                RunState.OUTCOME_UNKNOWN,
+                cp,
+                List.of()));
+        assertNull(unknownState.run().fence());
+
+        // Reopen store to simulate JVM restart; human disposition runs without any live lease.
+        JdbcSessionStore reopened = new JdbcSessionStore(dataSource);
+        var confirmed = JdbcV1TestFixtures.toolResult("confirmed", false);
+        ToolIntent resolvedIntent = new ToolIntent(
+                runKey, "b-unk", 0, "tc-unk", "refund_order",
+                JsonObject.builder().put("orderId", "ord-0").build(),
+                "fp-refund_order", intent.replayPolicy(), "exec-unk-1",
+                ToolIntentState.SUCCEEDED, 1, 2L, confirmed, "operator", "reconciled", Instant.now());
+        OutcomeResolutionRequest request = new OutcomeResolutionRequest(
+                runKey, "b-unk", 0, unknownState.run().revision(),
+                OutcomeDisposition.CONFIRM_SUCCEEDED, "operator", "reconciled",
+                "op-unk-resolve", confirmed);
+        CommitResult resolved = reopened.commit(new RunCommit.ResolveUnknownOutcome(
+                runKey,
+                unknownState.run().revision(),
+                unknownState.session().tipEntryId(),
+                new ExecutionFence("operator", 0L, Instant.now()),
+                request,
+                resolvedIntent,
+                RunState.RUNNING,
+                ExecutionPhase.EXECUTE_TOOLS,
+                cp,
+                List.of(new JournalEventDraft("tool.outcome_resolved", null, JsonObject.empty()))));
+        assertEquals(RunState.RUNNING, resolved.run().state());
+        assertEquals(
+                ToolIntentState.SUCCEEDED,
+                reopened.findIntents(runKey, "b-unk").getFirst().state());
+    }
+
+    /** 6. Verifies SuspensionStore submission, idempotency, and DueSuspension keyset pagination. */
+    @Test
+    void suspensionWorkflowAndDueSuspensionKeysetPagination() {
+        Instant t0 = Instant.parse("2026-12-01T00:00:00Z");
+        ExecutionFence fence = new ExecutionFence("owner", 1L, t0.plusSeconds(60));
+        for (String suffix : List.of("a", "b")) {
+            SessionKey key = SessionKey.of("susp-" + suffix);
+            store.create(key, suffix, Map.of());
+            CommitResult started = store.start(JdbcV1TestFixtures.startCommand(
+                    key, 0L, null, "run-" + suffix, "op-" + suffix, "fp-" + suffix, fence, t0));
+            RunKey runKey = started.run().key();
+            RunCheckpoint cpRunning = JdbcV1TestFixtures.checkpoint(
+                    runKey, 1L, ExecutionPhase.CALL_MODEL, 0, started.session().tipEntryId(), null, null);
+            CommitResult running = store.commit(new RunCommit.AdvancePhase(
+                    runKey, 0L, started.session().tipEntryId(), fence,
+                    ExecutionPhase.CALL_MODEL, RunState.RUNNING, cpRunning, List.of()));
+            SuspensionItem item = new SuspensionItem(
+                    "item-" + suffix, 0, null,
+                    new InputRequest("Prompt " + suffix, null, JsonObject.empty()),
+                    t0.minusSeconds(1), ItemState.PENDING, null, null, null, null);
+            SuspensionBatch batch = new SuspensionBatch(
+                    "batch-" + suffix, runKey, 0L, SuspensionState.OPEN, List.of(item), t0, null);
+            RunCheckpoint cp = JdbcV1TestFixtures.checkpoint(
+                    runKey, 2L, ExecutionPhase.PREPARE_TOOLS, 0, running.session().tipEntryId(), null,
+                    "batch-" + suffix);
+            store.commit(new RunCommit.OpenSuspension(
+                    runKey, running.run().revision(), running.session().tipEntryId(), fence,
+                    EntryBatch.of(List.of()), List.of(), batch, cp, List.of()));
+        }
+
+        List<DueSuspension> page1 = store.findDue(t0, 1, null);
+        assertEquals(List.of("item-a"), page1.stream().map(DueSuspension::itemId).toList());
+        List<DueSuspension> page2 = store.findDue(t0, 5, "item-a");
+        assertEquals(List.of("item-b"), page2.stream().map(DueSuspension::itemId).toList());
+
+        DueSuspension first = page1.getFirst();
+        SuspensionSubmitResult expired = store.submit(
+                first.runKey(),
+                first.batchId(),
+                new SuspensionSubmission(
+                        first.itemId(), 0L, "op-exp-a", "system:expiry",
+                        new io.github.kongweiguang.ja.agent.domain.suspension.InputSubmission(JsonObject.empty())),
+                t0);
+        assertTrue(expired.becameReady());
+        assertEquals(ItemState.EXPIRED, expired.item().state());
+        assertTrue(store.findRecoverable(t0, 10, null).stream()
+                .anyMatch(run -> run.runId().equals(first.runKey().runId())));
+    }
+
+    /** 7. Verifies readActive stops at compaction boundary and listAllSessions includes all states. */
+    @Test
+    void readActiveStopsAtCompactionAndListAllSessionsPaginatesAllStates() {
+        SessionKey compactedKey = new SessionKey("t-list", "u-1", "s-comp");
+        SessionKey idleKey = new SessionKey("t-list", "u-2", "s-idle");
+        store.create(compactedKey, "compacted", Map.of());
+        store.create(idleKey, "idle", Map.of());
+        ExecutionFence fence = new ExecutionFence("owner", 1L, Instant.now().plusSeconds(60));
+        CommitResult started = store.start(JdbcV1TestFixtures.startCommand(
+                compactedKey, 0L, null, "r-comp", "op-comp", "fp-comp", fence, BASE_TIME));
+        RunKey runKey = started.run().key();
+        SessionEntry compaction = SessionEntry.compaction(
+                "e-comp", compactedKey.sessionId(), started.session().tipEntryId(), 2L,
+                new CompactionPayload("e-comp", "compacted summary", 40L, 10L), BASE_TIME);
+        SessionEntry after = JdbcTestSupport.entry(compactedKey.sessionId(), "e-after", compaction.id(), 3L);
+        RunCheckpoint cp = JdbcV1TestFixtures.checkpoint(
+                runKey, 1L, ExecutionPhase.FINALIZE_TURN, 0, after.id(), null, null);
+        store.commit(new RunCommit.CommitCompaction(
+                runKey, 0L, started.session().tipEntryId(), fence,
+                EntryBatch.of(List.of(compaction, after)), cp, RunAccounting.ZERO, List.of()));
+
+        SessionReadView view = store.readActive(compactedKey);
+        assertNotNull(view.boundary());
+        assertEquals("compacted summary", view.boundary().summary());
+        assertEquals(List.of("e-after"), view.activeEntries().stream().map(SessionEntry::id).toList());
+
+        // Both active and idle sessions appear in listAllSessions.
+        assertEquals(2, store.listAllSessions(10, 0).size());
+        assertEquals(1, store.listAllSessions(1, 0).size());
+        assertEquals(1, store.listAllSessions(1, 1).size());
+        assertThrows(SessionBusyException.class, () -> store.archive(compactedKey, Instant.now()));
+    }
+
+    /** 8. Verifies milestone journal monotonic cursors, replay, snapshot, and delta rejection. */
+    @Test
+    void milestoneJournalAssignsMonotonicCursorsAndRejectsTokenDeltas() {
+        SessionKey key = SessionKey.of("journal-it");
+        store.create(key, "journal", Map.of());
+        ExecutionFence fence = new ExecutionFence("owner", 1L, Instant.now().plusSeconds(60));
+        CommitResult started = store.start(JdbcV1TestFixtures.startCommand(
+                key, 0L, null, "run-j", "op-j", "fp-j", fence, BASE_TIME));
+        RunKey runKey = started.run().key();
+
+        RunCheckpoint cp = JdbcV1TestFixtures.checkpoint(
+                runKey, 1L, ExecutionPhase.CALL_MODEL, 0, started.session().tipEntryId(), null, null);
+        CommitResult committed = store.commit(new RunCommit.AdvancePhase(
+                runKey,
+                0L,
+                started.session().tipEntryId(),
+                fence,
+                ExecutionPhase.CALL_MODEL,
+                RunState.RUNNING,
+                cp,
+                List.of(
+                        new JournalEventDraft("turn.started", started.session().tipEntryId(), JsonObject.empty()),
+                        new JournalEventDraft("model.called", started.session().tipEntryId(), JsonObject.empty()))));
+        assertEquals(3L, committed.journalHighWatermark());
+        assertEquals(3L, store.highWatermark(runKey));
+        List<JournalEvent> tail = store.readAfter(runKey, 1L, 10);
+        assertEquals(List.of(2L, 3L), tail.stream().map(JournalEvent::cursor).toList());
+        assertEquals(RunState.RUNNING, store.snapshot(runKey).orElseThrow().state());
+
+        assertThrows(
+                JaException.class,
+                () -> store.commit(new RunCommit.AdvancePhase(
+                        runKey,
+                        committed.run().revision(),
+                        committed.session().tipEntryId(),
+                        fence,
+                        ExecutionPhase.CALL_MODEL,
+                        RunState.RUNNING,
+                        cp,
+                        List.of(new JournalEventDraft("assistant.token_delta", null, JsonObject.empty())))));
     }
 }

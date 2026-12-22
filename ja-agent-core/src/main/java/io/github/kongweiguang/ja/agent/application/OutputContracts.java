@@ -17,10 +17,47 @@ public final class OutputContracts {
     public static final int DEFAULT_MAX_CORRECTION_ATTEMPTS = 2;
     /** Default structured-output strategy selection mode. */
     public static final OutputStrategyMode DEFAULT_STRATEGY = OutputStrategyMode.AUTO;
+    /** Stable sentinel contract identifier representing plain-text {@code AgentRun<String>} output. */
+    public static final String TEXT_CONTRACT_ID = "text";
+    private static final JsonObject TEXT_SCHEMA = JsonObject.builder()
+            .put("$schema", "https://json-schema.org/draft/2020-12/schema")
+            .put("type", "object")
+            .put("properties", JsonObject.empty())
+            .put("additionalProperties", false)
+            .put("description", "Sentinel contract representing plain-text AgentRun<String> output.")
+            .build();
+    private static final OutputContract<String> TEXT_CONTRACT =
+            new OutputContract<>(TEXT_CONTRACT_ID, String.class, TEXT_SCHEMA, DEFAULT_STRATEGY, 0);
     private static final JavaTypeSchemaGenerator SCHEMA_GENERATOR = new JavaTypeSchemaGenerator();
 
     /** Prevents instantiation of this utility class. */
     private OutputContracts() {
+    }
+
+    /**
+     * Returns the sentinel contract used to represent plain-text {@code AgentRun<String>} runs.
+     *
+     * <p>{@link OutputContract} requires an object-root schema and non-null concrete result type,
+     * so this sentinel uses a closed empty Draft 2020-12 object schema with zero correction
+     * attempts. Request planners and the run engine recognize {@link #TEXT_CONTRACT_ID} via
+     * {@link #isText(OutputContract)} and bypass structured JSON response formatting.
+     *
+     * @return reusable immutable plain-text sentinel contract
+     */
+    public static OutputContract<String> text() {
+        return TEXT_CONTRACT;
+    }
+
+    /**
+     * Returns whether the given contract is the plain-text sentinel contract.
+     *
+     * @param contract contract to inspect, possibly {@code null}
+     * @return {@code true} only for the {@value #TEXT_CONTRACT_ID} {@link String} sentinel contract
+     */
+    public static boolean isText(OutputContract<?> contract) {
+        return contract != null
+                && TEXT_CONTRACT_ID.equals(contract.id())
+                && contract.resultType() == String.class;
     }
 
     /** Builds a Record contract with generated strict schema and default policy values. */

@@ -12,6 +12,7 @@ import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
+import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import io.github.kongweiguang.ja.agent.domain.session.AttachmentRef;
 import io.github.kongweiguang.ja.agent.domain.session.AttachmentResolver;
 import io.github.kongweiguang.ja.agent.domain.session.AttachmentWriter;
@@ -132,11 +133,17 @@ class AttachmentContextProjectionTest {
                 "e3", "s", "e2", 3, UserMessage.text("latest"), NOW.plusSeconds(3));
         SessionTree tree = tree("e3", List.of(e1, e2, e3));
 
-        var payload = new DefaultCompactionStrategy()
-                .compactNow(tree, new ContextBudget(100, 10, 0.80, 1));
+        CompactionOutcome outcome = new DefaultCompactionStrategy().compact(
+                tree,
+                ContextPolicy.fromBudget(new ContextBudget(100, 10, 0.80, 1)),
+                CompactionRequest.manual(),
+                0L,
+                1_000L,
+                EstimateSource.HEURISTIC,
+                CancellationToken.none());
 
-        assertTrue(payload.isPresent());
-        assertTrue(!payload.get().summary().contains(imageBase64));
+        assertTrue(outcome.isApplied());
+        assertTrue(!outcome.payload().summary().contains(imageBase64));
         List<Message> view = new ContextProjection().projectForCompaction(tree);
         assertTrue(view.stream().noneMatch(message -> message instanceof UserMessage user
                 && user.content().stream().anyMatch(block -> block instanceof AttachmentContent)));
@@ -170,10 +177,12 @@ class AttachmentContextProjectionTest {
                 SessionKey.of("s"),
                 entries.size(),
                 tipEntryId,
+                null,
                 "title",
                 Map.of(),
                 NOW,
-                NOW.plusSeconds(entries.size()));
+                NOW.plusSeconds(entries.size()),
+                null);
         return new SessionTree(snapshot, entries);
     }
 

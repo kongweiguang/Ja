@@ -1,11 +1,14 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.observability;
 
-import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.RUN_ID;
-import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.SESSION_ID;
+import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.OPENAI_COMPLETIONS;
+import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.OPENAI_RESPONSES;
+import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.RUN_KEY;
+import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.assistantMessage;
 import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.completedResult;
 import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.error;
 import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.feed;
+import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.runKey;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -15,8 +18,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.ai.domain.stream.EventSubscriber;
 import io.github.kongweiguang.ja.observability.application.ObservabilityMiddleware;
@@ -34,7 +37,7 @@ import org.junit.jupiter.api.Test;
 
 /**
  * Verifies the public factory, default options, defensive copies, disabled feature flags, and
- * end-to-end event flow through {@link AgentMiddleware#observeRun}.
+ * end-to-end event flow through {@link AgentMiddleware#observeRun(RunKey)}.
  *
  * @author kongweiguang
  */
@@ -115,30 +118,24 @@ class ObservabilityMiddlewareTest {
         assertInstanceOf(ObservabilityMiddleware.class, middleware);
         ObservabilityMiddleware concrete = (ObservabilityMiddleware) middleware;
 
-        EventSubscriber<AgentEvent> subscriber = middleware
-                .observeRun(SessionKey.of(SESSION_ID), RUN_ID)
-                .orElseThrow();
+        EventSubscriber<AgentEvent> subscriber = middleware.observeRun(RUN_KEY).orElseThrow();
         feed(
                 subscriber,
-                new AgentEvent.RunStarted(SESSION_ID, RUN_ID),
-                new AgentEvent.TurnStarted(SESSION_ID, RUN_ID, 1),
-                new AgentEvent.ModelCallStarted(
-                        SESSION_ID, RUN_ID, 1, 1, "openai", "openai-responses", "gpt-5"),
+                new AgentEvent.RunStarted(RUN_KEY, "default"),
+                new AgentEvent.TurnStarted(RUN_KEY, 1, OPENAI_RESPONSES),
+                new AgentEvent.ModelCallStarted(RUN_KEY, 1, "att-1", OPENAI_RESPONSES, "turn"),
                 new AgentEvent.ModelCallEnded(
-                        SESSION_ID,
-                        RUN_ID,
+                        RUN_KEY,
                         1,
-                        1,
+                        "att-1",
+                        OPENAI_RESPONSES,
+                        "turn",
                         new Usage(7, 3, 0, 0, 0, 10),
                         Duration.ofMillis(20),
-                        "completed"),
-                new AgentEvent.TurnEnd(
-                        SESSION_ID,
-                        RUN_ID,
-                        1,
-                        ObservabilityTestFixtures.assistantMessage(),
-                        List.of()),
-                new AgentEvent.RunCompleted(SESSION_ID, RUN_ID, completedResult()));
+                        "stop",
+                        null),
+                new AgentEvent.TurnEnd(RUN_KEY, 1, assistantMessage(), List.of()),
+                new AgentEvent.RunCompleted(RUN_KEY, completedResult()));
 
         assertEquals(
                 1.0,
@@ -165,23 +162,19 @@ class ObservabilityMiddlewareTest {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         ObservabilityMiddleware middleware = JaObservability.create(registry, null, null);
 
-        EventSubscriber<AgentEvent> failed = middleware
-                .observeRun(SessionKey.of("s-failed"), "r-failed")
-                .orElseThrow();
+        RunKey failedKey = runKey("s-failed", "r-failed");
+        EventSubscriber<AgentEvent> failed = middleware.observeRun(failedKey).orElseThrow();
         feed(
                 failed,
-                new AgentEvent.RunStarted("s-failed", "r-failed"),
-                new AgentEvent.RunFailed(
-                        "s-failed", "r-failed", error("failure"), RunState.FAILED));
+                new AgentEvent.RunStarted(failedKey, null),
+                new AgentEvent.RunFailed(failedKey, error("failure"), RunState.FAILED));
 
-        EventSubscriber<AgentEvent> cancelled = middleware
-                .observeRun(SessionKey.of("s-cancelled"), "r-cancelled")
-                .orElseThrow();
+        RunKey cancelledKey = runKey("s-cancelled", "r-cancelled");
+        EventSubscriber<AgentEvent> cancelled = middleware.observeRun(cancelledKey).orElseThrow();
         feed(
                 cancelled,
-                new AgentEvent.RunStarted("s-cancelled", "r-cancelled"),
-                new AgentEvent.RunFailed(
-                        "s-cancelled", "r-cancelled", error("cancelled"), RunState.CANCELLED));
+                new AgentEvent.RunStarted(cancelledKey, null),
+                new AgentEvent.RunFailed(cancelledKey, error("cancelled"), RunState.CANCELLED));
 
         assertEquals(
                 1.0,
@@ -205,19 +198,18 @@ class ObservabilityMiddlewareTest {
                 .metricsEnabled(false)
                 .tracingEnabled(true)
                 .build();
-        ObservabilityMiddleware middleware = JaObservability.create(registry, observationRegistry, options);
+        ObservabilityMiddleware middleware =
+                JaObservability.create(registry, observationRegistry, options);
         AtomicInteger started = new AtomicInteger();
         observationRegistry.observationConfig().observationHandler(countingHandler(started));
-        EventSubscriber<AgentEvent> subscriber = middleware
-                .observeRun(SessionKey.of(SESSION_ID), RUN_ID)
-                .orElseThrow();
-        feed(subscriber, new AgentEvent.RunStarted(SESSION_ID, RUN_ID));
+        EventSubscriber<AgentEvent> subscriber = middleware.observeRun(RUN_KEY).orElseThrow();
+        feed(subscriber, new AgentEvent.RunStarted(RUN_KEY, null));
         assertEquals(1L, middleware.activeRuns());
         assertTrue(started.get() >= 1);
         feed(
                 subscriber,
-                new AgentEvent.TurnStarted(SESSION_ID, RUN_ID, 1),
-                new AgentEvent.RunCompleted(SESSION_ID, RUN_ID, completedResult()));
+                new AgentEvent.TurnStarted(RUN_KEY, 1, OPENAI_COMPLETIONS),
+                new AgentEvent.RunCompleted(RUN_KEY, completedResult()));
 
         assertTrue(registry.getMeters().isEmpty());
         assertEquals(0L, middleware.activeRuns());
@@ -234,25 +226,25 @@ class ObservabilityMiddlewareTest {
                 .metricsEnabled(true)
                 .tracingEnabled(false)
                 .build();
-        ObservabilityMiddleware middleware = JaObservability.create(registry, observationRegistry, options);
-        EventSubscriber<AgentEvent> subscriber = middleware
-                .observeRun(SessionKey.of(SESSION_ID), RUN_ID)
-                .orElseThrow();
+        ObservabilityMiddleware middleware =
+                JaObservability.create(registry, observationRegistry, options);
+        EventSubscriber<AgentEvent> subscriber = middleware.observeRun(RUN_KEY).orElseThrow();
         feed(
                 subscriber,
-                new AgentEvent.RunStarted(SESSION_ID, RUN_ID),
-                new AgentEvent.TurnStarted(SESSION_ID, RUN_ID, 1),
-                new AgentEvent.ModelCallStarted(
-                        SESSION_ID, RUN_ID, 1, 1, "openai", "openai-completions", "gpt"),
+                new AgentEvent.RunStarted(RUN_KEY, null),
+                new AgentEvent.TurnStarted(RUN_KEY, 1, OPENAI_COMPLETIONS),
+                new AgentEvent.ModelCallStarted(RUN_KEY, 1, "att-1", OPENAI_COMPLETIONS, "turn"),
                 new AgentEvent.ModelCallEnded(
-                        SESSION_ID,
-                        RUN_ID,
+                        RUN_KEY,
                         1,
-                        1,
+                        "att-1",
+                        OPENAI_COMPLETIONS,
+                        "turn",
                         Usage.ZERO,
                         Duration.ofMillis(1),
-                        "completed"),
-                new AgentEvent.RunCompleted(SESSION_ID, RUN_ID, completedResult()));
+                        "stop",
+                        null),
+                new AgentEvent.RunCompleted(RUN_KEY, completedResult()));
 
         assertEquals(0, started.get());
         assertEquals(
@@ -272,15 +264,14 @@ class ObservabilityMiddlewareTest {
                 .tracingEnabled(false)
                 .histogramEnabled(true)
                 .build();
-        ObservabilityMiddleware middleware = JaObservability.create(registry, observationRegistry, options);
-        EventSubscriber<AgentEvent> subscriber = middleware
-                .observeRun(SessionKey.of(SESSION_ID), RUN_ID)
-                .orElseThrow();
+        ObservabilityMiddleware middleware =
+                JaObservability.create(registry, observationRegistry, options);
+        EventSubscriber<AgentEvent> subscriber = middleware.observeRun(RUN_KEY).orElseThrow();
         feed(
                 subscriber,
-                new AgentEvent.RunStarted(SESSION_ID, RUN_ID),
-                new AgentEvent.TurnStarted(SESSION_ID, RUN_ID, 1),
-                new AgentEvent.RunCompleted(SESSION_ID, RUN_ID, completedResult()));
+                new AgentEvent.RunStarted(RUN_KEY, null),
+                new AgentEvent.TurnStarted(RUN_KEY, 1, OPENAI_COMPLETIONS),
+                new AgentEvent.RunCompleted(RUN_KEY, completedResult()));
 
         assertTrue(registry.getMeters().isEmpty());
         assertEquals(0, started.get());
@@ -297,21 +288,19 @@ class ObservabilityMiddlewareTest {
         assertEquals(3L, middleware.waitingRuns());
         assertEquals(3.0, registry.get(MicrometerAgentMetrics.RUN_WAITING).gauge().value());
 
-        EventSubscriber<AgentEvent> subscriber = middleware
-                .observeRun(SessionKey.of(SESSION_ID), RUN_ID)
-                .orElseThrow();
+        EventSubscriber<AgentEvent> subscriber = middleware.observeRun(RUN_KEY).orElseThrow();
         feed(
                 subscriber,
-                new AgentEvent.RunStarted(SESSION_ID, RUN_ID),
-                new AgentEvent.RunSuspended(SESSION_ID, RUN_ID, "batch-1", 1));
+                new AgentEvent.RunStarted(RUN_KEY, null),
+                new AgentEvent.RunSuspended(RUN_KEY, "batch-1", 1));
         assertEquals(0L, middleware.activeRuns());
         assertEquals(4L, middleware.waitingRuns());
 
-        feed(subscriber, new AgentEvent.RunResumed(SESSION_ID, RUN_ID, "batch-1", 1));
+        feed(subscriber, new AgentEvent.RunResumed(RUN_KEY, "batch-1", 1));
         assertEquals(1L, middleware.activeRuns());
         assertEquals(3L, middleware.waitingRuns());
 
-        feed(subscriber, new AgentEvent.RunCompleted(SESSION_ID, RUN_ID, completedResult()));
+        feed(subscriber, new AgentEvent.RunCompleted(RUN_KEY, completedResult()));
         assertEquals(0L, middleware.activeRuns());
         assertEquals(3L, middleware.waitingRuns());
 
@@ -326,22 +315,14 @@ class ObservabilityMiddlewareTest {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         ObservabilityMiddleware middleware = JaObservability.create(registry, null, null);
         assertNotNull(middleware.options());
-        EventSubscriber<AgentEvent> subscriber = middleware
-                .observeRun(SessionKey.of(SESSION_ID), RUN_ID)
-                .orElseThrow();
+        EventSubscriber<AgentEvent> subscriber = middleware.observeRun(RUN_KEY).orElseThrow();
         feed(
                 subscriber,
-                new AgentEvent.RunStarted(SESSION_ID, RUN_ID),
-                new AgentEvent.RunCompleted(SESSION_ID, RUN_ID, completedResult()));
+                new AgentEvent.RunStarted(RUN_KEY, null),
+                new AgentEvent.RunCompleted(RUN_KEY, completedResult()));
         assertEquals(
                 1.0,
                 registry.get(MicrometerAgentMetrics.RUN).tag("outcome", "success").counter().count());
-    }
-
-    private static ObservationRegistry countingRegistry(AtomicInteger started) {
-        ObservationRegistry registry = ObservationRegistry.create();
-        registry.observationConfig().observationHandler(countingHandler(started));
-        return registry;
     }
 
     private static ObservationHandler<Observation.Context> countingHandler(AtomicInteger started) {

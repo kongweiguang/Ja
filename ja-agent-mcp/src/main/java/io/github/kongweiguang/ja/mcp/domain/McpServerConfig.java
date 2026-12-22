@@ -19,6 +19,8 @@ import java.util.Objects;
  * @param timeout maximum time allowed for one transport operation
  * @param requiresApproval whether calls through the adapter require explicit approval
  * @param toolPrefix optional model-facing prefix; blank values mean no custom prefix
+ * @param includeUserInSessionScope whether {@code userId} participates in remote MCP session
+ *     isolation alongside {@code serverId}, {@code tenantId}, and credential scope hash
  */
 public record McpServerConfig(
         String id,
@@ -26,9 +28,10 @@ public record McpServerConfig(
         Map<String, String> headers,
         Duration timeout,
         boolean requiresApproval,
-        String toolPrefix) {
+        String toolPrefix,
+        boolean includeUserInSessionScope) {
     /** Default per-operation timeout which keeps a broken optional server bounded. */
-    public static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(30);
+    public static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(30L);
 
     /** Validates the configuration and takes defensive snapshots of mutable values. */
     public McpServerConfig {
@@ -47,12 +50,12 @@ public record McpServerConfig(
 
     /** Creates a secure default configuration with no custom headers or prefix. */
     public McpServerConfig(String id, URI endpoint) {
-        this(id, endpoint, Map.of(), DEFAULT_TIMEOUT, true, null);
+        this(id, endpoint, Map.of(), DEFAULT_TIMEOUT, true, null, false);
     }
 
     /** Creates a configuration with the secure approval default and no custom prefix. */
     public McpServerConfig(String id, URI endpoint, Map<String, String> headers, Duration timeout) {
-        this(id, endpoint, headers, timeout, true, null);
+        this(id, endpoint, headers, timeout, true, null, false);
     }
 
     /** Creates a configuration with an explicit approval policy and no custom prefix. */
@@ -62,7 +65,7 @@ public record McpServerConfig(
             Map<String, String> headers,
             Duration timeout,
             boolean requiresApproval) {
-        this(id, endpoint, headers, timeout, requiresApproval, null);
+        this(id, endpoint, headers, timeout, requiresApproval, null, false);
     }
 
     /** Creates a configuration with the secure approval default and a custom prefix. */
@@ -72,7 +75,18 @@ public record McpServerConfig(
             Map<String, String> headers,
             Duration timeout,
             String toolPrefix) {
-        this(id, endpoint, headers, timeout, true, toolPrefix);
+        this(id, endpoint, headers, timeout, true, toolPrefix, false);
+    }
+
+    /** Creates a configuration with tenant-and-credential session scoping (user id excluded). */
+    public McpServerConfig(
+            String id,
+            URI endpoint,
+            Map<String, String> headers,
+            Duration timeout,
+            boolean requiresApproval,
+            String toolPrefix) {
+        this(id, endpoint, headers, timeout, requiresApproval, toolPrefix, false);
     }
 
     /** Copies headers while rejecting null names and values at the trust boundary. */

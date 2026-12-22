@@ -86,6 +86,9 @@ public record ModelRef(
                 ModelCapabilities.openAiOfficialDefaults());
     }
 
+    private static final URI DEFAULT_GEMINI_BASE_URL =
+            URI.create("https://generativelanguage.googleapis.com/v1beta");
+
     /** Creates an Anthropic messages reference using ANTHROPIC_API_KEY. */
     public static ModelRef anthropic(String model) {
         return new ModelRef(
@@ -96,6 +99,44 @@ public record ModelRef(
                 "ANTHROPIC_API_KEY",
                 CompatibilityProfile.standard(),
                 ModelCapabilities.anthropicOfficialDefaults());
+    }
+
+    /** Creates a Google Gemini native streaming reference using GEMINI_API_KEY. */
+    public static ModelRef gemini(String modelId) {
+        return gemini(modelId, DEFAULT_GEMINI_BASE_URL);
+    }
+
+    /**
+     * Creates a Google Gemini native streaming reference from a custom base URI.
+     *
+     * <p>Normalizes bare base URLs to {@code /models/{modelId}:streamGenerateContent?alt=sse} while
+     * preserving endpoints that already specify {@code :streamGenerateContent}.
+     */
+    public static ModelRef gemini(String modelId, URI baseUrl) {
+        Objects.requireNonNull(modelId, "modelId");
+        Objects.requireNonNull(baseUrl, "baseUrl");
+        String trimmedModel = modelId.strip();
+        if (trimmedModel.isEmpty()) {
+            throw JaException.invalidArgument("Gemini modelId must not be blank");
+        }
+        String normalizedModel = trimmedModel.startsWith("models/")
+                ? trimmedModel.substring("models/".length())
+                : trimmedModel;
+        String value = baseUrl.toString();
+        while (value.endsWith("/")) {
+            value = value.substring(0, value.length() - 1);
+        }
+        URI endpoint = value.contains(":streamGenerateContent")
+                ? parseUri(value)
+                : parseUri(value + "/models/" + normalizedModel + ":streamGenerateContent?alt=sse");
+        return new ModelRef(
+                "google",
+                normalizedModel,
+                ModelApi.GOOGLE_GEMINI,
+                endpoint,
+                "GEMINI_API_KEY",
+                CompatibilityProfile.standard(),
+                ModelCapabilities.geminiOfficialDefaults());
     }
 
     /** Creates an OpenAI-compatible chat-completions reference from a base URL. */
@@ -164,6 +205,7 @@ public record ModelRef(
             case ModelApi.OPENAI_COMPLETIONS -> ModelCapabilities.openAiCompatibleConservative();
             case ModelApi.OPENAI_RESPONSES -> ModelCapabilities.openAiOfficialDefaults();
             case ModelApi.ANTHROPIC_MESSAGES -> ModelCapabilities.anthropicOfficialDefaults();
+            case ModelApi.GOOGLE_GEMINI -> ModelCapabilities.geminiOfficialDefaults();
             case ModelApi.MOCK -> ModelCapabilities.openAiOfficialDefaults();
             default -> ModelCapabilities.builderDefaults();
         };

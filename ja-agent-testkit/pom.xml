@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>io.github.kongweiguang</groupId>
+        <artifactId>ja-parent</artifactId>
+        <version>1.0.0</version>
+        <relativePath>../pom.xml</relativePath>
+    </parent>
+
+    <artifactId>ja-agent-testkit</artifactId>
+    <name>Ja Agent Testkit</name>
+    <description>Deterministic JUnit 5 testing utilities for Ja agents.</description>
+
+    <dependencies>
+        <dependency>
+            <groupId>io.github.kongweiguang</groupId>
+            <artifactId>ja-ai</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.github.kongweiguang</groupId>
+            <artifactId>ja-agent-core</artifactId>
+        </dependency>
+        <!-- Compile scope so consumers adding ja-agent-testkit in test scope get JUnit 5 assertions directly. -->
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter-api</artifactId>
+        </dependency>
+        <!-- Test-only engine so this module's own JUnit 5 tests execute without leaking into main/runtime deps. -->
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+</project>

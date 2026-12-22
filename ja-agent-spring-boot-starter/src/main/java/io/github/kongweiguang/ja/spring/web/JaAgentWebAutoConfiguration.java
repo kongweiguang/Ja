@@ -1,9 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.spring.web;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.github.kongweiguang.ja.agent.application.delivery.EventDelivery;
+import io.github.kongweiguang.ja.spring.autoconfigure.JaAgentAutoConfiguration;
+import io.github.kongweiguang.ja.spring.properties.JaAgentProperties;
+import java.time.Duration;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -11,21 +15,28 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 /**
- * Optional Spring MVC infrastructure for reconnectable agent event streams.
+ * Optional Spring MVC auto-configuration adapting core {@link EventDelivery} onto SSE responses.
  *
- * <p>This separate auto-configuration keeps {@link SseEmitter} out of applications which do not
- * include Spring MVC. The bridge itself remains directly instantiable for other web adapters.
+ * <p>Keeps {@link SseEmitter} isolated from non-web applications while reusing the single shared
+ * {@link EventDelivery} bean exposed by {@link JaAgentAutoConfiguration} (or supplied by a host).
  *
  * @author kongweiguang
  */
-@AutoConfiguration
-@ConditionalOnClass(SseEmitter.class)
+@AutoConfiguration(after = JaAgentAutoConfiguration.class)
+@ConditionalOnClass({SseEmitter.class, EventDelivery.class})
+@ConditionalOnBean(EventDelivery.class)
 @ConditionalOnProperty(prefix = "ja.agent", name = "enabled", havingValue = "true", matchIfMissing = true)
 public class JaAgentWebAutoConfiguration {
-    /** Creates the shared bridge with Boot's mapper when one is available. */
+    /** Creates the thin SSE bridge bound to the shared {@link EventDelivery} and heartbeat interval. */
     @Bean(destroyMethod = "close")
     @ConditionalOnMissingBean(AgentSseBridge.class)
-    public AgentSseBridge agentSseBridge(ObjectProvider<ObjectMapper> objectMapper) {
-        return new AgentSseBridge(objectMapper.getIfAvailable(ObjectMapper::new));
+    public AgentSseBridge agentSseBridge(
+            EventDelivery eventDelivery,
+            ObjectProvider<JaAgentProperties> properties) {
+        JaAgentProperties bound = properties.getIfAvailable();
+        Duration heartbeat = bound == null
+                ? AgentSseBridge.DEFAULT_HEARTBEAT_INTERVAL
+                : bound.getSse().getHeartbeatInterval();
+        return new AgentSseBridge(eventDelivery, heartbeat);
     }
 }

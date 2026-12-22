@@ -1,25 +1,52 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.infrastructure.store;
 
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchStatus;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalDecision;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalRequest;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalResolution;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalStatus;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalView;
-import io.github.kongweiguang.ja.agent.domain.approval.FrozenCallDisposition;
-import io.github.kongweiguang.ja.agent.domain.approval.FrozenToolCall;
-import io.github.kongweiguang.ja.agent.domain.approval.RunContinuation;
-import io.github.kongweiguang.ja.agent.domain.approval.RunContinuationCodec;
-import io.github.kongweiguang.ja.agent.domain.approval.SuspendedToolBatch;
+import io.github.kongweiguang.ja.agent.domain.execution.ExecutionPhase;
+import io.github.kongweiguang.ja.agent.domain.execution.OutputProgress;
+import io.github.kongweiguang.ja.agent.domain.execution.PendingQueues;
+import io.github.kongweiguang.ja.agent.domain.execution.RunCheckpoint;
+import io.github.kongweiguang.ja.agent.domain.execution.TurnSnapshot;
+import io.github.kongweiguang.ja.agent.domain.governance.LoopGuardPolicy;
+import io.github.kongweiguang.ja.agent.domain.governance.MoneyAmount;
+import io.github.kongweiguang.ja.agent.domain.governance.RunAccounting;
+import io.github.kongweiguang.ja.agent.domain.governance.RunBudget;
+import io.github.kongweiguang.ja.agent.domain.intent.OutcomeDisposition;
+import io.github.kongweiguang.ja.agent.domain.intent.OutcomeResolutionRequest;
+import io.github.kongweiguang.ja.agent.domain.intent.ToolIntent;
+import io.github.kongweiguang.ja.agent.domain.intent.ToolIntentState;
+import io.github.kongweiguang.ja.agent.domain.profile.RunProfileSnapshot;
+import io.github.kongweiguang.ja.agent.domain.run.ExecutionFence;
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
 import io.github.kongweiguang.ja.agent.domain.session.AttachmentRef;
 import io.github.kongweiguang.ja.agent.domain.session.AttachmentResolver;
 import io.github.kongweiguang.ja.agent.domain.session.AttachmentWriter;
+import io.github.kongweiguang.ja.agent.domain.session.EntryType;
+import io.github.kongweiguang.ja.agent.domain.session.JournalEvent;
+import io.github.kongweiguang.ja.agent.domain.session.JournalEventDraft;
 import io.github.kongweiguang.ja.agent.domain.session.MessageCodec;
+import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
-import io.github.kongweiguang.ja.agent.domain.session.StoredApprovalBatch;
+import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.domain.session.StoredRun;
+import io.github.kongweiguang.ja.agent.domain.subrun.SubRunPolicy;
+import io.github.kongweiguang.ja.agent.domain.suspension.ApprovalAnswer;
+import io.github.kongweiguang.ja.agent.domain.suspension.ApprovalRequest;
+import io.github.kongweiguang.ja.agent.domain.suspension.ChildOutcomeSummary;
+import io.github.kongweiguang.ja.agent.domain.suspension.ChildWaitRequest;
+import io.github.kongweiguang.ja.agent.domain.suspension.ChildWaitResult;
+import io.github.kongweiguang.ja.agent.domain.suspension.InputRequest;
+import io.github.kongweiguang.ja.agent.domain.suspension.InputSubmission;
+import io.github.kongweiguang.ja.agent.domain.suspension.ItemState;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionAnswer;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionBatch;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionItem;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionKind;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionRequest;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionState;
+import io.github.kongweiguang.ja.agent.domain.tool.ReplayPolicy;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionMode;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionPolicy;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
@@ -29,26 +56,40 @@ import io.github.kongweiguang.ja.ai.domain.json.JsonNumber;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.json.JsonString;
 import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
+import io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits;
+import io.github.kongweiguang.ja.ai.domain.model.CompatibilityProfile;
 import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
 import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
 import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
 import io.github.kongweiguang.ja.ai.domain.model.MediaModality;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
+import io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities;
+import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
+import io.github.kongweiguang.ja.ai.domain.model.PromptCachePolicy;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.ThinkingContent;
+import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
 import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
+import java.math.BigDecimal;
+import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
- * Canonical private JSON codecs for durable Phase 8 run, approval, and attachment records.
+ * Lossless JSON codecs for every Ja 1.0 durable store record.
  *
- * <p>Keeping every persisted record in a dedicated codec ensures JSONL replay never touches Java
- * serialization or live runtime objects and that memory/JSONL stores share one wire contract.
+ * <p>Operates solely on domain {@link JsonValue} trees so memory, JSONL, and external store
+ * adapters share one schema without leaking Jackson, Spring, Solon, or runtime object instances.
+ * Monetary amounts persist as exact decimal strings to preserve scale and avoid binary-float drift.
  *
  * @author kongweiguang
  */
@@ -57,8 +98,124 @@ public final class StoreRecordCodec {
     private StoreRecordCodec() {
     }
 
+    /** Encodes a full tenant-scoped session key. */
+    public static JsonObject sessionKeyToJson(SessionKey key) {
+        Objects.requireNonNull(key, "key");
+        return JsonObject.builder()
+                .put("tenantId", key.tenantId())
+                .put("userId", key.userId())
+                .put("sessionId", key.sessionId())
+                .build();
+    }
+
+    /** Decodes and validates a full tenant-scoped session key. */
+    public static SessionKey sessionKeyFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "sessionKey");
+        return new SessionKey(
+                requiredString(object, "tenantId"),
+                requiredString(object, "userId"),
+                requiredString(object, "sessionId"));
+    }
+
+    /** Encodes a tenant-scoped run key. */
+    public static JsonObject runKeyToJson(RunKey key) {
+        Objects.requireNonNull(key, "key");
+        return JsonObject.builder()
+                .put("sessionKey", sessionKeyToJson(key.sessionKey()))
+                .put("runId", key.runId())
+                .build();
+    }
+
+    /** Decodes and validates a tenant-scoped run key. */
+    public static RunKey runKeyFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "runKey");
+        return new RunKey(
+                sessionKeyFromJson(object.get("sessionKey")),
+                requiredString(object, "runId"));
+    }
+
+    /** Encodes a session header snapshot with explicit null pointers for empty or active trees. */
+    public static JsonObject sessionSnapshotToJson(SessionSnapshot snapshot) {
+        Objects.requireNonNull(snapshot, "snapshot");
+        JsonObject.Builder metadata = JsonObject.builder();
+        snapshot.metadata().forEach(metadata::put);
+        return JsonObject.builder()
+                .put("key", sessionKeyToJson(snapshot.key()))
+                .put("version", snapshot.version())
+                .put("tipEntryId", nullable(snapshot.tipEntryId()))
+                .put("activeRunId", nullable(snapshot.activeRunId()))
+                .put("title", nullable(snapshot.title()))
+                .put("metadata", metadata.build())
+                .put("createdAt", snapshot.createdAt().toString())
+                .put("updatedAt", snapshot.updatedAt().toString())
+                .put("archivedAt", nullableInstant(snapshot.archivedAt()))
+                .build();
+    }
+
+    /** Decodes and validates a session header snapshot. */
+    public static SessionSnapshot sessionSnapshotFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "sessionSnapshot");
+        try {
+            Map<String, String> metadata = new LinkedHashMap<>();
+            requireObject(object.get("metadata"), "metadata")
+                    .fields()
+                    .forEach((name, item) -> metadata.put(name, requiredStringValue(item, "metadata value")));
+            return new SessionSnapshot(
+                    sessionKeyFromJson(object.get("key")),
+                    requiredLong(object, "version"),
+                    nullableString(object, "tipEntryId"),
+                    nullableString(object, "activeRunId"),
+                    nullableString(object, "title"),
+                    metadata,
+                    Instant.parse(requiredString(object, "createdAt")),
+                    Instant.parse(requiredString(object, "updatedAt")),
+                    nullableInstant(object, "archivedAt"));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid session snapshot", error);
+        }
+    }
+
+    /** Encodes one append-only session tree entry. */
+    public static JsonObject sessionEntryToJson(SessionEntry entry) {
+        Objects.requireNonNull(entry, "entry");
+        return JsonObject.builder()
+                .put("id", entry.id())
+                .put("sessionId", entry.sessionId())
+                .put("parentId", nullable(entry.parentId()))
+                .put("revision", entry.revision())
+                .put("type", entry.type().name())
+                .put("payload", entry.payload())
+                .put("createdAt", entry.createdAt().toString())
+                .build();
+    }
+
+    /** Decodes and validates one append-only session tree entry. */
+    public static SessionEntry sessionEntryFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "sessionEntry");
+        JsonValue payload = object.get("payload");
+        if (payload == null) {
+            throw JaException.protocolError("Missing entry payload");
+        }
+        try {
+            return new SessionEntry(
+                    requiredString(object, "id"),
+                    requiredString(object, "sessionId"),
+                    nullableString(object, "parentId"),
+                    requiredLong(object, "revision"),
+                    parseEnum(EntryType.class, requiredString(object, "type"), "entry type"),
+                    payload,
+                    Instant.parse(requiredString(object, "createdAt")));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid session entry", error);
+        }
+    }
+
     /** Encodes one attachment metadata reference without its binary payload. */
-    static JsonObject attachmentRefToJson(AttachmentRef reference) {
+    public static JsonObject attachmentRefToJson(AttachmentRef reference) {
         Objects.requireNonNull(reference, "reference");
         return JsonObject.builder()
                 .put("type", "attachment")
@@ -71,19 +228,13 @@ public final class StoreRecordCodec {
                 .build();
     }
 
-    /** Decodes one attachment metadata reference at the persistence trust boundary. */
-    static AttachmentRef attachmentRefFromJson(JsonValue value) {
+    /** Decodes and validates one attachment metadata reference. */
+    public static AttachmentRef attachmentRefFromJson(JsonValue value) {
         JsonObject object = requireObject(value, "attachmentRef");
         try {
-            MediaModality modality;
-            try {
-                modality = MediaModality.valueOf(requiredString(object, "modality"));
-            } catch (IllegalArgumentException error) {
-                throw JaException.protocolError("Unknown attachment modality", error);
-            }
             return new AttachmentRef(
                     requiredString(object, "attachmentId"),
-                    modality,
+                    parseEnum(MediaModality.class, requiredString(object, "modality"), "modality"),
                     requiredString(object, "mimeType"),
                     nullableString(object, "fileName"),
                     requiredLong(object, "sizeBytes"),
@@ -95,62 +246,539 @@ public final class StoreRecordCodec {
         }
     }
 
-    /** Encodes one durable run lifecycle record. */
-    static JsonObject runToJson(StoredRun run) {
+    /** Encodes an execution ownership fence token. */
+    public static JsonObject executionFenceToJson(ExecutionFence fence) {
+        Objects.requireNonNull(fence, "fence");
+        return JsonObject.builder()
+                .put("ownerId", fence.ownerId())
+                .put("generation", fence.generation())
+                .put("leaseUntil", fence.leaseUntil().toString())
+                .build();
+    }
+
+    /** Decodes and validates an execution ownership fence token. */
+    public static ExecutionFence executionFenceFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "executionFence");
+        try {
+            return new ExecutionFence(
+                    requiredString(object, "ownerId"),
+                    requiredLong(object, "generation"),
+                    Instant.parse(requiredString(object, "leaseUntil")));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid execution fence", error);
+        }
+    }
+
+    /** Encodes a monetary amount using an exact plain decimal string to avoid float rounding. */
+    public static JsonObject moneyAmountToJson(MoneyAmount money) {
+        Objects.requireNonNull(money, "money");
+        return JsonObject.builder()
+                .put("amount", money.amount().toPlainString())
+                .put("currency", money.currency())
+                .build();
+    }
+
+    /** Decodes and validates a monetary amount from its exact decimal string representation. */
+    public static MoneyAmount moneyAmountFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "moneyAmount");
+        try {
+            return new MoneyAmount(
+                    new BigDecimal(requiredString(object, "amount")),
+                    requiredString(object, "currency"));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid money amount", error);
+        }
+    }
+
+    /** Encodes a run budget with explicit nulls for uncapped dimensions. */
+    public static JsonObject runBudgetToJson(RunBudget budget) {
+        Objects.requireNonNull(budget, "budget");
+        return JsonObject.builder()
+                .put("maxModelCalls", nullableInt(budget.maxModelCalls()))
+                .put("maxToolCalls", nullableInt(budget.maxToolCalls()))
+                .put("maxInputTokens", nullableLong(budget.maxInputTokens()))
+                .put("maxOutputTokens", nullableLong(budget.maxOutputTokens()))
+                .put("maxTotalTokens", nullableLong(budget.maxTotalTokens()))
+                .put("maxActiveDuration", nullableDuration(budget.maxActiveDuration()))
+                .put("deadline", nullableInstant(budget.deadline()))
+                .put("maxCost", budget.maxCost() == null ? JsonNull.INSTANCE : moneyAmountToJson(budget.maxCost()))
+                .build();
+    }
+
+    /** Decodes and validates a run budget. */
+    public static RunBudget runBudgetFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "runBudget");
+        try {
+            JsonValue maxCost = object.get("maxCost");
+            return new RunBudget(
+                    nullableInt(object, "maxModelCalls"),
+                    nullableInt(object, "maxToolCalls"),
+                    nullableLong(object, "maxInputTokens"),
+                    nullableLong(object, "maxOutputTokens"),
+                    nullableLong(object, "maxTotalTokens"),
+                    nullableDuration(object, "maxActiveDuration"),
+                    nullableInstant(object, "deadline"),
+                    isAbsent(maxCost) ? null : moneyAmountFromJson(maxCost));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid run budget", error);
+        }
+    }
+
+    /** Encodes a cumulative run accounting snapshot. */
+    public static JsonObject runAccountingToJson(RunAccounting accounting) {
+        Objects.requireNonNull(accounting, "accounting");
+        return JsonObject.builder()
+                .put("modelCalls", accounting.modelCalls())
+                .put("toolCalls", accounting.toolCalls())
+                .put("consumedUsage", MessageCodec.usageToJson(accounting.consumedUsage()))
+                .put("reservedUsage", MessageCodec.usageToJson(accounting.reservedUsage()))
+                .put("unknownUsagePresent", accounting.unknownUsagePresent())
+                .put("turnCount", accounting.turnCount())
+                .put("activeDuration", accounting.activeDuration().toString())
+                .put("estimatedCost", accounting.estimatedCost() == null
+                        ? JsonNull.INSTANCE
+                        : moneyAmountToJson(accounting.estimatedCost()))
+                .build();
+    }
+
+    /** Decodes and validates a cumulative run accounting snapshot. */
+    public static RunAccounting runAccountingFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "runAccounting");
+        try {
+            JsonValue cost = object.get("estimatedCost");
+            return new RunAccounting(
+                    requiredInt(object, "modelCalls"),
+                    requiredInt(object, "toolCalls"),
+                    MessageCodec.usageFromJson(requireObject(object.get("consumedUsage"), "consumedUsage")),
+                    MessageCodec.usageFromJson(requireObject(object.get("reservedUsage"), "reservedUsage")),
+                    requiredBoolean(object, "unknownUsagePresent"),
+                    requiredInt(object, "turnCount"),
+                    Duration.parse(requiredString(object, "activeDuration")),
+                    isAbsent(cost) ? null : moneyAmountFromJson(cost));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid run accounting", error);
+        }
+    }
+
+    /** Encodes tool execution timeout, concurrency, mode, and replay bounds. */
+    public static JsonObject toolExecutionPolicyToJson(ToolExecutionPolicy policy) {
+        Objects.requireNonNull(policy, "policy");
+        return JsonObject.builder()
+                .put("timeout", policy.timeout().toString())
+                .put("mode", policy.mode().name())
+                .put("maxConcurrent", policy.maxConcurrent())
+                .put("maxReplayAttempts", policy.maxReplayAttempts())
+                .build();
+    }
+
+    /** Decodes and validates a tool execution policy. */
+    public static ToolExecutionPolicy toolExecutionPolicyFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "toolExecutionPolicy");
+        try {
+            return new ToolExecutionPolicy(
+                    Duration.parse(requiredString(object, "timeout")),
+                    parseEnum(ToolExecutionMode.class, requiredString(object, "mode"), "tool execution mode"),
+                    requiredInt(object, "maxConcurrent"),
+                    requiredInt(object, "maxReplayAttempts"));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid tool execution policy", error);
+        }
+    }
+
+    /** Encodes a loop guard configuration preserving exempt tool names. */
+    public static JsonObject loopGuardPolicyToJson(LoopGuardPolicy policy) {
+        Objects.requireNonNull(policy, "policy");
+        return JsonObject.builder()
+                .put("enabled", policy.enabled())
+                .put("windowSize", policy.windowSize())
+                .put("repeatThreshold", policy.repeatThreshold())
+                .put("consecutiveFailureThreshold", policy.consecutiveFailureThreshold())
+                .put("exemptTools", stringArray(policy.exemptTools()))
+                .build();
+    }
+
+    /** Decodes and validates a loop guard policy. */
+    public static LoopGuardPolicy loopGuardPolicyFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "loopGuardPolicy");
+        try {
+            return new LoopGuardPolicy(
+                    requiredBoolean(object, "enabled"),
+                    requiredInt(object, "windowSize"),
+                    requiredInt(object, "repeatThreshold"),
+                    requiredInt(object, "consecutiveFailureThreshold"),
+                    stringSetFromJson(requireArray(object.get("exemptTools"), "exemptTools")));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid loop guard policy", error);
+        }
+    }
+
+    /** Encodes a prompt caching policy. */
+    public static JsonObject promptCachePolicyToJson(PromptCachePolicy policy) {
+        Objects.requireNonNull(policy, "policy");
+        return JsonObject.builder()
+                .put("mode", policy.mode().name())
+                .put("cacheKey", nullable(policy.cacheKey()))
+                .put("retention", nullable(policy.retention()))
+                .put("cacheSystemPrompt", policy.cacheSystemPrompt())
+                .put("cacheTools", policy.cacheTools())
+                .put("cacheHistoryBreakpoint", policy.cacheHistoryBreakpoint())
+                .build();
+    }
+
+    /** Decodes and validates a prompt caching policy. */
+    public static PromptCachePolicy promptCachePolicyFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "promptCachePolicy");
+        try {
+            return new PromptCachePolicy(
+                    parseEnum(PromptCachePolicy.Mode.class, requiredString(object, "mode"), "cache mode"),
+                    nullableString(object, "cacheKey"),
+                    nullableString(object, "retention"),
+                    requiredBoolean(object, "cacheSystemPrompt"),
+                    requiredBoolean(object, "cacheTools"),
+                    requiredBoolean(object, "cacheHistoryBreakpoint"));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid prompt cache policy", error);
+        }
+    }
+
+    /** Encodes a sub-run policy. */
+    public static JsonObject subRunPolicyToJson(SubRunPolicy policy) {
+        Objects.requireNonNull(policy, "policy");
+        return JsonObject.builder()
+                .put("maxDepth", policy.maxDepth())
+                .put("maxConcurrentChildren", policy.maxConcurrentChildren())
+                .put("inheritAttachments", policy.inheritAttachments())
+                .put("allowedTools", stringArray(policy.allowedTools()))
+                .build();
+    }
+
+    /** Decodes and validates a sub-run policy. */
+    public static SubRunPolicy subRunPolicyFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "subRunPolicy");
+        try {
+            return new SubRunPolicy(
+                    requiredInt(object, "maxDepth"),
+                    requiredInt(object, "maxConcurrentChildren"),
+                    requiredBoolean(object, "inheritAttachments"),
+                    stringSetFromJson(requireArray(object.get("allowedTools"), "allowedTools")));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid sub-run policy", error);
+        }
+    }
+
+    /** Encodes a model reference including compatibility and capabilities without credentials. */
+    public static JsonObject modelRefToJson(ModelRef model) {
+        Objects.requireNonNull(model, "model");
+        return JsonObject.builder()
+                .put("provider", model.provider())
+                .put("model", model.model())
+                .put("api", model.api())
+                .put("endpoint", model.endpoint().toString())
+                .put("credentialId", nullable(model.credentialId()))
+                .put("compatibility", compatibilityToJson(model.compatibility()))
+                .put("capabilities", capabilitiesToJson(model.capabilities()))
+                .build();
+    }
+
+    /** Decodes and validates a model reference. */
+    public static ModelRef modelRefFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "modelRef");
+        try {
+            return new ModelRef(
+                    requiredString(object, "provider"),
+                    requiredString(object, "model"),
+                    requiredString(object, "api"),
+                    URI.create(requiredString(object, "endpoint")),
+                    nullableString(object, "credentialId"),
+                    compatibilityFromJson(object.get("compatibility")),
+                    capabilitiesFromJson(object.get("capabilities")));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid model reference", error);
+        }
+    }
+
+    /** Encodes a frozen run profile snapshot captured at admission. */
+    public static JsonObject runProfileSnapshotToJson(RunProfileSnapshot profile) {
+        Objects.requireNonNull(profile, "profile");
+        List<JsonValue> candidates = new ArrayList<>(profile.candidateModels().size());
+        for (ModelRef candidate : profile.candidateModels()) {
+            candidates.add(modelRefToJson(candidate));
+        }
+        return JsonObject.builder()
+                .put("profileId", profile.profileId())
+                .put("version", profile.version())
+                .put("fingerprint", profile.fingerprint())
+                .put("sessionKey", sessionKeyToJson(profile.sessionKey()))
+                .put("defaultModel", modelRefToJson(profile.defaultModel()))
+                .put("candidateModels", JsonArray.of(candidates))
+                .put("allowedTools", stringArray(profile.allowedTools()))
+                .put("mcpServerIds", stringArray(profile.mcpServerIds()))
+                .put("budget", runBudgetToJson(profile.budget()))
+                .put("toolExecutionPolicy", toolExecutionPolicyToJson(profile.toolExecutionPolicy()))
+                .put("loopGuardPolicy", loopGuardPolicyToJson(profile.loopGuardPolicy()))
+                .put("cachePolicy", promptCachePolicyToJson(profile.cachePolicy()))
+                .put("thinkingLevel", profile.thinkingLevel().name())
+                .put("subRunPolicy", subRunPolicyToJson(profile.subRunPolicy()))
+                .put("outputContractId", nullable(profile.outputContractId()))
+                .build();
+    }
+
+    /** Decodes and validates a frozen run profile snapshot. */
+    public static RunProfileSnapshot runProfileSnapshotFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "runProfileSnapshot");
+        try {
+            List<ModelRef> candidates = new ArrayList<>();
+            for (JsonValue item : requireArray(object.get("candidateModels"), "candidateModels").values()) {
+                candidates.add(modelRefFromJson(item));
+            }
+            return new RunProfileSnapshot(
+                    requiredString(object, "profileId"),
+                    requiredString(object, "version"),
+                    requiredString(object, "fingerprint"),
+                    sessionKeyFromJson(object.get("sessionKey")),
+                    modelRefFromJson(object.get("defaultModel")),
+                    candidates,
+                    stringSetFromJson(requireArray(object.get("allowedTools"), "allowedTools")),
+                    stringSetFromJson(requireArray(object.get("mcpServerIds"), "mcpServerIds")),
+                    runBudgetFromJson(object.get("budget")),
+                    toolExecutionPolicyFromJson(object.get("toolExecutionPolicy")),
+                    loopGuardPolicyFromJson(object.get("loopGuardPolicy")),
+                    promptCachePolicyFromJson(object.get("cachePolicy")),
+                    parseEnum(ThinkingLevel.class, requiredString(object, "thinkingLevel"), "thinking level"),
+                    subRunPolicyFromJson(object.get("subRunPolicy")),
+                    nullableString(object, "outputContractId"));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid run profile snapshot", error);
+        }
+    }
+
+    /** Encodes active turn attempt metadata. */
+    public static JsonObject turnSnapshotToJson(TurnSnapshot turn) {
+        Objects.requireNonNull(turn, "turn");
+        return JsonObject.builder()
+                .put("turnIndex", turn.turnIndex())
+                .put("attemptId", nullable(turn.attemptId()))
+                .put("model", turn.model() == null ? JsonNull.INSTANCE : modelRefToJson(turn.model()))
+                .put("requestFingerprint", nullable(turn.requestFingerprint()))
+                .put("visibleOutputEmitted", turn.visibleOutputEmitted())
+                .put("overflowRecoveryAttempts", turn.overflowRecoveryAttempts())
+                .build();
+    }
+
+    /** Decodes and validates active turn attempt metadata. */
+    public static TurnSnapshot turnSnapshotFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "turnSnapshot");
+        try {
+            JsonValue model = object.get("model");
+            return new TurnSnapshot(
+                    requiredInt(object, "turnIndex"),
+                    nullableString(object, "attemptId"),
+                    isAbsent(model) ? null : modelRefFromJson(model),
+                    nullableString(object, "requestFingerprint"),
+                    requiredBoolean(object, "visibleOutputEmitted"),
+                    requiredInt(object, "overflowRecoveryAttempts"));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid turn snapshot", error);
+        }
+    }
+
+    /** Encodes structured-output contract progress metadata. */
+    public static JsonObject outputProgressToJson(OutputProgress output) {
+        Objects.requireNonNull(output, "output");
+        return JsonObject.builder()
+                .put("contractId", nullable(output.contractId()))
+                .put("contractFingerprint", nullable(output.contractFingerprint()))
+                .put("correctionAttempts", output.correctionAttempts())
+                .build();
+    }
+
+    /** Decodes and validates structured-output contract progress metadata. */
+    public static OutputProgress outputProgressFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "outputProgress");
+        try {
+            return new OutputProgress(
+                    nullableString(object, "contractId"),
+                    nullableString(object, "contractFingerprint"),
+                    requiredInt(object, "correctionAttempts"));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid output progress", error);
+        }
+    }
+
+    /** Encodes separated steering and follow-up queues with inline message payloads. */
+    public static JsonObject pendingQueuesToJson(PendingQueues queues) {
+        return pendingQueuesToJson(queues, null);
+    }
+
+    /** Encodes separated steering and follow-up queues, optionally externalizing attachments. */
+    public static JsonObject pendingQueuesToJson(PendingQueues queues, AttachmentWriter writer) {
+        Objects.requireNonNull(queues, "queues");
+        List<JsonValue> steering = new ArrayList<>(queues.steering().size());
+        for (UserMessage message : queues.steering()) {
+            steering.add(MessageCodec.toJson(message, writer));
+        }
+        List<JsonValue> followUp = new ArrayList<>(queues.followUp().size());
+        for (UserMessage message : queues.followUp()) {
+            followUp.add(MessageCodec.toJson(message, writer));
+        }
+        return JsonObject.builder()
+                .put("steering", JsonArray.of(steering))
+                .put("followUp", JsonArray.of(followUp))
+                .build();
+    }
+
+    /** Decodes separated steering and follow-up queues with inline message payloads. */
+    public static PendingQueues pendingQueuesFromJson(JsonValue value) {
+        return pendingQueuesFromJson(value, null);
+    }
+
+    /** Decodes separated steering and follow-up queues, resolving external attachments when supplied. */
+    public static PendingQueues pendingQueuesFromJson(JsonValue value, AttachmentResolver resolver) {
+        JsonObject object = requireObject(value, "pendingQueues");
+        try {
+            return new PendingQueues(
+                    userMessagesFromJson(requireArray(object.get("steering"), "steering"), resolver),
+                    userMessagesFromJson(requireArray(object.get("followUp"), "followUp"), resolver));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid pending queues", error);
+        }
+    }
+
+    /** Encodes a single durable run checkpoint with inline queue payloads. */
+    public static JsonObject runCheckpointToJson(RunCheckpoint checkpoint) {
+        return runCheckpointToJson(checkpoint, null);
+    }
+
+    /** Encodes a single durable run checkpoint, optionally externalizing queued attachments. */
+    public static JsonObject runCheckpointToJson(RunCheckpoint checkpoint, AttachmentWriter writer) {
+        Objects.requireNonNull(checkpoint, "checkpoint");
+        return JsonObject.builder()
+                .put("key", runKeyToJson(checkpoint.key()))
+                .put("revision", checkpoint.revision())
+                .put("phase", checkpoint.phase().name())
+                .put("turnIndex", checkpoint.turnIndex())
+                .put("expectedTipEntryId", nullable(checkpoint.expectedTipEntryId()))
+                .put("assistantEntryId", nullable(checkpoint.assistantEntryId()))
+                .put("batchId", nullable(checkpoint.batchId()))
+                .put("profile", runProfileSnapshotToJson(checkpoint.profile()))
+                .put("turn", turnSnapshotToJson(checkpoint.turn()))
+                .put("accounting", runAccountingToJson(checkpoint.accounting()))
+                .put("output", outputProgressToJson(checkpoint.output()))
+                .put("queues", pendingQueuesToJson(checkpoint.queues(), writer))
+                .build();
+    }
+
+    /** Decodes a single durable run checkpoint with inline queue payloads. */
+    public static RunCheckpoint runCheckpointFromJson(JsonValue value) {
+        return runCheckpointFromJson(value, null);
+    }
+
+    /** Decodes a single durable run checkpoint, resolving external queue attachments when supplied. */
+    public static RunCheckpoint runCheckpointFromJson(JsonValue value, AttachmentResolver resolver) {
+        JsonObject object = requireObject(value, "runCheckpoint");
+        try {
+            return new RunCheckpoint(
+                    runKeyFromJson(object.get("key")),
+                    requiredLong(object, "revision"),
+                    parseEnum(ExecutionPhase.class, requiredString(object, "phase"), "execution phase"),
+                    requiredInt(object, "turnIndex"),
+                    nullableString(object, "expectedTipEntryId"),
+                    nullableString(object, "assistantEntryId"),
+                    nullableString(object, "batchId"),
+                    runProfileSnapshotFromJson(object.get("profile")),
+                    turnSnapshotFromJson(object.get("turn")),
+                    runAccountingFromJson(object.get("accounting")),
+                    outputProgressFromJson(object.get("output")),
+                    pendingQueuesFromJson(object.get("queues"), resolver));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid run checkpoint", error);
+        }
+    }
+
+    /** Encodes a durable run lifecycle record. */
+    public static JsonObject runToJson(StoredRun run) {
         Objects.requireNonNull(run, "run");
         return JsonObject.builder()
-                .put("sessionKey", sessionKeyToJson(run.sessionKey()))
-                .put("runId", run.runId())
+                .put("key", runKeyToJson(run.key()))
                 .put("state", run.state().name())
-                .put("version", run.version())
+                .put("phase", run.phase().name())
+                .put("revision", run.revision())
+                .put("fence", run.fence() == null ? JsonNull.INSTANCE : executionFenceToJson(run.fence()))
                 .put("firstEntryId", nullable(run.firstEntryId()))
                 .put("finalEntryId", nullable(run.finalEntryId()))
-                .put("turns", run.turns())
-                .put("totalUsage", MessageCodec.usageToJson(run.totalUsage()))
-                .put("activeDuration", run.activeDuration().toString())
+                .put("profile", runProfileSnapshotToJson(run.profile()))
+                .put("accounting", runAccountingToJson(run.accounting()))
                 .put("outputContractId", nullable(run.outputContractId()))
                 .put("outputContractFingerprint", nullable(run.outputContractFingerprint()))
                 .put("parentSessionId", nullable(run.parentSessionId()))
                 .put("parentRunId", nullable(run.parentRunId()))
-                .put("depth", run.depth())
+                .put("subrunDepth", run.subrunDepth())
                 .put("errorCode", nullable(run.errorCode()))
                 .put("errorMessage", nullable(run.errorMessage()))
+                .put("terminalResultJson", run.terminalResultJson() == null
+                        ? JsonNull.INSTANCE
+                        : run.terminalResultJson())
                 .put("createdAt", run.createdAt().toString())
                 .put("updatedAt", run.updatedAt().toString())
                 .put("completedAt", nullableInstant(run.completedAt()))
-                .put("executionOwner", nullable(run.executionOwner()))
-                .put("executionGeneration", run.executionGeneration())
-                .put("executionLeaseExpiresAt", nullableInstant(run.executionLeaseExpiresAt()))
                 .build();
     }
 
-    /** Decodes one durable run lifecycle record. */
-    static StoredRun runFromJson(JsonValue value) {
-        JsonObject object = requireObject(value, "run");
+    /** Decodes and validates a durable run lifecycle record. */
+    public static StoredRun runFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "storedRun");
         try {
+            JsonValue fence = object.get("fence");
+            JsonValue terminalResult = object.get("terminalResultJson");
             return new StoredRun(
-                    sessionKeyFromJson(object.get("sessionKey")),
-                    requiredString(object, "runId"),
-                    runState(requiredString(object, "state")),
-                    requiredLong(object, "version"),
+                    runKeyFromJson(object.get("key")),
+                    parseEnum(RunState.class, requiredString(object, "state"), "run state"),
+                    parseEnum(ExecutionPhase.class, requiredString(object, "phase"), "execution phase"),
+                    requiredLong(object, "revision"),
+                    isAbsent(fence) ? null : executionFenceFromJson(fence),
                     nullableString(object, "firstEntryId"),
                     nullableString(object, "finalEntryId"),
-                    requiredInt(object, "turns"),
-                    MessageCodec.usageFromJson(requireObject(object.get("totalUsage"), "totalUsage")),
-                    Duration.parse(requiredString(object, "activeDuration")),
+                    runProfileSnapshotFromJson(object.get("profile")),
+                    runAccountingFromJson(object.get("accounting")),
                     nullableString(object, "outputContractId"),
                     nullableString(object, "outputContractFingerprint"),
                     nullableString(object, "parentSessionId"),
                     nullableString(object, "parentRunId"),
-                    requiredInt(object, "depth"),
+                    requiredInt(object, "subrunDepth"),
                     nullableString(object, "errorCode"),
                     nullableString(object, "errorMessage"),
+                    isAbsent(terminalResult) ? null : requireObject(terminalResult, "terminalResultJson"),
                     Instant.parse(requiredString(object, "createdAt")),
                     Instant.parse(requiredString(object, "updatedAt")),
-                    nullableInstant(object, "completedAt"),
-                    nullableString(object, "executionOwner"),
-                    optionalLong(object, "executionGeneration", 0L),
-                    nullableInstant(object, "executionLeaseExpiresAt"));
+                    nullableInstant(object, "completedAt"));
         } catch (JaException error) {
             throw error;
         } catch (RuntimeException error) {
@@ -158,332 +786,13 @@ public final class StoreRecordCodec {
         }
     }
 
-    /** Encodes one frozen suspended tool batch including its continuation checkpoint. */
-    static JsonObject suspendedToolBatchToJson(SuspendedToolBatch batch) {
-        return suspendedToolBatchToJson(batch, null);
-    }
-
-    /** Encodes a suspended batch while externalizing continuation queue attachments through a writer. */
-    static JsonObject suspendedToolBatchToJson(SuspendedToolBatch batch, AttachmentWriter writer) {
-        Objects.requireNonNull(batch, "batch");
-        List<JsonValue> calls = new ArrayList<>();
-        batch.calls().forEach(call -> calls.add(frozenToolCallToJson(call)));
-        List<JsonValue> approvals = new ArrayList<>();
-        batch.approvals().forEach(approval -> approvals.add(approvalRequestToJson(approval)));
-        return JsonObject.builder()
-                .put("batchId", batch.batchId())
-                .put("sessionKey", sessionKeyToJson(batch.sessionKey()))
-                .put("assistantEntryId", batch.assistantEntryId())
-                .put("expectedSessionVersion", batch.expectedSessionVersion())
-                .put("expectedTipEntryId", batch.expectedTipEntryId())
-                .put("policyRevision", batch.policyRevision())
-                .put("continuation", runContinuationToJson(batch.continuation(), writer))
-                .put("calls", JsonArray.of(calls))
-                .put("approvals", JsonArray.of(approvals))
-                .put("createdAt", batch.createdAt().toString())
-                .build();
-    }
-
-    /** Decodes one frozen suspended tool batch. */
-    static SuspendedToolBatch suspendedToolBatchFromJson(JsonValue value) {
-        return suspendedToolBatchFromJson(value, null);
-    }
-
-    /** Decodes a suspended batch resolving optional queue attachment references. */
-    static SuspendedToolBatch suspendedToolBatchFromJson(
-            JsonValue value, AttachmentResolver resolver) {
-        JsonObject object = requireObject(value, "suspendedToolBatch");
-        try {
-            List<FrozenToolCall> calls = new ArrayList<>();
-            requireArray(object.get("calls"), "calls")
-                    .values()
-                    .forEach(item -> calls.add(frozenToolCallFromJson(item)));
-            List<ApprovalRequest> approvals = new ArrayList<>();
-            requireArray(object.get("approvals"), "approvals")
-                    .values()
-                    .forEach(item -> approvals.add(approvalRequestFromJson(item)));
-            return new SuspendedToolBatch(
-                    requiredString(object, "batchId"),
-                    sessionKeyFromJson(object.get("sessionKey")),
-                    requiredString(object, "assistantEntryId"),
-                    requiredLong(object, "expectedSessionVersion"),
-                    requiredString(object, "expectedTipEntryId"),
-                    requiredString(object, "policyRevision"),
-                    runContinuationFromJson(object.get("continuation"), resolver),
-                    calls,
-                    approvals,
-                    Instant.parse(requiredString(object, "createdAt")));
-        } catch (JaException error) {
-            throw error;
-        } catch (RuntimeException error) {
-            throw JaException.protocolError("Invalid suspended tool batch", error);
+    /** Encodes a tool result including content blocks, optional details, and timing metadata. */
+    public static JsonObject toolResultToJson(ToolResult result) {
+        Objects.requireNonNull(result, "result");
+        List<JsonValue> content = new ArrayList<>(result.content().size());
+        for (ContentBlock block : result.content()) {
+            content.add(contentBlockToJson(block));
         }
-    }
-
-    /** Encodes one immutable run continuation checkpoint. */
-    public static JsonObject runContinuationToJson(RunContinuation continuation) {
-        return runContinuationToJson(continuation, null);
-    }
-
-    /**
-     * Encodes one continuation checkpoint, optionally externalizing pending queue attachments through
-     * the supplied session-scoped writer instead of inlining Base64 payloads.
-     */
-    public static JsonObject runContinuationToJson(
-            RunContinuation continuation, AttachmentWriter writer) {
-        return RunContinuationCodec.toJson(continuation, writer);
-    }
-
-    /** Decodes one immutable run continuation checkpoint. */
-    public static RunContinuation runContinuationFromJson(JsonValue value) {
-        return runContinuationFromJson(value, null);
-    }
-
-    /** Decodes a continuation checkpoint resolving optional pending queue attachment references. */
-    public static RunContinuation runContinuationFromJson(
-            JsonValue value, AttachmentResolver resolver) {
-        return RunContinuationCodec.fromJson(value, resolver);
-    }
-
-    /** Encodes one frozen tool call plan preserving disposition-specific nullable fields. */
-    static JsonObject frozenToolCallToJson(FrozenToolCall call) {
-        Objects.requireNonNull(call, "call");
-        JsonObject.Builder builder = JsonObject.builder()
-                .put("callIndex", call.callIndex())
-                .put("originalCall", toolCallToJson(call.originalCall()))
-                .put("effectiveArguments", call.effectiveArguments())
-                .put("disposition", call.disposition().name())
-                .put("approvalId", nullable(call.approvalId()))
-                .put("immediateResult", call.immediateResult() == null
-                        ? JsonNull.INSTANCE
-                        : toolResultToJson(call.immediateResult()))
-                .put("toolDefinitionFingerprint", nullable(call.toolDefinitionFingerprint()))
-                .put("toolRevision", nullable(call.toolRevision()));
-        return builder.build();
-    }
-
-    /** Decodes one frozen tool call plan. */
-    static FrozenToolCall frozenToolCallFromJson(JsonValue value) {
-        JsonObject object = requireObject(value, "frozenToolCall");
-        try {
-            JsonValue immediate = object.get("immediateResult");
-            ToolResult immediateResult = immediate == null || immediate instanceof JsonNull
-                    ? null
-                    : toolResultFromJson(immediate);
-            return new FrozenToolCall(
-                    requiredInt(object, "callIndex"),
-                    toolCallFromJson(requireObject(object.get("originalCall"), "originalCall")),
-                    requireObject(object.get("effectiveArguments"), "effectiveArguments"),
-                    FrozenCallDisposition.valueOf(requiredString(object, "disposition")),
-                    nullableString(object, "approvalId"),
-                    immediateResult,
-                    nullableString(object, "toolDefinitionFingerprint"),
-                    nullableString(object, "toolRevision"));
-        } catch (JaException error) {
-            throw error;
-        } catch (RuntimeException error) {
-            throw JaException.protocolError("Invalid frozen tool call", error);
-        }
-    }
-
-    /** Encodes one approval request including its safe projected argument summary. */
-    static JsonObject approvalRequestToJson(ApprovalRequest request) {
-        Objects.requireNonNull(request, "request");
-        return JsonObject.builder()
-                .put("approvalId", request.approvalId())
-                .put("batchId", request.batchId())
-                .put("sessionKey", sessionKeyToJson(request.sessionKey()))
-                .put("runId", request.runId())
-                .put("turnIndex", request.turnIndex())
-                .put("callIndex", request.callIndex())
-                .put("toolCallId", request.toolCallId())
-                .put("toolName", request.toolName())
-                .put("argumentSummary", request.argumentSummary())
-                .put("reason", request.reason())
-                .put("expectedSessionVersion", request.expectedSessionVersion())
-                .put("expectedTipEntryId", request.expectedTipEntryId())
-                .put("createdAt", request.createdAt().toString())
-                .put("expiresAt", request.expiresAt().toString())
-                .build();
-    }
-
-    /** Decodes one approval request. */
-    static ApprovalRequest approvalRequestFromJson(JsonValue value) {
-        JsonObject object = requireObject(value, "approvalRequest");
-        try {
-            return new ApprovalRequest(
-                    requiredString(object, "approvalId"),
-                    requiredString(object, "batchId"),
-                    sessionKeyFromJson(object.get("sessionKey")),
-                    requiredString(object, "runId"),
-                    requiredInt(object, "turnIndex"),
-                    requiredInt(object, "callIndex"),
-                    requiredString(object, "toolCallId"),
-                    requiredString(object, "toolName"),
-                    requireObject(object.get("argumentSummary"), "argumentSummary"),
-                    requiredString(object, "reason"),
-                    requiredLong(object, "expectedSessionVersion"),
-                    requiredString(object, "expectedTipEntryId"),
-                    Instant.parse(requiredString(object, "createdAt")),
-                    Instant.parse(requiredString(object, "expiresAt")));
-        } catch (JaException error) {
-            throw error;
-        } catch (RuntimeException error) {
-            throw JaException.protocolError("Invalid approval request", error);
-        }
-    }
-
-    /** Encodes one recorded approval resolution audit fact. */
-    static JsonObject approvalResolutionToJson(ApprovalResolution resolution) {
-        Objects.requireNonNull(resolution, "resolution");
-        return JsonObject.builder()
-                .put("approvalId", resolution.approvalId())
-                .put("decision", resolution.decision().name())
-                .put("decidedBy", resolution.decidedBy())
-                .put("reason", resolution.reason())
-                .put("decidedAt", resolution.decidedAt().toString())
-                .build();
-    }
-
-    /** Decodes one approval resolution. */
-    static ApprovalResolution approvalResolutionFromJson(JsonValue value) {
-        JsonObject object = requireObject(value, "approvalResolution");
-        try {
-            return new ApprovalResolution(
-                    requiredString(object, "approvalId"),
-                    ApprovalDecision.valueOf(requiredString(object, "decision")),
-                    requiredString(object, "decidedBy"),
-                    requiredString(object, "reason"),
-                    Instant.parse(requiredString(object, "decidedAt")));
-        } catch (JaException error) {
-            throw error;
-        } catch (RuntimeException error) {
-            throw JaException.protocolError("Invalid approval resolution", error);
-        }
-    }
-
-    /** Encodes one approval view pairing request, status, and nullable resolution. */
-    static JsonObject approvalViewToJson(ApprovalView view) {
-        Objects.requireNonNull(view, "view");
-        return JsonObject.builder()
-                .put("request", approvalRequestToJson(view.request()))
-                .put("status", view.status().name())
-                .put("resolution", view.resolution() == null
-                        ? JsonNull.INSTANCE
-                        : approvalResolutionToJson(view.resolution()))
-                .build();
-    }
-
-    /** Decodes one approval view. */
-    static ApprovalView approvalViewFromJson(JsonValue value) {
-        JsonObject object = requireObject(value, "approvalView");
-        try {
-            JsonValue resolution = object.get("resolution");
-            return new ApprovalView(
-                    approvalRequestFromJson(object.get("request")),
-                    ApprovalStatus.valueOf(requiredString(object, "status")),
-                    resolution == null || resolution instanceof JsonNull
-                            ? null
-                            : approvalResolutionFromJson(resolution));
-        } catch (JaException error) {
-            throw error;
-        } catch (RuntimeException error) {
-            throw JaException.protocolError("Invalid approval view", error);
-        }
-    }
-
-    /** Encodes one durable approval batch with its lifecycle state and views. */
-    static JsonObject storedApprovalBatchToJson(StoredApprovalBatch batch) {
-        return storedApprovalBatchToJson(batch, null);
-    }
-
-    /** Encodes a durable approval batch while externalizing queued attachment payloads. */
-    static JsonObject storedApprovalBatchToJson(
-            StoredApprovalBatch batch, AttachmentWriter writer) {
-        Objects.requireNonNull(batch, "batch");
-        List<JsonValue> approvals = new ArrayList<>();
-        batch.approvals().forEach(view -> approvals.add(approvalViewToJson(view)));
-        return JsonObject.builder()
-                .put("batch", suspendedToolBatchToJson(batch.batch(), writer))
-                .put("state", batch.state().name())
-                .put("batchVersion", batch.batchVersion())
-                .put("approvals", JsonArray.of(approvals))
-                .put("claimId", nullable(batch.claimId()))
-                .put("leaseExpiresAt", nullableInstant(batch.leaseExpiresAt()))
-                .build();
-    }
-
-    /** Decodes one durable approval batch. */
-    static StoredApprovalBatch storedApprovalBatchFromJson(JsonValue value) {
-        return storedApprovalBatchFromJson(value, null);
-    }
-
-    /** Decodes one durable approval batch resolving optional queued attachment references. */
-    static StoredApprovalBatch storedApprovalBatchFromJson(
-            JsonValue value, AttachmentResolver resolver) {
-        JsonObject object = requireObject(value, "storedApprovalBatch");
-        try {
-            List<ApprovalView> approvals = new ArrayList<>();
-            requireArray(object.get("approvals"), "approvals")
-                    .values()
-                    .forEach(item -> approvals.add(approvalViewFromJson(item)));
-            return new StoredApprovalBatch(
-                    suspendedToolBatchFromJson(object.get("batch"), resolver),
-                    ApprovalBatchStatus.valueOf(requiredString(object, "state")),
-                    requiredLong(object, "batchVersion"),
-                    approvals,
-                    nullableString(object, "claimId"),
-                    nullableInstant(object, "leaseExpiresAt"));
-        } catch (JaException error) {
-            throw error;
-        } catch (RuntimeException error) {
-            throw JaException.protocolError("Invalid stored approval batch", error);
-        }
-    }
-
-    /** Encodes a full tenant-scoped session key. */
-    static JsonObject sessionKeyToJson(SessionKey key) {
-        Objects.requireNonNull(key, "key");
-        return JsonObject.builder()
-                .put("tenantId", key.tenantId())
-                .put("userId", key.userId())
-                .put("sessionId", key.sessionId())
-                .build();
-    }
-
-    /** Decodes a full tenant-scoped session key. */
-    static SessionKey sessionKeyFromJson(JsonValue value) {
-        JsonObject object = requireObject(value, "sessionKey");
-        return new SessionKey(
-                requiredString(object, "tenantId"),
-                requiredString(object, "userId"),
-                requiredString(object, "sessionId"));
-    }
-
-    /** Encodes one tool call preserving argument parse error metadata. */
-    private static JsonObject toolCallToJson(ToolCall call) {
-        Objects.requireNonNull(call, "call");
-        return JsonObject.builder()
-                .put("id", call.id())
-                .put("name", call.name())
-                .put("arguments", call.arguments())
-                .put("argumentsError", nullable(call.argumentsError()))
-                .build();
-    }
-
-    /** Decodes one tool call. */
-    private static ToolCall toolCallFromJson(JsonObject object) {
-        return new ToolCall(
-                requiredString(object, "id"),
-                requiredString(object, "name"),
-                requireObject(object.get("arguments"), "arguments"),
-                nullableString(object, "argumentsError"));
-    }
-
-    /** Encodes one immediate tool result including content blocks, audit details, and timing hints. */
-    private static JsonObject toolResultToJson(ToolResult result) {
-        List<JsonValue> content = new ArrayList<>();
-        result.content().forEach(block -> content.add(contentBlockToJson(block)));
         return JsonObject.builder()
                 .put("content", JsonArray.of(content))
                 .put("details", result.details() == null ? JsonNull.INSTANCE : result.details())
@@ -493,18 +802,18 @@ public final class StoreRecordCodec {
                 .build();
     }
 
-    /** Decodes one immediate tool result. */
-    private static ToolResult toolResultFromJson(JsonValue value) {
+    /** Decodes and validates a tool result. */
+    public static ToolResult toolResultFromJson(JsonValue value) {
         JsonObject object = requireObject(value, "toolResult");
         try {
             List<ContentBlock> content = new ArrayList<>();
-            requireArray(object.get("content"), "content")
-                    .values()
-                    .forEach(item -> content.add(contentBlockFromJson(item)));
+            for (JsonValue item : requireArray(object.get("content"), "content").values()) {
+                content.add(contentBlockFromJson(item));
+            }
             JsonValue details = object.get("details");
             return new ToolResult(
                     content,
-                    details == null || details instanceof JsonNull ? null : details,
+                    isAbsent(details) ? null : details,
                     requiredBoolean(object, "isError"),
                     requiredBoolean(object, "terminate"),
                     Duration.parse(requiredString(object, "duration")));
@@ -515,7 +824,490 @@ public final class StoreRecordCodec {
         }
     }
 
-    /** Encodes one content block using the provider-neutral canonical message block vocabulary. */
+    /** Encodes a durable tool intent ledger row. */
+    public static JsonObject toolIntentToJson(ToolIntent intent) {
+        Objects.requireNonNull(intent, "intent");
+        return JsonObject.builder()
+                .put("run", runKeyToJson(intent.run()))
+                .put("batchId", intent.batchId())
+                .put("callIndex", intent.callIndex())
+                .put("toolCallId", intent.toolCallId())
+                .put("toolName", intent.toolName())
+                .put("arguments", intent.arguments())
+                .put("toolFingerprint", intent.toolFingerprint())
+                .put("replayPolicy", intent.replayPolicy().name())
+                .put("executionKey", intent.executionKey())
+                .put("state", intent.state().name())
+                .put("attempt", intent.attempt())
+                .put("generation", intent.generation())
+                .put("result", intent.result() == null ? JsonNull.INSTANCE : toolResultToJson(intent.result()))
+                .put("resolutionActor", nullable(intent.resolutionActor()))
+                .put("resolutionReason", nullable(intent.resolutionReason()))
+                .put("updatedAt", intent.updatedAt().toString())
+                .build();
+    }
+
+    /** Decodes and validates a durable tool intent ledger row. */
+    public static ToolIntent toolIntentFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "toolIntent");
+        try {
+            JsonValue result = object.get("result");
+            return new ToolIntent(
+                    runKeyFromJson(object.get("run")),
+                    requiredString(object, "batchId"),
+                    requiredInt(object, "callIndex"),
+                    requiredString(object, "toolCallId"),
+                    requiredString(object, "toolName"),
+                    requireObject(object.get("arguments"), "arguments"),
+                    requiredString(object, "toolFingerprint"),
+                    parseEnum(ReplayPolicy.class, requiredString(object, "replayPolicy"), "replay policy"),
+                    requiredString(object, "executionKey"),
+                    parseEnum(ToolIntentState.class, requiredString(object, "state"), "tool intent state"),
+                    requiredInt(object, "attempt"),
+                    requiredLong(object, "generation"),
+                    isAbsent(result) ? null : toolResultFromJson(result),
+                    nullableString(object, "resolutionActor"),
+                    nullableString(object, "resolutionReason"),
+                    Instant.parse(requiredString(object, "updatedAt")));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid tool intent", error);
+        }
+    }
+
+    /** Encodes an operator outcome-resolution request. */
+    public static JsonObject outcomeResolutionRequestToJson(OutcomeResolutionRequest request) {
+        Objects.requireNonNull(request, "request");
+        return JsonObject.builder()
+                .put("run", runKeyToJson(request.run()))
+                .put("batchId", request.batchId())
+                .put("callIndex", request.callIndex())
+                .put("expectedRevision", request.expectedRevision())
+                .put("disposition", request.disposition().name())
+                .put("actor", request.actor())
+                .put("reason", request.reason())
+                .put("operationKey", request.operationKey())
+                .put("confirmedResult", request.confirmedResult() == null
+                        ? JsonNull.INSTANCE
+                        : toolResultToJson(request.confirmedResult()))
+                .build();
+    }
+
+    /** Decodes and validates an operator outcome-resolution request. */
+    public static OutcomeResolutionRequest outcomeResolutionRequestFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "outcomeResolutionRequest");
+        try {
+            JsonValue confirmed = object.get("confirmedResult");
+            return new OutcomeResolutionRequest(
+                    runKeyFromJson(object.get("run")),
+                    requiredString(object, "batchId"),
+                    requiredInt(object, "callIndex"),
+                    requiredLong(object, "expectedRevision"),
+                    parseEnum(OutcomeDisposition.class, requiredString(object, "disposition"), "disposition"),
+                    requiredString(object, "actor"),
+                    requiredString(object, "reason"),
+                    requiredString(object, "operationKey"),
+                    isAbsent(confirmed) ? null : toolResultFromJson(confirmed));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid outcome resolution request", error);
+        }
+    }
+
+    /** Encodes any sealed {@link SuspensionRequest} subtype with an explicit {@code kind} tag. */
+    public static JsonObject suspensionRequestToJson(SuspensionRequest request) {
+        Objects.requireNonNull(request, "request");
+        if (request instanceof ApprovalRequest approval) {
+            return JsonObject.builder()
+                    .put("kind", SuspensionKind.APPROVAL.name())
+                    .put("toolCallId", approval.toolCallId())
+                    .put("toolName", approval.toolName())
+                    .put("argumentSummary", approval.argumentSummary())
+                    .put("reason", approval.reason())
+                    .build();
+        }
+        if (request instanceof InputRequest input) {
+            return JsonObject.builder()
+                    .put("kind", SuspensionKind.USER_INPUT.name())
+                    .put("title", input.title())
+                    .put("description", input.description())
+                    .put("schema", input.schema())
+                    .build();
+        }
+        if (request instanceof ChildWaitRequest wait) {
+            List<JsonValue> childRuns = new ArrayList<>(wait.childRuns().size());
+            for (RunKey childRun : wait.childRuns()) {
+                childRuns.add(runKeyToJson(childRun));
+            }
+            return JsonObject.builder()
+                    .put("kind", SuspensionKind.CHILD_WAIT.name())
+                    .put("childRuns", JsonArray.of(childRuns))
+                    .put("requireAll", wait.requireAll())
+                    .put("waitUntil", nullableInstant(wait.waitUntil()))
+                    .build();
+        }
+        throw JaException.protocolError("Unsupported suspension request type: " + request.getClass().getName());
+    }
+
+    /** Decodes any sealed {@link SuspensionRequest} subtype. */
+    public static SuspensionRequest suspensionRequestFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "suspensionRequest");
+        try {
+            SuspensionKind kind = parseEnum(SuspensionKind.class, requiredString(object, "kind"), "suspension kind");
+            return switch (kind) {
+                case APPROVAL -> new ApprovalRequest(
+                        requiredString(object, "toolCallId"),
+                        requiredString(object, "toolName"),
+                        requireObject(object.get("argumentSummary"), "argumentSummary"),
+                        nullableString(object, "reason"));
+                case USER_INPUT -> new InputRequest(
+                        requiredString(object, "title"),
+                        nullableString(object, "description"),
+                        requireObject(object.get("schema"), "schema"));
+                case CHILD_WAIT -> {
+                    List<RunKey> childRuns = new ArrayList<>();
+                    for (JsonValue item : requireArray(object.get("childRuns"), "childRuns").values()) {
+                        childRuns.add(runKeyFromJson(item));
+                    }
+                    yield new ChildWaitRequest(
+                            childRuns,
+                            requiredBoolean(object, "requireAll"),
+                            nullableInstant(object, "waitUntil"));
+                }
+                default -> throw JaException.protocolError("Unsupported suspension kind: " + kind);
+            };
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid suspension request", error);
+        }
+    }
+
+    /** Encodes a child outcome summary carried inside {@link ChildWaitResult}. */
+    public static JsonObject childOutcomeSummaryToJson(ChildOutcomeSummary summary) {
+        Objects.requireNonNull(summary, "summary");
+        return JsonObject.builder()
+                .put("childKey", runKeyToJson(summary.childKey()))
+                .put("state", summary.state().name())
+                .put("summaryText", nullable(summary.summaryText()))
+                .put("structuredValue", summary.structuredValue() == null
+                        ? JsonNull.INSTANCE
+                        : summary.structuredValue())
+                .put("errorMessage", nullable(summary.errorMessage()))
+                .build();
+    }
+
+    /** Decodes and validates a child outcome summary. */
+    public static ChildOutcomeSummary childOutcomeSummaryFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "childOutcomeSummary");
+        try {
+            JsonValue structured = object.get("structuredValue");
+            return new ChildOutcomeSummary(
+                    runKeyFromJson(object.get("childKey")),
+                    parseEnum(RunState.class, requiredString(object, "state"), "child run state"),
+                    nullableString(object, "summaryText"),
+                    isAbsent(structured) ? null : requireObject(structured, "structuredValue"),
+                    nullableString(object, "errorMessage"));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid child outcome summary", error);
+        }
+    }
+
+    /** Encodes any sealed {@link SuspensionAnswer} subtype with an explicit {@code kind} tag. */
+    public static JsonObject suspensionAnswerToJson(SuspensionAnswer answer) {
+        Objects.requireNonNull(answer, "answer");
+        if (answer instanceof ApprovalAnswer approval) {
+            return JsonObject.builder()
+                    .put("kind", SuspensionKind.APPROVAL.name())
+                    .put("approved", approval.approved())
+                    .put("reason", approval.reason())
+                    .build();
+        }
+        if (answer instanceof InputSubmission input) {
+            return JsonObject.builder()
+                    .put("kind", SuspensionKind.USER_INPUT.name())
+                    .put("values", input.values())
+                    .build();
+        }
+        if (answer instanceof ChildWaitResult waitResult) {
+            List<JsonValue> outcomes = new ArrayList<>(waitResult.outcomes().size());
+            for (ChildOutcomeSummary outcome : waitResult.outcomes()) {
+                outcomes.add(childOutcomeSummaryToJson(outcome));
+            }
+            return JsonObject.builder()
+                    .put("kind", SuspensionKind.CHILD_WAIT.name())
+                    .put("outcomes", JsonArray.of(outcomes))
+                    .put("timedOut", waitResult.timedOut())
+                    .build();
+        }
+        throw JaException.protocolError("Unsupported suspension answer type: " + answer.getClass().getName());
+    }
+
+    /** Decodes any sealed {@link SuspensionAnswer} subtype. */
+    public static SuspensionAnswer suspensionAnswerFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "suspensionAnswer");
+        try {
+            SuspensionKind kind = parseEnum(SuspensionKind.class, requiredString(object, "kind"), "suspension kind");
+            return switch (kind) {
+                case APPROVAL -> new ApprovalAnswer(
+                        requiredBoolean(object, "approved"),
+                        nullableString(object, "reason"));
+                case USER_INPUT -> new InputSubmission(
+                        requireObject(object.get("values"), "values"));
+                case CHILD_WAIT -> {
+                    List<ChildOutcomeSummary> outcomes = new ArrayList<>();
+                    for (JsonValue item : requireArray(object.get("outcomes"), "outcomes").values()) {
+                        outcomes.add(childOutcomeSummaryFromJson(item));
+                    }
+                    yield new ChildWaitResult(outcomes, requiredBoolean(object, "timedOut"));
+                }
+                default -> throw JaException.protocolError("Unsupported suspension kind: " + kind);
+            };
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid suspension answer", error);
+        }
+    }
+
+    /** Encodes a single suspension item. */
+    public static JsonObject suspensionItemToJson(SuspensionItem item) {
+        Objects.requireNonNull(item, "item");
+        return JsonObject.builder()
+                .put("itemId", item.itemId())
+                .put("ordinal", item.ordinal())
+                .put("intentId", nullable(item.intentId()))
+                .put("request", suspensionRequestToJson(item.request()))
+                .put("expiresAt", nullableInstant(item.expiresAt()))
+                .put("state", item.state().name())
+                .put("answer", item.answer() == null ? JsonNull.INSTANCE : suspensionAnswerToJson(item.answer()))
+                .put("actor", nullable(item.actor()))
+                .put("operationKey", nullable(item.operationKey()))
+                .put("decidedAt", nullableInstant(item.decidedAt()))
+                .build();
+    }
+
+    /** Decodes and validates a single suspension item. */
+    public static SuspensionItem suspensionItemFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "suspensionItem");
+        try {
+            JsonValue answer = object.get("answer");
+            return new SuspensionItem(
+                    requiredString(object, "itemId"),
+                    requiredInt(object, "ordinal"),
+                    nullableString(object, "intentId"),
+                    suspensionRequestFromJson(object.get("request")),
+                    nullableInstant(object, "expiresAt"),
+                    parseEnum(ItemState.class, requiredString(object, "state"), "item state"),
+                    isAbsent(answer) ? null : suspensionAnswerFromJson(answer),
+                    nullableString(object, "actor"),
+                    nullableString(object, "operationKey"),
+                    nullableInstant(object, "decidedAt"));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid suspension item", error);
+        }
+    }
+
+    /** Encodes a durable suspension batch. */
+    public static JsonObject suspensionBatchToJson(SuspensionBatch batch) {
+        Objects.requireNonNull(batch, "batch");
+        List<JsonValue> items = new ArrayList<>(batch.items().size());
+        for (SuspensionItem item : batch.items()) {
+            items.add(suspensionItemToJson(item));
+        }
+        return JsonObject.builder()
+                .put("batchId", batch.batchId())
+                .put("run", runKeyToJson(batch.run()))
+                .put("revision", batch.revision())
+                .put("state", batch.state().name())
+                .put("items", JsonArray.of(items))
+                .put("createdAt", batch.createdAt().toString())
+                .put("readyAt", nullableInstant(batch.readyAt()))
+                .build();
+    }
+
+    /** Decodes and validates a durable suspension batch. */
+    public static SuspensionBatch suspensionBatchFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "suspensionBatch");
+        try {
+            List<SuspensionItem> items = new ArrayList<>();
+            for (JsonValue item : requireArray(object.get("items"), "items").values()) {
+                items.add(suspensionItemFromJson(item));
+            }
+            return new SuspensionBatch(
+                    requiredString(object, "batchId"),
+                    runKeyFromJson(object.get("run")),
+                    requiredLong(object, "revision"),
+                    parseEnum(SuspensionState.class, requiredString(object, "state"), "suspension state"),
+                    items,
+                    Instant.parse(requiredString(object, "createdAt")),
+                    nullableInstant(object, "readyAt"));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid suspension batch", error);
+        }
+    }
+
+    /** Encodes a persisted milestone journal event. */
+    public static JsonObject journalEventToJson(JournalEvent event) {
+        Objects.requireNonNull(event, "event");
+        return JsonObject.builder()
+                .put("run", runKeyToJson(event.run()))
+                .put("cursor", event.cursor())
+                .put("eventType", event.eventType())
+                .put("entryId", nullable(event.entryId()))
+                .put("payload", event.payload())
+                .put("createdAt", event.createdAt().toString())
+                .build();
+    }
+
+    /** Decodes and validates a persisted milestone journal event. */
+    public static JournalEvent journalEventFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "journalEvent");
+        try {
+            return new JournalEvent(
+                    runKeyFromJson(object.get("run")),
+                    requiredLong(object, "cursor"),
+                    requiredString(object, "eventType"),
+                    nullableString(object, "entryId"),
+                    requireObject(object.get("payload"), "payload"),
+                    Instant.parse(requiredString(object, "createdAt")));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid journal event", error);
+        }
+    }
+
+    /** Encodes an unassigned journal event draft. */
+    public static JsonObject journalEventDraftToJson(JournalEventDraft draft) {
+        Objects.requireNonNull(draft, "draft");
+        return JsonObject.builder()
+                .put("eventType", draft.eventType())
+                .put("entryId", nullable(draft.entryId()))
+                .put("payload", draft.payload())
+                .build();
+    }
+
+    /** Decodes and validates an unassigned journal event draft. */
+    public static JournalEventDraft journalEventDraftFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "journalEventDraft");
+        try {
+            return new JournalEventDraft(
+                    requiredString(object, "eventType"),
+                    nullableString(object, "entryId"),
+                    requireObject(object.get("payload"), "payload"));
+        } catch (JaException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw JaException.protocolError("Invalid journal event draft", error);
+        }
+    }
+
+    /** Encodes provider compatibility settings including arbitrary JSON-compatible extra body params. */
+    private static JsonObject compatibilityToJson(CompatibilityProfile compatibility) {
+        Objects.requireNonNull(compatibility, "compatibility");
+        JsonObject.Builder headers = JsonObject.builder();
+        compatibility.extraHeaders().forEach(headers::put);
+        JsonObject.Builder body = JsonObject.builder();
+        compatibility.extraBodyParams().forEach((key, val) -> body.put(key, toJsonValue(val)));
+        return JsonObject.builder()
+                .put("useDeveloperRole", compatibility.useDeveloperRole())
+                .put("supportsStreamUsage", compatibility.supportsStreamUsage())
+                .put("supportsReasoningEffort", compatibility.supportsReasoningEffort())
+                .put("reasoningContentField", nullable(compatibility.reasoningContentField()))
+                .put("extraHeaders", headers.build())
+                .put("extraBodyParams", body.build())
+                .build();
+    }
+
+    /** Decodes provider compatibility settings. */
+    private static CompatibilityProfile compatibilityFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "compatibility");
+        Map<String, String> headers = new LinkedHashMap<>();
+        requireObject(object.get("extraHeaders"), "extraHeaders")
+                .fields()
+                .forEach((key, item) -> headers.put(key, requiredStringValue(item, "extraHeader value")));
+        Map<String, Object> body = new LinkedHashMap<>();
+        requireObject(object.get("extraBodyParams"), "extraBodyParams")
+                .fields()
+                .forEach((key, item) -> body.put(key, fromJsonValue(item)));
+        return new CompatibilityProfile(
+                requiredBoolean(object, "useDeveloperRole"),
+                requiredBoolean(object, "supportsStreamUsage"),
+                requiredBoolean(object, "supportsReasoningEffort"),
+                nullableString(object, "reasoningContentField"),
+                headers,
+                body);
+    }
+
+    /** Encodes model capability flags, modalities, MIME allowlist, and attachment limits. */
+    private static JsonObject capabilitiesToJson(ModelCapabilities capabilities) {
+        Objects.requireNonNull(capabilities, "capabilities");
+        List<JsonValue> modalities = new ArrayList<>(capabilities.inputModalities().size());
+        for (MediaModality modality : capabilities.inputModalities()) {
+            modalities.add(new JsonString(modality.name()));
+        }
+        return JsonObject.builder()
+                .put("tools", capabilities.tools())
+                .put("nativeJsonSchema", capabilities.nativeJsonSchema())
+                .put("nativeJsonSchemaWithTools", capabilities.nativeJsonSchemaWithTools())
+                .put("namedToolChoice", capabilities.namedToolChoice())
+                .put("inputModalities", JsonArray.of(modalities))
+                .put("allowedMimeTypes", stringArray(capabilities.allowedMimeTypes()))
+                .put("attachmentLimits", attachmentLimitsToJson(capabilities.attachmentLimits()))
+                .build();
+    }
+
+    /** Decodes model capabilities. */
+    private static ModelCapabilities capabilitiesFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "capabilities");
+        Set<MediaModality> modalities = new LinkedHashSet<>();
+        for (JsonValue item : requireArray(object.get("inputModalities"), "inputModalities").values()) {
+            modalities.add(parseEnum(
+                    MediaModality.class, requiredStringValue(item, "modality"), "modality"));
+        }
+        return new ModelCapabilities(
+                requiredBoolean(object, "tools"),
+                requiredBoolean(object, "nativeJsonSchema"),
+                requiredBoolean(object, "nativeJsonSchemaWithTools"),
+                requiredBoolean(object, "namedToolChoice"),
+                modalities,
+                stringSetFromJson(requireArray(object.get("allowedMimeTypes"), "allowedMimeTypes")),
+                attachmentLimitsFromJson(object.get("attachmentLimits")));
+    }
+
+    /** Encodes attachment count and byte caps. */
+    private static JsonObject attachmentLimitsToJson(AttachmentLimits limits) {
+        Objects.requireNonNull(limits, "limits");
+        return JsonObject.builder()
+                .put("maxFileBytes", limits.maxFileBytes())
+                .put("maxRequestBytes", limits.maxRequestBytes())
+                .put("maxAttachmentsPerMessage", limits.maxAttachmentsPerMessage())
+                .put("maxAttachmentsPerRequest", limits.maxAttachmentsPerRequest())
+                .put("allowedMimeTypes", stringArray(limits.allowedMimeTypes()))
+                .build();
+    }
+
+    /** Decodes attachment count and byte caps. */
+    private static AttachmentLimits attachmentLimitsFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "attachmentLimits");
+        return new AttachmentLimits(
+                requiredLong(object, "maxFileBytes"),
+                requiredLong(object, "maxRequestBytes"),
+                requiredInt(object, "maxAttachmentsPerMessage"),
+                requiredInt(object, "maxAttachmentsPerRequest"),
+                stringSetFromJson(requireArray(object.get("allowedMimeTypes"), "allowedMimeTypes")));
+    }
+
+    /** Encodes one content block using the canonical provider-neutral vocabulary. */
     private static JsonObject contentBlockToJson(ContentBlock block) {
         if (block instanceof TextContent text) {
             return JsonObject.builder()
@@ -577,32 +1369,127 @@ public final class StoreRecordCodec {
                     requiredString(object, "base64Data"),
                     requiredString(object, "mimeType"),
                     requiredString(object, "fileName"));
-            case "tool-call" -> toolCallFromJson(object);
+            case "tool-call" -> new ToolCall(
+                    requiredString(object, "id"),
+                    requiredString(object, "name"),
+                    requireObject(object.get("arguments"), "arguments"),
+                    nullableString(object, "argumentsError"));
             default -> throw JaException.protocolError("Unknown stored content block type: " + type);
         };
     }
 
-    /** Decodes pending queue user messages while rejecting non-user message payloads. */
+    /** Decodes pending queue entries while verifying every element is a {@link UserMessage}. */
     private static List<UserMessage> userMessagesFromJson(
             JsonArray array, AttachmentResolver resolver) {
-        List<UserMessage> messages = new ArrayList<>();
+        List<UserMessage> messages = new ArrayList<>(array.values().size());
         for (JsonValue value : array.values()) {
             Message message = MessageCodec.fromJson(value, resolver);
             if (!(message instanceof UserMessage user)) {
-                throw JaException.protocolError("Pending continuation queue must contain user messages");
+                throw JaException.protocolError("Pending queue must contain only user messages");
             }
             messages.add(user);
         }
         return messages;
     }
 
-    /** Maps a persisted run-state name without silently accepting unknown values. */
-    private static RunState runState(String value) {
-        try {
-            return RunState.valueOf(value);
-        } catch (IllegalArgumentException error) {
-            throw JaException.protocolError("Unknown run state: " + value, error);
+    /** Converts a JSON-compatible Java object graph (used by {@code extraBodyParams}) into {@link JsonValue}. */
+    private static JsonValue toJsonValue(Object value) {
+        if (value == null) {
+            return JsonNull.INSTANCE;
         }
+        if (value instanceof JsonValue jsonValue) {
+            return jsonValue;
+        }
+        if (value instanceof String string) {
+            return new JsonString(string);
+        }
+        if (value instanceof Boolean bool) {
+            return JsonBoolean.of(bool);
+        }
+        if (value instanceof BigDecimal decimal) {
+            return new JsonNumber(decimal);
+        }
+        if (value instanceof Integer || value instanceof Long || value instanceof Short || value instanceof Byte) {
+            return new JsonNumber(((Number) value).longValue());
+        }
+        if (value instanceof Number number) {
+            return new JsonNumber(new BigDecimal(number.toString()));
+        }
+        if (value instanceof Map<?, ?> map) {
+            JsonObject.Builder builder = JsonObject.builder();
+            map.forEach((key, item) -> builder.put(String.valueOf(key), toJsonValue(item)));
+            return builder.build();
+        }
+        if (value instanceof Collection<?> collection) {
+            List<JsonValue> items = new ArrayList<>(collection.size());
+            for (Object item : collection) {
+                items.add(toJsonValue(item));
+            }
+            return JsonArray.of(items);
+        }
+        throw JaException.protocolError(
+                "Unsupported extraBodyParams value type: " + value.getClass().getName());
+    }
+
+    /** Converts a {@link JsonValue} tree back into standard Java scalars, lists, and ordered maps. */
+    private static Object fromJsonValue(JsonValue value) {
+        if (value == null || value instanceof JsonNull) {
+            return null;
+        }
+        if (value instanceof JsonString string) {
+            return string.value();
+        }
+        if (value instanceof JsonBoolean bool) {
+            return bool.value();
+        }
+        if (value instanceof JsonNumber number) {
+            return number.value();
+        }
+        if (value instanceof JsonArray array) {
+            List<Object> items = new ArrayList<>(array.values().size());
+            for (JsonValue item : array.values()) {
+                items.add(fromJsonValue(item));
+            }
+            return items;
+        }
+        if (value instanceof JsonObject object) {
+            Map<String, Object> map = new LinkedHashMap<>();
+            object.fields().forEach((key, item) -> map.put(key, fromJsonValue(item)));
+            return map;
+        }
+        throw JaException.protocolError("Unsupported JSON value type: " + value.getClass().getName());
+    }
+
+    /** Encodes a string collection into a deterministic JSON array. */
+    private static JsonArray stringArray(Collection<String> values) {
+        List<JsonValue> items = new ArrayList<>(values.size());
+        for (String value : values) {
+            items.add(new JsonString(value));
+        }
+        return JsonArray.of(items);
+    }
+
+    /** Decodes a JSON array of strings into an insertion-ordered set. */
+    private static Set<String> stringSetFromJson(JsonArray array) {
+        Set<String> result = new LinkedHashSet<>();
+        for (JsonValue item : array.values()) {
+            result.add(requiredStringValue(item, "string element"));
+        }
+        return result;
+    }
+
+    /** Parses an enum constant and translates invalid names into protocol errors. */
+    private static <E extends Enum<E>> E parseEnum(Class<E> type, String value, String label) {
+        try {
+            return Enum.valueOf(type, value);
+        } catch (IllegalArgumentException error) {
+            throw JaException.protocolError("Unknown " + label + ": " + value, error);
+        }
+    }
+
+    /** Returns whether a JSON field value is absent or explicitly null. */
+    private static boolean isAbsent(JsonValue value) {
+        return value == null || value instanceof JsonNull;
     }
 
     /** Converts a nullable string to JSON string or explicit JSON null. */
@@ -610,9 +1497,46 @@ public final class StoreRecordCodec {
         return value == null ? JsonNull.INSTANCE : new JsonString(value);
     }
 
-    /** Converts a nullable instant to a JSON timestamp string or explicit JSON null. */
+    /** Converts a nullable integer to JSON number or explicit JSON null. */
+    private static JsonValue nullableInt(Integer value) {
+        return value == null ? JsonNull.INSTANCE : new JsonNumber(value.longValue());
+    }
+
+    /** Converts a nullable long to JSON number or explicit JSON null. */
+    private static JsonValue nullableLong(Long value) {
+        return value == null ? JsonNull.INSTANCE : new JsonNumber(value);
+    }
+
+    /** Converts a nullable instant to ISO-8601 string or explicit JSON null. */
     private static JsonValue nullableInstant(Instant value) {
         return value == null ? JsonNull.INSTANCE : new JsonString(value.toString());
+    }
+
+    /** Converts a nullable duration to ISO-8601 string or explicit JSON null. */
+    private static JsonValue nullableDuration(Duration value) {
+        return value == null ? JsonNull.INSTANCE : new JsonString(value.toString());
+    }
+
+    /** Reads a required string field. */
+    private static String requiredString(JsonObject object, String name) {
+        return requiredStringValue(object.get(name), name);
+    }
+
+    /** Reads a required string value. */
+    private static String requiredStringValue(JsonValue value, String name) {
+        if (!(value instanceof JsonString string)) {
+            throw JaException.protocolError("Expected string field: " + name);
+        }
+        return string.value();
+    }
+
+    /** Reads a nullable string field rejecting unexpected JSON types. */
+    private static String nullableString(JsonObject object, String name) {
+        JsonValue value = object.get(name);
+        if (isAbsent(value)) {
+            return null;
+        }
+        return requiredStringValue(value, name);
     }
 
     /** Reads a nullable instant field. */
@@ -621,25 +1545,10 @@ public final class StoreRecordCodec {
         return value == null ? null : Instant.parse(value);
     }
 
-    /** Reads a required string field. */
-    private static String requiredString(JsonObject object, String name) {
-        JsonValue value = object.get(name);
-        if (!(value instanceof JsonString string)) {
-            throw JaException.protocolError("Expected string field: " + name);
-        }
-        return string.value();
-    }
-
-    /** Reads a nullable string field rejecting other JSON types. */
-    private static String nullableString(JsonObject object, String name) {
-        JsonValue value = object.get(name);
-        if (value == null || value instanceof JsonNull) {
-            return null;
-        }
-        if (!(value instanceof JsonString string)) {
-            throw JaException.protocolError("Expected nullable string field: " + name);
-        }
-        return string.value();
+    /** Reads a nullable duration field. */
+    private static Duration nullableDuration(JsonObject object, String name) {
+        String value = nullableString(object, name);
+        return value == null ? null : Duration.parse(value);
     }
 
     /** Reads an exact long field. */
@@ -655,10 +1564,10 @@ public final class StoreRecordCodec {
         }
     }
 
-    /** Reads an optional long field, defaulting records written before the field existed. */
-    private static long optionalLong(JsonObject object, String name, long defaultValue) {
+    /** Reads a nullable exact long field. */
+    private static Long nullableLong(JsonObject object, String name) {
         JsonValue value = object.get(name);
-        return value == null || value instanceof JsonNull ? defaultValue : requiredLong(object, name);
+        return isAbsent(value) ? null : requiredLong(object, name);
     }
 
     /** Reads an exact int field. */
@@ -668,6 +1577,12 @@ public final class StoreRecordCodec {
             throw JaException.protocolError("Numeric field is out of int range: " + name);
         }
         return (int) value;
+    }
+
+    /** Reads a nullable exact int field. */
+    private static Integer nullableInt(JsonObject object, String name) {
+        JsonValue value = object.get(name);
+        return isAbsent(value) ? null : requiredInt(object, name);
     }
 
     /** Reads a required boolean field. */

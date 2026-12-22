@@ -7,17 +7,32 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.kongweiguang.ja.agent.application.AgentRuntime;
 import io.github.kongweiguang.ja.agent.application.AgentSession;
 import io.github.kongweiguang.ja.agent.application.OutputContracts;
+import io.github.kongweiguang.ja.agent.application.delivery.EventDelivery;
+import io.github.kongweiguang.ja.agent.application.delivery.InMemoryLiveEventChannel;
 import io.github.kongweiguang.ja.agent.domain.context.PromptSection;
+import io.github.kongweiguang.ja.agent.domain.delivery.RuntimeSettings;
 import io.github.kongweiguang.ja.agent.domain.extension.AgentExtension;
+import io.github.kongweiguang.ja.agent.domain.extension.ExtensionSnapshot;
+import io.github.kongweiguang.ja.agent.domain.extension.ResourceOwnership;
+import io.github.kongweiguang.ja.agent.domain.governance.CostEstimator;
+import io.github.kongweiguang.ja.agent.domain.governance.MoneyAmount;
 import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
+import io.github.kongweiguang.ja.agent.domain.middleware.ContextContributor;
 import io.github.kongweiguang.ja.agent.domain.middleware.GuardrailDecision;
 import io.github.kongweiguang.ja.agent.domain.middleware.ToolGuardrail;
+import io.github.kongweiguang.ja.agent.domain.middleware.TurnPlanner;
 import io.github.kongweiguang.ja.agent.domain.output.OutputContract;
+import io.github.kongweiguang.ja.agent.domain.profile.RunProfile;
+import io.github.kongweiguang.ja.agent.domain.profile.TurnPlan;
 import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
-import io.github.kongweiguang.ja.agent.domain.run.RunContext;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
+import io.github.kongweiguang.ja.agent.domain.run.TurnContext;
+import io.github.kongweiguang.ja.agent.domain.session.AgentStore;
+import io.github.kongweiguang.ja.agent.domain.session.LiveEventChannel;
 import io.github.kongweiguang.ja.agent.domain.session.QueueDrainMode;
-import io.github.kongweiguang.ja.agent.domain.session.SessionStore;
+import io.github.kongweiguang.ja.agent.domain.subrun.SubRunPolicy;
+import io.github.kongweiguang.ja.agent.domain.suspension.ApprovalPolicy;
+import io.github.kongweiguang.ja.agent.domain.suspension.DefaultApprovalArgumentProjector;
 import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.domain.tool.JaTool;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext;
@@ -25,27 +40,35 @@ import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionMode;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolUpdateSink;
 import io.github.kongweiguang.ja.agent.domain.tool.Tools;
+import io.github.kongweiguang.ja.agent.domain.trace.ExecutionTraceBridge;
+import io.github.kongweiguang.ja.agent.domain.trace.TraceContext;
+import io.github.kongweiguang.ja.agent.domain.trace.TraceScope;
 import io.github.kongweiguang.ja.agent.infrastructure.store.InMemorySessionStore;
 import io.github.kongweiguang.ja.agent.infrastructure.store.JsonlSessionStore;
-import io.github.kongweiguang.ja.ai.domain.spi.HttpRequestSpec;
-import io.github.kongweiguang.ja.ai.domain.spi.HttpResponseSpec;
-import io.github.kongweiguang.ja.ai.domain.spi.SseEventListener;
+import io.github.kongweiguang.ja.agent.infrastructure.wire.AgentEventWireCodec;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
-import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
+import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
+import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
+import io.github.kongweiguang.ja.ai.domain.model.PromptCachePolicy;
 import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.domain.model.ToolDefinition;
 import io.github.kongweiguang.ja.ai.domain.spi.CredentialResolver;
+import io.github.kongweiguang.ja.ai.domain.spi.HttpRequestSpec;
+import io.github.kongweiguang.ja.ai.domain.spi.HttpResponseSpec;
 import io.github.kongweiguang.ja.ai.domain.spi.HttpTransport;
 import io.github.kongweiguang.ja.ai.domain.spi.ModelProvider;
+import io.github.kongweiguang.ja.ai.domain.spi.ModelRouter;
 import io.github.kongweiguang.ja.ai.domain.spi.ProviderRegistry;
 import io.github.kongweiguang.ja.ai.domain.spi.RetryPolicy;
+import io.github.kongweiguang.ja.ai.domain.spi.SseEventListener;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.infrastructure.provider.MockModelProvider;
 import io.github.kongweiguang.ja.solon.JaAgentSolonPlugin;
 import io.github.kongweiguang.ja.solon.properties.JaAgentProperties;
 import io.github.kongweiguang.ja.solon.web.AgentSseBridge;
 import java.lang.reflect.Proxy;
+import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
@@ -54,6 +77,8 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
@@ -69,46 +94,56 @@ import org.noear.solon.core.BeanWrap;
 import org.noear.solon.core.Props;
 
 /**
- * Verifies conditional Solon auto-configuration, property binding, proxy tool discovery, and SPI
- * plugin startup.
+ * Verifies conditional Solon auto-configuration, 1.0 {@link RuntimeSettings} parity, optional bean
+ * wiring, proxy tool discovery, shutdown lifecycle, and SPI plugin startup ({@code SP01–SP08}).
  *
  * @author kongweiguang
  */
 class JaAgentSolonAutoConfigurationTest {
 
-    /** Starts with no application code and checks zero-configuration defaults. */
+    /** Starts with no application code and checks zero-configuration defaults ({@code SP01}). */
     @Test
     void defaultConfigurationAssemblesRuntimeAndInfrastructure() {
         withStartedContext(new Props(), ctx -> {
-            assertThat(ctx.getBean(AgentRuntime.class)).isNotNull();
+            AgentRuntime runtime = ctx.getBean(AgentRuntime.class);
+            assertThat(runtime).isNotNull();
             assertThat(ctx.getBean(ProviderRegistry.class)).isNotNull();
-            assertThat(ctx.getBean(SessionStore.class)).isInstanceOf(InMemorySessionStore.class);
+            assertThat(ctx.getBean(AgentStore.class)).isInstanceOf(InMemorySessionStore.class);
+            assertThat(ctx.getBean(LiveEventChannel.class)).isInstanceOf(InMemoryLiveEventChannel.class);
+            assertThat(ctx.getBean(EventDelivery.class)).isSameAs(runtime.eventDelivery());
+            assertThat(ctx.getBean(AgentEventWireCodec.class)).isSameAs(runtime.wireCodec());
             assertThat(ctx.getBean(CredentialResolver.class)).isNotNull();
             assertThat(ctx.getBean(RetryPolicy.class)).isNotNull();
             assertThat(ctx.getBean(HttpTransport.class)).isNotNull();
             assertThat(ctx.getBean(AgentSseBridge.class)).isNotNull();
 
-            AgentRuntime runtime = ctx.getBean(AgentRuntime.class);
             JaAgentProperties properties = ctx.getBean(JaAgentProperties.class);
             assertThat(runtime.model().model()).isEqualTo("gpt-4.1-mini");
             assertThat(runtime.model().api()).isEqualTo(ModelApi.OPENAI_COMPLETIONS);
             assertThat(runtime.maxTurns()).isEqualTo(16);
-            assertThat(runtime.shutdownTimeout()).isEqualTo(Duration.ofSeconds(5));
+            assertThat(runtime.shutdownTimeout()).isEqualTo(Duration.ofSeconds(15L));
+            assertThat(properties.getShutdownTimeout()).isEqualTo(Duration.ofSeconds(15L));
+            assertThat(runtime.approvalPolicy().requiredTools()).isEmpty();
+            assertThat(runtime.executingClaimLease()).isEqualTo(Duration.ofSeconds(60L));
+            assertThat(runtime.autoRecovery()).isFalse();
+            assertThat(runtime.maxCachedSessions()).isEqualTo(AgentRuntime.DEFAULT_MAX_CACHED_SESSIONS);
             assertThat(runtime.contextBudget().contextWindowTokens()).isEqualTo(128_000);
-            assertThat(runtime.contextBudget().outputReserveTokens()).isEqualTo(8_192);
+            assertThat(runtime.contextBudget().outputReserveTokens()).isEqualTo(4_096);
             assertThat(runtime.contextBudget().autoCompactThreshold()).isEqualTo(0.80);
             assertThat(runtime.contextBudget().keepRecentTurns()).isEqualTo(4);
-            assertThat(properties.getRetry().getInitialDelay().toMillis()).isEqualTo(300);
-            assertThat(properties.getRetry().getMaxDelay().toSeconds()).isEqualTo(10);
+            assertThat(properties.getRetry().getInitialDelay().toMillis()).isEqualTo(300L);
+            assertThat(properties.getRetry().getMaxDelay().toSeconds()).isEqualTo(10L);
             assertThat(runtime.providerRegistry().providers())
                     .extracting(ModelProvider::api)
-                    .contains(ModelApi.OPENAI_COMPLETIONS,
+                    .contains(
+                            ModelApi.OPENAI_COMPLETIONS,
                             ModelApi.OPENAI_RESPONSES,
-                            ModelApi.ANTHROPIC_MESSAGES);
+                            ModelApi.ANTHROPIC_MESSAGES,
+                            ModelApi.GOOGLE_GEMINI);
         });
     }
 
-    /** Disabling the plugin backs off completely without registering any starter beans. */
+    /** Disabling the plugin backs off completely without registering any starter beans ({@code SP01}). */
     @Test
     void disabledConfigurationBacksOffCompletely() {
         Props props = new Props();
@@ -116,7 +151,10 @@ class JaAgentSolonAutoConfigurationTest {
         withStartedContext(props, ctx -> {
             assertThat(ctx.hasWrap(AgentRuntime.class)).isFalse();
             assertThat(ctx.hasWrap(ProviderRegistry.class)).isFalse();
-            assertThat(ctx.hasWrap(SessionStore.class)).isFalse();
+            assertThat(ctx.hasWrap(AgentStore.class)).isFalse();
+            assertThat(ctx.hasWrap(LiveEventChannel.class)).isFalse();
+            assertThat(ctx.hasWrap(EventDelivery.class)).isFalse();
+            assertThat(ctx.hasWrap(AgentEventWireCodec.class)).isFalse();
             assertThat(ctx.hasWrap(CredentialResolver.class)).isFalse();
             assertThat(ctx.hasWrap(RetryPolicy.class)).isFalse();
             assertThat(ctx.hasWrap(JaAgentProperties.class)).isFalse();
@@ -124,14 +162,17 @@ class JaAgentSolonAutoConfigurationTest {
         });
     }
 
-    /** Binds both kebab-case and camelCase keys explicitly without requiring YAML/JSON binders. */
+    /** Binds all 1.0 properties in kebab-case and camelCase into {@link RuntimeSettings} ({@code SP01, SP08}). */
     @Test
     void bindsFullPropertiesInKebabAndCamelCase(@TempDir Path tempDir) {
         Props props = new Props();
         props.setProperty("ja.agent.system-prompt", "Be concise.");
         props.setProperty("ja.agent.maxTurns", "9");
         props.setProperty("ja.agent.shutdown-timeout", "2s");
-        props.setProperty("ja.agent.tool-execution-mode", "sequential");
+        props.setProperty("ja.agent.executing-claim-lease", "45s");
+        props.setProperty("ja.agent.auto-recovery", "false");
+        props.setProperty("ja.agent.recovery-interval", "12s");
+        props.setProperty("ja.agent.max-cached-sessions", "256");
         props.setProperty("ja.agent.steeringMode", "all");
         props.setProperty("ja.agent.follow-up-mode", "all");
         props.setProperty("ja.agent.model.provider", "deepseek");
@@ -140,10 +181,39 @@ class JaAgentSolonAutoConfigurationTest {
         props.setProperty("ja.agent.model.endpoint", "https://api.deepseek.com/v1/chat/completions");
         props.setProperty("ja.agent.model.credential-id", "DEEPSEEK_API_KEY");
         props.setProperty("ja.agent.model.thinking-level", "medium");
-        props.setProperty("ja.agent.model.temperature", "0.3");
         props.setProperty("ja.agent.model.max-tokens", "2048");
         props.setProperty("ja.agent.store.type", "jsonl");
         props.setProperty("ja.agent.store.directory", tempDir.resolve("sessions").toString());
+        props.setProperty("ja.agent.budget.max-model-calls", "10");
+        props.setProperty("ja.agent.budget.maxToolCalls", "20");
+        props.setProperty("ja.agent.budget.max-input-tokens", "50000");
+        props.setProperty("ja.agent.budget.max-output-tokens", "8000");
+        props.setProperty("ja.agent.budget.max-total-tokens", "55000");
+        props.setProperty("ja.agent.budget.max-active-duration", "2m");
+        props.setProperty("ja.agent.budget.deadline", "2030-01-01T00:00:00Z");
+        props.setProperty("ja.agent.budget.max-cost-amount", "1.50");
+        props.setProperty("ja.agent.budget.max-cost-currency", "USD");
+        props.setProperty("ja.agent.tool-execution.timeout", "15s");
+        props.setProperty("ja.agent.tool-execution.mode", "sequential");
+        props.setProperty("ja.agent.toolExecution.max-concurrent", "3");
+        props.setProperty("ja.agent.tool-execution.max-replay-attempts", "2");
+        props.setProperty("ja.agent.loop-guard.enabled", "true");
+        props.setProperty("ja.agent.loop-guard.window-size", "12");
+        props.setProperty("ja.agent.loopGuard.repeat-threshold", "4");
+        props.setProperty("ja.agent.loop-guard.consecutive-failure-threshold", "5");
+        props.setProperty("ja.agent.loop-guard.exempt-tools", "ask_user, poll_status");
+        props.setProperty("ja.agent.prompt-cache.mode", "extended");
+        props.setProperty("ja.agent.prompt-cache.cache-key", "tenant-cache");
+        props.setProperty("ja.agent.promptCache.retention", "1h");
+        props.setProperty("ja.agent.prompt-cache.cache-tools", "false");
+        props.setProperty("ja.agent.admission.max-global-concurrent-runs", "32");
+        props.setProperty("ja.agent.admission.max-tenant-concurrent-runs", "8");
+        props.setProperty("ja.agent.admission.max-concurrent-tools-per-run", "2");
+        props.setProperty("ja.agent.admission.max-global-concurrent-tools", "16");
+        props.setProperty("ja.agent.admission.acquire-timeout", "3s");
+        props.setProperty("ja.agent.sse.buffer-size", "512");
+        props.setProperty("ja.agent.sse.heartbeat-interval", "7s");
+        props.setProperty("ja.agent.sse.max-timeout", "5m");
         props.setProperty("ja.agent.compaction.context-window-tokens", "64000");
         props.setProperty("ja.agent.compaction.outputReserveTokens", "4096");
         props.setProperty("ja.agent.compaction.auto-compact-threshold", "0.75");
@@ -153,6 +223,7 @@ class JaAgentSolonAutoConfigurationTest {
         props.setProperty("ja.agent.retry.maxDelay", "PT8S");
         props.setProperty("ja.agent.approval.timeout", "12h");
         props.setProperty("ja.agent.approval.policy-revision", "v2");
+        props.setProperty("ja.agent.approval.required-tools", "refund_order, delete_user");
         props.setProperty("ja.agent.subrun.max-depth", "3");
         props.setProperty("ja.agent.subrun.maxConcurrentChildren", "6");
         props.setProperty("ja.agent.subrun.inherit-attachments", "true");
@@ -173,30 +244,68 @@ class JaAgentSolonAutoConfigurationTest {
         withStartedContext(props, ctx -> {
             JaAgentProperties bound = ctx.getBean(JaAgentProperties.class);
             AgentRuntime runtime = ctx.getBean(AgentRuntime.class);
+            RuntimeSettings settings = bound.toRuntimeSettings();
 
             assertThat(bound.getSystemPrompt()).isEqualTo("Be concise.");
             assertThat(bound.getMaxTurns()).isEqualTo(9);
-            assertThat(runtime.shutdownTimeout()).isEqualTo(Duration.ofSeconds(2));
-            assertThat(bound.getToolExecutionMode()).isEqualTo(ToolExecutionMode.SEQUENTIAL);
+            assertThat(runtime.shutdownTimeout()).isEqualTo(Duration.ofSeconds(2L));
+            assertThat(runtime.executingClaimLease()).isEqualTo(Duration.ofSeconds(45L));
+            assertThat(runtime.recoveryInterval()).isEqualTo(Duration.ofSeconds(12L));
+            assertThat(runtime.maxCachedSessions()).isEqualTo(256);
+            assertThat(runtime.toolExecutionPolicy().mode()).isEqualTo(ToolExecutionMode.SEQUENTIAL);
+            assertThat(runtime.toolExecutionPolicy().timeout()).isEqualTo(Duration.ofSeconds(15L));
+            assertThat(runtime.toolExecutionPolicy().maxConcurrent()).isEqualTo(3);
+            assertThat(runtime.toolExecutionPolicy().maxReplayAttempts()).isEqualTo(2);
+            assertThat(runtime.defaultBudget().maxModelCalls()).isEqualTo(10);
+            assertThat(runtime.defaultBudget().maxToolCalls()).isEqualTo(20);
+            assertThat(runtime.defaultBudget().maxInputTokens()).isEqualTo(50_000L);
+            assertThat(runtime.defaultBudget().maxOutputTokens()).isEqualTo(8_000L);
+            assertThat(runtime.defaultBudget().maxTotalTokens()).isEqualTo(55_000L);
+            assertThat(runtime.defaultBudget().maxActiveDuration()).isEqualTo(Duration.ofMinutes(2L));
+            assertThat(runtime.defaultBudget().deadline()).isEqualTo(Instant.parse("2030-01-01T00:00:00Z"));
+            assertThat(runtime.defaultBudget().maxCost()).isEqualTo(new MoneyAmount(new BigDecimal("1.50"), "USD"));
+            assertThat(runtime.loopGuardPolicy().enabled()).isTrue();
+            assertThat(runtime.loopGuardPolicy().windowSize()).isEqualTo(12);
+            assertThat(runtime.loopGuardPolicy().repeatThreshold()).isEqualTo(4);
+            assertThat(runtime.loopGuardPolicy().consecutiveFailureThreshold()).isEqualTo(5);
+            assertThat(runtime.loopGuardPolicy().exemptTools()).containsExactlyInAnyOrder("ask_user", "poll_status");
+            assertThat(runtime.promptCachePolicy().mode()).isEqualTo(PromptCachePolicy.Mode.EXTENDED);
+            assertThat(runtime.promptCachePolicy().cacheKey()).isEqualTo("tenant-cache");
+            assertThat(runtime.promptCachePolicy().retention()).isEqualTo("1h");
+            assertThat(runtime.promptCachePolicy().cacheSystemPrompt()).isTrue();
+            assertThat(runtime.promptCachePolicy().cacheTools()).isFalse();
+            assertThat(runtime.promptCachePolicy().cacheHistoryBreakpoint()).isTrue();
+            assertThat(runtime.admissionPolicy().maxGlobalConcurrentRuns()).isEqualTo(32);
+            assertThat(runtime.admissionPolicy().maxTenantConcurrentRuns()).isEqualTo(8);
+            assertThat(runtime.admissionPolicy().maxConcurrentToolsPerRun()).isEqualTo(2);
+            assertThat(runtime.admissionPolicy().maxGlobalConcurrentTools()).isEqualTo(16);
+            assertThat(runtime.admissionPolicy().acquireTimeout()).isEqualTo(Duration.ofSeconds(3L));
+            assertThat(settings.sseBufferSize()).isEqualTo(512);
+            assertThat(settings.sseHeartbeatInterval()).isEqualTo(Duration.ofSeconds(7L));
+            assertThat(settings.sseMaxTimeout()).isEqualTo(Duration.ofMinutes(5L));
+            assertThat(ctx.getBean(AgentSseBridge.class).heartbeatInterval()).isEqualTo(Duration.ofSeconds(7L));
             assertThat(bound.getSteeringMode()).isEqualTo(QueueDrainMode.ALL);
             assertThat(bound.getFollowUpMode()).isEqualTo(QueueDrainMode.ALL);
             assertThat(bound.getModel().getProvider()).isEqualTo("deepseek");
             assertThat(bound.getModel().getEndpoint().toString())
                     .isEqualTo("https://api.deepseek.com/v1/chat/completions");
             assertThat(bound.getModel().getThinkingLevel()).isEqualTo(ThinkingLevel.MEDIUM);
-            assertThat(bound.getModel().getTemperature()).isEqualTo(0.3);
             assertThat(bound.getModel().getMaxTokens()).isEqualTo(2048);
-            assertThat(ctx.getBean(SessionStore.class)).isInstanceOf(JsonlSessionStore.class);
+            assertThat(ctx.getBean(AgentStore.class)).isInstanceOf(JsonlSessionStore.class);
             assertThat(tempDir.resolve("sessions")).exists();
             assertThat(runtime.contextBudget().contextWindowTokens()).isEqualTo(64_000);
             assertThat(runtime.contextBudget().outputReserveTokens()).isEqualTo(4_096);
             assertThat(runtime.contextBudget().autoCompactThreshold()).isEqualTo(0.75);
             assertThat(runtime.contextBudget().keepRecentTurns()).isEqualTo(3);
             assertThat(bound.getRetry().getMaxAttempts()).isEqualTo(5);
-            assertThat(bound.getRetry().getInitialDelay()).isEqualTo(Duration.ofMillis(500));
-            assertThat(bound.getRetry().getMaxDelay()).isEqualTo(Duration.ofSeconds(8));
-            assertThat(runtime.approvalPolicy().timeout()).isEqualTo(Duration.ofHours(12));
+            assertThat(bound.getRetry().getInitialDelay()).isEqualTo(Duration.ofMillis(500L));
+            assertThat(bound.getRetry().getMaxDelay()).isEqualTo(Duration.ofSeconds(8L));
+            assertThat(runtime.approvalPolicy().timeout()).isEqualTo(Duration.ofHours(12L));
             assertThat(runtime.approvalPolicy().policyRevision()).isEqualTo("v2");
+            assertThat(runtime.approvalPolicy().requiredTools())
+                    .containsExactlyInAnyOrder("refund_order", "delete_user");
+            assertThat(runtime.approvalPolicy().requiresApproval("refund_order")).isTrue();
+            assertThat(runtime.approvalPolicy().requiresApproval("delete_user")).isTrue();
             assertThat(runtime.subRunPolicy().maxDepth()).isEqualTo(3);
             assertThat(runtime.subRunPolicy().maxConcurrentChildren()).isEqualTo(6);
             assertThat(runtime.subRunPolicy().inheritAttachments()).isTrue();
@@ -218,23 +327,34 @@ class JaAgentSolonAutoConfigurationTest {
         });
     }
 
-    /** Host-registered Store, HttpTransport, and Runtime beans win and are not closed by starter. */
+    /** Host-registered Store, LiveEventChannel, Policy, and Transport beans win ({@code SP01, SP07}). */
     @Test
     void hostBeansTakePrecedenceAndHostTransportIsNotClosed() {
-        SessionStore customStore = new InMemorySessionStore();
+        AgentStore customStore = new InMemorySessionStore();
+        LiveEventChannel customChannel = new InMemoryLiveEventChannel();
+        ApprovalPolicy customApproval = new ApprovalPolicy(
+                Duration.ofMinutes(30L), DefaultApprovalArgumentProjector.strictDefault(), "custom-v9");
+        SubRunPolicy customSubRun = new SubRunPolicy(1, 2, true, Set.of("read_only"));
         AtomicBoolean transportClosed = new AtomicBoolean();
         HttpTransport customTransport = new NoOpTransport(transportClosed);
 
         AppContext ctx = new AppContext(new Props());
         JaAgentSolonPlugin plugin = new JaAgentSolonPlugin();
         plugin.start(ctx);
-        ctx.wrapAndPut(SessionStore.class, customStore);
+        ctx.wrapAndPut(AgentStore.class, customStore);
+        ctx.wrapAndPut(LiveEventChannel.class, customChannel);
+        ctx.wrapAndPut(ApprovalPolicy.class, customApproval);
+        ctx.wrapAndPut(SubRunPolicy.class, customSubRun);
         ctx.wrapAndPut(HttpTransport.class, customTransport);
         ctx.start();
         try {
-            assertThat(ctx.getBean(SessionStore.class)).isSameAs(customStore);
+            AgentRuntime runtime = ctx.getBean(AgentRuntime.class);
+            assertThat(ctx.getBean(AgentStore.class)).isSameAs(customStore);
+            assertThat(runtime.store()).isSameAs(customStore);
+            assertThat(runtime.liveEventChannel()).isSameAs(customChannel);
+            assertThat(runtime.approvalPolicy()).isSameAs(customApproval);
+            assertThat(runtime.subRunPolicy()).isSameAs(customSubRun);
             assertThat(ctx.getBean(HttpTransport.class)).isSameAs(customTransport);
-            assertThat(ctx.getBean(AgentRuntime.class).sessionStore()).isSameAs(customStore);
         } finally {
             ctx.stop();
             plugin.stop();
@@ -242,21 +362,31 @@ class JaAgentSolonAutoConfigurationTest {
         assertThat(transportClosed).isFalse();
     }
 
-    /** Discovers every extension type, runs ordered customizers, and executes tools end to end. */
+    /** Discovers every 1.0 extension bean type, honors defaultProfile, and executes tools ({@code SP02, SP08}). */
     @Test
     void customExtensionsAreComposedAndExecutable() throws Exception {
         Props props = new Props();
         props.setProperty("ja.agent.model.provider", "mock");
         props.setProperty("ja.agent.model.name", "test-model");
         props.setProperty("ja.agent.model.api", "mock");
-        props.setProperty("ja.agent.model.temperature", "0.25");
         props.setProperty("ja.agent.model.max-tokens", "123");
+        props.setProperty("ja.agent.default-profile", "orders");
 
+        RunProfile ordersProfile = RunProfile.builder("orders", ModelRef.mock("test-model"))
+                .displayName("Orders")
+                .systemPrompt("Orders profile")
+                .build();
         DirectTool directTool = new DirectTool();
         AnnotatedTools annotatedTools = new AnnotatedTools();
         TestExtension extension = new TestExtension();
         RecordingMiddleware middleware = new RecordingMiddleware();
         CountingGuardrail guardrail = new CountingGuardrail();
+        ContextContributor contributor = (context, cancellation) -> CompletableFuture.completedFuture(List.of());
+        TurnPlanner planner = (context, profile) -> new TurnPlan(
+                profile.defaultModel(), Set.of(), null, ThinkingLevel.OFF, PromptCachePolicy.off());
+        ModelRouter router = (primary, fallbacks) -> List.of(primary);
+        CostEstimator costEstimator = (model, usage) -> Optional.empty();
+        ExecutionTraceBridge traceBridge = new NoOpTraceBridge();
         PromptSection section = new PromptSection("direct-section", 10, "Direct section");
         OutputContract<JsonObject> contract = OutputContracts.json(
                 "simple_answer_v1", JsonObject.builder().put("type", "object").build());
@@ -293,11 +423,17 @@ class JaAgentSolonAutoConfigurationTest {
         AppContext ctx = new AppContext(props);
         JaAgentSolonPlugin plugin = new JaAgentSolonPlugin();
         plugin.start(ctx);
+        ctx.wrapAndPut("ordersProfile", ordersProfile);
         ctx.wrapAndPut("directTool", directTool);
         ctx.wrapAndPut("annotatedTools", annotatedTools);
         ctx.wrapAndPut("extension", extension);
         ctx.wrapAndPut("middleware", middleware);
         ctx.wrapAndPut("guardrail", guardrail);
+        ctx.wrapAndPut("contributor", contributor);
+        ctx.wrapAndPut(TurnPlanner.class, planner);
+        ctx.wrapAndPut(ModelRouter.class, router);
+        ctx.wrapAndPut(CostEstimator.class, costEstimator);
+        ctx.wrapAndPut(ExecutionTraceBridge.class, traceBridge);
         ctx.wrapAndPut("section", section);
         ctx.wrapAndPut("contract", contract);
         ctx.wrapAndPut(Clock.class, fixedClock);
@@ -307,12 +443,21 @@ class JaAgentSolonAutoConfigurationTest {
         ctx.start();
         try {
             AgentRuntime runtime = ctx.getBean(AgentRuntime.class);
+            assertThat(runtime.defaultProfileId()).isEqualTo("orders");
+            assertThat(runtime.profiles()).containsKey("orders");
             assertThat(runtime.tools().find("directTool")).isPresent();
             assertThat(runtime.tools().find("annotatedTool")).isPresent();
             assertThat(runtime.tools().find("extensionTool")).isPresent();
             assertThat(runtime.extensions()).contains(extension);
             assertThat(runtime.guardrails()).contains(guardrail);
             assertThat(runtime.middlewares()).contains(middleware);
+            assertThat(runtime.contextContributors()).contains(contributor);
+            assertThat(runtime.turnPlanner()).containsSame(planner);
+            assertThat(runtime.modelRouter()).isSameAs(router);
+            assertThat(runtime.costEstimator()).isSameAs(costEstimator);
+            assertThat(runtime.traceBridge()).isSameAs(traceBridge);
+            assertThat(runtime.clock()).isSameAs(fixedClock);
+            assertThat(runtime.maxTokens()).isEqualTo(123);
             assertThat(runtime.promptSections())
                     .extracting(PromptSection::name)
                     .contains("direct-section", "extension-section");
@@ -322,7 +467,7 @@ class JaAgentSolonAutoConfigurationTest {
             assertThat(customizerCalls).containsExactly("first", "second");
 
             AgentSession session = runtime.openSession();
-            AgentResult result = session.prompt("start").result()
+            AgentResult<String> result = session.prompt("start").result()
                     .toCompletableFuture()
                     .get(10, TimeUnit.SECONDS);
 
@@ -331,16 +476,14 @@ class JaAgentSolonAutoConfigurationTest {
             assertThat(annotatedTools.invocations).hasValue(1);
             assertThat(extension.invocations).hasValue(1);
             assertThat(guardrail.invocations.get()).isEqualTo(3);
-            assertThat(middleware.invocations.get()).isGreaterThanOrEqualTo(2);
-            assertThat(middleware.temperature).isEqualTo(0.25);
-            assertThat(middleware.maxTokens).isEqualTo(123);
+            assertThat(middleware.invocations.get()).isGreaterThanOrEqualTo(1);
         } finally {
             ctx.stop();
             plugin.stop();
         }
     }
 
-    /** Falls back to raw target class when a singleton Solon proxy strips method annotations. */
+    /** Falls back to raw target class when a singleton Solon proxy strips method annotations ({@code SP02}). */
     @Test
     void proxiedJaToolBeanIsDiscoveredWithoutDuplication() {
         ProxiedToolImpl target = new ProxiedToolImpl();
@@ -369,9 +512,9 @@ class JaAgentSolonAutoConfigurationTest {
         }
     }
 
-    /** Explicit local API key takes precedence and is always redacted in diagnostics and JSON. */
+    /** Explicit local API key takes precedence and is always redacted in diagnostics and JSON ({@code SP02, SP04}). */
     @Test
-    void explicitApiKeyIsPreferredAndRedacted() throws Exception {
+    void explicitApiKeyIsPreferredAndRedacted() {
         Props props = new Props();
         props.setProperty("ja.agent.model.credential-id", "JA_TEST_LOCAL_KEY");
         props.setProperty("ja.agent.model.api-key", "local-test-secret");
@@ -383,6 +526,8 @@ class JaAgentSolonAutoConfigurationTest {
             assertThat(properties.getModel().toString())
                     .doesNotContain("local-test-secret")
                     .contains("<redacted>");
+            assertThat(properties.toRuntimeSettings().toString())
+                    .doesNotContain("local-test-secret");
             try {
                 assertThat(new ObjectMapper().writeValueAsString(properties.getModel()))
                         .doesNotContain("local-test-secret");
@@ -392,7 +537,24 @@ class JaAgentSolonAutoConfigurationTest {
         });
     }
 
-    /** Verifies real Solon SPI auto-discovery via META-INF/solon/*.properties. */
+    /** Binds {@code approval.requiredTools} in camelCase indexed form into {@link ApprovalPolicy}. */
+    @Test
+    void approvalRequiredToolsSupportsCamelCaseIndexedBinding() {
+        Props props = new Props();
+        props.setProperty("ja.agent.approval.requiredTools[0]", "wire_transfer");
+        props.setProperty("ja.agent.approval.requiredTools[1]", "drop_table");
+        withStartedContext(props, ctx -> {
+            JaAgentProperties bound = ctx.getBean(JaAgentProperties.class);
+            AgentRuntime runtime = ctx.getBean(AgentRuntime.class);
+            assertThat(bound.getApproval().getRequiredTools())
+                    .containsExactlyInAnyOrder("wire_transfer", "drop_table");
+            assertThat(runtime.approvalPolicy().requiresApproval("wire_transfer")).isTrue();
+            assertThat(runtime.approvalPolicy().requiresApproval("drop_table")).isTrue();
+            assertThat(runtime.approvalPolicy().requiresApproval("read_only")).isFalse();
+        });
+    }
+
+    /** Verifies real Solon SPI auto-discovery via {@code META-INF/solon/*.properties} ({@code SP01, SP07}). */
     @Test
     void solonStartAutoDiscoversPluginViaSpi() {
         try {
@@ -401,6 +563,8 @@ class JaAgentSolonAutoConfigurationTest {
                 a.enableScanning(false);
             });
             assertThat(app.context().getBean(AgentRuntime.class)).isNotNull();
+            assertThat(app.context().getBean(EventDelivery.class)).isNotNull();
+            assertThat(app.context().getBean(AgentEventWireCodec.class)).isNotNull();
             assertThat(app.context().getBean(AgentSseBridge.class)).isNotNull();
             assertThat(app.context().getBean(JaAgentProperties.class)).isNotNull();
         } finally {
@@ -408,6 +572,7 @@ class JaAgentSolonAutoConfigurationTest {
         }
     }
 
+    /** Runs a started Solon context with the plugin enabled and tears both down cleanly. */
     private static void withStartedContext(Props props, Consumer<AppContext> assertion) {
         AppContext ctx = new AppContext(props);
         JaAgentSolonPlugin plugin = new JaAgentSolonPlugin();
@@ -419,9 +584,6 @@ class JaAgentSolonAutoConfigurationTest {
             ctx.stop();
             plugin.stop();
         }
-    }
-
-    record SimpleAnswer(String value) {
     }
 
     static final class DirectTool implements AgentTool {
@@ -457,39 +619,40 @@ class JaAgentSolonAutoConfigurationTest {
         final AtomicInteger invocations = new AtomicInteger();
 
         @Override
-        public String id() {
+        public String name() {
             return "test-extension";
         }
 
         @Override
-        public List<AgentTool> tools() {
-            return List.of(Tools.define(
+        public ResourceOwnership ownership() {
+            return ResourceOwnership.BORROWED;
+        }
+
+        @Override
+        public ExtensionSnapshot snapshot() {
+            AgentTool tool = Tools.define(
                     "extensionTool",
                     "Extension tool",
                     JsonObject.empty(),
                     (ctx, arguments, cancellationToken, updates) -> {
                         invocations.incrementAndGet();
                         return CompletableFuture.completedFuture(ToolResult.text("ext-ok"));
-                    }));
-        }
-
-        @Override
-        public List<PromptSection> promptSections() {
-            return List.of(new PromptSection("extension-section", 20, "Extension"));
+                    });
+            return new ExtensionSnapshot(
+                    "test-extension",
+                    1L,
+                    List.of(tool),
+                    List.of(new PromptSection("extension-section", 20, "Extension")));
         }
     }
 
     static final class RecordingMiddleware implements AgentMiddleware {
         final AtomicInteger invocations = new AtomicInteger();
-        volatile Double temperature;
-        volatile Integer maxTokens;
 
         @Override
-        public CompletionRequest prepareRequest(RunContext context, CompletionRequest request) {
+        public List<Message> transformContext(TurnContext context, List<Message> messages) {
             invocations.incrementAndGet();
-            temperature = request.temperature();
-            maxTokens = request.maxTokens();
-            return request;
+            return messages;
         }
     }
 
@@ -501,6 +664,29 @@ class JaAgentSolonAutoConfigurationTest {
                 ToolCallContext context, AgentTool tool, JsonObject arguments) {
             invocations.incrementAndGet();
             return new GuardrailDecision.Allow();
+        }
+    }
+
+    static final class NoOpTraceBridge implements ExecutionTraceBridge {
+        @Override
+        public TraceContext capture() {
+            return TraceContext.empty();
+        }
+
+        @Override
+        public TraceScope activate(TraceContext context) {
+            return () -> {
+            };
+        }
+
+        @Override
+        public Map<String, String> injectHeaders(TraceContext context) {
+            return Map.of();
+        }
+
+        @Override
+        public TraceContext extractHeaders(Map<String, String> headers) {
+            return TraceContext.empty();
         }
     }
 

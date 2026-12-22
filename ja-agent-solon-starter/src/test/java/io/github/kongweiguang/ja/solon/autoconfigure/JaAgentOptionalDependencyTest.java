@@ -4,6 +4,8 @@ package io.github.kongweiguang.ja.solon.autoconfigure;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.kongweiguang.ja.agent.application.AgentRuntime;
+import io.github.kongweiguang.ja.agent.application.delivery.EventDelivery;
+import io.github.kongweiguang.ja.agent.infrastructure.wire.AgentEventWireCodec;
 import io.github.kongweiguang.ja.solon.JaAgentSolonPlugin;
 import io.github.kongweiguang.ja.solon.properties.JaAgentProperties;
 import java.util.List;
@@ -12,13 +14,14 @@ import org.noear.solon.core.AppContext;
 import org.noear.solon.core.Props;
 
 /**
- * Verifies the Solon starter runs cleanly without optional observability, Micrometer, or SSE jars.
+ * Verifies the Solon starter starts cleanly without optional observability, Micrometer, or SSE
+ * jars ({@code SP03}).
  *
  * @author kongweiguang
  */
 class JaAgentOptionalDependencyTest {
 
-    /** Hides optional package prefixes and confirms core runtime assembly still succeeds. */
+    /** Hides optional package prefixes and confirms core runtime and delivery assembly succeed. */
     @Test
     void runtimeLoadsWithoutObservabilityMicrometerOrSse() {
         ClassLoader filtered = new FilteringClassLoader(
@@ -34,6 +37,8 @@ class JaAgentOptionalDependencyTest {
         ctx.start();
         try {
             assertThat(ctx.getBean(AgentRuntime.class)).isNotNull();
+            assertThat(ctx.getBean(EventDelivery.class)).isNotNull();
+            assertThat(ctx.getBean(AgentEventWireCodec.class)).isNotNull();
             assertThat(ctx.getBean(JaAgentProperties.class)).isNotNull();
             assertThat(ctx.getBean(AgentRuntime.class).middlewares()).isEmpty();
             ctx.beanForeach((name, wrap) -> assertThat(wrap.clz().getName())

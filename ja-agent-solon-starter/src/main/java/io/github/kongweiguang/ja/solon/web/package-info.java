@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /**
- * Optional Solon SSE bridge and safe event serializer for {@code AgentRun} event streams.
+ * Optional Solon SSE {@code EventSink} adapter delegating wire encoding and dual-cursor delivery
+ * to core {@code EventDelivery}.
  *
  * @author kongweiguang
  */

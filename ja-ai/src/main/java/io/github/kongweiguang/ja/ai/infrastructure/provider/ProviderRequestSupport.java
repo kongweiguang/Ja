@@ -20,6 +20,7 @@ import io.github.kongweiguang.ja.ai.domain.model.MediaModality;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities;
 import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
+import io.github.kongweiguang.ja.ai.domain.model.PromptCachePolicy;
 import io.github.kongweiguang.ja.ai.domain.model.SystemMessage;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
@@ -291,6 +292,33 @@ final class ProviderRequestSupport {
             }
         });
         return rendered.toString();
+    }
+
+    /**
+     * Combines the stable {@code systemPrompt} prefix and nullable {@code dynamicContextPrompt}
+     * suffix for providers that accept only a single system prompt string.
+     */
+    static String combinedSystemPrompt(CompletionRequest request) {
+        String stable = request.systemPrompt();
+        String dynamic = request.dynamicContextPrompt();
+        boolean hasStable = stable != null && !stable.isBlank();
+        boolean hasDynamic = dynamic != null && !dynamic.isBlank();
+        if (hasStable && hasDynamic) {
+            return stable + "\n\n" + dynamic;
+        }
+        if (hasStable) {
+            return stable;
+        }
+        if (hasDynamic) {
+            return dynamic;
+        }
+        return null;
+    }
+
+    /** Returns the request's effective prompt caching policy, never null. */
+    static PromptCachePolicy cachePolicy(CompletionRequest request) {
+        PromptCachePolicy policy = request.cachePolicy();
+        return policy == null ? PromptCachePolicy.off() : policy;
     }
 
     /** Merges compatibility and per-request headers in ascending override order. */

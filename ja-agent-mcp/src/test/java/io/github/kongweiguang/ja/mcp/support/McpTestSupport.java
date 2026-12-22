@@ -167,11 +167,85 @@ public final class McpTestSupport {
     }
 
     /** Builds a JSON-RPC success envelope around a result object. */
-    private static String envelope(long id, JsonObject result) {
+    public static String envelope(long id, JsonObject result) {
         return CODEC.toJson(JsonObject.builder()
                 .put("jsonrpc", "2.0")
                 .put("id", id)
                 .put("result", result)
                 .build());
+    }
+
+    /** Builds a resources/list page with an optional continuation cursor. */
+    public static String resourcesPageResult(long id, String uri, String name, String nextCursor) {
+        JsonObject resource = JsonObject.builder()
+                .put("uri", uri)
+                .put("name", name)
+                .put("description", "Sample resource")
+                .put("mimeType", "text/plain")
+                .build();
+        JsonObject.Builder result = JsonObject.builder().put("resources", JsonArray.of(resource));
+        if (nextCursor != null) {
+            result.put("nextCursor", nextCursor);
+        }
+        return envelope(id, result.build());
+    }
+
+    /** Builds a textual resources/read result. */
+    public static String resourceReadTextResult(long id, String uri, String mimeType, String text) {
+        JsonObject content = JsonObject.builder()
+                .put("uri", uri)
+                .put("mimeType", mimeType)
+                .put("text", text)
+                .build();
+        return envelope(id, JsonObject.builder().put("contents", JsonArray.of(content)).build());
+    }
+
+    /** Builds a binary resources/read result. */
+    public static String resourceReadBlobResult(long id, String uri, String mimeType, String blobBase64) {
+        JsonObject content = JsonObject.builder()
+                .put("uri", uri)
+                .put("mimeType", mimeType)
+                .put("blob", blobBase64)
+                .build();
+        return envelope(id, JsonObject.builder().put("contents", JsonArray.of(content)).build());
+    }
+
+    /** Builds a prompts/list page with an optional continuation cursor. */
+    public static String promptsPageResult(long id, String name, String nextCursor) {
+        JsonObject argument = JsonObject.builder()
+                .put("name", "topic")
+                .put("description", "Topic to summarize")
+                .put("required", true)
+                .build();
+        JsonObject prompt = JsonObject.builder()
+                .put("name", name)
+                .put("description", "Summarize a topic")
+                .put("arguments", JsonArray.of(argument))
+                .build();
+        JsonObject.Builder result = JsonObject.builder().put("prompts", JsonArray.of(prompt));
+        if (nextCursor != null) {
+            result.put("nextCursor", nextCursor);
+        }
+        return envelope(id, result.build());
+    }
+
+    /** Builds a prompts/get result containing one user text message. */
+    public static String promptGetResult(long id, String description, String text) {
+        JsonObject message = JsonObject.builder()
+                .put("role", "user")
+                .put("content", JsonObject.builder()
+                        .put("type", "text")
+                        .put("text", text)
+                        .build())
+                .build();
+        return envelope(id, JsonObject.builder()
+                .put("description", description)
+                .put("messages", JsonArray.of(message))
+                .build());
+    }
+
+    /** Builds a JSON-RPC {@code notifications/tools/list_changed} notification payload. */
+    public static String toolsListChangedNotification() {
+        return "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}";
     }
 }

@@ -1,45 +1,62 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.observability;
 
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchView;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalDecision;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalRequest;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalResolution;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalStatus;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalView;
 import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
+import io.github.kongweiguang.ja.agent.domain.governance.MoneyAmount;
+import io.github.kongweiguang.ja.agent.domain.governance.RunAccounting;
+import io.github.kongweiguang.ja.agent.domain.governance.RunBudget;
 import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
+import io.github.kongweiguang.ja.agent.domain.suspension.ApprovalAnswer;
+import io.github.kongweiguang.ja.agent.domain.suspension.ApprovalRequest;
+import io.github.kongweiguang.ja.agent.domain.suspension.InputRequest;
+import io.github.kongweiguang.ja.agent.domain.suspension.InputSubmission;
+import io.github.kongweiguang.ja.agent.domain.suspension.ItemState;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionBatch;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionItem;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionState;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
+import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
 import io.github.kongweiguang.ja.ai.domain.model.StopReason;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.ai.domain.stream.EventSubscriber;
 import io.github.kongweiguang.ja.ai.domain.stream.SequencedEvent;
+import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Shared event and domain fixtures for observability unit tests.
+ * Shared Ja 1.0 event and domain fixtures for observability unit tests.
  *
  * @author kongweiguang
  */
 final class ObservabilityTestFixtures {
     static final String SESSION_ID = "session-high-cardinality-7f3a";
     static final String RUN_ID = "run-high-cardinality-91bc";
+    static final RunKey RUN_KEY = runKey(SESSION_ID, RUN_ID);
     static final Instant CREATED = Instant.parse("2026-01-01T00:00:00.000Z");
     static final Instant EXPIRES = Instant.parse("2026-01-02T00:00:00.000Z");
+    static final ModelRef OPENAI_COMPLETIONS = ModelRef.openAi("gpt-secret-model");
+    static final ModelRef OPENAI_RESPONSES = ModelRef.openAiResponses("gpt-5");
+    static final ModelRef ANTHROPIC_MODEL = ModelRef.anthropic("claude-sonnet-4");
 
     private static final AtomicLong SEQUENCE = new AtomicLong();
 
     /** Prevents instantiation. */
     private ObservabilityTestFixtures() {
+    }
+
+    /** Creates a default-partition {@link RunKey} for tests. */
+    static RunKey runKey(String sessionId, String runId) {
+        return RunKey.of(SessionKey.of(sessionId), runId);
     }
 
     /** Wraps one event in a valid sequence envelope. */
@@ -70,16 +87,22 @@ final class ObservabilityTestFixtures {
     }
 
     /** Builds a completed run result for RunCompleted events. */
-    static AgentResult completedResult() {
-        return new AgentResult(
-                SESSION_ID,
-                RUN_ID,
+    static AgentResult<String> completedResult() {
+        return completedResult(RUN_KEY);
+    }
+
+    /** Builds a completed run result bound to the supplied run key. */
+    static AgentResult<String> completedResult(RunKey key) {
+        return new AgentResult<>(
+                key,
                 RunState.COMPLETED,
                 assistantMessage(),
-                List.of(),
+                "done",
                 Usage.ZERO,
+                RunAccounting.ZERO,
                 1,
                 Duration.ofMillis(1),
+                null,
                 null);
     }
 
@@ -88,63 +111,110 @@ final class ObservabilityTestFixtures {
         return JaException.internalError(message, null);
     }
 
-    /** Builds a pending approval view for one frozen tool call. */
-    static ApprovalView pendingView(
-            String approvalId,
-            String batchId,
-            String toolName,
-            Instant createdAt) {
-        ApprovalRequest request = new ApprovalRequest(
-                approvalId,
-                batchId,
-                SessionKey.of(SESSION_ID),
-                RUN_ID,
+    /** Builds an accounting snapshot with an explicit USD estimated cost. */
+    static RunAccounting accountingWithCost(String amount, boolean unknownUsage) {
+        return new RunAccounting(
+                1,
                 0,
-                0,
-                "call-" + approvalId,
-                toolName,
-                JsonObject.empty(),
-                "requires approval",
-                7L,
-                "tip-1",
-                createdAt,
-                createdAt.plus(Duration.ofHours(24)));
-        return new ApprovalView(request, ApprovalStatus.PENDING, null);
+                new Usage(10, 5, 0, 0, 0, 15),
+                Usage.ZERO,
+                unknownUsage,
+                1,
+                Duration.ofMillis(10),
+                new MoneyAmount(new BigDecimal(amount), "USD"));
     }
 
-    /** Builds a resolved approval view with a concrete decision and timestamp. */
-    static ApprovalView resolvedView(
-            String approvalId,
-            String batchId,
+    /** Builds an accounting snapshot with no pricing configured. */
+    static RunAccounting accountingWithoutCost(boolean unknownUsage) {
+        return new RunAccounting(
+                1,
+                0,
+                Usage.ZERO,
+                Usage.ZERO,
+                unknownUsage,
+                1,
+                Duration.ofMillis(10),
+                null);
+    }
+
+    /** Returns an unlimited run budget for test events. */
+    static RunBudget unlimitedBudget() {
+        return RunBudget.unlimited();
+    }
+
+    /** Builds a pending approval {@link SuspensionItem}. */
+    static SuspensionItem pendingApprovalItem(
+            String itemId, int ordinal, String toolName, Instant expiresAt) {
+        return new SuspensionItem(
+                itemId,
+                ordinal,
+                "intent-" + itemId,
+                new ApprovalRequest("call-" + itemId, toolName, JsonObject.empty(), "needs review"),
+                expiresAt,
+                ItemState.PENDING,
+                null,
+                null,
+                null,
+                null);
+    }
+
+    /** Builds a resolved approval {@link SuspensionItem}. */
+    static SuspensionItem resolvedApprovalItem(
+            String itemId,
+            int ordinal,
             String toolName,
-            Instant createdAt,
-            ApprovalDecision decision,
+            ItemState state,
+            boolean approved,
             Instant decidedAt) {
-        ApprovalRequest request = pendingView(approvalId, batchId, toolName, createdAt).request();
-        ApprovalResolution resolution = new ApprovalResolution(
-                approvalId,
-                decision,
-                "user-1",
-                "decision",
+        return new SuspensionItem(
+                itemId,
+                ordinal,
+                "intent-" + itemId,
+                new ApprovalRequest("call-" + itemId, toolName, JsonObject.empty(), "needs review"),
+                EXPIRES,
+                state,
+                state == ItemState.EXPIRED || state == ItemState.CANCELLED
+                        ? null
+                        : new ApprovalAnswer(approved, "decision"),
+                "operator-1",
+                "op-" + itemId,
                 decidedAt);
-        return new ApprovalView(request, ApprovalStatus.fromDecision(decision), resolution);
     }
 
-    /** Builds a cancelled approval view which has no resolution timestamp. */
-    static ApprovalView cancelledView(
-            String approvalId,
-            String batchId,
-            String toolName,
-            Instant createdAt) {
-        ApprovalRequest request = pendingView(approvalId, batchId, toolName, createdAt).request();
-        return new ApprovalView(request, ApprovalStatus.CANCELLED, null);
+    /** Builds a pending user-input {@link SuspensionItem}. */
+    static SuspensionItem pendingInputItem(String itemId, int ordinal) {
+        return new SuspensionItem(
+                itemId,
+                ordinal,
+                "intent-" + itemId,
+                new InputRequest("Refund Reason", "Select reason", JsonObject.empty()),
+                EXPIRES,
+                ItemState.PENDING,
+                null,
+                null,
+                null,
+                null);
     }
 
-    /** Builds an approval batch snapshot with the server time fixed to the supplied instant. */
-    static ApprovalBatchView batch(
-            String batchId,
-            List<ApprovalView> approvals,
-            Instant serverTime) {
-        return new ApprovalBatchView(batchId, RUN_ID, 0L, 7L, approvals, serverTime);
+    /** Builds an answered user-input {@link SuspensionItem}. */
+    static SuspensionItem answeredInputItem(String itemId, int ordinal, Instant decidedAt) {
+        return new SuspensionItem(
+                itemId,
+                ordinal,
+                "intent-" + itemId,
+                new InputRequest("Refund Reason", "Select reason", JsonObject.empty()),
+                EXPIRES,
+                ItemState.ANSWERED,
+                new InputSubmission(JsonObject.empty()),
+                "user-1",
+                "op-" + itemId,
+                decidedAt);
+    }
+
+    /** Builds an open {@link SuspensionBatch}. */
+    static SuspensionBatch openBatch(
+            RunKey key, String batchId, List<SuspensionItem> items, Instant createdAt) {
+        return new SuspensionBatch(
+                batchId, key, 1L, SuspensionState.OPEN, items, createdAt, null);
     }
 }

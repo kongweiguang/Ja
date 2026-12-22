@@ -70,15 +70,41 @@ public final class SkillCatalog {
 
     /** Returns only descriptors eligible for automatic model prompt injection. */
     public List<SkillDescriptor> visibleForModel() {
-        return snapshot.descriptors.stream()
-                .filter(descriptor -> !descriptor.disableModelInvocation())
-                .toList();
+        return visibleForModel(snapshot);
     }
 
     /** Loads a complete document from the source which won the current directory snapshot. */
     public Optional<SkillDocument> read(String name) {
+        return read(snapshot, name);
+    }
+
+    /**
+     * Returns the current immutable directory snapshot so extensions pair prompts and tools
+     * against one consistent catalog version.
+     */
+    Snapshot currentSnapshot() {
+        return snapshot;
+    }
+
+    /** Reloads all sources and returns the newly installed snapshot under the catalog monitor. */
+    synchronized Snapshot reloadAndSnapshot() {
+        reload();
+        return snapshot;
+    }
+
+    /** Filters a captured snapshot to descriptors eligible for automatic model prompt injection. */
+    List<SkillDescriptor> visibleForModel(Snapshot target) {
+        Objects.requireNonNull(target, "target");
+        return target.descriptors.stream()
+                .filter(descriptor -> !descriptor.disableModelInvocation())
+                .toList();
+    }
+
+    /** Loads a complete document from the source which won inside one captured snapshot. */
+    Optional<SkillDocument> read(Snapshot target, String name) {
+        Objects.requireNonNull(target, "target");
         String validName = SkillDescriptor.requireValidName(name);
-        Binding binding = snapshot.bindings.get(validName);
+        Binding binding = target.bindings.get(validName);
         if (binding == null) {
             return Optional.empty();
         }
@@ -160,12 +186,12 @@ public final class SkillCatalog {
     }
 
     /** Immutable catalog snapshot with separate sorted descriptors and fast name bindings. */
-    private record Snapshot(
+    record Snapshot(
             Map<String, Binding> bindings,
             List<SkillDescriptor> descriptors,
             List<SkillDiagnostic> diagnostics) {
         /** Takes defensive snapshots while preserving the sorted descriptor encounter order. */
-        private Snapshot {
+        Snapshot {
             descriptors = List.copyOf(descriptors);
             bindings = Map.copyOf(bindings);
             diagnostics = List.copyOf(diagnostics);

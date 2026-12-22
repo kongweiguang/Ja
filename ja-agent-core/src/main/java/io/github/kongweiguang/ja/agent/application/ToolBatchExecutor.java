@@ -1,41 +1,40 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.application;
 
+import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
+import io.github.kongweiguang.ja.agent.domain.intent.ToolIntent;
+import io.github.kongweiguang.ja.agent.domain.intent.ToolIntentState;
+import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
+import io.github.kongweiguang.ja.agent.domain.suspension.ApprovalPolicy;
+import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
+import io.github.kongweiguang.ja.agent.domain.tool.DefaultToolOutputProjector;
+import io.github.kongweiguang.ja.agent.domain.tool.ReplayPolicy;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolCatalog;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionMode;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionPolicy;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolOutputProjector;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolUpdateSink;
+import io.github.kongweiguang.ja.agent.domain.trace.ExecutionTraceBridge;
+import io.github.kongweiguang.ja.agent.domain.trace.TraceContext;
+import io.github.kongweiguang.ja.agent.domain.trace.TraceScope;
+import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
-import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
 import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalPolicy;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalRequest;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalResolution;
-import io.github.kongweiguang.ja.agent.domain.approval.FrozenCallDisposition;
-import io.github.kongweiguang.ja.agent.domain.approval.FrozenToolCall;
-import io.github.kongweiguang.ja.agent.domain.approval.SuspendedToolBatch;
-import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
-import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
-import io.github.kongweiguang.ja.agent.domain.run.RunContext;
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
-import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
-import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionMode;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolUpdateSink;
+import io.github.kongweiguang.ja.ai.domain.stream.CancellationTokenSource;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashSet;
-import java.util.IdentityHashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -43,924 +42,833 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Two-phase tool batch executor: preflight freezes every call, then execution or approval resume
- * runs only eligible frozen calls while finalizing all results in exact original assistant order.
+ * Unified tool-batch executor operating directly on frozen {@link ToolIntent} records under
+ * {@link ToolExecutionPolicy}, optional admission permits, and {@link ExecutionTraceBridge}.
+ *
+ * <p>Each invocation runs with an independent linked {@link CancellationTokenSource} and a single
+ * {@link AtomicBoolean} completion gate so late results, progressive updates, and persistence
+ * callbacks arriving after timeout or cancellation are deterministically dropped. On timeout or
+ * mid-flight cancellation, read-only or {@code SAFE} tools settle as {@code FAILED}, while
+ * side-effecting tools transition to {@code OUTCOME_UNKNOWN} for human reconciliation.
  *
  * @author kongweiguang
  */
-final class ToolBatchExecutor {
+public final class ToolBatchExecutor {
     private static final Logger LOGGER = LoggerFactory.getLogger(ToolBatchExecutor.class);
     private static final String ABORTED_MESSAGE = "Operation aborted";
     private static final int MAX_ERROR_CHARS = 4_096;
 
-    private final AgentRuntime runtime;
+    private final ToolOutputProjector outputProjector;
     private final ApprovalPolicy approvalPolicy;
+    private final List<AgentMiddleware> middlewares;
+    private final ExecutionTraceBridge traceBridge;
+    private final Function<CancellationToken, AutoCloseable> permitSupplier;
     private final Clock clock;
-    private final ToolBatchPreflight preflight;
 
-    /** Creates an executor with the default approval policy and system UTC clock. */
-    ToolBatchExecutor(AgentRuntime runtime) {
-        this(runtime, ApprovalPolicy.defaults(), Clock.systemUTC());
+    /** Creates an executor with default output projection, approval policy, no-op trace, and UTC clock. */
+    public ToolBatchExecutor() {
+        this(
+                new DefaultToolOutputProjector(),
+                ApprovalPolicy.defaults(),
+                List.of(),
+                ExecutionTraceBridge.noop(),
+                null,
+                Clock.systemUTC());
     }
 
-    /** Creates an executor with an explicit approval policy and deterministic clock. */
-    ToolBatchExecutor(AgentRuntime runtime, ApprovalPolicy approvalPolicy, Clock clock) {
-        this.runtime = Objects.requireNonNull(runtime, "runtime");
+    /** Creates an executor with explicit projection, middleware, tracing, permits, and clock. */
+    public ToolBatchExecutor(
+            ToolOutputProjector outputProjector,
+            ApprovalPolicy approvalPolicy,
+            List<AgentMiddleware> middlewares,
+            ExecutionTraceBridge traceBridge,
+            Function<CancellationToken, AutoCloseable> permitSupplier,
+            Clock clock) {
+        this.outputProjector = Objects.requireNonNull(outputProjector, "outputProjector");
         this.approvalPolicy = Objects.requireNonNull(approvalPolicy, "approvalPolicy");
+        this.middlewares = List.copyOf(Objects.requireNonNull(middlewares, "middlewares"));
+        this.traceBridge = traceBridge == null ? ExecutionTraceBridge.noop() : traceBridge;
+        this.permitSupplier = permitSupplier == null ? token -> () -> {
+            // Optional admission permit omitted.
+        } : permitSupplier;
         this.clock = Objects.requireNonNull(clock, "clock");
-        this.preflight = new ToolBatchPreflight(this.runtime, this.approvalPolicy, this.clock);
-    }
-
-    /** Runs a complete assistant tool batch without executing truncated or invalid calls. */
-    BatchResult execute(
-            DefaultAgentRun run,
-            RunContext context,
-            AssistantMessage assistantMessage,
-            CancellationToken cancellation) {
-        Objects.requireNonNull(run, "run");
-        SessionKey sessionKey = run.session().key();
-        SessionSnapshot snapshot = run.session().snapshot();
-        // Legacy callers never persist approvals; a non-null placeholder keeps preflight valid
-        // when a synthetic run has no committed assistant tip so we can fail with the explicit
-        // suspension error below instead of a persistence validation error.
-        String expectedTipEntryId = snapshot.tipEntryId() == null
-                ? "uncommitted-assistant"
-                : snapshot.tipEntryId();
-        PreparedToolBatch prepared = preflight.prepare(
-                sessionKey,
-                context,
-                assistantMessage,
-                snapshot.version(),
-                expectedTipEntryId,
-                cancellation,
-                run.depth(),
-                false);
-        if (prepared.requiresApproval()) {
-            throw JaException.internalError(
-                    "Approval-requiring batch must be suspended by AgentLoop", null);
-        }
-        return executePrepared(run, sessionKey, context, prepared, cancellation);
-    }
-
-    /** Converts every call from a length-truncated assistant message into an explicit non-executed error. */
-    BatchResult failTruncated(
-            DefaultAgentRun run, RunContext context, AssistantMessage assistantMessage) {
-        return failNotExecuted(
-                run,
-                context,
-                assistantMessage,
-                "Tool call was not executed because the response hit the output token limit and its "
-                        + "arguments may be truncated. Re-issue the call with complete arguments.");
-    }
-
-    /** Closes every visible call without execution for provider error or cancellation terminal paths. */
-    BatchResult failNotExecuted(
-            DefaultAgentRun run,
-            RunContext context,
-            AssistantMessage assistantMessage,
-            String reason) {
-        SessionKey sessionKey = run.session().key();
-        List<Plan> plans = new ArrayList<>();
-        for (ToolCall call : assistantMessage.toolCalls()) {
-            ToolCallContext callContext = ToolBatchPreflight.toolCallContext(sessionKey, context, call);
-            ToolResult immediateResult = ToolResult.error(safeError(
-                    "Tool call '" + call.name() + "': " + reason));
-            AgentTool tool = runtime.tools().find(call.name()).orElse(null);
-            plans.add(new Plan(
-                    callContext, call, call.arguments(), tool, immediateResult, true, null, run.depth()));
-        }
-        List<CompletedCall> completed = new ArrayList<>();
-        for (Plan plan : plans) {
-            completed.add(finalize(run, plan, new RawResult(plan.immediateResult(), plan.lockedError())));
-        }
-        return batchResult(completed, false);
     }
 
     /**
-     * Executes a non-suspended preflight batch, emitting execution events only for calls starting
-     * now and finalizing every original call, including frozen immediate errors, in original order.
+     * Executes eligible frozen intents under {@code policy} and returns all outcomes in exact
+     * original assistant call order.
      *
-     * @param run owning run used for event publication
-     * @param sessionKey tenant-scoped session identity attached to every tool call context
-     * @param context immutable run context
-     * @param batch frozen preflight result without pending approvals
-     * @param cancellation cooperative cancellation token
-     * @return original-order batch outcome
+     * @param runKey tenant-scoped run identity
+     * @param intents frozen intents to execute or reuse
+     * @param tools immutable tool catalog snapshot
+     * @param policy execution timeout, concurrency mode, and replay limits
+     * @param cancellation parent cooperative cancellation token
+     * @param authorized whether caller authorization remains valid for {@code SAFE} crash replays
+     * @param eventConsumer listener receiving milestone and live tool events
+     * @param lifecycle listener recording durable {@code RUNNING} and outcome intent transitions
+     * @return immutable original-order batch outcome
      */
-    BatchResult executePrepared(
-            DefaultAgentRun run,
-            SessionKey sessionKey,
-            RunContext context,
-            PreparedToolBatch batch,
-            CancellationToken cancellation) {
-        Objects.requireNonNull(run, "run");
-        Objects.requireNonNull(sessionKey, "sessionKey");
-        Objects.requireNonNull(context, "context");
-        Objects.requireNonNull(batch, "batch");
-        Objects.requireNonNull(cancellation, "cancellation");
-        if (batch.requiresApproval()) {
-            throw JaException.internalError(
-                    "Approval-requiring batch must be suspended by AgentLoop", null);
-        }
-        List<FrozenToolCall> ordered = new ArrayList<>(batch.calls());
-        ordered.sort(Comparator.comparingInt(FrozenToolCall::callIndex));
-        List<Plan> plans = new ArrayList<>(ordered.size());
-        for (FrozenToolCall frozen : ordered) {
-            plans.add(planForPrepared(sessionKey, context, frozen, run.depth()));
-        }
-        List<CompletedCall> completed = executePlans(run, plans, cancellation, true);
-        return batchResult(completed, true);
-    }
-
-    /**
-     * Resumes a previously suspended frozen batch, executing approved and allowed calls at most
-     * once while denied, expired, stale, or malformed calls produce explicit unexecuted errors.
-     *
-     * @param run owning resumed run used for event publication
-     * @param context immutable run context
-     * @param batch durable frozen batch checkpoint
-     * @param resolutions terminal approval decisions indexed by approval identity
-     * @param cancellation cooperative cancellation token
-     * @return original-order batch outcome
-     */
-    BatchResult executeApproved(
-            DefaultAgentRun run,
-            RunContext context,
-            SuspendedToolBatch batch,
-            List<ApprovalResolution> resolutions,
-            CancellationToken cancellation) {
-        Objects.requireNonNull(run, "run");
-        Objects.requireNonNull(context, "context");
-        Objects.requireNonNull(batch, "batch");
-        Objects.requireNonNull(resolutions, "resolutions");
-        Objects.requireNonNull(cancellation, "cancellation");
-        Map<String, ApprovalResolution> resolutionsById = indexResolutions(resolutions);
-        Map<String, ApprovalRequest> requestsById = indexRequests(batch);
-        boolean policyMatches = Objects.equals(batch.policyRevision(), approvalPolicy.policyRevision());
-        int subRunDepth = batch.continuation().subRunDepth();
-        List<FrozenToolCall> ordered = new ArrayList<>(batch.calls());
-        ordered.sort(Comparator.comparingInt(FrozenToolCall::callIndex));
-        List<Plan> plans = new ArrayList<>(ordered.size());
-        for (FrozenToolCall frozen : ordered) {
-            try {
-                plans.add(planForApproved(
-                        batch.sessionKey(),
-                        context,
-                        frozen,
-                        policyMatches,
-                        resolutionsById,
-                        requestsById,
-                        subRunDepth));
-            } catch (RuntimeException error) {
-                ToolCall call = frozen.originalCall();
-                ToolCallContext callContext =
-                        ToolBatchPreflight.toolCallContext(batch.sessionKey(), context, call);
-                AgentTool registered = runtime.tools().find(call.name()).orElse(null);
-                plans.add(rejectedPlan(
-                        callContext,
-                        call,
-                        frozen.effectiveArguments(),
-                        registered,
-                        "Tool approval verification failed: " + safeMessage(error)));
-            }
-        }
-        // P0-01: re-check the child allowlist before dispatch; per-call expiry is enforced again
-        // inside the actual invocation worker immediately before ToolExecutionStart/tool.execute.
-        plans = revalidateDispatchPlans(plans, requestsById, subRunDepth, clock.instant());
-        List<CompletedCall> completed = executePlans(run, plans, cancellation, false);
-        return batchResult(completed, true);
-    }
-
-    /** Builds one execution plan from a non-suspended preflight decision. */
-    private Plan planForPrepared(
-            SessionKey sessionKey, RunContext context, FrozenToolCall frozen, int subRunDepth) {
-        ToolCall call = frozen.originalCall();
-        ToolCallContext callContext = ToolBatchPreflight.toolCallContext(sessionKey, context, call);
-        AgentTool tool = runtime.tools().find(call.name()).orElse(null);
-        if (frozen.disposition() == FrozenCallDisposition.IMMEDIATE_ERROR) {
-            return new Plan(
-                    callContext,
-                    call,
-                    frozen.effectiveArguments(),
-                    tool,
-                    frozen.immediateResult(),
-                    true,
-                    null,
-                    subRunDepth);
-        }
-        if (subRunDepth > 0
-                && !runtime.isToolAllowedForDepth(call.name(), subRunDepth)) {
-            return rejectedPlan(
-                    callContext,
-                    call,
-                    frozen.effectiveArguments(),
-                    tool,
-                    "Tool '" + call.name() + "' is not allowed for this sub-run");
-        }
-        if (frozen.disposition() == FrozenCallDisposition.REQUIRE_APPROVAL) {
-            return rejectedPlan(
-                    callContext,
-                    call,
-                    frozen.effectiveArguments(),
-                    tool,
-                    "Approval resolution missing; tool not executed");
-        }
-        if (tool == null) {
-            return rejectedPlan(
-                    callContext,
-                    call,
-                    frozen.effectiveArguments(),
-                    null,
-                    "Tool is no longer registered; tool not executed");
-        }
-        if (frozen.toolDefinitionFingerprint() != null
-                && !Objects.equals(
-                        frozen.toolDefinitionFingerprint(),
-                        ToolBatchPreflight.computeToolFingerprint(tool))) {
-            return rejectedPlan(
-                    callContext,
-                    call,
-                    frozen.effectiveArguments(),
-                    tool,
-                    "Tool definition changed since preflight; tool not executed");
-        }
-        return new Plan(
-                callContext,
-                call,
-                frozen.effectiveArguments(),
-                tool,
-                null,
-                false,
-                null,
-                subRunDepth);
-    }
-
-    /** Builds one resume execution plan honoring policy revision, decisions, and tool freshness. */
-    private Plan planForApproved(
-            SessionKey sessionKey,
-            RunContext context,
-            FrozenToolCall frozen,
-            boolean policyMatches,
-            Map<String, ApprovalResolution> resolutionsById,
-            Map<String, ApprovalRequest> requestsById,
-            int subRunDepth) {
-        ToolCall call = frozen.originalCall();
-        ToolCallContext callContext = ToolBatchPreflight.toolCallContext(sessionKey, context, call);
-        AgentTool registeredTool = runtime.tools().find(call.name()).orElse(null);
-        if (frozen.disposition() == FrozenCallDisposition.IMMEDIATE_ERROR) {
-            return new Plan(
-                    callContext,
-                    call,
-                    frozen.effectiveArguments(),
-                    registeredTool,
-                    frozen.immediateResult(),
-                    true,
-                    null,
-                    subRunDepth);
-        }
-        if (subRunDepth > 0
-                && !runtime.isToolAllowedForDepth(call.name(), subRunDepth)) {
-            return rejectedPlan(
-                    callContext,
-                    call,
-                    frozen.effectiveArguments(),
-                    registeredTool,
-                    "Tool '" + call.name() + "' is not allowed for this sub-run");
-        }
-        if (!policyMatches) {
-            return rejectedPlan(
-                    callContext,
-                    call,
-                    frozen.effectiveArguments(),
-                    registeredTool,
-                    "Approval policy revision changed; re-approval required");
-        }
-        if (frozen.disposition() == FrozenCallDisposition.REQUIRE_APPROVAL) {
-            ApprovalResolution resolution = resolutionsById.get(frozen.approvalId());
-            if (resolution == null) {
-                return rejectedPlan(
-                        callContext,
-                        call,
-                        frozen.effectiveArguments(),
-                        registeredTool,
-                        "Approval resolution missing; tool not executed");
-            }
-            return switch (resolution.decision()) {
-                case DENY -> {
-                    String message = "Tool call denied by " + resolution.decidedBy();
-                    if (!resolution.reason().isBlank()) {
-                        message += ": " + resolution.reason();
-                    }
-                    yield new Plan(
-                            callContext,
-                            call,
-                            frozen.effectiveArguments(),
-                            registeredTool,
-                            ToolResult.error(safeError(message)),
-                            true,
-                            null,
-                            subRunDepth);
-                }
-                case EXPIRED -> rejectedPlan(
-                        callContext,
-                        call,
-                        frozen.effectiveArguments(),
-                        registeredTool,
-                        "Tool call approval expired; tool not executed",
-                        subRunDepth);
-                case APPROVE -> planApprovedExecution(
-                        callContext,
-                        call,
-                        frozen,
-                        registeredTool,
-                        requestsById.get(frozen.approvalId()),
-                        subRunDepth);
-            };
-        }
-        return planApprovedExecution(
-                callContext, call, frozen, registeredTool, null, subRunDepth);
-    }
-
-    /**
-     * Verifies tool freshness and frozen arguments before allowing resume execution and carries the
-     * exact approval deadline into the executable plan for worker-level revalidation.
-     */
-    private Plan planApprovedExecution(
-            ToolCallContext callContext,
-            ToolCall call,
-            FrozenToolCall frozen,
-            AgentTool tool,
-            ApprovalRequest approvalRequest,
-            int subRunDepth) {
-        if (tool == null) {
-            return rejectedPlan(
-                    callContext,
-                    call,
-                    frozen.effectiveArguments(),
-                    null,
-                    "Tool is no longer registered; tool not executed",
-                    subRunDepth);
-        }
-        String currentFingerprint = ToolBatchPreflight.computeToolFingerprint(tool);
-        if (!Objects.equals(frozen.toolDefinitionFingerprint(), currentFingerprint)) {
-            return rejectedPlan(
-                    callContext,
-                    call,
-                    frozen.effectiveArguments(),
-                    tool,
-                    "Tool definition changed since approval; tool not executed",
-                    subRunDepth);
-        }
-        List<String> errors = validate(tool, frozen.effectiveArguments());
-        if (!errors.isEmpty()) {
-            return rejectedPlan(
-                    callContext,
-                    call,
-                    frozen.effectiveArguments(),
-                    tool,
-                    "Tool arguments failed Schema validation: " + String.join("; ", errors),
-                    subRunDepth);
-        }
-        Instant approvalExpiresAt = approvalRequest == null ? null : approvalRequest.expiresAt();
-        return new Plan(
-                callContext,
-                call,
-                frozen.effectiveArguments(),
-                tool,
-                null,
-                false,
-                approvalExpiresAt,
-                subRunDepth);
-    }
-
-    /** Validates frozen arguments through the replaceable Schema port. */
-    private List<String> validate(AgentTool tool, JsonObject arguments) {
-        List<String> errors = runtime.schemaValidator().validate(tool.definition().parameters(), arguments);
-        return errors == null ? List.of("Schema validator returned no validation result") : errors;
-    }
-
-    /** Creates an explicit locked error plan that can never invoke a tool. */
-    private static Plan rejectedPlan(
-            ToolCallContext context,
-            ToolCall call,
-            JsonObject arguments,
-            AgentTool tool,
-            String message) {
-        return rejectedPlan(context, call, arguments, tool, message, 0);
-    }
-
-    /** Creates an explicit locked error plan carrying the sub-run depth for dispatch guards. */
-    private static Plan rejectedPlan(
-            ToolCallContext context,
-            ToolCall call,
-            JsonObject arguments,
-            AgentTool tool,
-            String message,
-            int subRunDepth) {
-        return new Plan(
-                context,
-                call,
-                arguments,
-                tool,
-                ToolResult.error(safeError(message)),
-                true,
-                null,
-                subRunDepth);
-    }
-
-    /** Indexes decisions by approval identity and rejects ambiguous duplicate decisions. */
-    private static Map<String, ApprovalResolution> indexResolutions(
-            List<ApprovalResolution> resolutions) {
-        Map<String, ApprovalResolution> indexed = new LinkedHashMap<>();
-        for (ApprovalResolution resolution : resolutions) {
-            Objects.requireNonNull(resolution, "resolution");
-            if (indexed.putIfAbsent(resolution.approvalId(), resolution) != null) {
-                throw JaException.invalidArgument(
-                        "Duplicate approval resolution: " + resolution.approvalId());
-            }
-        }
-        return indexed;
-    }
-
-    /** Indexes frozen approval requests by approval identity for expiry verification. */
-    private static Map<String, ApprovalRequest> indexRequests(SuspendedToolBatch batch) {
-        Map<String, ApprovalRequest> indexed = new LinkedHashMap<>();
-        for (ApprovalRequest request : batch.approvals()) {
-            indexed.put(request.approvalId(), request);
-        }
-        return indexed;
-    }
-
-    /**
-     * Re-checks sub-run allowlist and approval expiry immediately before dispatch so a call cannot
-     * execute on stale authorization even if planning happened slightly earlier.
-     */
-    private List<Plan> revalidateDispatchPlans(
-            List<Plan> plans,
-            Map<String, ApprovalRequest> requestsById,
-            int subRunDepth,
-            Instant dispatchNow) {
-        List<Plan> guarded = new ArrayList<>(plans.size());
-        for (Plan plan : plans) {
-            if (!plan.isExecutable()) {
-                guarded.add(plan);
-                continue;
-            }
-            ToolCall call = plan.call();
-            if (subRunDepth > 0 && !runtime.isToolAllowedForDepth(call.name(), subRunDepth)) {
-                guarded.add(rejectedPlan(
-                        plan.context(),
-                        call,
-                        plan.arguments(),
-                        plan.tool(),
-                        "Tool '" + call.name() + "' is not allowed for this sub-run",
-                        subRunDepth));
-                continue;
-            }
-            guarded.add(plan);
-        }
-        return guarded;
-    }
-
-    /** Finds the approval request matching one model tool-call identity. */
-    private static ApprovalRequest findRequestByToolCall(
-            Map<String, ApprovalRequest> requestsById, String toolCallId) {
-        for (ApprovalRequest request : requestsById.values()) {
-            if (Objects.equals(request.toolCallId(), toolCallId)) {
-                return request;
-            }
-        }
-        return null;
-    }
-
-    /** Selects parallel or sequential dispatch while preserving original-order finalization. */
-    private List<CompletedCall> executePlans(
-            DefaultAgentRun run,
-            List<Plan> plans,
+    public BatchOutcome execute(
+            RunKey runKey,
+            List<ToolIntent> intents,
+            ToolCatalog tools,
+            ToolExecutionPolicy policy,
             CancellationToken cancellation,
-            boolean startRejectedCalls) {
-        boolean parallel = runtime.toolExecutionMode() == ToolExecutionMode.PARALLEL
+            boolean authorized,
+            Consumer<AgentEvent> eventConsumer,
+            IntentLifecycleListener lifecycle) {
+        Objects.requireNonNull(runKey, "runKey");
+        Objects.requireNonNull(intents, "intents");
+        Objects.requireNonNull(tools, "tools");
+        Objects.requireNonNull(policy, "policy");
+        Objects.requireNonNull(cancellation, "cancellation");
+        Consumer<AgentEvent> events = eventConsumer == null ? event -> {
+            // Event observer omitted.
+        } : eventConsumer;
+        IntentLifecycleListener listener =
+                lifecycle == null ? IntentLifecycleListener.noop() : lifecycle;
+        List<ToolIntent> ordered = new ArrayList<>(intents);
+        ordered.sort(Comparator.comparingInt(ToolIntent::callIndex));
+        List<Plan> plans = new ArrayList<>(ordered.size());
+        for (ToolIntent intent : ordered) {
+            plans.add(buildPlan(intent, tools, policy, authorized));
+        }
+        boolean parallel = policy.mode() == ToolExecutionMode.PARALLEL
                 && plans.stream()
                         .filter(Plan::isExecutable)
                         .allMatch(plan -> plan.tool().executionMode() == ToolExecutionMode.PARALLEL);
-        return parallel
-                ? executeParallel(run, plans, cancellation, startRejectedCalls)
-                : executeSequential(run, plans, cancellation, startRejectedCalls);
+        List<CompletedCall> completed = parallel
+                ? executeParallel(runKey, plans, policy, cancellation, events, listener)
+                : executeSequential(runKey, plans, policy, cancellation, events, listener);
+        completed.sort(Comparator.comparingInt(call -> call.updatedIntent().callIndex()));
+        return toBatchOutcome(completed);
     }
 
-    /** Executes eligible plans on bounded named virtual threads, then finalizes in assistant order. */
+    /**
+     * Closes every visible tool call from a truncated, aborted, or errored assistant message
+     * without dispatching any tool code.
+     */
+    public BatchOutcome failNotExecuted(
+            RunKey runKey,
+            AssistantMessage assistantMessage,
+            String reason,
+            Consumer<AgentEvent> eventConsumer) {
+        Objects.requireNonNull(runKey, "runKey");
+        Objects.requireNonNull(assistantMessage, "assistantMessage");
+        Objects.requireNonNull(reason, "reason");
+        Consumer<AgentEvent> events = eventConsumer == null ? event -> {
+            // Event observer omitted.
+        } : eventConsumer;
+        Instant now = clock.instant();
+        List<ToolCall> calls = assistantMessage.toolCalls();
+        List<CompletedCall> completed = new ArrayList<>(calls.size());
+        for (int index = 0; index < calls.size(); index++) {
+            ToolCall call = calls.get(index);
+            String message = safeError("Tool call '" + call.name() + "': " + reason);
+            ToolResult result = ToolResult.error(message);
+            String executionKey = ToolBatchPreflight.computeExecutionKey(
+                    runKey, "unexecuted", index, call.id());
+            ToolIntent intent = new ToolIntent(
+                    runKey,
+                    "unexecuted",
+                    index,
+                    call.id(),
+                    call.name(),
+                    call.arguments(),
+                    "unexecuted",
+                    ReplayPolicy.NEVER,
+                    executionKey,
+                    ToolIntentState.CANCELLED,
+                    0,
+                    0L,
+                    result,
+                    "runtime",
+                    message,
+                    now);
+            events.accept(new AgentEvent.ToolExecutionEnd(
+                    runKey, call.id(), call.name(), executionKey, result));
+            ToolResultMessage toolMessage = new ToolResultMessage(
+                    call.id(), call.name(), result.content(), true, now, result.duration());
+            completed.add(new CompletedCall(intent, null, result, toolMessage));
+        }
+        return toBatchOutcome(completed);
+    }
+
+    /** Classifies each intent as reusable, rejected, unknown, or eligible for dispatch. */
+    private Plan buildPlan(
+            ToolIntent intent,
+            ToolCatalog tools,
+            ToolExecutionPolicy policy,
+            boolean authorized) {
+        AgentTool tool = tools.find(intent.toolName()).orElse(null);
+        ToolIntentState state = intent.state();
+        if (state.isTerminal()) {
+            ToolResult existing = intent.result() != null
+                    ? intent.result()
+                    : ToolResult.error("Tool intent closed without stored result");
+            return Plan.alreadyResolved(intent, tool, existing);
+        }
+        if (state == ToolIntentState.OUTCOME_UNKNOWN) {
+            return Plan.outcomeUnknown(
+                    intent,
+                    tool,
+                    "Tool outcome is unknown; automatic replay is blocked");
+        }
+        if (tool == null) {
+            ToolResult error = ToolResult.error(
+                    safeError("Tool '" + intent.toolName() + "' is no longer registered"));
+            return Plan.preflightRejected(intent, null, error, ToolIntentState.REJECTED);
+        }
+        String currentFingerprint = ToolBatchPreflight.computeToolFingerprint(tool, approvalPolicy);
+        if (state == ToolIntentState.RUNNING) {
+            boolean withinReplayBudget = intent.attempt() <= policy.maxReplayAttempts();
+            if (withinReplayBudget
+                    && intent.canSafeReplay(tool.flags().replayPolicy(), currentFingerprint, authorized)) {
+                return Plan.executable(intent, tool, intent.attempt() + 1);
+            }
+            return Plan.outcomeUnknown(
+                    intent,
+                    tool,
+                    "In-flight tool cannot satisfy SAFE replay guards; manual reconciliation required");
+        }
+        if (!Objects.equals(intent.toolFingerprint(), currentFingerprint)) {
+            ToolResult error = ToolResult.error(
+                    safeError("Tool definition changed since preflight; tool not executed"));
+            return Plan.preflightRejected(intent, tool, error, ToolIntentState.REJECTED);
+        }
+        return Plan.executable(intent, tool, intent.attempt() + 1);
+    }
+
+    /** Executes parallel-safe calls bounded by {@link ToolExecutionPolicy#maxConcurrent()}. */
     private List<CompletedCall> executeParallel(
-            DefaultAgentRun run,
+            RunKey runKey,
             List<Plan> plans,
+            ToolExecutionPolicy policy,
             CancellationToken cancellation,
-            boolean startRejectedCalls) {
-        int maximumThreads = Math.max(1, plans.size());
+            Consumer<AgentEvent> events,
+            IntentLifecycleListener lifecycle) {
+        int maxConcurrent = Math.max(1, policy.maxConcurrent());
+        Semaphore concurrencyGate = new Semaphore(maxConcurrent);
+        int poolSize = Math.max(1, plans.size());
+        TraceContext callerTrace = traceBridge.capture();
         try (ExecutorService executor = new ThreadPoolExecutor(
                 0,
-                maximumThreads,
+                poolSize,
                 1L,
                 TimeUnit.SECONDS,
                 new SynchronousQueue<>(),
-                new NamedVirtualThreadFactory("ja-tool-" + run.runId() + "-"))) {
-            Map<Plan, Future<RawResult>> futures = new IdentityHashMap<>();
-            List<Plan> toDispatch = new ArrayList<>();
+                new NamedVirtualThreadFactory("ja-tool-" + runKey.runId() + "-"))) {
+            List<Future<CompletedCall>> futures = new ArrayList<>(plans.size());
             for (Plan plan : plans) {
                 if (!plan.isExecutable()) {
-                    continue;
-                }
-                if (!cancellation.isCancelled()) {
-                    toDispatch.add(plan);
-                }
-            }
-            StartGate startGate = new StartGate();
-            int dispatchIndex = 0;
-            for (Plan plan : toDispatch) {
-                // Execution-start is emitted inside the invocation worker only after all guards pass;
-                // the gate preserves original assistant order across parallel workers.
-                int startIndex = dispatchIndex++;
-                try {
-                    futures.put(
-                            plan,
-                            executor.submit(
-                                    () -> executeRaw(run, plan, cancellation, startGate, startIndex)));
-                } catch (RuntimeException error) {
-                    startGate.skip(startIndex);
-                    throw error;
-                }
-            }
-            List<CompletedCall> completed = new ArrayList<>();
-            for (Plan plan : plans) {
-                RawResult raw;
-                if (!plan.isExecutable()) {
-                    raw = new RawResult(plan.immediateResult(), plan.lockedError());
+                    futures.add(CompletableFuture.completedFuture(
+                            finalizeNonExecuted(runKey, plan, events, lifecycle)));
                 } else {
-                    Future<RawResult> future = futures.get(plan);
-                    raw = future == null
-                            ? new RawResult(ToolResult.error(ABORTED_MESSAGE), true)
-                            : await(future, cancellation);
+                    futures.add(executor.submit(() -> executeWithGate(
+                            runKey, plan, policy, cancellation, callerTrace, concurrencyGate, events, lifecycle)));
                 }
-                completed.add(finalize(run, plan, raw));
+            }
+            List<CompletedCall> completed = new ArrayList<>(plans.size());
+            for (int index = 0; index < plans.size(); index++) {
+                Plan plan = plans.get(index);
+                Future<CompletedCall> future = futures.get(index);
+                completed.add(awaitFuture(runKey, plan, future, cancellation, events, lifecycle));
             }
             return completed;
         }
     }
 
-    /** Executes one plan at a time while closing every immediate or aborted call in original order. */
+    /** Executes eligible intents sequentially while preserving original order for all rows. */
     private List<CompletedCall> executeSequential(
-            DefaultAgentRun run,
+            RunKey runKey,
             List<Plan> plans,
+            ToolExecutionPolicy policy,
             CancellationToken cancellation,
-            boolean startRejectedCalls) {
-        List<CompletedCall> completed = new ArrayList<>();
+            Consumer<AgentEvent> events,
+            IntentLifecycleListener lifecycle) {
+        TraceContext callerTrace = traceBridge.capture();
+        List<CompletedCall> completed = new ArrayList<>(plans.size());
         for (Plan plan : plans) {
-            RawResult raw;
             if (!plan.isExecutable()) {
-                raw = new RawResult(plan.immediateResult(), plan.lockedError());
-            } else if (cancellation.isCancelled()) {
-                raw = new RawResult(ToolResult.error(ABORTED_MESSAGE), true);
+                completed.add(finalizeNonExecuted(runKey, plan, events, lifecycle));
             } else {
-                raw = executeRaw(run, plan, cancellation, null, -1);
+                completed.add(executeExecutable(
+                        runKey, plan, policy, cancellation, callerTrace, events, lifecycle));
             }
-            completed.add(finalize(run, plan, raw));
         }
         return completed;
     }
 
-    /** Publishes one execution-start boundary only when a call is actually dispatched. */
-    private static void emitStart(DefaultAgentRun run, Plan plan) {
-        run.emit(new AgentEvent.ToolExecutionStart(
-                plan.context().sessionId(),
-                plan.context().runId(),
-                plan.call().id(),
-                plan.call().name(),
-                plan.arguments()));
+    /** Acquires the batch concurrency semaphore before running one parallel tool invocation. */
+    private CompletedCall executeWithGate(
+            RunKey runKey,
+            Plan plan,
+            ToolExecutionPolicy policy,
+            CancellationToken cancellation,
+            TraceContext callerTrace,
+            Semaphore concurrencyGate,
+            Consumer<AgentEvent> events,
+            IntentLifecycleListener lifecycle) {
+        try {
+            concurrencyGate.acquire();
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            return closeWithoutExecution(runKey, plan, ABORTED_MESSAGE, events, lifecycle);
+        }
+        try {
+            return executeExecutable(
+                    runKey, plan, policy, cancellation, callerTrace, events, lifecycle);
+        } finally {
+            concurrencyGate.release();
+        }
     }
 
-    /** Executes one tool and races its asynchronous result against explicit cooperative cancellation. */
-    private RawResult executeRaw(
-            DefaultAgentRun run,
+    /** Finalizes reused, rejected, or already-unknown intents without running tool code. */
+    private CompletedCall finalizeNonExecuted(
+            RunKey runKey,
             Plan plan,
-            CancellationToken cancellation,
-            StartGate startGate,
-            int startIndex) {
-        long startedAt = System.nanoTime();
-        AtomicBoolean terminated = new AtomicBoolean();
-        AtomicBoolean lockedError = new AtomicBoolean(plan.lockedError());
-        CompletableFuture<ToolResult> outcome = new CompletableFuture<>();
-        ToolUpdateSink updates = partial -> publishUpdate(run, plan, partial, terminated);
-        AutoCloseable registration = cancellation.onCancel(() -> {
-            terminated.set(true);
-            outcome.completeExceptionally(JaException.cancelled(cancellation.reason()));
-        });
-        try {
-            cancellation.throwIfCancelled();
-            runtime.toolExecutor().execute(() -> invokeTool(
-                    run,
-                    plan,
-                    cancellation,
-                    updates,
-                    outcome,
-                    terminated,
-                    lockedError,
-                    startGate,
-                    startIndex));
-            ToolResult result = outcome.join();
-            return new RawResult(result.withDuration(elapsedSince(startedAt)), lockedError.get());
-        } catch (Throwable error) {
-            skipStart(startGate, startIndex);
-            Duration duration = elapsedSince(startedAt);
-            if (cancellation.isCancelled()) {
-                return new RawResult(
-                        ToolResult.error(
-                                        ABORTED_MESSAGE + "; the running tool outcome may be unknown")
-                                .withDuration(duration),
-                        true);
+            Consumer<AgentEvent> events,
+            IntentLifecycleListener lifecycle) {
+        ToolIntent intent = plan.intent();
+        Instant now = clock.instant();
+        if (plan.kind() == PlanKind.OUTCOME_UNKNOWN) {
+            String reason = safeError(plan.unknownReason());
+            ToolIntent updated = intent.state() == ToolIntentState.OUTCOME_UNKNOWN
+                    ? intent
+                    : withState(intent, ToolIntentState.OUTCOME_UNKNOWN, null, now);
+            if (intent.state() != ToolIntentState.OUTCOME_UNKNOWN) {
+                lifecycle.onOutcome(updated);
+                events.accept(new AgentEvent.ToolOutcomeUnknown(
+                        runKey,
+                        updated.batchId(),
+                        updated.callIndex(),
+                        updated.toolCallId(),
+                        updated.toolName(),
+                        updated.executionKey(),
+                        reason));
             }
-            return new RawResult(ToolResult.error(safeError(
-                            "Tool execution failed: " + safeMessage(unwrap(error))))
-                    .withDuration(duration));
-        } finally {
-            terminated.set(true);
-            closeRegistration(registration);
+            ToolResult placeholder = ToolResult.error(
+                    JaErrorCode.RUN_OUTCOME_UNKNOWN.code() + ": " + reason);
+            ToolResultMessage message = new ToolResultMessage(
+                    updated.toolCallId(),
+                    updated.toolName(),
+                    placeholder.content(),
+                    true,
+                    now,
+                    Duration.ZERO);
+            return new CompletedCall(updated, plan.tool(), placeholder, message);
         }
+        if (plan.kind() == PlanKind.PREFLIGHT_REJECTED) {
+            ToolIntent updated = withState(intent, plan.targetErrorState(), plan.immediateResult(), now);
+            lifecycle.onOutcome(updated);
+            events.accept(new AgentEvent.ToolExecutionEnd(
+                    runKey,
+                    updated.toolCallId(),
+                    updated.toolName(),
+                    updated.executionKey(),
+                    plan.immediateResult()));
+            ToolResultMessage message = new ToolResultMessage(
+                    updated.toolCallId(),
+                    updated.toolName(),
+                    plan.immediateResult().content(),
+                    plan.immediateResult().isError(),
+                    now,
+                    plan.immediateResult().duration());
+            return new CompletedCall(updated, plan.tool(), plan.immediateResult(), message);
+        }
+        ToolResult existing = plan.immediateResult();
+        ToolResultMessage message = new ToolResultMessage(
+                intent.toolCallId(),
+                intent.toolName(),
+                existing.content(),
+                existing.isError(),
+                now,
+                existing.duration());
+        return new CompletedCall(intent, plan.tool(), existing, message);
+    }
+
+    /** Closes an executable intent that was cancelled before entering tool execution. */
+    private CompletedCall closeWithoutExecution(
+            RunKey runKey,
+            Plan plan,
+            String reason,
+            Consumer<AgentEvent> events,
+            IntentLifecycleListener lifecycle) {
+        Instant now = clock.instant();
+        ToolResult error = ToolResult.error(safeError(reason));
+        ToolIntent updated = withState(plan.intent(), ToolIntentState.CANCELLED, error, now);
+        lifecycle.onOutcome(updated);
+        events.accept(new AgentEvent.ToolExecutionEnd(
+                runKey, updated.toolCallId(), updated.toolName(), updated.executionKey(), error));
+        ToolResultMessage message = new ToolResultMessage(
+                updated.toolCallId(),
+                updated.toolName(),
+                error.content(),
+                true,
+                now,
+                Duration.ZERO);
+        return new CompletedCall(updated, plan.tool(), error, message);
     }
 
     /**
-     * Invokes user code on the separate tool executor so a synchronous blocking call cannot prevent the
-     * waiting run thread from observing cancellation and closing the remaining batch.
-     *
-     * <p>All authorization and timing guards run here, in the actual invocation worker, after any
-     * queueing delay and immediately before emitting {@code ToolExecutionStart} or calling
-     * {@code tool.execute}. A rejected or expired call produces a locked error with zero execution
-     * and no start event while the original human decision remains preserved for audit.
+     * Executes one eligible intent with linked cancellation, timeout gating, admission permit,
+     * trace propagation, and safe-vs-unknown failure classification.
      */
-    private void invokeTool(
-            DefaultAgentRun run,
+    private CompletedCall executeExecutable(
+            RunKey runKey,
             Plan plan,
-            CancellationToken cancellation,
-            ToolUpdateSink updates,
-            CompletableFuture<ToolResult> outcome,
-            AtomicBoolean terminated,
-            AtomicBoolean lockedError,
-            StartGate startGate,
-            int startIndex) {
-        if (terminated.get()) {
-            skipStart(startGate, startIndex);
-            return;
+            ToolExecutionPolicy policy,
+            CancellationToken parentCancellation,
+            TraceContext callerTrace,
+            Consumer<AgentEvent> events,
+            IntentLifecycleListener lifecycle) {
+        if (parentCancellation.isCancelled()) {
+            return closeWithoutExecution(runKey, plan, ABORTED_MESSAGE, events, lifecycle);
         }
-        if (!invocationAllowed(plan, cancellation, outcome, terminated, lockedError)) {
-            skipStart(startGate, startIndex);
-            return;
-        }
-        if (startGate == null) {
-            emitStart(run, plan);
-        } else {
-            AtomicBoolean rejectedAtStart = new AtomicBoolean();
-            startGate.emit(
-                    startIndex,
-                    () -> {
-                        // Recheck after any ordered-start wait so the guard is immediately before
-                        // ToolExecutionStart and tool.execute, never before a queueing delay.
-                        if (!invocationAllowed(
-                                plan, cancellation, outcome, terminated, lockedError)) {
-                            rejectedAtStart.set(true);
+        AgentTool tool = plan.tool();
+        ToolIntent intent = plan.intent();
+        int nextAttempt = plan.nextAttempt();
+        ToolIntent runningIntent = new ToolIntent(
+                intent.run(),
+                intent.batchId(),
+                intent.callIndex(),
+                intent.toolCallId(),
+                intent.toolName(),
+                intent.arguments(),
+                intent.toolFingerprint(),
+                intent.replayPolicy(),
+                intent.executionKey(),
+                ToolIntentState.RUNNING,
+                nextAttempt,
+                intent.generation(),
+                null,
+                null,
+                null,
+                clock.instant());
+        lifecycle.onRunning(runningIntent, nextAttempt);
+
+        long startedAt = System.nanoTime();
+        Duration timeout = policy.timeout();
+        AtomicBoolean finished = new AtomicBoolean();
+        CompletableFuture<ToolResult> outcome = new CompletableFuture<>();
+        CancellationTokenSource toolCancellation = new CancellationTokenSource();
+        AutoCloseable parentRegistration = parentCancellation.onCancel(() -> {
+            toolCancellation.cancel("Parent cancelled: " + parentCancellation.reason());
+            outcome.completeExceptionally(JaException.cancelled(parentCancellation.reason()));
+        });
+        ToolUpdateSink updates = partial -> publishUpdate(
+                runKey, runningIntent, tool, toolCancellation, partial, finished, events);
+        ToolCallContext callContext = new ToolCallContext(
+                runKey.sessionKey(),
+                runKey,
+                runningIntent.toolCallId(),
+                runningIntent.executionKey(),
+                nextAttempt,
+                toolCancellation,
+                updates);
+
+        events.accept(new AgentEvent.ToolExecutionStart(
+                runKey,
+                runningIntent.toolCallId(),
+                runningIntent.toolName(),
+                runningIntent.executionKey(),
+                nextAttempt,
+                runningIntent.arguments()));
+
+        AtomicReference<AutoCloseable> permitRef = new AtomicReference<>();
+        AtomicBoolean permitReleased = new AtomicBoolean();
+        Runnable releasePermit = () -> {
+            if (permitReleased.compareAndSet(false, true)) {
+                closeQuietly(permitRef.getAndSet(null), "tool admission permit");
+            }
+        };
+        try {
+            // Dispatch tool invocation onto a dedicated virtual thread so even a synchronously
+            // blocking tool.execute(...) call cannot delay timeout enforcement or cancellation.
+            Thread.ofVirtual()
+                    .name("ja-tool-invoke-" + runningIntent.toolCallId())
+                    .start(() -> {
+                        if (finished.get() || toolCancellation.isCancelled()) {
                             return;
                         }
-                        emitStart(run, plan);
+                        try {
+                            AutoCloseable acquired = permitSupplier.apply(toolCancellation);
+                            permitRef.set(acquired);
+                            if (finished.get() || toolCancellation.isCancelled()) {
+                                releasePermit.run();
+                                return;
+                            }
+                            CompletionStage<ToolResult> stage;
+                            try (TraceScope ignored = traceBridge.activate(callerTrace)) {
+                                stage = tool.execute(
+                                        callContext,
+                                        runningIntent.arguments(),
+                                        toolCancellation,
+                                        updates);
+                            }
+                            if (stage == null) {
+                                releasePermit.run();
+                                if (!finished.get()) {
+                                    outcome.completeExceptionally(JaException.internalError(
+                                            "Tool returned a null CompletionStage", null));
+                                }
+                                return;
+                            }
+                            stage.whenComplete((result, error) -> {
+                                releasePermit.run();
+                                if (finished.get()) {
+                                    return;
+                                }
+                                if (error != null) {
+                                    outcome.completeExceptionally(unwrap(error));
+                                } else if (result == null) {
+                                    outcome.completeExceptionally(JaException.internalError(
+                                            "Tool returned a null result", null));
+                                } else {
+                                    outcome.complete(result);
+                                }
+                            });
+                        } catch (Throwable error) {
+                            releasePermit.run();
+                            if (!finished.get()) {
+                                outcome.completeExceptionally(unwrap(error));
+                            }
+                        }
                     });
-            if (rejectedAtStart.get()) {
-                return;
+            ToolResult rawResult = outcome
+                    .orTimeout(Math.max(1L, timeout.toMillis()), TimeUnit.MILLISECONDS)
+                    .join();
+            if (!finished.compareAndSet(false, true)) {
+                return lateDroppedPlaceholder(runningIntent, tool, clock.instant());
             }
-        }
-        try {
-            CompletionStage<ToolResult> stage = plan.tool().execute(
-                    plan.context(), plan.arguments(), cancellation, updates);
-            if (stage == null) {
-                throw JaException.internalError("Tool returned a null CompletionStage", null);
-            }
-            stage.whenComplete((result, error) -> {
-                terminated.set(true);
-                if (error != null) {
-                    outcome.completeExceptionally(unwrap(error));
-                } else if (result == null) {
-                    outcome.completeExceptionally(
-                            JaException.internalError("Tool returned a null result", null));
-                } else {
-                    outcome.complete(result);
-                }
-            });
+            Duration duration = elapsedSince(startedAt);
+            return finalizeCompletedTool(
+                    runKey,
+                    runningIntent,
+                    tool,
+                    callContext,
+                    rawResult.withDuration(duration),
+                    events,
+                    lifecycle);
         } catch (Throwable error) {
-            terminated.set(true);
-            outcome.completeExceptionally(error);
+            Throwable cause = unwrap(error);
+            if (cause instanceof TimeoutException) {
+                toolCancellation.cancel("Tool timed out after " + timeout);
+            }
+            if (!finished.compareAndSet(false, true)) {
+                return lateDroppedPlaceholder(runningIntent, tool, clock.instant());
+            }
+            Duration duration = elapsedSince(startedAt);
+            if (cause instanceof TimeoutException) {
+                return handleTimeout(
+                        runKey, runningIntent, tool, timeout, duration, events, lifecycle);
+            }
+            if (parentCancellation.isCancelled() || cause instanceof CancellationException) {
+                return handleCancellation(
+                        runKey, runningIntent, tool, duration, events, lifecycle);
+            }
+            ToolResult errorResult = ToolResult.error(safeError(
+                            "Tool execution failed: " + safeMessage(cause)))
+                    .withDuration(duration);
+            return finalizeCompletedTool(
+                    runKey, runningIntent, tool, callContext, errorResult, events, lifecycle);
+        } finally {
+            finished.set(true);
+            closeQuietly(parentRegistration, "parent cancellation registration");
+            releasePermit.run();
+            toolCancellation.close();
         }
     }
 
     /**
-     * Checks cancellation, child allowlist, and per-call approval expiry, completing a locked error
-     * outcome without execution-start when any guard fails.
+     * Classifies a tool timeout: read-only or {@code SAFE} tools settle as {@code FAILED} with
+     * {@code TOOL_TIMEOUT}; side-effecting tools become {@code OUTCOME_UNKNOWN}.
      */
-    private boolean invocationAllowed(
-            Plan plan,
-            CancellationToken cancellation,
-            CompletableFuture<ToolResult> outcome,
-            AtomicBoolean terminated,
-            AtomicBoolean lockedError) {
-        if (terminated.get()) {
-            return false;
+    private CompletedCall handleTimeout(
+            RunKey runKey,
+            ToolIntent runningIntent,
+            AgentTool tool,
+            Duration timeout,
+            Duration duration,
+            Consumer<AgentEvent> events,
+            IntentLifecycleListener lifecycle) {
+        Instant now = clock.instant();
+        String message = JaErrorCode.TOOL_TIMEOUT.code()
+                + ": Tool '" + runningIntent.toolName() + "' timed out after " + timeout;
+        if (isSafeSideEffect(tool)) {
+            ToolResult failedResult = ToolResult.error(safeError(message)).withDuration(duration);
+            ToolIntent failedIntent = withState(runningIntent, ToolIntentState.FAILED, failedResult, now);
+            lifecycle.onOutcome(failedIntent);
+            events.accept(new AgentEvent.ToolExecutionEnd(
+                    runKey,
+                    failedIntent.toolCallId(),
+                    failedIntent.toolName(),
+                    failedIntent.executionKey(),
+                    failedResult));
+            ToolResultMessage toolMessage = new ToolResultMessage(
+                    failedIntent.toolCallId(),
+                    failedIntent.toolName(),
+                    failedResult.content(),
+                    true,
+                    now,
+                    duration);
+            return new CompletedCall(failedIntent, tool, failedResult, toolMessage);
         }
-        if (cancellation.isCancelled()) {
-            terminated.set(true);
-            lockedError.set(true);
-            outcome.completeExceptionally(JaException.cancelled(cancellation.reason()));
-            return false;
-        }
-        if (plan.subRunDepth() > 0
-                && !runtime.isToolAllowedForDepth(plan.call().name(), plan.subRunDepth())) {
-            terminated.set(true);
-            lockedError.set(true);
-            outcome.complete(ToolResult.error(safeError(
-                    "Tool '" + plan.call().name() + "' is not allowed for this sub-run")));
-            return false;
-        }
-        Instant approvalExpiresAt = plan.approvalExpiresAt();
-        if (approvalExpiresAt != null && !clock.instant().isBefore(approvalExpiresAt)) {
-            terminated.set(true);
-            lockedError.set(true);
-            outcome.complete(ToolResult.error(safeError("Approval expired before execution")));
-            return false;
-        }
-        return true;
+        return markOutcomeUnknown(
+                runKey, runningIntent, tool, message, duration, now, events, lifecycle);
     }
 
-    /** Skips one ordered start slot when its worker is rejected before execution-start. */
-    private static void skipStart(StartGate startGate, int startIndex) {
-        if (startGate != null && startIndex >= 0) {
-            startGate.skip(startIndex);
+    /** Classifies mid-flight cancellation using the same safe-vs-unknown side-effect boundary. */
+    private CompletedCall handleCancellation(
+            RunKey runKey,
+            ToolIntent runningIntent,
+            AgentTool tool,
+            Duration duration,
+            Consumer<AgentEvent> events,
+            IntentLifecycleListener lifecycle) {
+        Instant now = clock.instant();
+        if (isSafeSideEffect(tool)) {
+            ToolResult failedResult = ToolResult.error(ABORTED_MESSAGE).withDuration(duration);
+            ToolIntent failedIntent = withState(runningIntent, ToolIntentState.FAILED, failedResult, now);
+            lifecycle.onOutcome(failedIntent);
+            events.accept(new AgentEvent.ToolExecutionEnd(
+                    runKey,
+                    failedIntent.toolCallId(),
+                    failedIntent.toolName(),
+                    failedIntent.executionKey(),
+                    failedResult));
+            ToolResultMessage toolMessage = new ToolResultMessage(
+                    failedIntent.toolCallId(),
+                    failedIntent.toolName(),
+                    failedResult.content(),
+                    true,
+                    now,
+                    duration);
+            return new CompletedCall(failedIntent, tool, failedResult, toolMessage);
         }
+        return markOutcomeUnknown(
+                runKey,
+                runningIntent,
+                tool,
+                ABORTED_MESSAGE + "; the running tool outcome may be unknown",
+                duration,
+                now,
+                events,
+                lifecycle);
     }
 
-    /**
-     * Serializes parallel execution-start publication in original assistant order while each worker
-     * still performs cancellation, allowlist, and expiry checks inside its own invocation worker.
-     */
-    private static final class StartGate {
-        private final Object monitor = new Object();
-        private final Set<Integer> completed = new HashSet<>();
-        private int next;
-
-        /** Emits one start event only when all earlier dispatch slots have completed or skipped. */
-        void emit(int index, Runnable emission) {
-            synchronized (monitor) {
-                boolean interrupted = false;
-                while (index != next) {
-                    try {
-                        monitor.wait();
-                    } catch (InterruptedException error) {
-                        interrupted = true;
-                        break;
-                    }
-                }
-                if (index == next) {
-                    emission.run();
-                }
-                completed.add(index);
-                advanceLocked();
-                monitor.notifyAll();
-                if (interrupted) {
-                    Thread.currentThread().interrupt();
-                }
-            }
-        }
-
-        /** Marks one dispatch slot complete without emitting a start event. */
-        void skip(int index) {
-            synchronized (monitor) {
-                if (index < next) {
-                    return;
-                }
-                completed.add(index);
-                advanceLocked();
-                monitor.notifyAll();
-            }
-        }
-
-        /** Advances past consecutive completed slots. */
-        private void advanceLocked() {
-            while (completed.remove(next)) {
-                next++;
-            }
-        }
+    /** Transitions an in-flight intent to {@code OUTCOME_UNKNOWN} and emits the milestone event. */
+    private static CompletedCall markOutcomeUnknown(
+            RunKey runKey,
+            ToolIntent runningIntent,
+            AgentTool tool,
+            String reason,
+            Duration duration,
+            Instant now,
+            Consumer<AgentEvent> events,
+            IntentLifecycleListener lifecycle) {
+        String safeReason = safeError(reason);
+        ToolIntent unknownIntent = withState(runningIntent, ToolIntentState.OUTCOME_UNKNOWN, null, now);
+        lifecycle.onOutcome(unknownIntent);
+        events.accept(new AgentEvent.ToolOutcomeUnknown(
+                runKey,
+                unknownIntent.batchId(),
+                unknownIntent.callIndex(),
+                unknownIntent.toolCallId(),
+                unknownIntent.toolName(),
+                unknownIntent.executionKey(),
+                safeReason));
+        ToolResult placeholder = ToolResult.error(
+                JaErrorCode.RUN_OUTCOME_UNKNOWN.code() + ": " + safeReason).withDuration(duration);
+        ToolResultMessage toolMessage = new ToolResultMessage(
+                unknownIntent.toolCallId(),
+                unknownIntent.toolName(),
+                placeholder.content(),
+                true,
+                now,
+                duration);
+        return new CompletedCall(unknownIntent, tool, placeholder, toolMessage);
     }
 
-    /** Publishes projected progressive output without allowing a broken observer to fail the tool. */
+    /** Applies post-call middleware and output projection, then records and emits the outcome. */
+    private CompletedCall finalizeCompletedTool(
+            RunKey runKey,
+            ToolIntent runningIntent,
+            AgentTool tool,
+            ToolCallContext callContext,
+            ToolResult rawResult,
+            Consumer<AgentEvent> events,
+            IntentLifecycleListener lifecycle) {
+        ToolResult result = rawResult;
+        try {
+            for (AgentMiddleware middleware : middlewares) {
+                result = Objects.requireNonNull(
+                        middleware.afterToolCall(callContext, tool, runningIntent.arguments(), result),
+                        "afterToolCall result");
+            }
+            result = outputProjector.project(callContext, tool, result);
+        } catch (RuntimeException error) {
+            result = ToolResult.error(safeError(
+                            "Tool result processing failed: " + safeMessage(error)))
+                    .withTerminate(result.terminate())
+                    .withDuration(rawResult.duration());
+        }
+        result = result.withDuration(rawResult.duration());
+        Instant now = clock.instant();
+        ToolIntentState terminalState =
+                result.isError() ? ToolIntentState.FAILED : ToolIntentState.SUCCEEDED;
+        ToolIntent completedIntent = withState(runningIntent, terminalState, result, now);
+        lifecycle.onOutcome(completedIntent);
+        events.accept(new AgentEvent.ToolExecutionEnd(
+                runKey,
+                completedIntent.toolCallId(),
+                completedIntent.toolName(),
+                completedIntent.executionKey(),
+                result));
+        ToolResultMessage message = new ToolResultMessage(
+                completedIntent.toolCallId(),
+                completedIntent.toolName(),
+                result.content(),
+                result.isError(),
+                now,
+                result.duration());
+        return new CompletedCall(completedIntent, tool, result, message);
+    }
+
+    /** Publishes projected live updates only while the invocation has not finished or timed out. */
     private void publishUpdate(
-            DefaultAgentRun run, Plan plan, ToolResult partial, AtomicBoolean terminated) {
-        if (partial == null || terminated.get()) {
+            RunKey runKey,
+            ToolIntent intent,
+            AgentTool tool,
+            CancellationToken cancellation,
+            ToolResult partial,
+            AtomicBoolean finished,
+            Consumer<AgentEvent> events) {
+        if (partial == null || finished.get()) {
             return;
         }
         try {
-            ToolResult projected = runtime.toolOutputProjector().project(
-                    plan.context(), plan.tool(), partial);
-            run.emit(new AgentEvent.ToolExecutionUpdate(
-                    plan.context().sessionId(),
-                    plan.context().runId(),
-                    plan.call().id(),
-                    plan.call().name(),
-                    projected));
+            ToolCallContext context = new ToolCallContext(
+                    runKey.sessionKey(),
+                    runKey,
+                    intent.toolCallId(),
+                    intent.executionKey(),
+                    intent.attempt(),
+                    cancellation,
+                    ToolUpdateSink.noop());
+            ToolResult projected = outputProjector.project(context, tool, partial);
+            if (!finished.get()) {
+                events.accept(new AgentEvent.ToolExecutionUpdate(
+                        runKey, intent.toolCallId(), intent.toolName(), projected));
+            }
         } catch (RuntimeException error) {
             LOGGER.warn(
                     "Tool update projection failed for {}: {}",
-                    plan.call().name(),
+                    intent.toolName(),
                     safeMessage(error));
         }
     }
 
-    /** Applies after-call middleware and output protection before emitting and mapping the final result. */
-    private CompletedCall finalize(DefaultAgentRun run, Plan plan, RawResult raw) {
-        ToolResult result = Objects.requireNonNull(raw.result(), "raw result");
-        if (plan.tool() != null) {
-            try {
-                for (AgentMiddleware middleware : runtime.middlewares()) {
-                    result = Objects.requireNonNull(
-                            middleware.afterToolCall(
-                                    plan.context(), plan.tool(), plan.arguments(), result),
-                            "afterToolCall result");
-                }
-                result = runtime.toolOutputProjector().project(plan.context(), plan.tool(), result);
-            } catch (RuntimeException error) {
-                result = ToolResult.error(safeError(
-                                "Tool result processing failed: " + safeMessage(error)))
-                        .withTerminate(result.terminate())
-                        .withDuration(result.duration());
-            }
-        }
-        // Rejection, expiry, cancellation, and preflight errors cannot be rewritten into success.
-        boolean lockedError = plan.lockedError() || raw.lockedError();
-        if (lockedError && !result.isError()) {
-            result = raw.result();
-        }
-        result = result.withDuration(raw.result().duration());
-        ToolResultMessage message = new ToolResultMessage(
-                plan.call().id(),
-                plan.call().name(),
-                result.content(),
-                result.isError(),
-                Instant.now(),
-                result.duration());
-        run.emit(new AgentEvent.ToolExecutionEnd(
-                plan.context().sessionId(),
-                plan.context().runId(),
-                plan.call().id(),
-                plan.call().name(),
-                result));
-        return new CompletedCall(plan, result, message);
-    }
-
-    /** Waits for one worker while preserving interruption and cancellation as closed error outcomes. */
-    private static RawResult await(Future<RawResult> future, CancellationToken cancellation) {
-        if (future == null) {
-            return new RawResult(ToolResult.error(ABORTED_MESSAGE), true);
-        }
+    /** Awaits one parallel future while converting unexpected worker failures into closed outcomes. */
+    private CompletedCall awaitFuture(
+            RunKey runKey,
+            Plan plan,
+            Future<CompletedCall> future,
+            CancellationToken cancellation,
+            Consumer<AgentEvent> events,
+            IntentLifecycleListener lifecycle) {
         try {
             return future.get();
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
-            return new RawResult(ToolResult.error(ABORTED_MESSAGE), true);
+            return closeWithoutExecution(runKey, plan, ABORTED_MESSAGE, events, lifecycle);
         } catch (ExecutionException | CancellationException error) {
             if (cancellation.isCancelled()) {
-                return new RawResult(ToolResult.error(ABORTED_MESSAGE), true);
+                return closeWithoutExecution(runKey, plan, ABORTED_MESSAGE, events, lifecycle);
             }
-            return new RawResult(ToolResult.error(safeError(
-                    "Tool execution failed: " + safeMessage(unwrap(error)))));
+            ToolResult failed = ToolResult.error(
+                    safeError("Tool execution failed: " + safeMessage(unwrap(error))));
+            Instant now = clock.instant();
+            ToolIntent updated = withState(plan.intent(), ToolIntentState.FAILED, failed, now);
+            lifecycle.onOutcome(updated);
+            events.accept(new AgentEvent.ToolExecutionEnd(
+                    runKey, updated.toolCallId(), updated.toolName(), updated.executionKey(), failed));
+            ToolResultMessage message = new ToolResultMessage(
+                    updated.toolCallId(), updated.toolName(), failed.content(), true, now, Duration.ZERO);
+            return new CompletedCall(updated, plan.tool(), failed, message);
         }
     }
 
-    /** Maps finalized calls to immutable messages and computes all-result batch termination. */
-    private static BatchResult batchResult(List<CompletedCall> completed, boolean allowTermination) {
+    /** Assembles the immutable original-order batch outcome and computes termination hints. */
+    private static BatchOutcome toBatchOutcome(List<CompletedCall> completed) {
         List<ToolResultMessage> messages = completed.stream().map(CompletedCall::message).toList();
+        List<ToolIntent> intents = completed.stream().map(CompletedCall::updatedIntent).toList();
         List<ToolResult> results = completed.stream().map(CompletedCall::result).toList();
-        boolean terminate = allowTermination
+        boolean hasOutcomeUnknown =
+                intents.stream().anyMatch(intent -> intent.state() == ToolIntentState.OUTCOME_UNKNOWN);
+        boolean terminate = !hasOutcomeUnknown
                 && !completed.isEmpty()
-                && completed.stream().allMatch(completedCall -> completedCall.result().terminate()
-                        || (completedCall.plan().tool() != null
-                                && completedCall.plan().tool().flags().returnDirect()));
-        return new BatchResult(messages, results, terminate);
+                && completed.stream().allMatch(call -> call.result().terminate()
+                        || (call.tool() != null && call.tool().flags().returnDirect()));
+        return new BatchOutcome(messages, intents, results, terminate, hasOutcomeUnknown);
     }
 
-    /** Measures elapsed time with the monotonic clock. */
+    /** Returns whether a tool may settle as {@code FAILED} on timeout/cancel without unknown risk. */
+    private static boolean isSafeSideEffect(AgentTool tool) {
+        return tool.flags().readOnly() || tool.flags().replayPolicy() == ReplayPolicy.SAFE;
+    }
+
+    /** Copies an intent into a validated target state while preserving identity and execution key. */
+    private static ToolIntent withState(
+            ToolIntent intent, ToolIntentState targetState, ToolResult result, Instant updatedAt) {
+        ToolIntentState validated = intent.state().transitionTo(targetState);
+        return new ToolIntent(
+                intent.run(),
+                intent.batchId(),
+                intent.callIndex(),
+                intent.toolCallId(),
+                intent.toolName(),
+                intent.arguments(),
+                intent.toolFingerprint(),
+                intent.replayPolicy(),
+                intent.executionKey(),
+                validated,
+                intent.attempt(),
+                intent.generation(),
+                result,
+                intent.resolutionActor(),
+                intent.resolutionReason(),
+                updatedAt);
+    }
+
+    /** Unreachable placeholder guarding against duplicate completion after timeout gate wins. */
+    private static CompletedCall lateDroppedPlaceholder(
+            ToolIntent intent, AgentTool tool, Instant now) {
+        ToolResult result = ToolResult.error("Late tool result discarded after completion gate");
+        ToolResultMessage message = new ToolResultMessage(
+                intent.toolCallId(), intent.toolName(), result.content(), true, now, Duration.ZERO);
+        return new CompletedCall(intent, tool, result, message);
+    }
+
+    /** Measures elapsed duration on the monotonic clock. */
     private static Duration elapsedSince(long startedAt) {
-        return Duration.ofNanos(System.nanoTime() - startedAt);
+        return Duration.ofNanos(Math.max(0L, System.nanoTime() - startedAt));
     }
 
-    /** Unwraps asynchronous completion wrappers while retaining the original failure. */
+    /** Unwraps asynchronous completion wrappers to expose the root failure cause. */
     private static Throwable unwrap(Throwable error) {
         Throwable current = error;
         while ((current instanceof CompletionException || current instanceof ExecutionException)
@@ -970,7 +878,7 @@ final class ToolBatchExecutor {
         return current;
     }
 
-    /** Returns a sanitized, bounded error message without leaking credentials from tool arguments. */
+    /** Extracts a sanitized bounded error description. */
     private static String safeMessage(Throwable error) {
         Throwable unwrapped = unwrap(error);
         String message = unwrapped.getMessage() == null || unwrapped.getMessage().isBlank()
@@ -979,55 +887,125 @@ final class ToolBatchExecutor {
         return safeError(message);
     }
 
-    /** Redacts and bounds a diagnostic string before writing it to results, events, or logs. */
+    /** Redacts and truncates diagnostic text before emission or persistence. */
     private static String safeError(String message) {
         return SensitiveDataSanitizer.sanitizeDiagnostic(message, MAX_ERROR_CHARS);
     }
 
-    /** Closes a cancellation registration without masking the tool outcome. */
-    private static void closeRegistration(AutoCloseable registration) {
+    /** Closes optional handles without masking primary tool outcomes. */
+    private static void closeQuietly(AutoCloseable closeable, String label) {
+        if (closeable == null) {
+            return;
+        }
         try {
-            registration.close();
+            closeable.close();
         } catch (Exception error) {
-            LOGGER.warn(
-                    "Failed to close tool cancellation registration: {}",
-                    safeMessage(error));
+            LOGGER.warn("Failed to close {}: {}", label, safeMessage(error));
         }
     }
 
-    /** Immutable execution plan prepared before workers start. */
+    /**
+     * Durable intent-lifecycle callback hook allowing {@code RunEngine} to persist
+     * {@code RecordToolIntentRunning} and {@code CommitToolIntentResult} around execution.
+     *
+     * @author kongweiguang
+     */
+    public interface IntentLifecycleListener {
+        /** Called immediately before dispatching an intent with side-effect ownership. */
+        void onRunning(ToolIntent runningIntent, int attempt);
+
+        /** Called once when an intent reaches a terminal result or {@code OUTCOME_UNKNOWN}. */
+        void onOutcome(ToolIntent updatedIntent);
+
+        /** Returns a shared no-op listener for non-durable execution or unit tests. */
+        static IntentLifecycleListener noop() {
+            return NoopIntentLifecycleListener.INSTANCE;
+        }
+    }
+
+    /** Shared no-op lifecycle listener. */
+    private enum NoopIntentLifecycleListener implements IntentLifecycleListener {
+        INSTANCE;
+
+        @Override
+        public void onRunning(ToolIntent runningIntent, int attempt) {
+            // Intentionally no-op.
+        }
+
+        @Override
+        public void onOutcome(ToolIntent updatedIntent) {
+            // Intentionally no-op.
+        }
+    }
+
+    /**
+     * Immutable original-order outcome of executing one tool batch.
+     *
+     * @param messages model-facing result messages in original assistant order
+     * @param intents updated tool intents in original assistant order
+     * @param results finalized projected tool results in original assistant order
+     * @param terminate whether all calls requested termination or {@code returnDirect}
+     * @param hasOutcomeUnknown whether any intent ended in {@link ToolIntentState#OUTCOME_UNKNOWN}
+     */
+    public record BatchOutcome(
+            List<ToolResultMessage> messages,
+            List<ToolIntent> intents,
+            List<ToolResult> results,
+            boolean terminate,
+            boolean hasOutcomeUnknown) {
+        /** Freezes all returned collections defensively. */
+        public BatchOutcome {
+            messages = List.copyOf(Objects.requireNonNull(messages, "messages"));
+            intents = List.copyOf(Objects.requireNonNull(intents, "intents"));
+            results = List.copyOf(Objects.requireNonNull(results, "results"));
+        }
+    }
+
+    /** Per-intent execution disposition computed before workers launch. */
+    private enum PlanKind {
+        EXECUTABLE,
+        ALREADY_RESOLVED,
+        PREFLIGHT_REJECTED,
+        OUTCOME_UNKNOWN
+    }
+
+    /** Immutable per-intent dispatch plan. */
     private record Plan(
-            ToolCallContext context,
-            ToolCall call,
-            JsonObject arguments,
+            PlanKind kind,
+            ToolIntent intent,
             AgentTool tool,
             ToolResult immediateResult,
-            boolean lockedError,
-            Instant approvalExpiresAt,
-            int subRunDepth) {
-        /** Returns whether the plan must invoke a registered tool. */
+            ToolIntentState targetErrorState,
+            String unknownReason,
+            int nextAttempt) {
+        private static Plan executable(ToolIntent intent, AgentTool tool, int nextAttempt) {
+            return new Plan(PlanKind.EXECUTABLE, intent, tool, null, null, null, nextAttempt);
+        }
+
+        private static Plan alreadyResolved(ToolIntent intent, AgentTool tool, ToolResult result) {
+            return new Plan(PlanKind.ALREADY_RESOLVED, intent, tool, result, null, null, intent.attempt());
+        }
+
+        private static Plan preflightRejected(
+                ToolIntent intent, AgentTool tool, ToolResult error, ToolIntentState errorState) {
+            return new Plan(
+                    PlanKind.PREFLIGHT_REJECTED, intent, tool, error, errorState, null, intent.attempt());
+        }
+
+        private static Plan outcomeUnknown(ToolIntent intent, AgentTool tool, String reason) {
+            return new Plan(PlanKind.OUTCOME_UNKNOWN, intent, tool, null, null, reason, intent.attempt());
+        }
+
         private boolean isExecutable() {
-            return immediateResult == null && tool != null;
+            return kind == PlanKind.EXECUTABLE && tool != null;
         }
     }
 
-    /** Raw execution outcome before after-call middleware, remembering locked rejection errors. */
-    private record RawResult(ToolResult result, boolean lockedError) {
-        /** Creates an unlocked raw result for normal tool outcomes. */
-        private RawResult(ToolResult result) {
-            this(result, false);
-        }
-    }
-
-    /** Final result correlated to its original plan. */
-    private record CompletedCall(Plan plan, ToolResult result, ToolResultMessage message) {
-    }
-
-    /** Immutable original-order batch outcome used by the agent loop. */
-    record BatchResult(List<ToolResultMessage> messages, List<ToolResult> results, boolean terminate) {
-        BatchResult {
-            messages = List.copyOf(messages);
-            results = List.copyOf(results);
-        }
+    /** Correlated final outcome of one tool intent. */
+    private record CompletedCall(
+            ToolIntent updatedIntent,
+            AgentTool tool,
+            ToolResult result,
+            ToolResultMessage message) {
     }
 }

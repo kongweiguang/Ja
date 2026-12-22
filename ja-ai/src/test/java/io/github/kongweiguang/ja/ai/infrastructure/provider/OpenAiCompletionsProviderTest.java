@@ -17,13 +17,22 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
+import io.github.kongweiguang.ja.ai.domain.model.CompatibilityProfile;
 import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
+import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
+import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
+import io.github.kongweiguang.ja.ai.domain.model.PromptCachePolicy;
 import io.github.kongweiguang.ja.ai.domain.model.StopReason;
+import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
+import io.github.kongweiguang.ja.ai.domain.model.Usage;
+import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
 import io.github.kongweiguang.ja.ai.domain.spi.Credentials;
 import io.github.kongweiguang.ja.ai.domain.spi.RetryPolicy;
 import io.github.kongweiguang.ja.ai.domain.stream.AssistantMessageEvent;
+import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationTokenSource;
 import io.github.kongweiguang.ja.ai.domain.stream.EventStream;
 import io.github.kongweiguang.ja.ai.domain.stream.EventSubscriber;
@@ -31,7 +40,9 @@ import io.github.kongweiguang.ja.ai.domain.stream.SequencedEvent;
 import io.github.kongweiguang.ja.ai.infrastructure.http.OkHttpTransport;
 import io.github.kongweiguang.ja.ai.support.ProviderTestSupport.Collector;
 import io.github.kongweiguang.ja.ai.support.StreamingSseServer;
+import java.net.URI;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -908,6 +919,197 @@ class OpenAiCompletionsProviderTest {
         JaException error = assertInstanceOf(JaException.class, failure.getCause());
         assertEquals(JaErrorCode.CONTEXT_LENGTH_EXCEEDED, error.errorCode());
         assertFalse(error.retryable());
+        collector.close();
+    }
+
+    /** Verifies extended prompt cache fields, separated dynamic context, and cache token usage. */
+    @Test
+    void encodesExtendedPromptCachePolicyAndSeparatesDynamicContext() throws Exception {
+        enqueueSse(200, ""
+                + sse("{\"id\":\"chatcmpl-cache\",\"choices\":[{\"delta\":{\"content\":\"Cached\"}}]}")
+                + sse("{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{"
+                        + "\"prompt_tokens\":20,\"completion_tokens\":4,\"total_tokens\":24,"
+                        + "\"prompt_tokens_details\":{\"cached_tokens\":12,\"cache_write_tokens\":5}}}")
+                + "data: [DONE]\n\n");
+        CompletionRequest req = CompletionRequest.builder()
+                .model(completions(server))
+                .systemPrompt("Stable instructions")
+                .dynamicContextPrompt("Current time: 12:00")
+                .addMessage(UserMessage.text("Hello"))
+                .cachePolicy(PromptCachePolicy.extended("tenant-a:session-1", "24h"))
+                .build();
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                req, CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        AssistantMessage message = stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        collector.awaitTerminal();
+
+        assertEquals(12, message.usage().cacheReadTokens());
+        assertEquals(5, message.usage().cacheWriteTokens());
+        RecordedRequest recorded = takeRequest(server);
+        JsonObject body = CODEC.parseObject(recorded.getBody().readUtf8());
+        assertEquals("tenant-a:session-1", body.getString("prompt_cache_key"));
+        assertEquals("24h", body.getString("prompt_cache_retention"));
+        var messages = body.getArray("messages");
+        assertEquals(3, messages.size());
+        JsonObject stable = assertInstanceOf(JsonObject.class, messages.get(0));
+        JsonObject user = assertInstanceOf(JsonObject.class, messages.get(1));
+        JsonObject dynamic = assertInstanceOf(JsonObject.class, messages.get(2));
+        assertEquals("system", stable.getString("role"));
+        assertEquals("Stable instructions", stable.getString("content"));
+        assertEquals("user", user.getString("role"));
+        assertEquals("Hello", user.getString("content"));
+        assertEquals("system", dynamic.getString("role"));
+        assertEquals("Current time: 12:00", dynamic.getString("content"));
+        collector.close();
+    }
+
+    /** Verifies auto prompt cache policy emits prompt_cache_key without retention. */
+    @Test
+    void encodesAutoPromptCachePolicyWithoutRetention() throws Exception {
+        enqueueSse(200, ""
+                + sse("{\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}")
+                + sse("{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}")
+                + "data: [DONE]\n\n");
+        CompletionRequest req = CompletionRequest.builder()
+                .model(completions(server))
+                .systemPrompt("Stable instructions")
+                .addMessage(UserMessage.text("Hello"))
+                .cachePolicy(PromptCachePolicy.auto("tenant-a:auto"))
+                .build();
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                req, CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        collector.awaitTerminal();
+
+        JsonObject body = CODEC.parseObject(takeRequest(server).getBody().readUtf8());
+        assertEquals("tenant-a:auto", body.getString("prompt_cache_key"));
+        assertFalse(body.containsKey("prompt_cache_retention"));
+        collector.close();
+    }
+
+    /** Verifies cache fields and blank dynamic context are omitted when cache policy is off. */
+    @Test
+    void omitsPromptCacheFieldsWhenOffAndIgnoresBlankDynamicContext() throws Exception {
+        enqueueSse(200, ""
+                + sse("{\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}")
+                + sse("{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}")
+                + "data: [DONE]\n\n");
+        CompletionRequest req = CompletionRequest.builder()
+                .model(completions(server))
+                .systemPrompt("Stable instructions")
+                .dynamicContextPrompt("   ")
+                .addMessage(UserMessage.text("Hello"))
+                .cachePolicy(PromptCachePolicy.off())
+                .build();
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                req, CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        collector.awaitTerminal();
+
+        JsonObject body = CODEC.parseObject(takeRequest(server).getBody().readUtf8());
+        assertFalse(body.containsKey("prompt_cache_key"));
+        assertFalse(body.containsKey("prompt_cache_retention"));
+        assertEquals(2, body.getArray("messages").size());
+        collector.close();
+    }
+
+    /** Verifies dynamic context follows history and respects developer-role compatibility. */
+    @Test
+    void preservesStablePrefixAcrossTurnsWithDeveloperRole() throws Exception {
+        enqueueSse(200, ""
+                + sse("{\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}")
+                + sse("{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}")
+                + "data: [DONE]\n\n");
+        CompatibilityProfile developerProfile = CompatibilityProfile.builder()
+                .useDeveloperRole(true)
+                .supportsStreamUsage(true)
+                .build();
+        ModelRef model = new ModelRef(
+                "test",
+                "test-model",
+                ModelApi.OPENAI_COMPLETIONS,
+                URI.create(server.url("/v1/chat/completions").toString()),
+                "test-key",
+                developerProfile);
+        AssistantMessage priorReply = new AssistantMessage(
+                List.of(TextContent.of("Reply")),
+                ModelApi.OPENAI_COMPLETIONS,
+                "test",
+                "test-model",
+                "resp-prev",
+                Usage.ZERO,
+                StopReason.STOP,
+                null,
+                Instant.EPOCH,
+                Duration.ZERO);
+        CompletionRequest req = CompletionRequest.builder()
+                .model(model)
+                .systemPrompt("Stable instructions")
+                .dynamicContextPrompt("Turn 2 context")
+                .addMessage(UserMessage.text("First"))
+                .addMessage(priorReply)
+                .addMessage(UserMessage.text("Second"))
+                .cachePolicy(PromptCachePolicy.auto("tenant-a:multi"))
+                .build();
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                req, CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        collector.awaitTerminal();
+
+        JsonObject body = CODEC.parseObject(takeRequest(server).getBody().readUtf8());
+        var messages = body.getArray("messages");
+        assertEquals(5, messages.size());
+        assertEquals("developer", assertInstanceOf(JsonObject.class, messages.get(0)).getString("role"));
+        assertEquals("Stable instructions", assertInstanceOf(JsonObject.class, messages.get(0)).getString("content"));
+        assertEquals("user", assertInstanceOf(JsonObject.class, messages.get(1)).getString("role"));
+        assertEquals("assistant", assertInstanceOf(JsonObject.class, messages.get(2)).getString("role"));
+        assertEquals("user", assertInstanceOf(JsonObject.class, messages.get(3)).getString("role"));
+        assertEquals("developer", assertInstanceOf(JsonObject.class, messages.get(4)).getString("role"));
+        assertEquals("Turn 2 context", assertInstanceOf(JsonObject.class, messages.get(4)).getString("content"));
+        collector.close();
+    }
+
+    /** Verifies explicit extraBodyParams can still override prompt_cache_retention. */
+    @Test
+    void allowsExtraBodyToOverridePromptCacheRetention() throws Exception {
+        enqueueSse(200, ""
+                + sse("{\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}")
+                + sse("{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}")
+                + "data: [DONE]\n\n");
+        CompatibilityProfile overrideProfile = CompatibilityProfile.builder()
+                .supportsStreamUsage(true)
+                .extraBodyParam("prompt_cache_retention", "in_memory")
+                .build();
+        ModelRef model = new ModelRef(
+                "test",
+                "test-model",
+                ModelApi.OPENAI_COMPLETIONS,
+                URI.create(server.url("/v1/chat/completions").toString()),
+                "test-key",
+                overrideProfile);
+        CompletionRequest req = CompletionRequest.builder()
+                .model(model)
+                .addMessage(UserMessage.text("Hello"))
+                .cachePolicy(PromptCachePolicy.extended("tenant-a:override", "24h"))
+                .build();
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                req, CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        collector.awaitTerminal();
+
+        JsonObject body = CODEC.parseObject(takeRequest(server).getBody().readUtf8());
+        assertEquals("tenant-a:override", body.getString("prompt_cache_key"));
+        assertEquals("in_memory", body.getString("prompt_cache_retention"));
         collector.close();
     }
 }

@@ -1,68 +1,71 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.domain.tool;
 
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
-import java.util.Collections;
-import java.util.LinkedHashMap;
-import java.util.Map;
+import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import java.util.Objects;
 
 /**
- * Explicit per-call identity and attributes; no session state is hidden in thread-local storage.
+ * Explicit per-call identity, cancellation, and progressive-update context passed to every tool.
+ *
+ * <p>All correlation state travels explicitly on this value rather than thread-local storage so
+ * virtual-thread fan-out, retries, and crash recovery stay tenant-isolated and deterministic.
  *
  * @author kongweiguang
  * @param sessionKey owning session identity including tenant and user partitions
- * @param runId owning run identity
- * @param turnId owning turn identity
- * @param toolCallId provider tool-call identity
- * @param toolName declared tool name
- * @param attributes immutable extension attributes
+ * @param runKey owning run identity; its session key must match {@code sessionKey}
+ * @param toolCallId provider-assigned tool-call identity
+ * @param executionKey stable business idempotency key preserved across safe replays
+ * @param attempt zero-based execution attempt counter
+ * @param cancellation cooperative cancellation token scoped to this invocation
+ * @param updateSink sink receiving progressive partial results during execution
  */
 public record ToolCallContext(
         SessionKey sessionKey,
-        String runId,
-        String turnId,
+        RunKey runKey,
         String toolCallId,
-        String toolName,
-        Map<String, Object> attributes) {
-    /** Takes an immutable attribute snapshot and rejects missing correlation identities. */
+        String executionKey,
+        int attempt,
+        CancellationToken cancellation,
+        ToolUpdateSink updateSink) {
+    /**
+     * Validates partition consistency, correlation identifiers, and attempt bounds while
+     * defaulting optional collaboration ports to safe no-op singletons.
+     */
     public ToolCallContext {
         Objects.requireNonNull(sessionKey, "sessionKey");
-        Objects.requireNonNull(runId, "runId");
-        Objects.requireNonNull(turnId, "turnId");
-        Objects.requireNonNull(toolCallId, "toolCallId");
-        Objects.requireNonNull(toolName, "toolName");
-        Objects.requireNonNull(attributes, "attributes");
-        LinkedHashMap<String, Object> copy = new LinkedHashMap<>();
-        attributes.forEach((key, value) -> copy.put(
-                Objects.requireNonNull(key, "attribute name"), Objects.requireNonNull(value, "attribute value")));
-        attributes = Collections.unmodifiableMap(copy);
+        Objects.requireNonNull(runKey, "runKey");
+        if (!sessionKey.equals(runKey.sessionKey())) {
+            throw JaException.invalidArgument("runKey.sessionKey must match sessionKey");
+        }
+        if (toolCallId == null || toolCallId.isBlank()) {
+            throw JaException.invalidArgument("toolCallId cannot be blank");
+        }
+        if (executionKey == null || executionKey.isBlank()) {
+            throw JaException.invalidArgument("executionKey cannot be blank");
+        }
+        if (attempt < 0) {
+            throw JaException.invalidArgument("attempt cannot be negative");
+        }
+        cancellation = cancellation == null ? CancellationToken.none() : cancellation;
+        updateSink = updateSink == null ? ToolUpdateSink.noop() : updateSink;
     }
 
-    /** Creates a context without extension attributes. */
-    public ToolCallContext(
-            SessionKey sessionKey, String runId, String turnId, String toolCallId, String toolName) {
-        this(sessionKey, runId, turnId, toolCallId, toolName, Map.of());
-    }
-
-    /** Creates a default-partition context without extension attributes for legacy callers. */
-    public ToolCallContext(String sessionId, String runId, String turnId, String toolCallId, String toolName) {
-        this(SessionKey.of(sessionId), runId, turnId, toolCallId, toolName, Map.of());
-    }
-
-    /** Creates a default-partition context with extension attributes for legacy callers. */
-    public ToolCallContext(
-            String sessionId,
-            String runId,
-            String turnId,
-            String toolCallId,
-            String toolName,
-            Map<String, Object> attributes) {
-        this(SessionKey.of(sessionId), runId, turnId, toolCallId, toolName, attributes);
-    }
-
-    /** Returns the raw session identity for callers written before partition-aware keys existed. */
+    /** Returns the raw session identifier from {@link #sessionKey()}. */
     public String sessionId() {
         return sessionKey.sessionId();
+    }
+
+    /** Returns the raw run identifier from {@link #runKey()}. */
+    public String runId() {
+        return runKey.runId();
+    }
+
+    /** Emits a non-null partial tool result through {@link #updateSink()}. */
+    public void onUpdate(ToolResult partialResult) {
+        Objects.requireNonNull(partialResult, "partialResult");
+        updateSink.onUpdate(partialResult);
     }
 }

@@ -7,6 +7,8 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
+import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
 import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
@@ -119,7 +121,9 @@ class AttachmentToolProjectionTest {
 
     /** Creates explicit call context for the projector port. */
     private static ToolCallContext context() {
-        return new ToolCallContext("session", "run", "turn", "call", "tool");
+        SessionKey sessionKey = SessionKey.of("session");
+        return new ToolCallContext(
+                sessionKey, RunKey.of(sessionKey, "run"), "call", "exec-call", 0, null, null);
     }
 
     /** Creates a tool with the supplied pruning flags. */

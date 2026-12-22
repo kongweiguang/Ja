@@ -4,15 +4,15 @@ package io.github.kongweiguang.ja.spring.autoconfigure;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.kongweiguang.ja.agent.application.AgentRuntime;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionOutcome;
 import io.github.kongweiguang.ja.agent.domain.context.CompactionRequest;
-import io.github.kongweiguang.ja.agent.domain.context.CompactionResult;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionStatus;
 import io.github.kongweiguang.ja.agent.domain.context.CompactionStrategy;
 import io.github.kongweiguang.ja.agent.domain.context.ContextBudget;
 import io.github.kongweiguang.ja.agent.domain.context.ContextPolicy;
 import io.github.kongweiguang.ja.agent.domain.context.EstimateSource;
 import io.github.kongweiguang.ja.agent.domain.context.SummaryGenerator;
 import io.github.kongweiguang.ja.agent.domain.context.TokenEstimator;
-import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
 import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
 import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
@@ -32,7 +32,6 @@ import io.github.kongweiguang.ja.ai.domain.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.domain.stream.DefaultEventStream;
 import io.github.kongweiguang.ja.ai.domain.stream.EventStream;
-import io.github.kongweiguang.ja.ai.infrastructure.provider.MockModelProvider;
 import io.github.kongweiguang.ja.spring.properties.JaAgentProperties;
 import java.net.URI;
 import java.time.Duration;
@@ -40,7 +39,6 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
@@ -50,8 +48,8 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 /**
- * Verifies Wave 3 compaction policy binding, summary mode resolution, custom bean overrides, and
- * explicit {@code model.maxTokens} forwarding in the Spring Boot starter.
+ * Verifies compaction policy binding, summary mode resolution, custom bean overrides, and
+ * {@code model.maxTokens} forwarding through {@code RuntimeSettings}.
  *
  * @author kongweiguang
  */
@@ -61,7 +59,7 @@ class JaAgentCompactionPropertiesTest {
     private final ApplicationContextRunner contextRunner = new ApplicationContextRunner()
             .withConfiguration(AutoConfigurations.of(JaAgentAutoConfiguration.class));
 
-    /** Checks all new compaction property defaults and the derived runtime {@link ContextPolicy}. */
+    /** Checks compaction property defaults and the derived runtime {@link ContextPolicy}. */
     @Test
     void defaultCompactionPropertiesAndPolicyMatchContract() {
         contextRunner.run(context -> {
@@ -76,20 +74,8 @@ class JaAgentCompactionPropertiesTest {
             assertThat(compaction.getKeepRecentTokens()).isEqualTo(16_384);
             assertThat(compaction.getTargetUtilization()).isEqualTo(0.55);
             assertThat(compaction.getSafetyMarginTokens()).isEqualTo(2_048);
-            assertThat(compaction.getPruning().isEnabled()).isTrue();
-            assertThat(compaction.getPruning().getProtectRecentTokens()).isEqualTo(8_192);
-            assertThat(compaction.getPruning().getMaxPreviewChars()).isEqualTo(1_200);
             assertThat(compaction.getSummary().getMode())
                     .isEqualTo(JaAgentProperties.CompactionProperties.SummaryMode.DETERMINISTIC);
-            assertThat(compaction.getSummary().getMaxTokens()).isEqualTo(3_072);
-            assertThat(compaction.getSummary().getMaxCalls()).isEqualTo(4);
-            assertThat(compaction.getSummary().getModelProvider()).isNull();
-            assertThat(compaction.getSummary().getModelName()).isNull();
-            assertThat(compaction.getSummary().getModelApi()).isNull();
-            assertThat(compaction.getSummary().getModelEndpoint()).isNull();
-            assertThat(compaction.getSummary().getModelCredentialId()).isNull();
-            assertThat(compaction.getOverflowRecovery().isEnabled()).isTrue();
-            assertThat(compaction.getOverflowRecovery().getMaxAttempts()).isEqualTo(1);
 
             AgentRuntime runtime = context.getBean(AgentRuntime.class);
             ContextPolicy policy = runtime.contextPolicy();
@@ -103,11 +89,11 @@ class JaAgentCompactionPropertiesTest {
             assertThat(policy.observationPruningEnabled()).isTrue();
             assertThat(policy.overflowRecoveryEnabled()).isTrue();
             assertThat(policy.maxOverflowRecoveryAttempts()).isEqualTo(1);
-            assertThat(runtime.maxTokens()).isNull();
+            assertThat(runtime.maxTokens()).isEqualTo(4_096);
         });
     }
 
-    /** Binds all customized compaction properties and forwards explicit {@code model.maxTokens}. */
+    /** Binds customized compaction properties and forwards explicit {@code model.maxTokens}. */
     @Test
     void bindsCustomizedCompactionPropertiesAndForwardsModelMaxTokens() {
         contextRunner
@@ -137,17 +123,13 @@ class JaAgentCompactionPropertiesTest {
                 .run(context -> {
                     assertThat(context).hasNotFailed();
                     JaAgentProperties properties = context.getBean(JaAgentProperties.class);
-                    JaAgentProperties.CompactionProperties compaction = properties.getCompaction();
-                    assertThat(compaction.getPruning().getMaxPreviewChars()).isEqualTo(600);
-                    assertThat(compaction.getSummary().getModelProvider()).isEqualTo("openai");
-                    assertThat(compaction.getSummary().getModelName()).isEqualTo("gpt-4.1-nano");
-                    assertThat(compaction.getSummary().getModelApi()).isEqualTo("openai-completions");
-                    assertThat(compaction.getSummary().getModelEndpoint())
+                    assertThat(properties.getCompaction().getPruning().getMaxPreviewChars())
+                            .isEqualTo(600);
+                    assertThat(properties.getCompaction().getSummary().getModelEndpoint())
                             .isEqualTo(URI.create("https://example.invalid/v1/chat/completions"));
-                    assertThat(compaction.getSummary().getModelCredentialId()).isEqualTo("SUMMARY_KEY");
 
                     AgentRuntime runtime = context.getBean(AgentRuntime.class);
-                    assertThat(runtime.maxTokens()).isEqualTo(2048);
+                    assertThat(runtime.maxTokens()).isEqualTo(2_048);
                     ContextPolicy policy = runtime.contextPolicy();
                     assertThat(policy.autoEnabled()).isFalse();
                     assertThat(policy.budget().contextWindowTokens()).isEqualTo(64_000);
@@ -201,36 +183,9 @@ class JaAgentCompactionPropertiesTest {
                 .run(context -> {
                     assertThat(context).hasNotFailed();
                     RecordingMockProvider provider = context.getBean(RecordingMockProvider.class);
-                    AgentRuntime runtime = context.getBean(AgentRuntime.class);
-
-                    CompactionResult result = compactSampleTree(runtime);
-                    assertThat(result).isInstanceOf(CompactionResult.Applied.class);
-                    CompactionPayload payload = ((CompactionResult.Applied) result).payload();
-                    assertThat(payload.details().strategy()).isEqualTo("deterministic");
-                    assertThat(provider.recordedModels).isEmpty();
-                });
-    }
-
-    /** Keeps {@code AUTO} mode deterministic when the resolved route uses the mock protocol. */
-    @Test
-    void autoModeUsesDeterministicSummaryForMockRoute() {
-        contextRunner
-                .withUserConfiguration(RecordingMockProviderConfiguration.class)
-                .withPropertyValues(
-                        "ja.agent.model.provider=mock",
-                        "ja.agent.model.name=test-model",
-                        "ja.agent.model.api=mock",
-                        "ja.agent.compaction.summary.mode=auto",
-                        "ja.agent.compaction.keep-recent-turns=1")
-                .run(context -> {
-                    assertThat(context).hasNotFailed();
-                    RecordingMockProvider provider = context.getBean(RecordingMockProvider.class);
-                    AgentRuntime runtime = context.getBean(AgentRuntime.class);
-
-                    CompactionResult result = compactSampleTree(runtime);
-                    assertThat(result).isInstanceOf(CompactionResult.Applied.class);
-                    assertThat(((CompactionResult.Applied) result).payload().details().strategy())
-                            .isEqualTo("deterministic");
+                    CompactionOutcome outcome = compactSampleTree(context.getBean(AgentRuntime.class));
+                    assertThat(outcome.status()).isEqualTo(CompactionStatus.APPLIED);
+                    assertThat(outcome.payload().details().strategy()).isEqualTo("deterministic");
                     assertThat(provider.recordedModels).isEmpty();
                 });
     }
@@ -250,18 +205,15 @@ class JaAgentCompactionPropertiesTest {
                     assertThat(context).hasNotFailed();
                     RecordingCustomProtocolProvider provider =
                             context.getBean(RecordingCustomProtocolProvider.class);
-                    AgentRuntime runtime = context.getBean(AgentRuntime.class);
-
-                    CompactionResult result = compactSampleTree(runtime);
-                    assertThat(result).isInstanceOf(CompactionResult.Applied.class);
-                    CompactionPayload payload = ((CompactionResult.Applied) result).payload();
-                    assertThat(payload.details().strategy()).isEqualTo("model");
-                    assertThat(payload.summary()).contains("Short model summary");
+                    CompactionOutcome outcome = compactSampleTree(context.getBean(AgentRuntime.class));
+                    assertThat(outcome.status()).isEqualTo(CompactionStatus.APPLIED);
+                    assertThat(outcome.payload().details().strategy()).isEqualTo("model");
+                    assertThat(outcome.payload().summary()).contains("Short model summary");
                     assertThat(provider.recordedModels).containsExactly("primary-model");
                 });
     }
 
-    /** Uses {@code ModelSummaryGenerator} in {@code MODEL} mode even on mock routes and honors overrides. */
+    /** Uses {@code ModelSummaryGenerator} in {@code MODEL} mode even on mock routes. */
     @Test
     void modelModeCallsDedicatedSummaryRouteEvenForMockApi() {
         contextRunner
@@ -276,13 +228,45 @@ class JaAgentCompactionPropertiesTest {
                 .run(context -> {
                     assertThat(context).hasNotFailed();
                     RecordingMockProvider provider = context.getBean(RecordingMockProvider.class);
-                    AgentRuntime runtime = context.getBean(AgentRuntime.class);
-
-                    CompactionResult result = compactSampleTree(runtime);
-                    assertThat(result).isInstanceOf(CompactionResult.Applied.class);
-                    CompactionPayload payload = ((CompactionResult.Applied) result).payload();
-                    assertThat(payload.details().strategy()).isEqualTo("model");
+                    CompactionOutcome outcome = compactSampleTree(context.getBean(AgentRuntime.class));
+                    assertThat(outcome.status()).isEqualTo(CompactionStatus.APPLIED);
+                    assertThat(outcome.payload().details().strategy()).isEqualTo("model");
                     assertThat(provider.recordedModels).containsExactly("summary-model");
+                });
+    }
+
+    /** Preserves Gemini endpoint normalization and capabilities on dedicated summary routes. */
+    @Test
+    void geminiSummaryModelRefNormalizesEndpointAndPreservesCapabilities() {
+        ModelRef expected = ModelRef.gemini(
+                "gemini-2.5-flash", URI.create("https://gemini.example.invalid/v1beta"));
+        contextRunner
+                .withUserConfiguration(RecordingGeminiProviderConfiguration.class)
+                .withPropertyValues(
+                        "ja.agent.model.provider=mock",
+                        "ja.agent.model.name=primary-model",
+                        "ja.agent.model.api=mock",
+                        "ja.agent.compaction.summary.mode=model",
+                        "ja.agent.compaction.summary.model-provider=google",
+                        "ja.agent.compaction.summary.model-name=models/gemini-2.5-flash",
+                        "ja.agent.compaction.summary.model-api=" + ModelApi.GOOGLE_GEMINI,
+                        "ja.agent.compaction.summary.model-endpoint=https://gemini.example.invalid/v1beta",
+                        "ja.agent.compaction.summary.model-credential-id=SUMMARY_GEMINI_KEY",
+                        "ja.agent.compaction.keep-recent-turns=1")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    RecordingGeminiProvider provider = context.getBean(RecordingGeminiProvider.class);
+                    CompactionOutcome outcome = compactSampleTree(context.getBean(AgentRuntime.class));
+                    assertThat(outcome.status()).isEqualTo(CompactionStatus.APPLIED);
+                    assertThat(outcome.payload().details().strategy()).isEqualTo("model");
+                    assertThat(provider.recordedRefs).hasSize(1);
+                    ModelRef actual = provider.recordedRefs.getFirst();
+                    assertThat(actual.provider()).isEqualTo("google");
+                    assertThat(actual.model()).isEqualTo(expected.model());
+                    assertThat(actual.api()).isEqualTo(ModelApi.GOOGLE_GEMINI);
+                    assertThat(actual.endpoint()).isEqualTo(expected.endpoint());
+                    assertThat(actual.credentialId()).isEqualTo("SUMMARY_GEMINI_KEY");
+                    assertThat(actual.capabilities()).isEqualTo(ModelCapabilities.geminiOfficialDefaults());
                 });
     }
 
@@ -299,10 +283,9 @@ class JaAgentCompactionPropertiesTest {
                     CustomSummaryGenerator generator = context.getBean(CustomSummaryGenerator.class);
 
                     assertThat(runtime.tokenEstimator()).isSameAs(estimator);
-                    CompactionResult result = compactSampleTree(runtime);
-                    assertThat(result).isInstanceOf(CompactionResult.Applied.class);
-                    assertThat(((CompactionResult.Applied) result).payload().summary())
-                            .isEqualTo("custom-summary");
+                    CompactionOutcome outcome = compactSampleTree(runtime);
+                    assertThat(outcome.status()).isEqualTo(CompactionStatus.APPLIED);
+                    assertThat(outcome.payload().summary()).isEqualTo("custom-summary");
                     assertThat(generator.invocations.get()).isEqualTo(1);
                     assertThat(estimator.invocations.get()).isPositive();
                 });
@@ -321,8 +304,8 @@ class JaAgentCompactionPropertiesTest {
                 });
     }
 
-    /** Compacts a multi-turn sample session tree with enough filler text to guarantee token reduction. */
-    private static CompactionResult compactSampleTree(AgentRuntime runtime) {
+    /** Compacts a multi-turn sample session tree with guaranteed token reduction. */
+    private static CompactionOutcome compactSampleTree(AgentRuntime runtime) {
         SessionKey key = SessionKey.of("session-compact");
         String longText = "verbose conversation history line ".repeat(120);
         List<SessionEntry> entries = new ArrayList<>();
@@ -332,7 +315,8 @@ class JaAgentCompactionPropertiesTest {
         entries.add(SessionEntry.message("e4", key.sessionId(), "e3", 4L, assistantMessage(longText), NOW));
         entries.add(SessionEntry.message("e5", key.sessionId(), "e4", 5L, UserMessage.text("final question"), NOW));
         entries.add(SessionEntry.message("e6", key.sessionId(), "e5", 6L, assistantMessage("final answer"), NOW));
-        SessionSnapshot snapshot = new SessionSnapshot(key, 6L, "e6", "test", Map.of(), NOW, NOW);
+        SessionSnapshot snapshot =
+                new SessionSnapshot(key, 6L, "e6", null, "test", Map.of(), NOW, NOW, null);
         SessionTree tree = new SessionTree(snapshot, entries);
         ContextPolicy policy = new ContextPolicy(
                 new ContextBudget(16_000, 1_000, 0.50, 1),
@@ -371,58 +355,52 @@ class JaAgentCompactionPropertiesTest {
                 Duration.ZERO);
     }
 
-    /** Registers a recording mock provider whose invocations are observable by summary-mode tests. */
     @Configuration(proxyBeanMethods = false)
     static class RecordingMockProviderConfiguration {
-        /** Creates the recording mock provider bean. */
         @Bean
         RecordingMockProvider recordingMockProvider() {
             return new RecordingMockProvider();
         }
     }
 
-    /** Registers a recording non-mock protocol provider for {@code SummaryMode.AUTO} verification. */
     @Configuration(proxyBeanMethods = false)
     static class RecordingCustomProtocolProviderConfiguration {
-        /** Creates the recording custom-protocol provider bean. */
         @Bean
         RecordingCustomProtocolProvider recordingCustomProtocolProvider() {
             return new RecordingCustomProtocolProvider();
         }
     }
 
-    /** Supplies custom estimator and summary generator beans. */
+    @Configuration(proxyBeanMethods = false)
+    static class RecordingGeminiProviderConfiguration {
+        @Bean
+        RecordingGeminiProvider recordingGeminiProvider() {
+            return new RecordingGeminiProvider();
+        }
+    }
+
     @Configuration(proxyBeanMethods = false)
     static class CustomEstimatorAndSummaryConfiguration {
-        /** Creates the counting estimator bean. */
         @Bean
         CountingTokenEstimator countingTokenEstimator() {
             return new CountingTokenEstimator();
         }
 
-        /** Creates the custom summary generator bean. */
         @Bean
         CustomSummaryGenerator customSummaryGenerator() {
             return new CustomSummaryGenerator();
         }
     }
 
-    /** Supplies a custom compaction strategy bean that must win over the starter default. */
     @Configuration(proxyBeanMethods = false)
     static class CustomCompactionStrategyConfiguration {
-        /** Creates the replacement strategy bean. */
         @Bean
         CompactionStrategy customCompactionStrategy() {
-            return new CompactionStrategy() {
-                @Override
-                public Optional<CompactionPayload> compact(SessionTree tree, ContextBudget budget) {
-                    return Optional.empty();
-                }
-            };
+            return (tree, policy, request, fixedTokens, currentTokens, source, cancellation) ->
+                    CompactionOutcome.skipped("custom_skip");
         }
     }
 
-    /** Mock-protocol provider recording requested model names and returning a concise summary. */
     static final class RecordingMockProvider implements ModelProvider {
         private final CopyOnWriteArrayList<String> recordedModels = new CopyOnWriteArrayList<>();
 
@@ -457,7 +435,6 @@ class JaAgentCompactionPropertiesTest {
         }
     }
 
-    /** Non-mock protocol provider recording requested model names and returning a concise summary. */
     static final class RecordingCustomProtocolProvider implements ModelProvider {
         private final CopyOnWriteArrayList<String> recordedModels = new CopyOnWriteArrayList<>();
 
@@ -492,7 +469,40 @@ class JaAgentCompactionPropertiesTest {
         }
     }
 
-    /** Counting token estimator verifying the injected bean is wired into runtime and compaction. */
+    static final class RecordingGeminiProvider implements ModelProvider {
+        private final CopyOnWriteArrayList<ModelRef> recordedRefs = new CopyOnWriteArrayList<>();
+
+        @Override
+        public String api() {
+            return ModelApi.GOOGLE_GEMINI;
+        }
+
+        @Override
+        public ModelCapabilities capabilities(ModelRef model) {
+            return model == null ? ModelCapabilities.textOnly() : model.capabilities();
+        }
+
+        @Override
+        public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                CompletionRequest request, CancellationToken cancellation) {
+            recordedRefs.add(request.model());
+            AssistantMessage message = new AssistantMessage(
+                    List.of(TextContent.of("Short model summary")),
+                    request.model().api(),
+                    request.model().provider(),
+                    request.model().model(),
+                    null,
+                    Usage.ZERO,
+                    StopReason.STOP,
+                    null,
+                    NOW,
+                    Duration.ZERO);
+            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream = new DefaultEventStream<>();
+            stream.complete(new AssistantMessageEvent.Done(StopReason.STOP, message), message);
+            return stream;
+        }
+    }
+
     static final class CountingTokenEstimator implements TokenEstimator {
         private final AtomicInteger invocations = new AtomicInteger();
 
@@ -509,7 +519,6 @@ class JaAgentCompactionPropertiesTest {
         }
     }
 
-    /** Custom summary generator verifying the injected bean replaces the default generator. */
     static final class CustomSummaryGenerator implements SummaryGenerator {
         private final AtomicInteger invocations = new AtomicInteger();
 

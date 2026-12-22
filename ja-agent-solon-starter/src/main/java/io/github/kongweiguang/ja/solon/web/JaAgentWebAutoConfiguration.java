@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.solon.web;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.github.kongweiguang.ja.agent.application.AgentRuntime;
+import io.github.kongweiguang.ja.agent.application.delivery.EventDelivery;
+import io.github.kongweiguang.ja.solon.properties.JaAgentProperties;
+import java.time.Duration;
 import java.util.Deque;
 import org.noear.solon.core.AppContext;
 
@@ -18,8 +21,8 @@ public final class JaAgentWebAutoConfiguration {
     }
 
     /**
-     * Registers a shared {@link AgentSseBridge} if none exists in {@code context}, reusing a
-     * container {@link ObjectMapper} bean when available and recording it for shutdown cleanup.
+     * Registers a shared {@link AgentSseBridge} backed by the container's {@link EventDelivery}
+     * bean when none exists in {@code context}, recording it for shutdown cleanup.
      *
      * @param context Solon application context
      * @param ownedCloseables LIFO stack of resources created and owned by this starter
@@ -29,10 +32,19 @@ public final class JaAgentWebAutoConfiguration {
         if (context.hasWrap(AgentSseBridge.class)) {
             return;
         }
-        ObjectMapper objectMapper = context.getBean(ObjectMapper.class);
-        AgentSseBridge bridge = objectMapper == null
-                ? new AgentSseBridge()
-                : new AgentSseBridge(objectMapper);
+        EventDelivery delivery = context.getBean(EventDelivery.class);
+        if (delivery == null) {
+            AgentRuntime runtime = context.getBean(AgentRuntime.class);
+            delivery = runtime == null ? null : runtime.eventDelivery();
+        }
+        if (delivery == null) {
+            return;
+        }
+        JaAgentProperties properties = context.getBean(JaAgentProperties.class);
+        Duration heartbeat = properties != null
+                ? properties.getSse().getHeartbeatInterval()
+                : AgentSseBridge.DEFAULT_HEARTBEAT_INTERVAL;
+        AgentSseBridge bridge = new AgentSseBridge(delivery, heartbeat);
         ownedCloseables.push(bridge);
         context.wrapAndPut(AgentSseBridge.class, bridge);
     }

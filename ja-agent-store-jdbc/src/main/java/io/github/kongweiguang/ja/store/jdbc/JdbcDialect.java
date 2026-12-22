@@ -24,6 +24,11 @@ enum JdbcDialect {
     /** MySQL or MariaDB server. */
     MYSQL;
 
+    /** Maximum InnoDB index key prefix length in bytes for MySQL 8.4 dynamic row format. */
+    static final int MYSQL_MAX_INDEX_KEY_BYTES = 3072;
+    /** Worst-case bytes per character for MySQL {@code utf8mb4} encoded index columns. */
+    static final int MYSQL_UTF8MB4_BYTES_PER_CHAR = 4;
+
     /** Resolves the dialect from the live connection's database product name. */
     static JdbcDialect detect(Connection connection) throws SQLException {
         return fromProductName(connection.getMetaData().getDatabaseProductName());
@@ -53,7 +58,18 @@ enum JdbcDialect {
             case H2 -> "CLOB";
             case POSTGRESQL -> "TEXT";
             case MYSQL -> "LONGTEXT";
+            default -> throw new IllegalStateException("Unexpected JDBC dialect: " + this);
         };
+    }
+
+    /**
+     * Returns whether this dialect supports {@code CREATE INDEX IF NOT EXISTS} directly.
+     *
+     * <p>MySQL rejects {@code IF NOT EXISTS} on {@code CREATE INDEX}, so the schema installer
+     * probes database metadata before issuing index DDL for MySQL connections.
+     */
+    boolean supportsCreateIndexIfNotExists() {
+        return this != MYSQL;
     }
 
     /**
@@ -78,6 +94,7 @@ enum JdbcDialect {
             case H2 -> h2PostgresMode ? "BINARY LARGE OBJECT" : "BLOB";
             case POSTGRESQL -> "BYTEA";
             case MYSQL -> "LONGBLOB";
+            default -> throw new IllegalStateException("Unexpected JDBC dialect: " + this);
         };
     }
 

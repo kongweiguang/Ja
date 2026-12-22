@@ -19,7 +19,7 @@ import io.github.kongweiguang.ja.ai.domain.error.JaException;
  * @param <T> validated result type
  */
 public record StructuredResult<T>(
-        AgentResult agentResult,
+        AgentResult<?> agentResult,
         T value,
         int correctionAttempts,
         OutputStrategyMode strategyUsed) {
@@ -56,13 +56,17 @@ public record StructuredResult<T>(
             return value;
         }
         if (agentResult.state() == RunState.CANCELLED) {
-            String reason = agentResult.errorMessage();
+            String reason = agentResult.failure() != null
+                    ? agentResult.failure().getMessage()
+                    : agentResult.terminationReason();
             throw JaException.cancelled(
                     reason == null || reason.isBlank()
                             ? "Structured run was cancelled"
                             : reason);
         }
-        String detail = agentResult.errorMessage();
+        String detail = agentResult.failure() != null
+                ? agentResult.failure().getMessage()
+                : agentResult.terminationReason();
         throw JaException.outputValidationFailed(
                 detail == null || detail.isBlank()
                         ? "Structured run did not produce a valid value"

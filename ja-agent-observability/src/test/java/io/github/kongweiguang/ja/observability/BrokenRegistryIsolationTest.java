@@ -2,26 +2,34 @@
 package io.github.kongweiguang.ja.observability;
 
 import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.CREATED;
-import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.RUN_ID;
-import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.SESSION_ID;
+import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.EXPIRES;
+import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.OPENAI_COMPLETIONS;
+import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.RUN_KEY;
+import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.accountingWithCost;
 import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.assistantMessage;
-import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.batch;
 import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.completedResult;
-import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.error;
 import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.feed;
-import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.pendingView;
-import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.resolvedView;
+import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.openBatch;
+import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.pendingApprovalItem;
+import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.resolvedApprovalItem;
+import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.runKey;
+import static io.github.kongweiguang.ja.observability.ObservabilityTestFixtures.unlimitedBudget;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalDecision;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionOutcome;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionTrigger;
+import io.github.kongweiguang.ja.agent.domain.context.ContextPolicy;
+import io.github.kongweiguang.ja.agent.domain.context.ContextUsage;
 import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
+import io.github.kongweiguang.ja.agent.domain.intent.OutcomeDisposition;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
+import io.github.kongweiguang.ja.agent.domain.suspension.ItemState;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
+import io.github.kongweiguang.ja.ai.domain.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.domain.stream.EventSubscriber;
 import io.github.kongweiguang.ja.observability.application.ObservabilityMiddleware;
 import io.github.kongweiguang.ja.observability.application.RunEventSubscriber;
@@ -54,7 +62,8 @@ import java.util.function.ToLongFunction;
 import org.junit.jupiter.api.Test;
 
 /**
- * Verifies absolute fault isolation when every MeterRegistry and ObservationRegistry call throws.
+ * Verifies absolute fault isolation when every MeterRegistry and ObservationRegistry call throws
+ * across all 27 Ja 1.0 {@link AgentEvent} types.
  *
  * @author kongweiguang
  */
@@ -71,7 +80,7 @@ class BrokenRegistryIsolationTest {
                         new BrokenMeterRegistry(), new BrokenObservationRegistry(), options));
 
         Optional<EventSubscriber<AgentEvent>> observed =
-                assertDoesNotThrow(() -> middleware.observeRun(SessionKey.of(SESSION_ID), RUN_ID));
+                assertDoesNotThrow(() -> middleware.observeRun(RUN_KEY));
         assertTrue(observed.isPresent());
         RunEventSubscriber subscriber = (RunEventSubscriber) observed.orElseThrow();
 
@@ -117,7 +126,7 @@ class BrokenRegistryIsolationTest {
                         .allowedToolNames("query_orders")
                         .build());
         RunEventSubscriber subscriber = (RunEventSubscriber) middleware
-                .observeRun(SessionKey.of(SESSION_ID), RUN_ID)
+                .observeRun(RUN_KEY)
                 .orElseThrow();
 
         assertDoesNotThrow(() -> feedAllEvents(subscriber));
@@ -139,50 +148,86 @@ class BrokenRegistryIsolationTest {
     }
 
     private static void feedAllEvents(EventSubscriber<AgentEvent> subscriber) {
+        var assistant = assistantMessage();
         feed(
                 subscriber,
-                new AgentEvent.RunStarted(SESSION_ID, RUN_ID),
-                new AgentEvent.TurnStarted(SESSION_ID, RUN_ID, 1),
-                new AgentEvent.ModelCallStarted(
-                        SESSION_ID, RUN_ID, 1, 1, "openai", "openai-completions", "gpt"),
+                new AgentEvent.RunStarted(RUN_KEY, "default"),
+                new AgentEvent.TurnStarted(RUN_KEY, 1, OPENAI_COMPLETIONS),
+                new AgentEvent.ModelCallStarted(RUN_KEY, 1, "att-1", OPENAI_COMPLETIONS, "turn"),
+                new AgentEvent.MessageStart(RUN_KEY, "att-1", assistant),
+                new AgentEvent.MessageDelta(
+                        RUN_KEY, "att-1", new AssistantMessageEvent.TextDelta(0, "hi", assistant)),
+                new AgentEvent.MessageEnd(RUN_KEY, "att-1", assistant),
+                new AgentEvent.DraftReset(RUN_KEY, "att-1", "att-2", "retry"),
                 new AgentEvent.ModelCallEnded(
-                        SESSION_ID,
-                        RUN_ID,
+                        RUN_KEY,
                         1,
-                        1,
+                        "att-2",
+                        OPENAI_COMPLETIONS,
+                        "turn",
                         new Usage(4, 2, 1, 1, 1, 6),
                         Duration.ofMillis(10),
-                        "completed"),
+                        "stop",
+                        null),
                 new AgentEvent.ToolExecutionStart(
-                        SESSION_ID, RUN_ID, "call-1", "query_orders", JsonObject.empty()),
+                        RUN_KEY, "call-1", "query_orders", "exec-1", 0, JsonObject.empty()),
+                new AgentEvent.ToolExecutionUpdate(
+                        RUN_KEY, "call-1", "query_orders", ToolResult.text("partial")),
                 new AgentEvent.ToolExecutionEnd(
-                        SESSION_ID, RUN_ID, "call-1", "query_orders", ToolResult.text("ok")),
-                new AgentEvent.ApprovalRequested(
-                        SESSION_ID,
-                        RUN_ID,
-                        batch(
+                        RUN_KEY, "call-1", "query_orders", "exec-1", ToolResult.text("ok")),
+                new AgentEvent.ToolOutcomeUnknown(
+                        RUN_KEY, "batch-u", 0, "call-u", "query_orders", "exec-u", "timeout"),
+                new AgentEvent.ToolOutcomeResolved(
+                        RUN_KEY,
+                        "batch-u",
+                        0,
+                        "call-u",
+                        OutcomeDisposition.CONFIRM_SUCCEEDED,
+                        "operator",
+                        "verified"),
+                new AgentEvent.ContextUsageUpdated(
+                        RUN_KEY, ContextUsage.empty(ContextPolicy.defaults())),
+                new AgentEvent.ContextCompactionStarted(
+                        RUN_KEY, CompactionTrigger.THRESHOLD, 1000L),
+                new AgentEvent.ContextCompactionEnded(
+                        RUN_KEY,
+                        CompactionTrigger.THRESHOLD,
+                        CompactionOutcome.skipped(
+                                CompactionOutcome.SkipReason.NO_TOKEN_GAIN,
+                                new Usage(10, 5, 0, 0, 0, 15),
+                                Duration.ofMillis(5))),
+                new AgentEvent.SuspensionOpened(
+                        RUN_KEY,
+                        openBatch(
+                                RUN_KEY,
                                 "batch-1",
-                                List.of(pendingView("approval-1", "batch-1", "query_orders", CREATED)),
+                                List.of(pendingApprovalItem("item-1", 0, "query_orders", EXPIRES)),
                                 CREATED)),
-                new AgentEvent.ApprovalResolved(
-                        SESSION_ID,
-                        RUN_ID,
-                        resolvedView(
-                                "approval-1",
-                                "batch-1",
+                new AgentEvent.SuspensionItemResolved(
+                        RUN_KEY,
+                        "batch-1",
+                        resolvedApprovalItem(
+                                "item-1",
+                                0,
                                 "query_orders",
-                                CREATED,
-                                ApprovalDecision.APPROVE,
+                                ItemState.ANSWERED,
+                                true,
                                 CREATED.plusMillis(200)),
-                        1L),
-                new AgentEvent.RunSuspended(SESSION_ID, RUN_ID, "batch-1", 1),
-                new AgentEvent.RunResumed(SESSION_ID, RUN_ID, "batch-1", 1),
+                        2L),
+                new AgentEvent.RunSuspended(RUN_KEY, "batch-1", 1),
+                new AgentEvent.RunResumed(RUN_KEY, "batch-1", 1),
+                new AgentEvent.BudgetUpdated(
+                        RUN_KEY, accountingWithCost("0.01", false), unlimitedBudget()),
+                new AgentEvent.LoopGuardTriggered(RUN_KEY, 1, "SELF_CORRECT", "duplicate"),
                 new AgentEvent.OutputCorrectionRequested(
-                        SESSION_ID, RUN_ID, 1, 1, "tool_fallback", "json_syntax"),
+                        RUN_KEY, 1, 1, 2, "contract-1", "json_syntax"),
                 new AgentEvent.SubRunEnded(
-                        SESSION_ID, RUN_ID, "child-session", "child-run", "completed"),
-                new AgentEvent.TurnEnd(SESSION_ID, RUN_ID, 1, assistantMessage(), List.of()),
-                new AgentEvent.RunCompleted(SESSION_ID, RUN_ID, completedResult()));
+                        RUN_KEY,
+                        runKey("child-session", "child-run"),
+                        RunState.COMPLETED,
+                        null),
+                new AgentEvent.TurnEnd(RUN_KEY, 1, assistant, List.of()),
+                new AgentEvent.RunCompleted(RUN_KEY, completedResult()));
     }
 
     /** Custom registry whose every meter operation throws, including public factory methods. */

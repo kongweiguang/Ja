@@ -8,6 +8,7 @@ import io.github.kongweiguang.ja.ai.domain.spi.ProviderRegistry;
 import io.github.kongweiguang.ja.ai.domain.spi.RetryPolicy;
 import io.github.kongweiguang.ja.ai.infrastructure.http.OkHttpTransport;
 import io.github.kongweiguang.ja.ai.infrastructure.json.JacksonJsonCodec;
+import io.github.kongweiguang.ja.ai.infrastructure.provider.google.GoogleGeminiProvider;
 import java.time.Duration;
 import java.util.Objects;
 import okhttp3.OkHttpClient;
@@ -52,6 +53,7 @@ public final class ProviderRegistryFactory {
                 .register(new OpenAiCompletionsProvider(transport, codec, credentials, retryPolicy))
                 .register(new OpenAiResponsesProvider(transport, codec, credentials, retryPolicy))
                 .register(new AnthropicMessagesProvider(transport, codec, credentials, retryPolicy))
+                .register(new GoogleGeminiProvider(transport, codec, credentials, retryPolicy))
                 .register(new MockModelProvider(codec));
     }
 }

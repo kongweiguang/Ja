@@ -2,10 +2,39 @@
 package io.github.kongweiguang.ja.agent.domain.session;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.kongweiguang.ja.agent.application.AgentRuntime;
+import io.github.kongweiguang.ja.agent.application.AgentSession;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionOutcome;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionRequest;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionStatus;
+import io.github.kongweiguang.ja.agent.domain.context.ContextBudget;
+import io.github.kongweiguang.ja.agent.domain.context.ContextPolicy;
+import io.github.kongweiguang.ja.agent.domain.context.ContextProjection;
+import io.github.kongweiguang.ja.agent.domain.context.DefaultCompactionStrategy;
+import io.github.kongweiguang.ja.agent.domain.context.DefaultTokenEstimator;
+import io.github.kongweiguang.ja.agent.domain.context.EstimateSource;
+import io.github.kongweiguang.ja.agent.domain.context.ModelSummaryGenerator;
+import io.github.kongweiguang.ja.agent.domain.execution.ExecutionPhase;
+import io.github.kongweiguang.ja.agent.domain.execution.OutputProgress;
+import io.github.kongweiguang.ja.agent.domain.execution.PendingQueues;
+import io.github.kongweiguang.ja.agent.domain.execution.RunCheckpoint;
+import io.github.kongweiguang.ja.agent.domain.execution.TurnSnapshot;
+import io.github.kongweiguang.ja.agent.domain.governance.RunAccounting;
+import io.github.kongweiguang.ja.agent.domain.profile.RunProfile;
+import io.github.kongweiguang.ja.agent.domain.profile.RunProfileSnapshot;
+import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
+import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
+import io.github.kongweiguang.ja.agent.domain.run.ExecutionFence;
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
+import io.github.kongweiguang.ja.agent.domain.run.RunState;
+import io.github.kongweiguang.ja.agent.infrastructure.store.InMemorySessionStore;
+import io.github.kongweiguang.ja.agent.infrastructure.store.JsonlSessionStore;
+import io.github.kongweiguang.ja.agent.support.AgentTestSupport;
+import io.github.kongweiguang.ja.agent.support.ScriptedMockProvider;
+import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
 import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
@@ -13,32 +42,17 @@ import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
 import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
 import io.github.kongweiguang.ja.ai.domain.model.StopReason;
-import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
+import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
 import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
-import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.spi.ModelProvider;
 import io.github.kongweiguang.ja.ai.domain.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.domain.stream.EventStream;
 import io.github.kongweiguang.ja.ai.infrastructure.provider.MockModelProvider;
-import io.github.kongweiguang.ja.agent.application.AgentRuntime;
-import io.github.kongweiguang.ja.agent.application.AgentSession;
-import io.github.kongweiguang.ja.agent.domain.context.ContextBudget;
-import io.github.kongweiguang.ja.agent.domain.context.ContextProjection;
-import io.github.kongweiguang.ja.agent.domain.context.DefaultCompactionStrategy;
-import io.github.kongweiguang.ja.agent.domain.context.DefaultTokenEstimator;
-import io.github.kongweiguang.ja.agent.domain.context.ModelSummaryGenerator;
-import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
-import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
-import io.github.kongweiguang.ja.agent.domain.run.RunState;
-import io.github.kongweiguang.ja.agent.infrastructure.store.InMemorySessionStore;
-import io.github.kongweiguang.ja.agent.infrastructure.store.JsonlSessionStore;
-import io.github.kongweiguang.ja.agent.support.AgentTestSupport;
-import io.github.kongweiguang.ja.agent.support.ScriptedMockProvider;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -46,7 +60,6 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -54,99 +67,121 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * Verifies tree/cas storage semantics, JSONL replay, and append-only safe compaction.
+ * Verifies Ja 1.0 tree/CAS storage semantics, JSONL replay, and append-only safe compaction.
  *
  * @author kongweiguang
  */
 class SessionTreeAndCompactionTest {
     private static final Instant NOW = Instant.parse("2026-01-01T00:00:00Z");
+    private static final Instant LEASE_UNTIL = NOW.plusSeconds(300L);
+    private static final ModelRef MODEL = ModelRef.mock("test-model");
 
     /** Verifies facade branch switches, stable history, CAS conflicts, and operation-key idempotency. */
     @Test
     void inMemoryTreeBranchesWithoutCopyAndRejectsStaleVersions() {
         InMemorySessionStore store = new InMemorySessionStore();
         try (AgentRuntime runtime = AgentTestSupport.runtime(new ScriptedMockProvider())
-                .sessionStore(store)
+                .store(store)
                 .build()) {
             SessionKey key = SessionKey.of("s");
             AgentSession session = runtime.openSession(key);
-            SessionSnapshot first = store.appendEntries(
-                    key, 0, null, List.of(entry("e1", null, 1, UserMessage.text("one"))));
-            SessionSnapshot second = store.appendEntries(
-                    key, first.version(), "e1", List.of(entry("e2", "e1", 2, UserMessage.text("two"))));
-            session.branch("e1");
-            SessionSnapshot branched = store.appendEntries(
-                    key,
-                    second.version() + 1,
-                    "e1",
-                    List.of(entry("e3", "e1", 4, UserMessage.text("three"))));
+            ExecutionFence fence1 = new ExecutionFence("owner-1", 1L, LEASE_UNTIL);
+            RunKey run1 = RunKey.of(key, "run-1");
 
-            assertEquals(List.of("e1", "e3"), ids(session.tree().activePath()));
-            assertEquals(3, session.tree().allEntries().size());
-            assertEquals(2, session.tree().branches().size());
-            session.branch("e2");
-            assertEquals(List.of("e1", "e2"), ids(session.tree().activePath()));
-            assertEquals(3, session.tree().allEntries().size());
-            assertEquals(List.of("e3"), ids(session.tree().childrenOf("e1").stream()
-                    .filter(entry -> entry.id().equals("e3"))
-                    .toList()));
+            CommitResult started = store.start(startCommand(
+                    key, 0L, null, run1, "op-1", "fp-1", fence1,
+                    entry(key.sessionId(), "e1", null, 1L, UserMessage.text("one"))));
+            CommitResult finished1 = store.commit(finishRun(
+                    run1, started.run().revision(), "e1", fence1,
+                    entry(key.sessionId(), "e2", "e1", 2L, UserMessage.text("two"))));
+
+            SessionSnapshot branchedTip = session.branch("e1");
+            assertEquals("e1", branchedTip.tipEntryId());
+
+            ExecutionFence fence2 = new ExecutionFence("owner-1", 2L, LEASE_UNTIL);
+            RunKey run2 = RunKey.of(key, "run-2");
+            CommitResult started2 = store.start(startCommand(
+                    key, branchedTip.version(), "e1", run2, "op-2", "fp-2", fence2,
+                    entry(key.sessionId(), "e3", "e1", branchedTip.version() + 1L, UserMessage.text("three"))));
+            CommitResult finished2 = store.commit(finishRun(
+                    run2, started2.run().revision(), "e3", fence2, null));
+
+            SessionTree tree = session.readTree();
+            assertEquals(List.of("e1", "e3"), ids(tree.activePath()));
+            assertEquals(3, tree.allEntries().size());
+            assertEquals(2, tree.branches().size());
+            assertEquals(List.of("e2", "e3"), ids(tree.childrenOf("e1")));
+
+            SessionSnapshot backToE2 = session.branch("e2");
+            assertEquals(List.of("e1", "e2"), ids(session.readTree().activePath()));
+            assertEquals(3, session.readTree().allEntries().size());
 
             SessionConflictException conflict = assertThrows(
                     SessionConflictException.class,
-                    () -> store.appendEntries(
-                            key,
-                            branched.version(),
-                            "e3",
-                            List.of(entry("stale", "e3", branched.version() + 1, UserMessage.text("stale")))));
+                    () -> store.branch(key, finished1.session().version(), "e1"));
             assertEquals("A0409", conflict.code());
 
-            store.recordRunOperation(key, "operation", "run-1");
-            store.recordRunOperation(key, "operation", "run-1");
-            assertEquals(Optional.of("run-1"), store.findRunIdByOperationKey(key, "operation"));
+            CommitResult replayed = store.start(startCommand(
+                    key, backToE2.version(), "e2", RunKey.of(key, "run-replay"), "op-1", "fp-1", fence2,
+                    entry(key.sessionId(), "e-dup", "e2", backToE2.version() + 1L, UserMessage.text("dup"))));
+            assertTrue(replayed.idempotentReplay());
+            assertEquals("run-1", replayed.run().runId());
+
             assertThrows(
                     SessionConflictException.class,
-                    () -> store.recordRunOperation(key, "operation", "run-2"));
-            assertEquals(Optional.of("run-1"), store.findRunIdByOperationKey(key, "operation"));
+                    () -> store.start(startCommand(
+                            key, backToE2.version(), "e2", RunKey.of(key, "run-conflict"), "op-1", "fp-other",
+                            fence2,
+                            entry(key.sessionId(), "e-bad", "e2", backToE2.version() + 1L, UserMessage.text("bad")))));
             assertEquals(1, store.listSessions("default", "default", 10, 0).size());
+            assertEquals(RunState.COMPLETED, finished2.run().state());
         }
     }
 
-    /** Verifies a fresh JSONL store restores entries, branches, tip, version, and operation keys. */
+    /** Verifies a fresh JSONL store restores entries, branches, tip, version, and idempotent operations. */
     @Test
     void jsonlStoreRestoresCompleteTreeAfterRestart(@TempDir Path directory) throws Exception {
         JsonlSessionStore store = new JsonlSessionStore(directory);
         SessionKey key = new SessionKey("tenant", "user", "session/一");
-        store.createSession(key, "title", Map.of("key", "value"));
-        SessionSnapshot first = store.appendEntries(
-                key, 0, null, List.of(entry(key.sessionId(), "e1", null, 1, UserMessage.text("one"))));
-        SessionSnapshot second = store.appendEntries(
-                key,
-                first.version(),
-                "e1",
-                List.of(entry(key.sessionId(), "e2", "e1", 2, UserMessage.text("two"))));
-        store.switchTip(key, second.version(), "e1");
-        SessionSnapshot tip = store.appendEntries(
-                key,
-                second.version() + 1,
-                "e1",
-                List.of(entry(key.sessionId(), "e3", "e1", 4, UserMessage.text("three"))));
-        store.recordRunOperation(key, "operation", "run-1");
+        store.create(key, "title", Map.of("key", "value"));
+        ExecutionFence fence1 = new ExecutionFence("owner-1", 1L, LEASE_UNTIL);
+        RunKey run1 = RunKey.of(key, "run-1");
+
+        CommitResult started = store.start(startCommand(
+                key, 0L, null, run1, "operation", "fp-1", fence1,
+                entry(key.sessionId(), "e1", null, 1L, UserMessage.text("one"))));
+        CommitResult finished1 = store.commit(finishRun(
+                run1, started.run().revision(), "e1", fence1,
+                entry(key.sessionId(), "e2", "e1", 2L, UserMessage.text("two"))));
+        SessionSnapshot branched = store.branch(key, finished1.session().version(), "e1");
+
+        ExecutionFence fence2 = new ExecutionFence("owner-1", 2L, LEASE_UNTIL);
+        RunKey run2 = RunKey.of(key, "run-2");
+        CommitResult started2 = store.start(startCommand(
+                key, branched.version(), "e1", run2, "operation-2", "fp-2", fence2,
+                entry(key.sessionId(), "e3", "e1", branched.version() + 1L, UserMessage.text("three"))));
+        CommitResult finished2 = store.commit(finishRun(
+                run2, started2.run().revision(), "e3", fence2, null));
 
         JsonlSessionStore restored = new JsonlSessionStore(directory);
-        SessionSnapshot restoredTip = restored.findSession(key).orElseThrow();
-        assertEquals(tip, restoredTip);
-        assertEquals(store.loadEntries(key), restored.loadEntries(key));
-        assertEquals(
-                List.of("e1", "e3"),
-                ids(new SessionTree(restoredTip, restored.loadEntries(key)).activePath()));
-        assertEquals(
-                Optional.of("run-1"),
-                restored.findRunIdByOperationKey(key, "operation"));
+        SessionSnapshot restoredTip = restored.find(key).orElseThrow();
+        assertEquals(finished2.session(), restoredTip);
+        SessionTree restoredTree = restored.readTree(key);
+        assertEquals(store.readTree(key).allEntries(), restoredTree.allEntries());
+        assertEquals(List.of("e1", "e3"), ids(restoredTree.activePath()));
+        assertTrue(restored.findRun(run1).isPresent());
         assertEquals(1, restored.listSessions("tenant", "user", 10, 0).size());
         assertTrue(restored.listSessions("other", "user", 10, 0).isEmpty());
+
+        CommitResult replayed = restored.start(startCommand(
+                key, restoredTip.version(), "e3", RunKey.of(key, "run-replay"), "operation", "fp-1", fence2,
+                entry(key.sessionId(), "e-dup", "e3", restoredTip.version() + 1L, UserMessage.text("dup"))));
+        assertTrue(replayed.idempotentReplay());
+        assertEquals("run-1", replayed.run().runId());
+
         assertThrows(
                 SessionConflictException.class,
-                () -> restored.appendEntries(key, 0, null, List.of()));
+                () -> restored.branch(key, 0L, "e1"));
         try (var files = Files.list(directory)) {
             assertTrue(files.noneMatch(path -> path.getFileName().toString().endsWith(".tmp")));
         }
@@ -156,19 +191,20 @@ class SessionTreeAndCompactionTest {
     @Test
     void jsonlFilenamesAreCaseInsensitiveSafe(@TempDir Path directory) {
         JsonlSessionStore store = new JsonlSessionStore(directory);
-        store.createSession(SessionKey.of("a"), "lower", Map.of());
-        store.createSession(SessionKey.of("A"), "upper", Map.of());
+        store.create(SessionKey.of("a"), "lower", Map.of());
+        store.create(SessionKey.of("A"), "upper", Map.of());
 
         assertEquals(2, store.listSessions("default", "default", 10, 0).size());
-        assertEquals("lower", store.findSession(SessionKey.of("a")).orElseThrow().title());
-        assertEquals("upper", store.findSession(SessionKey.of("A")).orElseThrow().title());
+        assertEquals("lower", store.find(SessionKey.of("a")).orElseThrow().title());
+        assertEquals("upper", store.find(SessionKey.of("A")).orElseThrow().title());
     }
 
-    /** Verifies two concurrent writers cannot both win the same JSONL compare-and-set append. */
+    /** Verifies two concurrent start commands cannot both win the same JSONL compare-and-set version. */
     @Test
-    void jsonlConcurrentAppendHasSingleCasWinner(@TempDir Path directory) throws Exception {
+    void jsonlConcurrentStartHasSingleCasWinner(@TempDir Path directory) throws Exception {
         JsonlSessionStore store = new JsonlSessionStore(directory);
-        store.createSession(SessionKey.of("s"), "title", Map.of());
+        SessionKey key = SessionKey.of("s");
+        store.create(key, "title", Map.of());
         CountDownLatch ready = new CountDownLatch(2);
         CountDownLatch start = new CountDownLatch(1);
         CountDownLatch done = new CountDownLatch(2);
@@ -177,20 +213,21 @@ class SessionTreeAndCompactionTest {
         AtomicInteger failures = new AtomicInteger();
         for (int index = 0; index < 2; index++) {
             String entryId = "e" + index;
+            String runId = "run-" + index;
+            String opKey = "op-" + index;
             Thread.startVirtualThread(() -> {
                 ready.countDown();
                 try {
                     start.await();
-                    store.appendEntries(
-                            SessionKey.of("s"),
-                            0,
-                            null,
-                            List.of(entry(entryId, null, 1, UserMessage.text(entryId))));
+                    store.start(startCommand(
+                            key, 0L, null, RunKey.of(key, runId), opKey, "fp-" + runId,
+                            new ExecutionFence("owner-" + runId, 1L, LEASE_UNTIL),
+                            entry(key.sessionId(), entryId, null, 1L, UserMessage.text(entryId))));
                     successes.incrementAndGet();
                 } catch (InterruptedException error) {
                     Thread.currentThread().interrupt();
                     failures.incrementAndGet();
-                } catch (SessionConflictException error) {
+                } catch (SessionConflictException | SessionBusyException error) {
                     conflicts.incrementAndGet();
                 } catch (Throwable error) {
                     failures.incrementAndGet();
@@ -206,7 +243,7 @@ class SessionTreeAndCompactionTest {
         assertEquals(0, failures.get());
         assertEquals(1, successes.get());
         assertEquals(1, conflicts.get());
-        assertEquals(1, store.loadEntries(SessionKey.of("s")).size());
+        assertEquals(1, store.readTree(key).allEntries().size());
     }
 
     /** Verifies compaction skips an unsafe user boundary and appends rather than rewriting old entries. */
@@ -223,20 +260,26 @@ class SessionTreeAndCompactionTest {
         SessionEntry e9 = entry("e9", "e8", 9, assistant("answer-2"));
         List<SessionEntry> entries = List.of(e1, e2, e3, e4, e5, e6, e7, e8, e9);
         SessionSnapshot snapshot = new SessionSnapshot(
-                SessionKey.of("s"), 9, "e9", "title", Map.of(), NOW, NOW);
+                SessionKey.of("s"), 9, "e9", null, "title", Map.of(), NOW, NOW, null);
         SessionTree tree = new SessionTree(snapshot, entries);
 
-        Optional<CompactionPayload> payload = new DefaultCompactionStrategy()
-                .compactNow(tree, new ContextBudget(100, 10, 0.80, 3));
+        CompactionOutcome outcome = new DefaultCompactionStrategy().compact(
+                tree,
+                ContextPolicy.fromBudget(new ContextBudget(100, 10, 0.80, 3)),
+                CompactionRequest.manual(),
+                0L,
+                1_000L,
+                EstimateSource.HEURISTIC,
+                CancellationToken.none());
 
-        assertTrue(payload.isPresent());
-        assertEquals("e6", payload.get().firstKeptEntryId());
+        assertEquals(CompactionStatus.APPLIED, outcome.status());
+        assertEquals("e6", outcome.payload().firstKeptEntryId());
         SessionEntry compaction = SessionEntry.compaction(
-                "e10", "s", "e9", 10, payload.get(), NOW.plusSeconds(10));
+                "e10", "s", "e9", 10, outcome.payload(), NOW.plusSeconds(10));
         List<SessionEntry> updatedEntries = new ArrayList<>(entries);
         updatedEntries.add(compaction);
         SessionTree updated = new SessionTree(
-                new SessionSnapshot(SessionKey.of("s"), 10, "e10", "title", Map.of(), NOW, NOW),
+                new SessionSnapshot(SessionKey.of("s"), 10, "e10", null, "title", Map.of(), NOW, NOW, null),
                 updatedEntries);
         List<Message> projected = new ContextProjection().project(updated);
 
@@ -258,7 +301,7 @@ class SessionTreeAndCompactionTest {
     void projectionClosesDanglingToolCall() {
         SessionEntry call = entry("e1", null, 1, assistant("call", toolCall("c1")));
         SessionTree tree = new SessionTree(
-                new SessionSnapshot(SessionKey.of("s"), 1, "e1", null, Map.of(), NOW, NOW),
+                new SessionSnapshot(SessionKey.of("s"), 1, "e1", null, null, Map.of(), NOW, NOW, null),
                 List.of(call));
 
         List<Message> projected = new ContextProjection().project(tree);
@@ -267,7 +310,7 @@ class SessionTreeAndCompactionTest {
         assertTrue(projected.get(1) instanceof ToolResultMessage result && result.isError());
     }
 
-    /** Verifies abort cancels a model-backed summary instead of waiting for its delayed response. */
+    /** Verifies abort cancels a model-backed summary running in-turn without committing compaction. */
     @Test
     void abortCancelsModelBackedCompaction() throws Exception {
         CountDownLatch summaryStarted = new CountDownLatch(1);
@@ -289,30 +332,94 @@ class SessionTreeAndCompactionTest {
         };
         InMemorySessionStore store = new InMemorySessionStore();
         ModelSummaryGenerator summaryGenerator = new ModelSummaryGenerator(
-                provider, ModelRef.mock("test-model"), ThinkingLevel.OFF);
+                provider, MODEL, ThinkingLevel.OFF);
         DefaultCompactionStrategy compaction = new DefaultCompactionStrategy(
                 new DefaultTokenEstimator(), summaryGenerator);
         try (AgentRuntime runtime = AgentTestSupport.runtime(provider)
-                .sessionStore(store)
-                .compaction(new ContextBudget(10, 1, 0.80, 1), compaction)
+                .store(store)
+                .enableAskUserTool(false)
+                .compaction(ContextPolicy.fromBudget(new ContextBudget(10, 1, 0.80, 1)), compaction)
                 .build()) {
             SessionKey key = SessionKey.of("s");
             AgentSession session = runtime.openSession(key);
-            store.appendEntries(key, 0, null, List.of(entry("e1", null, 1, UserMessage.text("old one"))));
-            store.appendEntries(key, 1, "e1", List.of(entry("e2", "e1", 2, assistant("old answer"))));
-            store.appendEntries(key, 2, "e2", List.of(entry("e3", "e2", 3, UserMessage.text("recent one"))));
-            store.appendEntries(key, 3, "e3", List.of(entry("e4", "e3", 4, assistant("recent answer"))));
-            AgentRun run = session.prompt("new");
+            ExecutionFence fence = new ExecutionFence("seed-owner", 1L, LEASE_UNTIL);
+            RunKey seedRun = RunKey.of(key, "seed-run");
+            CommitResult started = store.start(startCommand(
+                    key, 0L, null, seedRun, "seed-op", "seed-fp", fence,
+                    entry("e1", null, 1, UserMessage.text("old one"))));
+            CommitResult c1 = store.commit(commitModel(
+                    seedRun, started.run().revision(), "e1", fence,
+                    entry("e2", "e1", 2, assistant("old answer"))));
+            CommitResult c2 = store.commit(commitModel(
+                    seedRun, c1.run().revision(), "e2", fence,
+                    entry("e3", "e2", 3, UserMessage.text("recent one"))));
+            store.commit(finishRun(
+                    seedRun, c2.run().revision(), "e3", fence,
+                    entry("e4", "e3", 4, assistant("recent answer"))));
+
+            AgentRun<String> run = session.prompt("new");
             assertTrue(summaryStarted.await(5, TimeUnit.SECONDS));
-            assertEquals(RunState.COMPACTING, run.state());
+            assertEquals(RunState.RUNNING, run.state());
 
             run.abort("stop summary");
-            AgentResult result = run.result().toCompletableFuture().get(2, TimeUnit.SECONDS);
+            AgentResult<String> result = run.result().toCompletableFuture().get(2, TimeUnit.SECONDS);
 
             assertEquals(RunState.CANCELLED, result.state());
-            assertTrue(session.tree().allEntries().stream()
+            assertTrue(session.readTree().allEntries().stream()
                     .noneMatch(entry -> entry.type() == EntryType.COMPACTION));
         }
+    }
+
+    /** Creates a minimal StartRunCommand appending one initial entry. */
+    private static StartRunCommand startCommand(
+            SessionKey key,
+            long expectedVersion,
+            String expectedTip,
+            RunKey runKey,
+            String operationKey,
+            String fingerprint,
+            ExecutionFence fence,
+            SessionEntry initialEntry) {
+        RunProfileSnapshot profile = RunProfileSnapshot.fromProfile(
+                RunProfile.defaults("default", MODEL), "1.0", "fp-profile", key);
+        StoredRun run = new StoredRun(
+                runKey, RunState.RUNNING, ExecutionPhase.CALL_MODEL, 0L, fence,
+                initialEntry.id(), null, profile, RunAccounting.ZERO,
+                null, null, null, null, 0, null, null, null, NOW, NOW, null);
+        RunCheckpoint checkpoint = new RunCheckpoint(
+                runKey, 0L, ExecutionPhase.CALL_MODEL, 0, expectedTip, null, null,
+                profile, TurnSnapshot.initial(0), RunAccounting.ZERO, OutputProgress.none(), PendingQueues.empty());
+        return new StartRunCommand(
+                key, expectedVersion, expectedTip, EntryBatch.single(initialEntry),
+                run, checkpoint, operationKey, fingerprint, fence, List.of());
+    }
+
+    /** Creates a CommitModelResponse appending one assistant entry while staying in RUNNING. */
+    private static RunCommit.CommitModelResponse commitModel(
+            RunKey runKey, long expectedRevision, String expectedTip, ExecutionFence fence, SessionEntry nextEntry) {
+        RunProfileSnapshot profile = RunProfileSnapshot.fromProfile(
+                RunProfile.defaults("default", MODEL), "1.0", "fp-profile", runKey.sessionKey());
+        RunCheckpoint checkpoint = new RunCheckpoint(
+                runKey, expectedRevision + 1L, ExecutionPhase.FINALIZE_TURN, 0, nextEntry.id(), null, null,
+                profile, TurnSnapshot.initial(0), RunAccounting.ZERO, OutputProgress.none(), PendingQueues.empty());
+        return new RunCommit.CommitModelResponse(
+                runKey, expectedRevision, expectedTip, fence, EntryBatch.single(nextEntry),
+                RunState.RUNNING, ExecutionPhase.FINALIZE_TURN, checkpoint, RunAccounting.ZERO, List.of());
+    }
+
+    /** Creates a FinishRun commit completing the run and releasing the session write slot. */
+    private static RunCommit.FinishRun finishRun(
+            RunKey runKey, long expectedRevision, String expectedTip, ExecutionFence fence, SessionEntry finalEntry) {
+        RunProfileSnapshot profile = RunProfileSnapshot.fromProfile(
+                RunProfile.defaults("default", MODEL), "1.0", "fp-profile", runKey.sessionKey());
+        EntryBatch batch = finalEntry == null ? EntryBatch.of(List.of()) : EntryBatch.single(finalEntry);
+        String finalId = finalEntry == null ? expectedTip : finalEntry.id();
+        StoredRun terminal = new StoredRun(
+                runKey, RunState.COMPLETED, ExecutionPhase.FINALIZE_RUN, expectedRevision + 1L, fence,
+                expectedTip, finalId, profile, RunAccounting.ZERO,
+                null, null, null, null, 0, null, null, null, NOW, NOW, NOW);
+        return new RunCommit.FinishRun(
+                runKey, expectedRevision, expectedTip, fence, batch, terminal, null, null, null, List.of());
     }
 
     /** Creates a deterministic message entry in session {@code s}. */

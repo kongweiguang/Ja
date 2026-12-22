@@ -3,7 +3,7 @@ package io.github.kongweiguang.ja.observability.application;
 
 import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
 import io.github.kongweiguang.ja.ai.domain.stream.EventSubscriber;
 import io.github.kongweiguang.ja.observability.JaObservabilityOptions;
 import io.github.kongweiguang.ja.observability.infrastructure.MicrometerAgentMetrics;
@@ -19,6 +19,9 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Non-invasive middleware that supplies one isolated {@link RunEventSubscriber} per observed run.
+ *
+ * <p>This class intentionally contains zero OpenTelemetry API references so Micrometer-only
+ * deployments load cleanly without {@code opentelemetry-api} on the runtime classpath.
  *
  * @author kongweiguang
  */
@@ -64,7 +67,7 @@ public final class ObservabilityMiddleware implements AgentMiddleware {
      * runs, so separate runs can never share gauge transitions or timing state.
      */
     @Override
-    public Optional<EventSubscriber<AgentEvent>> observeRun(SessionKey key, String runId) {
+    public Optional<EventSubscriber<AgentEvent>> observeRun(RunKey runKey) {
         try {
             return Optional.of(new RunEventSubscriber(metrics, observations, nanoClock, wallClock));
         } catch (Throwable failure) {
@@ -83,7 +86,7 @@ public final class ObservabilityMiddleware implements AgentMiddleware {
         }
     }
 
-    /** Returns the current waiting-for-approval run count tracked by the middleware gauges. */
+    /** Returns the current waiting-on-suspension run count tracked by the middleware gauges. */
     public long waitingRuns() {
         try {
             return metrics.waitingRuns();

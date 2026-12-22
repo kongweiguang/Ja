@@ -1,9 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.application.subrun;
 
-import io.github.kongweiguang.ja.agent.application.AgentRuntime;
+import io.github.kongweiguang.ja.agent.application.SubRunExecutor;
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
+import io.github.kongweiguang.ja.agent.domain.session.RunExecutionStore;
+import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
 import io.github.kongweiguang.ja.agent.domain.subrun.ChildRunResult;
 import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
+import io.github.kongweiguang.ja.agent.domain.tool.ReplayPolicy;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolFlags;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
@@ -11,7 +15,6 @@ import io.github.kongweiguang.ja.agent.domain.tool.ToolUpdateSink;
 import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.json.JsonString;
-import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.domain.model.ToolDefinition;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import java.util.Objects;
@@ -20,33 +23,40 @@ import java.util.Set;
 import java.util.concurrent.CompletionStage;
 
 /**
- * Built-in polling tool which reads bounded subtask state and final summary strictly from the
- * current parent session and run scope.
+ * Built-in read-only polling tool returning a child run's durable state, bounded summary,
+ * structured value, usage, and error strictly within the caller's parent {@link RunKey} scope.
  *
  * @author kongweiguang
  */
 public final class GetSubtaskResultTool implements AgentTool {
     /** Model-facing tool name. */
     public static final String TOOL_NAME = "get_subtask_result";
-    private static final int MAX_SUMMARY_CHARS = 8_000;
     private static final Set<String> ALLOWED_FIELDS = Set.of("childSessionId", "childRunId");
     private static final ToolDefinition DEFINITION = new ToolDefinition(
             TOOL_NAME,
-            "Read the current state, bounded final summary, turn count, and error of a subtask "
-                    + "spawned by the current parent run.",
+            "Read the current state, bounded final summary, structured output, token usage, and "
+                    + "error of a subtask spawned by the current parent run.",
             getSubtaskSchema());
     private static final ToolFlags FLAGS = ToolFlags.builder()
             .readOnly(true)
             .concurrencySafe(true)
             .evictable(false)
             .prunable(false)
+            .replayPolicy(ReplayPolicy.SAFE)
             .build();
 
-    private final AgentRuntime runtime;
+    private final SubRunExecutor executor;
+    private final RunExecutionStore runStore;
 
-    /** Creates the tool bound to one runtime; access scope comes from the parent tool call context. */
-    public GetSubtaskResultTool(AgentRuntime runtime) {
-        this.runtime = Objects.requireNonNull(runtime, "runtime");
+    /**
+     * Creates the lookup tool bound to the sub-run executor and durable run store.
+     *
+     * @param executor sub-run application service
+     * @param runStore durable run store used to resolve {@code childRunId} within the parent scope
+     */
+    public GetSubtaskResultTool(SubRunExecutor executor, RunExecutionStore runStore) {
+        this.executor = Objects.requireNonNull(executor, "executor");
+        this.runStore = Objects.requireNonNull(runStore, "runStore");
     }
 
     @Override
@@ -72,38 +82,56 @@ public final class GetSubtaskResultTool implements AgentTool {
             return SubRunToolSupport.error(
                     "Invalid get_subtask_result arguments: unsupported field '" + unknown + "'");
         }
-        String childSessionId =
-                SubRunToolSupport.requiredNonBlankString(arguments, "childSessionId");
-        if (childSessionId == null) {
-            return SubRunToolSupport.error(
-                    "Invalid get_subtask_result arguments: 'childSessionId' must be a non-blank string");
-        }
         String childRunId = SubRunToolSupport.requiredNonBlankString(arguments, "childRunId");
         if (childRunId == null) {
             return SubRunToolSupport.error(
                     "Invalid get_subtask_result arguments: 'childRunId' must be a non-blank string");
         }
+        String childSessionId = null;
+        if (arguments.containsKey("childSessionId")) {
+            childSessionId = SubRunToolSupport.requiredNonBlankString(arguments, "childSessionId");
+            if (childSessionId == null) {
+                return SubRunToolSupport.error(
+                        "Invalid get_subtask_result arguments: 'childSessionId' must be a non-blank string");
+            }
+        }
         try {
-            Optional<ChildRunResult> found = runtime.subRunExecutor().findChildResult(
-                    context.sessionKey(),
-                    context.runId(),
-                    childSessionId,
-                    childRunId);
+            RunKey parentRun = context.runKey();
+            RunKey childRunKey;
+            if (childSessionId != null) {
+                SessionKey childSessionKey = new SessionKey(
+                        parentRun.tenantId(), parentRun.userId(), childSessionId);
+                childRunKey = RunKey.of(childSessionKey, childRunId);
+            } else {
+                Optional<RunKey> resolved =
+                        SubRunToolSupport.resolveOwnedChild(runStore, parentRun, childRunId);
+                if (resolved.isEmpty()) {
+                    return SubRunToolSupport.error(
+                            "Subtask result not found for the current parent run");
+                }
+                childRunKey = resolved.get();
+            }
+            Optional<ChildRunResult<?>> found = executor.getChildResult(parentRun, childRunKey);
             if (found.isEmpty()) {
                 return SubRunToolSupport.error(
                         "Subtask result not found for the current parent run");
             }
-            ChildRunResult result = found.get();
+            ChildRunResult<?> result = found.get();
             JsonObject.Builder payload = JsonObject.builder()
-                    .put("childSessionId", result.childSessionKey().sessionId())
-                    .put("childRunId", result.childRunId())
-                    .put("state", result.state().name())
-                    .put("summary", boundedSummary(result))
-                    .put("turns", result.turns());
-            if (result.errorMessage() == null) {
+                    .put("childSessionId", result.childRunKey().sessionId())
+                    .put("childRunId", result.childRunKey().runId())
+                    .put("state", result.terminalState().name())
+                    .put("summary", SubRunToolSupport.boundSummary(result.summaryText()))
+                    .put("totalTokens", result.usage().totalTokens());
+            if (result.value() instanceof JsonObject structured) {
+                payload.put("structuredValue", structured);
+            } else {
+                payload.putNull("structuredValue");
+            }
+            if (result.failure() == null) {
                 payload.putNull("errorMessage");
             } else {
-                payload.put("errorMessage", result.errorMessage());
+                payload.put("errorMessage", SubRunToolSupport.safeMessage(result.failure()));
             }
             return SubRunToolSupport.text(SubRunToolSupport.json(payload.build()));
         } catch (RuntimeException error) {
@@ -112,27 +140,22 @@ public final class GetSubtaskResultTool implements AgentTool {
         }
     }
 
-    /** Extracts only visible assistant text and enforces the 8000-character public summary bound. */
-    private static String boundedSummary(ChildRunResult result) {
-        AssistantMessage finalMessage = result.finalMessage();
-        String summary = finalMessage == null ? "" : finalMessage.text();
-        if (summary.length() <= MAX_SUMMARY_CHARS) {
-            return summary;
-        }
-        return summary.substring(0, MAX_SUMMARY_CHARS - 3) + "...";
-    }
-
-    /** Builds the minimal lookup schema containing only server-validated child identities. */
+    /** Builds the minimal lookup schema with required {@code childRunId} and optional {@code childSessionId}. */
     private static JsonObject getSubtaskSchema() {
         JsonObject properties = JsonObject.builder()
-                .put("childSessionId", JsonObject.builder().put("type", "string").build())
-                .put("childRunId", JsonObject.builder().put("type", "string").build())
+                .put("childSessionId", JsonObject.builder()
+                        .put("type", "string")
+                        .put("minLength", 1)
+                        .build())
+                .put("childRunId", JsonObject.builder()
+                        .put("type", "string")
+                        .put("minLength", 1)
+                        .build())
                 .build();
         return JsonObject.builder()
                 .put("type", "object")
                 .put("properties", properties)
-                .put("required", JsonArray.of(
-                        new JsonString("childSessionId"), new JsonString("childRunId")))
+                .put("required", JsonArray.of(new JsonString("childRunId")))
                 .put("additionalProperties", false)
                 .build();
     }

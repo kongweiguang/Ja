@@ -1,25 +1,34 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.observability.application;
 
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalRequest;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalView;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionOutcome;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionStatus;
 import io.github.kongweiguang.ja.agent.domain.context.ContextUsage;
 import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
+import io.github.kongweiguang.ja.agent.domain.governance.MoneyAmount;
+import io.github.kongweiguang.ja.agent.domain.governance.RunAccounting;
 import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
 import io.github.kongweiguang.ja.agent.domain.session.CompactionDetails;
 import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
+import io.github.kongweiguang.ja.agent.domain.suspension.ApprovalRequest;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionBatch;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionItem;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionKind;
+import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.ai.domain.stream.EventSubscriber;
 import io.github.kongweiguang.ja.ai.domain.stream.SequencedEvent;
 import io.github.kongweiguang.ja.observability.infrastructure.MicrometerAgentMetrics;
 import io.github.kongweiguang.ja.observability.infrastructure.MicrometerAgentObservation;
+import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
@@ -28,12 +37,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Per-run lifecycle subscriber translating {@link AgentEvent} values into low-cardinality metrics
- * and explicit-parent Observation spans.
+ * Per-run lifecycle subscriber translating all 27 Ja 1.0 {@link AgentEvent} types into
+ * low-cardinality metrics and explicit-parent Observation spans.
  *
  * <p>The subscriber owns an atomic per-run state machine ({@code INIT -> ACTIVE <-> WAITING ->
  * TERMINAL}). Gauge adjustments happen only on successful compare-and-set transitions, so duplicate,
  * late, or terminal callbacks can never decrement the same run twice or drive a gauge negative.
+ * Every callback traps {@link Throwable} so observability faults never disrupt runtime execution.
  *
  * @author kongweiguang
  */
@@ -95,14 +105,16 @@ public final class RunEventSubscriber implements EventSubscriber<AgentEvent>, Au
     private final AtomicReference<LifecycleState> state =
             new AtomicReference<>(LifecycleState.INIT);
     private final Object timingLock = new Object();
+    private final Object costLock = new Object();
 
     private ActiveTiming runTiming = ActiveTiming.paused();
     private final Map<Integer, ActiveTiming> turnTimings = new HashMap<>();
+    private MoneyAmount lastEstimatedCost;
 
     private final ConcurrentHashMap<String, ToolStart> toolStarts = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, PendingModelCall> modelCalls =
             new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, Instant> approvalCreatedAt =
+    private final ConcurrentHashMap<String, Instant> suspensionCreatedAt =
             new ConcurrentHashMap<>();
 
     /**
@@ -144,45 +156,44 @@ public final class RunEventSubscriber implements EventSubscriber<AgentEvent>, Au
             if (sequenced == null || sequenced.event() == null) {
                 return;
             }
-            AgentEvent event = sequenced.event();
-            if (event instanceof AgentEvent.RunStarted) {
-                handleRunStarted();
-            } else if (event instanceof AgentEvent.RunCompleted completed) {
-                handleRunCompleted(completed);
-            } else if (event instanceof AgentEvent.RunFailed failed) {
-                handleRunFailed(failed);
-            } else if (event instanceof AgentEvent.RunSuspended) {
-                handleRunSuspended();
-            } else if (event instanceof AgentEvent.RunResumed) {
-                handleRunResumed();
-            } else if (event instanceof AgentEvent.TurnStarted started) {
-                handleTurnStarted(started.turnIndex());
-            } else if (event instanceof AgentEvent.TurnEnd ended) {
-                handleTurnEnded(ended.turnIndex());
-            } else if (event instanceof AgentEvent.ModelCallStarted started) {
-                handleModelCallStarted(started);
-            } else if (event instanceof AgentEvent.ModelCallEnded ended) {
-                handleModelCallEnded(ended);
-            } else if (event instanceof AgentEvent.ToolExecutionStart started) {
-                handleToolStarted(started);
-            } else if (event instanceof AgentEvent.ToolExecutionEnd ended) {
-                handleToolEnded(ended);
-            } else if (event instanceof AgentEvent.ApprovalRequested requested) {
-                handleApprovalRequested(requested);
-            } else if (event instanceof AgentEvent.ApprovalResolved resolved) {
-                handleApprovalResolved(resolved);
-            } else if (event instanceof AgentEvent.ContextUsageUpdated updated) {
-                handleContextUsageUpdated(updated);
-            } else if (event instanceof AgentEvent.ContextCompactionStarted started) {
-                handleContextCompactionStarted(started);
-            } else if (event instanceof AgentEvent.ContextCompacted compacted) {
-                handleContextCompacted(compacted);
-            } else if (event instanceof AgentEvent.ContextCompactionFailed failed) {
-                handleContextCompactionFailed(failed);
-            } else if (event instanceof AgentEvent.OutputCorrectionRequested correction) {
-                handleOutputCorrection(correction);
-            } else if (event instanceof AgentEvent.SubRunEnded ended) {
-                handleSubRunEnded(ended);
+            switch (sequenced.event()) {
+                case AgentEvent.RunStarted ignored -> handleRunStarted();
+                case AgentEvent.TurnStarted started -> handleTurnStarted(started.turnIndex());
+                case AgentEvent.ModelCallStarted started -> handleModelCallStarted(started);
+                case AgentEvent.ModelCallEnded ended -> handleModelCallEnded(ended);
+                case AgentEvent.MessageStart ignored -> {
+                }
+                case AgentEvent.MessageDelta ignored -> {
+                }
+                case AgentEvent.MessageEnd ignored -> {
+                }
+                case AgentEvent.DraftReset reset -> handleDraftReset(reset);
+                case AgentEvent.ToolExecutionStart started -> handleToolStarted(started);
+                case AgentEvent.ToolExecutionUpdate ignored -> {
+                }
+                case AgentEvent.ToolExecutionEnd ended -> handleToolEnded(ended);
+                case AgentEvent.ToolOutcomeUnknown unknown -> handleToolOutcomeUnknown(unknown);
+                case AgentEvent.ToolOutcomeResolved resolved -> handleToolOutcomeResolved(resolved);
+                case AgentEvent.ContextUsageUpdated updated -> handleContextUsageUpdated(updated);
+                case AgentEvent.ContextCompactionStarted started ->
+                        handleContextCompactionStarted(started);
+                case AgentEvent.ContextCompactionEnded ended ->
+                        handleContextCompactionEnded(ended);
+                case AgentEvent.SuspensionOpened opened -> handleSuspensionOpened(opened);
+                case AgentEvent.SuspensionItemResolved resolved ->
+                        handleSuspensionItemResolved(resolved);
+                case AgentEvent.RunSuspended ignored -> handleRunSuspended();
+                case AgentEvent.RunResumed ignored -> handleRunResumed();
+                case AgentEvent.BudgetUpdated updated -> handleBudgetUpdated(updated);
+                case AgentEvent.LoopGuardTriggered triggered -> handleLoopGuardTriggered(triggered);
+                case AgentEvent.OutputCorrectionRequested correction ->
+                        handleOutputCorrection(correction);
+                case AgentEvent.SubRunEnded ended -> handleSubRunEnded(ended);
+                case AgentEvent.TurnEnd ended -> handleTurnEnded(ended.turnIndex());
+                case AgentEvent.RunCompleted completed -> handleRunCompleted(completed);
+                case AgentEvent.RunFailed failed -> handleRunFailed(failed);
+                default -> {
+                }
             }
         } catch (Throwable failure) {
             LOGGER.debug("Failed to process Ja observability event", failure);
@@ -313,7 +324,7 @@ public final class RunEventSubscriber implements EventSubscriber<AgentEvent>, Au
 
     /** Completes a run using the terminal state carried by its result. */
     private void handleRunCompleted(AgentEvent.RunCompleted completed) {
-        AgentResult result = completed.result();
+        AgentResult<?> result = completed.result();
         String outcome;
         if (result == null) {
             outcome = "success";
@@ -377,38 +388,56 @@ public final class RunEventSubscriber implements EventSubscriber<AgentEvent>, Au
         }
     }
 
-    /** Stores model call route identity and opens its child observation. */
+    /** Stores model call route identity keyed by {@code attemptId} and opens its observation. */
     private void handleModelCallStarted(AgentEvent.ModelCallStarted started) {
         if (state.get() == LifecycleState.TERMINAL) {
             return;
         }
-        String key = modelKey(started.turnIndex(), started.attempt());
-        modelCalls.put(
-                key,
-                new PendingModelCall(started.provider(), started.api(), started.model()));
+        ModelRef model = started.model();
+        String key = started.attemptId();
+        modelCalls.put(key, new PendingModelCall(model.provider(), model.api(), model.model()));
         if (observationSession != null) {
-            observationSession.onModelStarted(
-                    key, started.provider(), started.api(), started.model());
+            observationSession.onModelStarted(key, model.provider(), model.api(), model.model());
         }
     }
 
     /**
-     * Records model call metrics and six independent token counters, then closes its observation.
-     * If the start event is missing, low-cardinality route tags fall back to {@code other}.
+     * Records model call metrics and six independent token counters, then closes its observation
+     * with OTel {@code gen_ai.*} finish reason and span-only usage attributes.
      */
     private void handleModelCallEnded(AgentEvent.ModelCallEnded ended) {
         if (state.get() == LifecycleState.TERMINAL) {
             return;
         }
-        String key = modelKey(ended.turnIndex(), ended.attempt());
+        String key = ended.attemptId();
         PendingModelCall pending = modelCalls.remove(key);
-        String provider = pending == null ? "other" : pending.provider();
-        String api = pending == null ? "other" : pending.api();
+        ModelRef model = ended.model();
+        String provider = model != null
+                ? model.provider()
+                : (pending == null ? "other" : pending.provider());
+        String api = model != null
+                ? model.api()
+                : (pending == null ? "other" : pending.api());
+        String outcome = deriveModelOutcome(ended);
         if (metrics != null) {
-            metrics.recordModelCall(provider, api, ended.outcome(), ended.duration(), ended.usage());
+            metrics.recordModelCall(provider, api, outcome, ended.duration(), ended.usage());
         }
         if (observationSession != null) {
-            observationSession.onModelEnded(key, ended.outcome());
+            observationSession.onModelEnded(key, outcome, ended.stopReason(), ended.usage());
+        }
+    }
+
+    /** Records a draft reset and closes any superseded open model attempt observation cleanly. */
+    private void handleDraftReset(AgentEvent.DraftReset reset) {
+        if (state.get() == LifecycleState.TERMINAL) {
+            return;
+        }
+        modelCalls.remove(reset.oldAttemptId());
+        if (observationSession != null) {
+            observationSession.onModelEnded(reset.oldAttemptId(), "cancelled", null, null);
+        }
+        if (metrics != null) {
+            metrics.recordDraftReset(reset.reason());
         }
     }
 
@@ -418,8 +447,7 @@ public final class RunEventSubscriber implements EventSubscriber<AgentEvent>, Au
             return;
         }
         long now = nanoClock.getAsLong();
-        toolStarts.putIfAbsent(
-                started.toolCallId(), new ToolStart(started.toolName(), now));
+        toolStarts.putIfAbsent(started.toolCallId(), new ToolStart(started.toolName(), now));
         if (observationSession != null) {
             observationSession.onToolStarted(started.toolCallId(), started.toolName());
         }
@@ -447,38 +475,71 @@ public final class RunEventSubscriber implements EventSubscriber<AgentEvent>, Au
         }
     }
 
-    /** Counts each newly requested approval and remembers its creation time for wait timing. */
-    private void handleApprovalRequested(AgentEvent.ApprovalRequested requested) {
+    /** Records an unknown tool outcome and closes any dangling open tool observation. */
+    private void handleToolOutcomeUnknown(AgentEvent.ToolOutcomeUnknown unknown) {
         if (state.get() == LifecycleState.TERMINAL) {
             return;
         }
-        for (ApprovalView view : requested.batch().approvals()) {
-            ApprovalRequest request = view.request();
-            Instant previous = approvalCreatedAt.putIfAbsent(
-                    request.approvalId(), request.createdAt());
-            if (previous == null && metrics != null) {
-                metrics.recordApprovalRequested(request.toolName());
-            }
+        toolStarts.remove(unknown.toolCallId());
+        if (metrics != null) {
+            metrics.recordToolOutcomeUnknown(unknown.toolName());
         }
         if (observationSession != null) {
-            observationSession.onApprovalRequested();
+            observationSession.onToolEnded(unknown.toolCallId(), "other");
         }
     }
 
-    /** Records approval decision counter and wait duration using the request creation time. */
-    private void handleApprovalResolved(AgentEvent.ApprovalResolved resolved) {
+    /** Records an operator resolution of a previously unknown tool outcome. */
+    private void handleToolOutcomeResolved(AgentEvent.ToolOutcomeResolved resolved) {
         if (state.get() == LifecycleState.TERMINAL) {
             return;
         }
-        ApprovalView view = resolved.approval();
-        ApprovalRequest request = view.request();
-        Instant created =
-                approvalCreatedAt.remove(request.approvalId());
-        if (created == null) {
-            created = request.createdAt();
+        if (metrics != null) {
+            metrics.recordToolOutcomeResolved(resolved.disposition());
         }
-        Instant resolvedAt = view.resolution() != null
-                ? view.resolution().decidedAt()
+    }
+
+    /** Counts each newly opened suspension item and remembers creation time for wait timing. */
+    private void handleSuspensionOpened(AgentEvent.SuspensionOpened opened) {
+        if (state.get() == LifecycleState.TERMINAL) {
+            return;
+        }
+        SuspensionBatch batch = opened.batch();
+        Instant createdAt = batch.createdAt();
+        SuspensionKind firstKind = null;
+        boolean mixedKinds = false;
+        for (SuspensionItem item : batch.items()) {
+            SuspensionKind kind = item.kind();
+            if (firstKind == null) {
+                firstKind = kind;
+            } else if (firstKind != kind) {
+                mixedKinds = true;
+            }
+            Instant previous = suspensionCreatedAt.putIfAbsent(item.itemId(), createdAt);
+            if (previous == null && metrics != null) {
+                String approvalTool = item.request() instanceof ApprovalRequest req
+                        ? req.toolName()
+                        : null;
+                metrics.recordSuspensionOpened(kind, approvalTool);
+            }
+        }
+        if (observationSession != null) {
+            String kindTag = mixedKinds
+                    ? "mixed"
+                    : (firstKind == null ? "other" : firstKind.name().toLowerCase(Locale.ROOT));
+            observationSession.onSuspensionOpened(kindTag);
+        }
+    }
+
+    /** Records suspension item resolution decision and wait duration using batch creation time. */
+    private void handleSuspensionItemResolved(AgentEvent.SuspensionItemResolved resolved) {
+        if (state.get() == LifecycleState.TERMINAL) {
+            return;
+        }
+        SuspensionItem item = resolved.item();
+        Instant created = suspensionCreatedAt.remove(item.itemId());
+        Instant resolvedAt = item.decidedAt() != null
+                ? item.decidedAt()
                 : Instant.now(wallClock);
         Duration wait = Duration.ZERO;
         if (created != null && resolvedAt != null) {
@@ -488,7 +549,52 @@ public final class RunEventSubscriber implements EventSubscriber<AgentEvent>, Au
             }
         }
         if (metrics != null) {
-            metrics.recordApprovalResolved(view, wait);
+            metrics.recordSuspensionItemResolved(item, wait);
+        }
+    }
+
+    /**
+     * Records budget updates and non-negative incremental estimated cost deltas so repeated
+     * cumulative {@link RunAccounting} snapshots never double-count spend.
+     */
+    private void handleBudgetUpdated(AgentEvent.BudgetUpdated updated) {
+        if (state.get() == LifecycleState.TERMINAL) {
+            return;
+        }
+        RunAccounting accounting = updated.accounting();
+        if (accounting == null || metrics == null) {
+            return;
+        }
+        MoneyAmount currentCost = accounting.estimatedCost();
+        String currency = null;
+        BigDecimal costDelta = null;
+        if (currentCost != null) {
+            currency = currentCost.currency();
+            synchronized (costLock) {
+                if (lastEstimatedCost == null || !currency.equals(lastEstimatedCost.currency())) {
+                    costDelta = currentCost.amount();
+                    lastEstimatedCost = currentCost;
+                } else {
+                    BigDecimal diff = currentCost.amount().subtract(lastEstimatedCost.amount());
+                    if (diff.signum() > 0) {
+                        costDelta = diff;
+                        lastEstimatedCost = currentCost;
+                    } else {
+                        costDelta = BigDecimal.ZERO;
+                    }
+                }
+            }
+        }
+        metrics.recordBudgetUpdated(accounting.unknownUsagePresent(), currency, costDelta);
+    }
+
+    /** Records one {@code LoopGuard} intervention using only its bounded action label. */
+    private void handleLoopGuardTriggered(AgentEvent.LoopGuardTriggered triggered) {
+        if (state.get() == LifecycleState.TERMINAL) {
+            return;
+        }
+        if (metrics != null) {
+            metrics.recordLoopGuardTriggered(triggered.action());
         }
     }
 
@@ -515,67 +621,54 @@ public final class RunEventSubscriber implements EventSubscriber<AgentEvent>, Au
     }
 
     /**
-     * Records an applied compaction boundary, tolerating legacy payloads whose {@code details} are
-     * absent by collapsing trigger and strategy to {@code unknown} and skipping the duration timer.
+     * Records compaction metrics and closes the compaction Observation for all four terminal
+     * statuses ({@code APPLIED}, {@code SKIPPED}, {@code FAILED}, {@code CANCELLED}).
+     *
+     * <p>Duration and consumed summary tokens are recorded on every status so skipped attempts with
+     * model summarization cost never leak tokens or leave observations open.
      */
-    private void handleContextCompacted(AgentEvent.ContextCompacted compacted) {
+    private void handleContextCompactionEnded(AgentEvent.ContextCompactionEnded ended) {
         if (state.get() == LifecycleState.TERMINAL) {
             return;
         }
-        CompactionPayload payload = compacted.compaction();
-        if (payload == null) {
-            return;
-        }
-        CompactionDetails details = payload.details();
-        String trigger = details == null ? null : details.trigger();
+        CompactionOutcome outcome = ended.outcome();
+        CompactionStatus status = outcome.status();
+        CompactionPayload payload = outcome.payload();
+        CompactionDetails details = payload == null ? null : payload.details();
+        String trigger = details != null && details.trigger() != null
+                ? details.trigger()
+                : ended.trigger().name();
         String strategy = details == null ? null : details.strategy();
-        Duration duration = details == null ? null : Duration.ofMillis(details.durationMillis());
-        Usage summaryUsage = details == null ? null : details.summaryUsage();
+        long tokensBefore = payload == null ? 0L : payload.tokensBefore();
+        long tokensAfter = payload == null ? 0L : payload.tokensAfter();
+        Duration duration = outcome.duration();
+        Usage summaryUsage = outcome.summaryUsage();
         if (metrics != null) {
-            metrics.recordCompactionApplied(
-                    trigger,
-                    strategy,
-                    payload.tokensBefore(),
-                    payload.tokensAfter(),
-                    duration,
-                    summaryUsage);
+            metrics.recordCompactionEnded(
+                    trigger, strategy, status, tokensBefore, tokensAfter, duration, summaryUsage);
         }
         if (observationSession != null) {
-            observationSession.onCompactionEnded(trigger, strategy, "applied", null);
+            observationSession.onCompactionEnded(trigger, strategy, status, outcome.reason());
         }
     }
 
-    /** Records a failed compaction attempt and closes its active observation with recoverability. */
-    private void handleContextCompactionFailed(AgentEvent.ContextCompactionFailed failed) {
-        if (state.get() == LifecycleState.TERMINAL) {
-            return;
-        }
-        String trigger = failed.trigger().name();
-        if (metrics != null) {
-            metrics.recordCompactionFailed(trigger, null);
-        }
-        if (observationSession != null) {
-            observationSession.onCompactionEnded(trigger, null, "failed", failed.recoverable());
-        }
-    }
-
-    /** Records one structured-output correction attempt with normalized strategy and reason. */
+    /** Records one structured-output correction request without leaking {@code contractId}. */
     private void handleOutputCorrection(AgentEvent.OutputCorrectionRequested correction) {
         if (state.get() == LifecycleState.TERMINAL) {
             return;
         }
         if (metrics != null) {
-            metrics.recordOutputCorrection(correction.strategy(), correction.reason());
+            metrics.recordOutputCorrection(null, correction.reason());
         }
     }
 
-    /** Records one completed child run outcome. */
+    /** Records one completed child run outcome without leaking child identities or error codes. */
     private void handleSubRunEnded(AgentEvent.SubRunEnded ended) {
         if (state.get() == LifecycleState.TERMINAL) {
             return;
         }
         if (metrics != null) {
-            metrics.recordSubRun(ended.outcome());
+            metrics.recordSubRun(ended.terminalState().name());
         }
     }
 
@@ -607,7 +700,7 @@ public final class RunEventSubscriber implements EventSubscriber<AgentEvent>, Au
         }
         toolStarts.clear();
         modelCalls.clear();
-        approvalCreatedAt.clear();
+        suspensionCreatedAt.clear();
         if (observationSession != null) {
             observationSession.onTerminal("other");
         }
@@ -636,7 +729,7 @@ public final class RunEventSubscriber implements EventSubscriber<AgentEvent>, Au
             }
             toolStarts.clear();
             modelCalls.clear();
-            approvalCreatedAt.clear();
+            suspensionCreatedAt.clear();
             if (observationSession != null) {
                 observationSession.onTerminal(outcome);
             }
@@ -683,7 +776,7 @@ public final class RunEventSubscriber implements EventSubscriber<AgentEvent>, Au
             }
         }
         modelCalls.clear();
-        approvalCreatedAt.clear();
+        suspensionCreatedAt.clear();
 
         if (metrics != null) {
             metrics.recordRun(outcome, runDuration);
@@ -693,7 +786,7 @@ public final class RunEventSubscriber implements EventSubscriber<AgentEvent>, Au
         }
     }
 
-    /** Pauses the run and all active turn timers while the run waits for approval. */
+    /** Pauses the run and all active turn timers while the run waits on a suspension batch. */
     private void pauseActiveTiming() {
         try {
             long now = nanoClock.getAsLong();
@@ -723,9 +816,23 @@ public final class RunEventSubscriber implements EventSubscriber<AgentEvent>, Au
         }
     }
 
-    /** Builds the per-run model call map key without exposing identity data anywhere external. */
-    private static String modelKey(int turnIndex, int attempt) {
-        return turnIndex + ":" + attempt;
+    /** Derives a bounded model-call outcome from explicit failure or stop reason. */
+    private static String deriveModelOutcome(AgentEvent.ModelCallEnded ended) {
+        if (ended.error() != null) {
+            return "error";
+        }
+        String stopReason = ended.stopReason();
+        if (stopReason == null || stopReason.isBlank()) {
+            return "success";
+        }
+        String normalized = stopReason.trim().toLowerCase(Locale.ROOT);
+        if (normalized.contains("abort") || normalized.contains("cancel")) {
+            return "cancelled";
+        }
+        if (normalized.contains("error") || normalized.contains("fail")) {
+            return "error";
+        }
+        return "success";
     }
 
     /** Returns bounded monotonic elapsed nanoseconds for a start/now pair. */

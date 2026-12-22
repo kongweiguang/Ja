@@ -1,38 +1,33 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.domain.extension;
 
-import io.github.kongweiguang.ja.agent.domain.context.PromptSection;
-import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
-import io.github.kongweiguang.ja.agent.domain.middleware.ToolGuardrail;
-import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
-import java.util.List;
-
 /**
- * Unified OCP extension contract for Skills, MCP, and business plugins.
+ * Unified extension contract for Skills, MCP clients, and business plugins backed by atomic
+ * versioned snapshots and explicit resource ownership.
  *
  * @author kongweiguang
  */
-public interface AgentExtension {
-    /** Returns the stable unique extension identity. */
-    String id();
+public interface AgentExtension extends AutoCloseable {
+    /** Returns the stable extension name. */
+    String name();
 
-    /** Contributes tools without modifying the core catalog implementation. */
-    default List<AgentTool> tools() {
-        return List.of();
+    /**
+     * Returns whether the runtime owns this extension's lifecycle; defaults to {@code BORROWED} so
+     * host-managed resources are not unexpectedly closed on runtime shutdown.
+     */
+    default ResourceOwnership ownership() {
+        return ResourceOwnership.BORROWED;
     }
 
-    /** Contributes middleware to the ordered chain. */
-    default List<AgentMiddleware> middlewares() {
-        return List.of();
-    }
+    /** Returns the current immutable versioned snapshot of tools and prompt sections. */
+    ExtensionSnapshot snapshot();
 
-    /** Contributes preflight guardrails. */
-    default List<ToolGuardrail> guardrails() {
-        return List.of();
-    }
-
-    /** Contributes named prompt sections rather than replacing the base system prompt. */
-    default List<PromptSection> promptSections() {
-        return List.of();
+    /**
+     * Releases resources held by this extension without throwing checked exceptions, keeping
+     * try-with-resources and runtime shutdown cleanup uniform.
+     */
+    @Override
+    default void close() {
+        // Default no-op: stateless or externally managed extensions hold no owned resources.
     }
 }

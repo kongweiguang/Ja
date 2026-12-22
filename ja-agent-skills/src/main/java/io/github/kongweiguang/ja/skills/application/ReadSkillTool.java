@@ -14,6 +14,7 @@ import io.github.kongweiguang.ja.agent.domain.tool.ToolUpdateSink;
 import io.github.kongweiguang.ja.skills.domain.SkillDescriptor;
 import io.github.kongweiguang.ja.skills.domain.SkillDocument;
 import io.github.kongweiguang.ja.skills.domain.SkillSourceException;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -30,12 +31,17 @@ final class ReadSkillTool implements AgentTool {
     private static final Logger LOGGER = LoggerFactory.getLogger(ReadSkillTool.class);
 
     private final SkillCatalog catalog;
+    private final SkillCatalog.Snapshot catalogSnapshot;
     private final ToolDefinition definition;
     private final ToolFlags flags;
 
-    /** Captures the catalog and immutable model contract shared by all concurrent calls. */
-    ReadSkillTool(SkillCatalog catalog) {
-        this.catalog = catalog;
+    /**
+     * Captures the catalog, its point-in-time snapshot, and immutable model contract shared by
+     * all concurrent calls so an in-flight turn stays aligned with the prompt snapshot it saw.
+     */
+    ReadSkillTool(SkillCatalog catalog, SkillCatalog.Snapshot catalogSnapshot) {
+        this.catalog = Objects.requireNonNull(catalog, "catalog");
+        this.catalogSnapshot = Objects.requireNonNull(catalogSnapshot, "catalogSnapshot");
         definition = new ToolDefinition(
                 SkillsExtension.READ_SKILL_TOOL_NAME,
                 "Read the complete Markdown guide for an available skill by its exact name.",
@@ -62,7 +68,9 @@ final class ReadSkillTool implements AgentTool {
     /**
      * Returns a body on success or a model-correctable error with available names on failure.
      *
-     * <p>Cancellation remains an exceptional failed stage rather than being disguised as an ordinary tool error.
+     * <p>Honors cancellation carried on both the 1.0 {@link ToolCallContext} and the method
+     * parameter so cancellation always surfaces as an exceptional failed stage rather than being
+     * disguised as an ordinary tool error.
      */
     @Override
     public CompletionStage<ToolResult> execute(
@@ -70,11 +78,15 @@ final class ReadSkillTool implements AgentTool {
             JsonObject arguments,
             CancellationToken cancellation,
             ToolUpdateSink updates) {
+        Objects.requireNonNull(context, "context");
+        Objects.requireNonNull(arguments, "arguments");
+        CancellationToken paramCancellation =
+                cancellation == null ? CancellationToken.none() : cancellation;
         try {
-            cancellation.throwIfCancelled();
+            throwIfCancelled(context.cancellation(), paramCancellation);
             String name = SkillDescriptor.requireValidName(arguments.getString("name"));
-            Optional<SkillDocument> document = catalog.read(name);
-            cancellation.throwIfCancelled();
+            Optional<SkillDocument> document = catalog.read(catalogSnapshot, name);
+            throwIfCancelled(context.cancellation(), paramCancellation);
             if (document.isEmpty()) {
                 return CompletableFuture.completedFuture(ToolResult.error(notFoundMessage(name)));
             }
@@ -83,7 +95,7 @@ final class ReadSkillTool implements AgentTool {
             }
             return CompletableFuture.completedFuture(ToolResult.text(document.get().body()));
         } catch (RuntimeException error) {
-            if (cancellation.isCancelled()) {
+            if (context.cancellation().isCancelled() || paramCancellation.isCancelled()) {
                 return CompletableFuture.failedFuture(error);
             }
             if (error instanceof SkillSourceException) {
@@ -123,9 +135,16 @@ final class ReadSkillTool implements AgentTool {
         return "Skill '" + name + "' is disabled for model invocation. " + availableSkillsMessage();
     }
 
-    /** Returns names currently visible to the model or an explicit empty marker. */
+    /** Throws cancellation from either the call context or the explicit execute parameter. */
+    private static void throwIfCancelled(
+            CancellationToken contextCancellation, CancellationToken parameterCancellation) {
+        contextCancellation.throwIfCancelled();
+        parameterCancellation.throwIfCancelled();
+    }
+
+    /** Returns names visible in this tool's captured snapshot or an explicit empty marker. */
     private String availableSkillsMessage() {
-        String names = catalog.visibleForModel().stream()
+        String names = catalog.visibleForModel(catalogSnapshot).stream()
                 .map(SkillDescriptor::name)
                 .collect(Collectors.joining(", "));
         return names.isEmpty() ? "Available skills: <none>." : "Available skills: " + names + ".";

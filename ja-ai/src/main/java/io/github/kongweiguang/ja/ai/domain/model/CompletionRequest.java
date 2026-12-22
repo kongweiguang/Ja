@@ -12,14 +12,15 @@ import java.util.Objects;
 /**
  * Immutable provider-neutral completion request with protocol extensions isolated in metadata maps.
  *
- * <p>Structured-output fields live alongside the existing request contract so middleware that
- * rebuilds a request must use {@link Builder#from(CompletionRequest)} rather than copying fields by
- * hand. The nine-argument constructor delegates with no response format and automatic tool choice
- * for compatibility with callers written before Phase 8.
+ * <p>Stable {@code systemPrompt} prefixes are separated from nullable {@code dynamicContextPrompt}
+ * suffixes so providers can cache stable instructions without invalidating prefixes on per-turn
+ * volatile context. Callers that rebuild a request must use {@link Builder#from(CompletionRequest)}
+ * rather than copying fields by hand.
  *
  * @author kongweiguang
  * @param model model reference
- * @param systemPrompt optional leading system prompt
+ * @param systemPrompt optional leading stable system prompt prefix
+ * @param dynamicContextPrompt optional volatile suffix appended after {@code systemPrompt}
  * @param messages conversation messages
  * @param tools available tool schemas
  * @param thinkingLevel requested reasoning effort
@@ -29,10 +30,12 @@ import java.util.Objects;
  * @param metadata application metadata not automatically sent upstream
  * @param responseFormat optional structured-output JSON Schema format
  * @param toolChoice tool selection mode, defaulting to {@link ToolChoice.Auto}
+ * @param cachePolicy prompt caching policy, defaulting to {@link PromptCachePolicy#off()}
  */
 public record CompletionRequest(
         ModelRef model,
         String systemPrompt,
+        String dynamicContextPrompt,
         List<Message> messages,
         List<ToolDefinition> tools,
         ThinkingLevel thinkingLevel,
@@ -41,7 +44,8 @@ public record CompletionRequest(
         Map<String, String> headers,
         Map<String, Object> metadata,
         ResponseFormat responseFormat,
-        ToolChoice toolChoice) {
+        ToolChoice toolChoice,
+        PromptCachePolicy cachePolicy) {
     /** Takes defensive snapshots and validates values whose invalidity is provider-independent. */
     public CompletionRequest {
         Objects.requireNonNull(model, "model");
@@ -69,36 +73,9 @@ public record CompletionRequest(
         if (toolChoice == null) {
             toolChoice = ToolChoice.auto();
         }
-    }
-
-    /**
-     * Creates a pre-Phase 8 request shape with plain text output and automatic tool choice.
-     *
-     * <p>Keeping this overload lets existing direct constructors compile while routing all new
-     * fields through canonical normalization.
-     */
-    public CompletionRequest(
-            ModelRef model,
-            String systemPrompt,
-            List<Message> messages,
-            List<ToolDefinition> tools,
-            ThinkingLevel thinkingLevel,
-            Double temperature,
-            Integer maxTokens,
-            Map<String, String> headers,
-            Map<String, Object> metadata) {
-        this(
-                model,
-                systemPrompt,
-                messages,
-                tools,
-                thinkingLevel,
-                temperature,
-                maxTokens,
-                headers,
-                metadata,
-                null,
-                ToolChoice.auto());
+        if (cachePolicy == null) {
+            cachePolicy = PromptCachePolicy.off();
+        }
     }
 
     /** Creates a request builder. */
@@ -119,6 +96,7 @@ public record CompletionRequest(
     public static final class Builder {
         private ModelRef model;
         private String systemPrompt;
+        private String dynamicContextPrompt;
         private final List<Message> messages = new ArrayList<>();
         private final List<ToolDefinition> tools = new ArrayList<>();
         private ThinkingLevel thinkingLevel = ThinkingLevel.OFF;
@@ -128,6 +106,7 @@ public record CompletionRequest(
         private final LinkedHashMap<String, Object> metadata = new LinkedHashMap<>();
         private ResponseFormat responseFormat;
         private ToolChoice toolChoice = ToolChoice.auto();
+        private PromptCachePolicy cachePolicy = PromptCachePolicy.off();
 
         /** Creates an empty builder. */
         public Builder() {
@@ -136,14 +115,15 @@ public record CompletionRequest(
         /**
          * Creates a builder populated with every field of an existing request.
          *
-         * <p>Middleware must use this factory so response format and tool choice survive request
-         * reconstruction instead of silently reverting to plain text and automatic choice.
+         * <p>Middleware and planners must use this factory so dynamic context, caching policy,
+         * response format, and tool choice survive reconstruction unchanged.
          */
         public static Builder from(CompletionRequest request) {
             Objects.requireNonNull(request, "request");
             Builder builder = new Builder();
             builder.model(request.model());
             builder.systemPrompt(request.systemPrompt());
+            builder.dynamicContextPrompt(request.dynamicContextPrompt());
             builder.messages(request.messages());
             builder.tools(request.tools());
             builder.thinkingLevel(request.thinkingLevel());
@@ -153,6 +133,7 @@ public record CompletionRequest(
             builder.metadata(request.metadata());
             builder.responseFormat(request.responseFormat());
             builder.toolChoice(request.toolChoice());
+            builder.cachePolicy(request.cachePolicy());
             return builder;
         }
 
@@ -162,9 +143,15 @@ public record CompletionRequest(
             return this;
         }
 
-        /** Sets the optional leading system prompt. */
+        /** Sets the optional leading stable system prompt prefix. */
         public Builder systemPrompt(String value) {
             systemPrompt = value;
+            return this;
+        }
+
+        /** Sets the optional volatile suffix appended after the stable system prompt prefix. */
+        public Builder dynamicContextPrompt(String value) {
+            dynamicContextPrompt = value;
             return this;
         }
 
@@ -250,6 +237,12 @@ public record CompletionRequest(
             return this;
         }
 
+        /** Sets the prompt caching policy; null is normalized to {@link PromptCachePolicy#off()}. */
+        public Builder cachePolicy(PromptCachePolicy value) {
+            cachePolicy = value;
+            return this;
+        }
+
         /** Validates and builds an immutable request. */
         public CompletionRequest build() {
             if (model == null) {
@@ -258,6 +251,7 @@ public record CompletionRequest(
             return new CompletionRequest(
                     model,
                     systemPrompt,
+                    dynamicContextPrompt,
                     messages,
                     tools,
                     thinkingLevel,
@@ -266,7 +260,8 @@ public record CompletionRequest(
                     headers,
                     metadata,
                     responseFormat,
-                    toolChoice);
+                    toolChoice,
+                    cachePolicy);
         }
     }
 }

@@ -1,22 +1,28 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.application.subrun;
 
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
+import io.github.kongweiguang.ja.agent.domain.session.RunExecutionStore;
+import io.github.kongweiguang.ja.agent.domain.session.StoredRun;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
 import io.github.kongweiguang.ja.ai.domain.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
+import io.github.kongweiguang.ja.ai.domain.json.JsonString;
 import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
 import io.github.kongweiguang.ja.ai.infrastructure.json.JacksonJsonCodec;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
 /**
- * Shared serialization and safe error helpers for built-in sub-run delegation tools.
+ * Shared serialization, child ownership lookup, and safe error helpers for built-in sub-run tools.
  *
  * @author kongweiguang
  */
 final class SubRunToolSupport {
+    static final int MAX_SUMMARY_CHARS = 8_000;
     private static final JacksonJsonCodec JSON = new JacksonJsonCodec();
 
     /** Prevents instantiation. */
@@ -51,11 +57,36 @@ final class SubRunToolSupport {
     /** Extracts a required non-blank string field or returns null when the value is invalid. */
     static String requiredNonBlankString(JsonObject arguments, String field) {
         JsonValue value = arguments.get(field);
-        if (!(value instanceof io.github.kongweiguang.ja.ai.domain.json.JsonString string)) {
+        if (!(value instanceof JsonString string)) {
             return null;
         }
         String text = string.value();
         return text.isBlank() ? null : text;
+    }
+
+    /** Truncates visible child summary text to a bounded model-facing length. */
+    static String boundSummary(String summary) {
+        if (summary == null || summary.isEmpty()) {
+            return "";
+        }
+        if (summary.length() <= MAX_SUMMARY_CHARS) {
+            return summary;
+        }
+        return summary.substring(0, MAX_SUMMARY_CHARS - 3) + "...";
+    }
+
+    /**
+     * Resolves a raw {@code childRunId} strictly inside {@code parentRun}'s durable children so
+     * models can never probe or mutate runs belonging to other parents or tenants.
+     */
+    static Optional<RunKey> resolveOwnedChild(
+            RunExecutionStore runStore, RunKey parentRun, String childRunId) {
+        for (StoredRun child : runStore.findChildren(parentRun)) {
+            if (childRunId.equals(child.runId())) {
+                return Optional.of(child.key());
+            }
+        }
+        return Optional.empty();
     }
 
     /** Converts any failure into a short sanitized diagnostic without leaking raw arguments. */
@@ -63,9 +94,10 @@ final class SubRunToolSupport {
         if (error == null) {
             return "Unknown failure";
         }
-        return sanitize(error.getMessage() == null || error.getMessage().isBlank()
+        String message = error.getMessage();
+        return sanitize(message == null || message.isBlank()
                 ? error.getClass().getSimpleName()
-                : error.getMessage());
+                : message);
     }
 
     /** Sanitizes a diagnostic message to a bounded safe length. */

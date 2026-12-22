@@ -8,16 +8,30 @@ import static io.github.kongweiguang.ja.ai.support.ProviderTestSupport.request;
 import static io.github.kongweiguang.ja.ai.support.ProviderTestSupport.sse;
 import static io.github.kongweiguang.ja.ai.support.ProviderTestSupport.takeRequest;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
+import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
+import io.github.kongweiguang.ja.ai.domain.json.JsonString;
+import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
+import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
+import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
+import io.github.kongweiguang.ja.ai.domain.model.PromptCachePolicy;
 import io.github.kongweiguang.ja.ai.domain.model.StopReason;
+import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.ThinkingContent;
 import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
+import io.github.kongweiguang.ja.ai.domain.model.ToolDefinition;
+import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
+import io.github.kongweiguang.ja.ai.domain.model.Usage;
+import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
 import io.github.kongweiguang.ja.ai.domain.spi.RetryPolicy;
 import io.github.kongweiguang.ja.ai.domain.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
@@ -28,6 +42,9 @@ import io.github.kongweiguang.ja.ai.domain.stream.SequencedEvent;
 import io.github.kongweiguang.ja.ai.infrastructure.http.OkHttpTransport;
 import io.github.kongweiguang.ja.ai.support.ProviderTestSupport.Collector;
 import io.github.kongweiguang.ja.ai.support.StreamingSseServer;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -360,5 +377,253 @@ class AnthropicMessagesProviderTest {
         assertTrue(error.getMessage().contains("already-stopped"),
                 "Error must mention the stopped block: " + error.getMessage());
         collector.close();
+    }
+
+    /** Verifies OFF cache policy keeps system as a plain string and emits no cache_control. */
+    @Test
+    void offCachePolicyUsesPlainSystemStringAndOmitsCacheControl() throws Exception {
+        enqueueMinimalCompletion();
+        CompletionRequest req = CompletionRequest.builder()
+                .model(anthropic(server))
+                .systemPrompt("Be concise")
+                .addMessage(UserMessage.text("first"))
+                .addMessage(assistantMessage(TextContent.of("ok"), StopReason.STOP))
+                .addMessage(UserMessage.text("second"))
+                .addTool(toolDefinition("alpha"))
+                .addTool(toolDefinition("beta"))
+                .cachePolicy(PromptCachePolicy.off())
+                .build();
+
+        awaitCompletion(req);
+        JsonObject body = CODEC.parseObject(takeRequest(server).getBody().readUtf8());
+
+        JsonString system = assertInstanceOf(JsonString.class, body.get("system"));
+        assertEquals("Be concise", system.value());
+        assertEquals(0, countCacheControl(body));
+    }
+
+    /**
+     * Verifies EPHEMERAL policy caches only the stable system block, the last tool, and the last
+     * non-final tool-result message while staying at three breakpoints total.
+     */
+    @Test
+    void ephemeralCachePolicyEncodesSystemToolAndToolResultBreakpoints() throws Exception {
+        enqueueMinimalCompletion();
+        CompletionRequest req = CompletionRequest.builder()
+                .model(anthropic(server))
+                .systemPrompt("Stable instructions")
+                .dynamicContextPrompt("Current time: 2026-12-22T06:00:00Z")
+                .addMessage(UserMessage.text("Check weather"))
+                .addMessage(assistantMessage(
+                        ToolCall.of("call-1", "alpha", JsonObject.empty()), StopReason.TOOL_USE))
+                .addMessage(ToolResultMessage.text("call-1", "alpha", "Sunny"))
+                .addMessage(UserMessage.text("Summarize"))
+                .addTool(toolDefinition("alpha"))
+                .addTool(toolDefinition("beta"))
+                .cachePolicy(PromptCachePolicy.ephemeral("tenant-a"))
+                .build();
+
+        awaitCompletion(req);
+        JsonObject body = CODEC.parseObject(takeRequest(server).getBody().readUtf8());
+
+        JsonArray system = assertInstanceOf(JsonArray.class, body.get("system"));
+        assertEquals(2, system.size());
+        JsonObject stableBlock = assertInstanceOf(JsonObject.class, system.get(0));
+        assertEquals("text", stableBlock.getString("type"));
+        assertEquals("Stable instructions", stableBlock.getString("text"));
+        JsonObject systemControl = stableBlock.getObject("cache_control");
+        assertEquals("ephemeral", systemControl.getString("type"));
+        assertNull(systemControl.get("ttl"));
+        JsonObject dynamicBlock = assertInstanceOf(JsonObject.class, system.get(1));
+        assertEquals("text", dynamicBlock.getString("type"));
+        assertEquals("Current time: 2026-12-22T06:00:00Z", dynamicBlock.getString("text"));
+        assertFalse(dynamicBlock.containsKey("cache_control"));
+
+        JsonArray tools = body.getArray("tools");
+        assertEquals(2, tools.size());
+        assertFalse(assertInstanceOf(JsonObject.class, tools.get(0)).containsKey("cache_control"));
+        JsonObject lastToolControl = assertInstanceOf(JsonObject.class, tools.get(1))
+                .getObject("cache_control");
+        assertEquals("ephemeral", lastToolControl.getString("type"));
+        assertNull(lastToolControl.get("ttl"));
+
+        JsonArray messages = body.getArray("messages");
+        assertEquals(4, messages.size());
+        assertInstanceOf(JsonString.class,
+                assertInstanceOf(JsonObject.class, messages.get(0)).get("content"));
+        assertFalse(containsCacheControl(messages.get(1)));
+        JsonArray toolResultContent = assertInstanceOf(JsonObject.class, messages.get(2))
+                .getArray("content");
+        JsonObject toolResultControl = assertInstanceOf(JsonObject.class, toolResultContent.get(0))
+                .getObject("cache_control");
+        assertEquals("ephemeral", toolResultControl.getString("type"));
+        assertEquals("Summarize", assertInstanceOf(JsonString.class,
+                assertInstanceOf(JsonObject.class, messages.get(3)).get("content")).value());
+        assertEquals(3, countCacheControl(body));
+    }
+
+    /**
+     * Verifies EXTENDED policy with 1h retention attaches ttl=1h and promotes a plain-string
+     * non-final user message into a cached content block.
+     */
+    @Test
+    void extendedCachePolicyWithOneHourRetentionSetsTtlAndPromotesUserMessage() throws Exception {
+        enqueueMinimalCompletion();
+        CompletionRequest req = CompletionRequest.builder()
+                .model(anthropic(server))
+                .systemPrompt("Stable instructions")
+                .dynamicContextPrompt("Dynamic context")
+                .addMessage(UserMessage.text("Earlier question"))
+                .addMessage(assistantMessage(TextContent.of("Earlier answer"), StopReason.STOP))
+                .addMessage(UserMessage.text("Follow up"))
+                .addTool(toolDefinition("alpha"))
+                .cachePolicy(PromptCachePolicy.extended("tenant-b", "1h"))
+                .build();
+
+        awaitCompletion(req);
+        JsonObject body = CODEC.parseObject(takeRequest(server).getBody().readUtf8());
+
+        JsonObject stableBlock = assertInstanceOf(JsonObject.class,
+                body.getArray("system").get(0));
+        assertEquals("ephemeral", stableBlock.getObject("cache_control").getString("type"));
+        assertEquals("1h", stableBlock.getObject("cache_control").getString("ttl"));
+        assertFalse(assertInstanceOf(JsonObject.class, body.getArray("system").get(1))
+                .containsKey("cache_control"));
+
+        JsonObject toolControl = assertInstanceOf(JsonObject.class, body.getArray("tools").get(0))
+                .getObject("cache_control");
+        assertEquals("ephemeral", toolControl.getString("type"));
+        assertEquals("1h", toolControl.getString("ttl"));
+
+        JsonArray messages = body.getArray("messages");
+        JsonArray firstUserContent = assertInstanceOf(JsonObject.class, messages.get(0))
+                .getArray("content");
+        assertEquals(1, firstUserContent.size());
+        JsonObject firstUserBlock = assertInstanceOf(JsonObject.class, firstUserContent.get(0));
+        assertEquals("text", firstUserBlock.getString("type"));
+        assertEquals("Earlier question", firstUserBlock.getString("text"));
+        assertEquals("ephemeral", firstUserBlock.getObject("cache_control").getString("type"));
+        assertEquals("1h", firstUserBlock.getObject("cache_control").getString("ttl"));
+        assertFalse(containsCacheControl(messages.get(1)));
+        assertEquals("Follow up", assertInstanceOf(JsonString.class,
+                assertInstanceOf(JsonObject.class, messages.get(2)).get("content")).value());
+        assertEquals(3, countCacheControl(body));
+    }
+
+    /** Verifies AUTO policy caches system and tools without adding a history breakpoint. */
+    @Test
+    void autoCachePolicyOmitsHistoryBreakpoint() throws Exception {
+        enqueueMinimalCompletion();
+        CompletionRequest req = CompletionRequest.builder()
+                .model(anthropic(server))
+                .systemPrompt("Stable instructions")
+                .addMessage(UserMessage.text("First"))
+                .addMessage(assistantMessage(TextContent.of("Answer"), StopReason.STOP))
+                .addMessage(UserMessage.text("Second"))
+                .addTool(toolDefinition("alpha"))
+                .cachePolicy(PromptCachePolicy.auto("tenant-c"))
+                .build();
+
+        awaitCompletion(req);
+        JsonObject body = CODEC.parseObject(takeRequest(server).getBody().readUtf8());
+
+        assertInstanceOf(JsonArray.class, body.get("system"));
+        assertTrue(assertInstanceOf(JsonObject.class, body.getArray("tools").get(0))
+                .containsKey("cache_control"));
+        assertFalse(containsCacheControl(body.get("messages")));
+        assertEquals(2, countCacheControl(body));
+    }
+
+    /** Verifies Anthropic cache read/write usage remains additive for promptTokensForApi. */
+    @Test
+    void preservesAnthropicCacheReadAndWriteUsageAccounting() throws Exception {
+        enqueueSse(""
+                + sse("{\"type\":\"message_start\",\"message\":{\"id\":\"msg-cache\",\"usage\":{"
+                        + "\"input_tokens\":120,\"cache_read_input_tokens\":800,"
+                        + "\"cache_creation_input_tokens\":400}}}")
+                + sse("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},"
+                        + "\"usage\":{\"output_tokens\":55}}")
+                + sse("{\"type\":\"message_stop\"}"));
+
+        AssistantMessage message = awaitCompletion(request(anthropic(server)));
+
+        assertEquals(120, message.usage().inputTokens());
+        assertEquals(55, message.usage().outputTokens());
+        assertEquals(800, message.usage().cacheReadTokens());
+        assertEquals(400, message.usage().cacheWriteTokens());
+        assertEquals(175, message.usage().totalTokens());
+        assertEquals(1_320, message.usage().promptTokensForApi(ModelApi.ANTHROPIC_MESSAGES));
+        assertEquals(120, message.usage().promptTokensForApi(ModelApi.OPENAI_RESPONSES));
+    }
+
+    /** Enqueues a minimal valid Anthropic SSE completion for request-encoding tests. */
+    private void enqueueMinimalCompletion() {
+        enqueueSse(""
+                + sse("{\"type\":\"message_start\",\"message\":{\"id\":\"msg-req\",\"usage\":{}}}")
+                + sse("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},"
+                        + "\"usage\":{}}")
+                + sse("{\"type\":\"message_stop\"}"));
+    }
+
+    /** Executes one request to terminal completion and awaits callback delivery. */
+    private AssistantMessage awaitCompletion(CompletionRequest req) throws Exception {
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                req, CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+        try {
+            AssistantMessage message = stream.result().toCompletableFuture()
+                    .get(5, TimeUnit.SECONDS);
+            collector.awaitTerminal();
+            return message;
+        } finally {
+            collector.close();
+        }
+    }
+
+    /** Builds a minimal tool definition for request-encoding assertions. */
+    private static ToolDefinition toolDefinition(String name) {
+        return new ToolDefinition(name, name + " tool", JsonObject.builder()
+                .put("type", "object")
+                .build());
+    }
+
+    /** Builds a synthetic assistant message for multi-turn request fixtures. */
+    private static AssistantMessage assistantMessage(
+            io.github.kongweiguang.ja.ai.domain.model.ContentBlock block, StopReason reason) {
+        return new AssistantMessage(
+                List.of(block),
+                ModelApi.ANTHROPIC_MESSAGES,
+                "test",
+                "test-model",
+                "msg-prev",
+                Usage.ZERO,
+                reason,
+                null,
+                Instant.EPOCH,
+                Duration.ZERO);
+    }
+
+    /** Returns whether any nested JSON object carries a {@code cache_control} field. */
+    private static boolean containsCacheControl(JsonValue value) {
+        return countCacheControl(value) > 0;
+    }
+
+    /** Counts every {@code cache_control} field across a serialized JSON request tree. */
+    private static int countCacheControl(JsonValue value) {
+        if (value instanceof JsonObject object) {
+            int count = object.containsKey("cache_control") ? 1 : 0;
+            for (JsonValue nested : object.fields().values()) {
+                count += countCacheControl(nested);
+            }
+            return count;
+        }
+        if (value instanceof JsonArray array) {
+            int count = 0;
+            for (JsonValue nested : array.values()) {
+                count += countCacheControl(nested);
+            }
+            return count;
+        }
+        return 0;
     }
 }

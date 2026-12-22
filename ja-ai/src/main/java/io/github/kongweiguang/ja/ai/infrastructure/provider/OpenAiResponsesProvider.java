@@ -19,6 +19,7 @@ import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
 import io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities;
 import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
+import io.github.kongweiguang.ja.ai.domain.model.PromptCachePolicy;
 import io.github.kongweiguang.ja.ai.domain.model.ResponseFormat;
 import io.github.kongweiguang.ja.ai.domain.model.StopReason;
 import io.github.kongweiguang.ja.ai.domain.model.SystemMessage;
@@ -91,10 +92,14 @@ public final class OpenAiResponsesProvider extends AbstractStreamingProvider {
                 request, capabilities(request.model()), api());
     }
 
-    /** Builds a Responses API request using input items and function tool schemas. */
+    /**
+     * Builds a Responses API request using input items and function tool schemas while keeping
+     * instructions byte-stable ahead of volatile dynamic context.
+     */
     @Override
     protected HttpRequestSpec buildRequest(CompletionRequest request, String credential) {
         CompatibilityProfile compatibility = request.model().compatibility();
+        PromptCachePolicy cachePolicy = ProviderRequestSupport.cachePolicy(request);
         JsonObject.Builder body = JsonObject.builder()
                 .put("model", request.model().model())
                 .put("stream", true);
@@ -104,6 +109,12 @@ public final class OpenAiResponsesProvider extends AbstractStreamingProvider {
         List<JsonValue> input = new ArrayList<>();
         for (Message message : request.messages()) {
             input.addAll(toInputItems(message));
+        }
+        // Emit dynamicContextPrompt as a trailing developer item so instructions, tools, and prior
+        // input items remain prefix-stable across turns.
+        String dynamicContext = request.dynamicContextPrompt();
+        if (dynamicContext != null && !dynamicContext.isBlank()) {
+            input.add(inputMessage("developer", dynamicContext));
         }
         body.put("input", new JsonArray(input));
         if (!request.tools().isEmpty()) {
@@ -148,6 +159,14 @@ public final class OpenAiResponsesProvider extends AbstractStreamingProvider {
         }
         if (request.maxTokens() != null) {
             body.put("max_output_tokens", request.maxTokens().longValue());
+        }
+        if (cachePolicy.isEnabled()) {
+            if (cachePolicy.cacheKey() != null) {
+                body.put("prompt_cache_key", cachePolicy.cacheKey());
+            }
+            if (cachePolicy.retention() != null) {
+                body.put("prompt_cache_retention", cachePolicy.retention());
+            }
         }
         ProviderRequestSupport.applyExtraBody(body, compatibility, codec());
 

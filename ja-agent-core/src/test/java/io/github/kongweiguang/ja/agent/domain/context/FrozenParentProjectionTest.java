@@ -283,10 +283,12 @@ class FrozenParentProjectionTest {
                 SessionKey.of("s"),
                 entries.size(),
                 tipEntryId,
+                null,
                 "title",
                 Map.of(),
                 NOW,
-                NOW.plusSeconds(entries.size()));
+                NOW.plusSeconds(entries.size()),
+                null);
         return new SessionTree(snapshot, entries);
     }
 

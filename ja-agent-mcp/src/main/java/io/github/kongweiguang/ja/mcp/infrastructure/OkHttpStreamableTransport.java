@@ -15,7 +15,9 @@ import io.github.kongweiguang.ja.ai.domain.spi.HttpTransport;
 import io.github.kongweiguang.ja.ai.domain.spi.SseEventListener;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.infrastructure.http.OkHttpTransport;
+import io.github.kongweiguang.ja.mcp.domain.McpRequestContext;
 import io.github.kongweiguang.ja.mcp.domain.McpServerConfig;
+import io.github.kongweiguang.ja.mcp.domain.McpTransport;
 import java.io.BufferedReader;
 import java.io.FilterInputStream;
 import java.io.IOException;
@@ -26,8 +28,10 @@ import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import okhttp3.Call;
 import okhttp3.MediaType;
@@ -49,28 +53,91 @@ import org.slf4j.LoggerFactory;
  *
  * @author kongweiguang
  */
-final class OkHttpStreamableTransport implements HttpTransport, AutoCloseable {
+final class OkHttpStreamableTransport implements HttpTransport, McpTransport, AutoCloseable {
     private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
     private static final int MAX_ERROR_BODY_CHARS = 256;
     private static final int MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
     private static final Logger LOGGER = LoggerFactory.getLogger(OkHttpStreamableTransport.class);
 
+    private final McpServerConfig config;
     private final OkHttpClient client;
     private final OkHttpTransport delegate;
     private final JsonCodec codec;
+    private final McpResponseDecoder decoder;
     private final boolean ownsClient;
+    private final List<Runnable> listChangedListeners = new CopyOnWriteArrayList<>();
 
     /** Creates an owned client with the configured bounded timeouts and a shared-transport delegate. */
     OkHttpStreamableTransport(McpServerConfig config, JsonCodec codec) {
-        this(newClient(config.timeout()), codec, true);
+        this(config, newClient(config.timeout()), codec, true);
     }
 
     /** Freezes the native client, shared delegate, and codec used for request/response correlation. */
-    private OkHttpStreamableTransport(OkHttpClient client, JsonCodec codec, boolean ownsClient) {
+    private OkHttpStreamableTransport(
+            McpServerConfig config, OkHttpClient client, JsonCodec codec, boolean ownsClient) {
+        this.config = Objects.requireNonNull(config, "config");
         this.client = Objects.requireNonNull(client, "client");
         this.delegate = new OkHttpTransport(client);
         this.codec = Objects.requireNonNull(codec, "codec");
+        this.decoder = new McpResponseDecoder(codec);
         this.ownsClient = ownsClient;
+    }
+
+    /** Sends one JSON-RPC request envelope using the configured endpoint and returns the decoded response. */
+    @Override
+    public JsonObject sendRequest(
+            JsonObject request,
+            Map<String, String> headers,
+            McpRequestContext context,
+            CancellationToken cancellation) {
+        Objects.requireNonNull(request, "request");
+        Objects.requireNonNull(cancellation, "cancellation");
+        Map<String, String> effectiveHeaders = headers == null ? Map.of() : headers;
+        HttpRequestSpec spec = new HttpRequestSpec(
+                config.endpoint(), "POST", effectiveHeaders, codec.toJson(request));
+        Long requestId = requestId(spec);
+        if (requestId == null) {
+            throw JaException.invalidArgument("MCP request envelope is missing a numeric id");
+        }
+        HttpResponseSpec response = execute(spec, cancellation);
+        if (!response.isSuccessful()) {
+            throw JaException.providerError(
+                    "MCP HTTP request failed with status " + response.statusCode(),
+                    response.statusCode() == 408 || response.statusCode() >= 500,
+                    response.statusCode(),
+                    null);
+        }
+        return decoder.decode(response, requestId);
+    }
+
+    /** Sends one JSON-RPC notification envelope without expecting a JSON-RPC result. */
+    @Override
+    public void sendNotification(
+            JsonObject notification,
+            Map<String, String> headers,
+            McpRequestContext context,
+            CancellationToken cancellation) {
+        Objects.requireNonNull(notification, "notification");
+        Objects.requireNonNull(cancellation, "cancellation");
+        Map<String, String> effectiveHeaders = headers == null ? Map.of() : headers;
+        HttpRequestSpec spec = new HttpRequestSpec(
+                config.endpoint(), "POST", effectiveHeaders, codec.toJson(notification));
+        HttpResponseSpec response = execute(spec, cancellation);
+        if (!response.isSuccessful()) {
+            throw JaException.providerError(
+                    "MCP HTTP notification failed with status " + response.statusCode(),
+                    response.statusCode() == 408 || response.statusCode() >= 500,
+                    response.statusCode(),
+                    null);
+        }
+    }
+
+    /** Registers a callback triggered when an SSE stream delivers {@code notifications/tools/list_changed}. */
+    @Override
+    public AutoCloseable onToolsListChanged(Runnable listener) {
+        Objects.requireNonNull(listener, "listener");
+        listChangedListeners.add(listener);
+        return () -> listChangedListeners.remove(listener);
     }
 
     /** Executes JSON normally but consumes SSE incrementally until the request's correlated event arrives. */
@@ -148,9 +215,36 @@ final class OkHttpStreamableTransport implements HttpTransport, AutoCloseable {
                             "MCP SSE stream ended without a response for request " + requestId);
                 }
                 McpSseParser.Event event = parser.accept(line);
-                if (event != null && isMatchingEvent(event.data(), event.eventType(), requestId)) {
-                    return event.raw();
+                if (event != null) {
+                    if (isMatchingEvent(event.data(), event.eventType(), requestId)) {
+                        return event.raw();
+                    }
+                    dispatchNotificationIfRelevant(event.data(), event.eventType());
                 }
+            }
+        }
+    }
+
+    /** Fires registered listeners when an SSE event carries {@code notifications/tools/list_changed}. */
+    private void dispatchNotificationIfRelevant(String data, String eventType) {
+        if (listChangedListeners.isEmpty()) {
+            return;
+        }
+        try {
+            if (!decoder.isToolsListChangedEvent(data, eventType)) {
+                return;
+            }
+        } catch (RuntimeException error) {
+            LOGGER.warn("Ignoring malformed MCP SSE notification payload: {}",
+                    SensitiveDataSanitizer.sanitizeDiagnostic(error.getMessage(), MAX_ERROR_BODY_CHARS));
+            return;
+        }
+        for (Runnable listener : listChangedListeners) {
+            try {
+                listener.run();
+            } catch (RuntimeException error) {
+                LOGGER.warn("MCP tools/list_changed listener failed: {}",
+                        SensitiveDataSanitizer.sanitizeDiagnostic(error.getMessage(), MAX_ERROR_BODY_CHARS));
             }
         }
     }

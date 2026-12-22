@@ -4,14 +4,22 @@ package io.github.kongweiguang.ja.store.jdbc;
 import io.github.kongweiguang.ja.agent.domain.session.SessionStorageException;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import javax.sql.DataSource;
 
 /**
- * Small JDBC transaction boundary which preserves the borrowed connection's original auto-commit mode.
+ * JDBC transaction boundary with dialect-aware row-lock detection, UTC time normalization, and
+ * secret-safe {@link SessionStorageException} translation.
+ *
+ * <p>Subpackage DAOs receive the caller-owned {@link Connection} and never commit or roll back so
+ * cross-port writes stay strictly inside a single database transaction.
  *
  * @author kongweiguang
  */
@@ -19,7 +27,7 @@ final class JdbcTransactions {
     private JdbcTransactions() {
     }
 
-    /** Runs one unit of work with rollback, suppressed cleanup failures, and consistent exception translation. */
+    /** Runs one unit of work with rollback, preserved auto-commit state, and sanitized error wrapping. */
     static <T> T execute(DataSource dataSource, String action, Work<T> work) {
         Objects.requireNonNull(dataSource, "dataSource");
         Objects.requireNonNull(work, "work");
@@ -50,17 +58,53 @@ final class JdbcTransactions {
                 }
             }
         } catch (SQLException error) {
-            SessionStorageException wrapped = storage(action, error);
-            for (Throwable suppressed : error.getSuppressed()) {
-                wrapped.addSuppressed(suppressed);
-            }
-            throw wrapped;
+            throw storage(action, error);
         }
     }
 
-    /** Wraps a SQL failure without losing its driver-specific diagnostic chain. */
+    /** Runs one read-only or transactional work unit on a borrowed connection without committing. */
+    static <T> T read(DataSource dataSource, String action, Work<T> work) {
+        Objects.requireNonNull(dataSource, "dataSource");
+        Objects.requireNonNull(work, "work");
+        try (Connection connection = dataSource.getConnection()) {
+            return work.run(connection);
+        } catch (SQLException error) {
+            throw storage(action, error);
+        }
+    }
+
+    /**
+     * Reports whether the active connection supports portable {@code SELECT ... FOR UPDATE} row
+     * locks (PostgreSQL, MySQL/MariaDB, and H2 including PostgreSQL compatibility mode).
+     */
+    static boolean supportsForUpdate(Connection connection) throws SQLException {
+        JdbcDialect dialect = JdbcDialect.detect(connection);
+        return switch (dialect) {
+            case POSTGRESQL, MYSQL, H2 -> true;
+            default -> false;
+        };
+    }
+
+    /** Returns the current UTC instant truncated to millisecond precision matching {@code BIGINT} columns. */
+    static Instant nowMillis(Clock clock) {
+        return Objects.requireNonNull(clock, "clock").instant().truncatedTo(ChronoUnit.MILLIS);
+    }
+
+    /**
+     * Wraps a SQL failure without leaking raw SQL statements, bound parameter values, or driver
+     * messages that might contain user payloads or credentials.
+     *
+     * <p>Only the SQLState and vendor error code are surfaced in a sanitized {@link SQLException}
+     * cause so operational diagnostics remain actionable while sensitive data stays redacted.
+     */
     static SessionStorageException storage(String action, SQLException cause) {
-        return new SessionStorageException("JDBC session store failed to " + action, cause);
+        String state = cause == null ? null : cause.getSQLState();
+        int vendorCode = cause == null ? 0 : cause.getErrorCode();
+        String safeDetail = "state=" + (state == null ? "unknown" : state) + ", code=" + vendorCode;
+        SQLException sanitized = new SQLException("Database error (" + safeDetail + ")", state, vendorCode);
+        return new SessionStorageException(
+                "JDBC session store failed to " + action + " (" + safeDetail + ")",
+                sanitized);
     }
 
     /** Recognizes unique-key violations across H2, PostgreSQL, MySQL, and MariaDB driver chains. */
@@ -77,8 +121,11 @@ final class JdbcTransactions {
         if (error instanceof SQLException sqlError) {
             String state = sqlError.getSQLState();
             int vendorCode = sqlError.getErrorCode();
-            if ("23505".equals(state) || vendorCode == 23505
-                    || vendorCode == 1062 || vendorCode == 1022 || vendorCode == 1569) {
+            if ("23505".equals(state)
+                    || vendorCode == 23505
+                    || vendorCode == 1062
+                    || vendorCode == 1022
+                    || vendorCode == 1569) {
                 return true;
             }
             if ("23000".equals(state) && containsDuplicateWords(sqlError.getMessage())) {
@@ -92,17 +139,19 @@ final class JdbcTransactions {
         return isDuplicateKey(error.getCause(), visited);
     }
 
-    /** Checks the portable duplicate-word fallback used by drivers with a generic integrity SQL state. */
+    /** Checks portable duplicate-word fallback for drivers reporting generic integrity SQLState. */
     private static boolean containsDuplicateWords(String message) {
         if (message == null) {
             return false;
         }
-        String normalized = message.toLowerCase(java.util.Locale.ROOT);
-        return normalized.contains("duplicate") || normalized.contains("already exists")
-                || normalized.contains("unique constraint") || normalized.contains("primary key");
+        String normalized = message.toLowerCase(Locale.ROOT);
+        return normalized.contains("duplicate")
+                || normalized.contains("already exists")
+                || normalized.contains("unique constraint")
+                || normalized.contains("primary key");
     }
 
-    /** Rolls back without replacing the application failure, retaining cleanup failure as suppressed. */
+    /** Rolls back without replacing the primary failure, retaining rollback failure as suppressed. */
     private static void rollback(Connection connection, Throwable failure) {
         try {
             connection.rollback();
@@ -111,10 +160,10 @@ final class JdbcTransactions {
         }
     }
 
-    /** SQL callback which permits driver exceptions to reach the transaction boundary. */
+    /** SQL callback permitting driver exceptions to propagate to the transaction boundary. */
     @FunctionalInterface
     interface Work<T> {
-        /** Executes statements on the transaction-owned connection. */
+        /** Executes statements on the caller-owned JDBC connection. */
         T run(Connection connection) throws SQLException;
     }
 }

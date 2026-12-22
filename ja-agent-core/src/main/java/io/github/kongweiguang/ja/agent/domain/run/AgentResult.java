@@ -1,56 +1,70 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.domain.run;
 
+import io.github.kongweiguang.ja.agent.domain.governance.RunAccounting;
+import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
-import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import java.time.Duration;
-import java.util.List;
 import java.util.Objects;
 
 /**
- * Terminal run outcome including the actual terminal state rather than hiding failures in exceptions only.
+ * Terminal run outcome preserving state, decoded value, accounting, and explicit failure metadata.
  *
  * @author kongweiguang
- * @param sessionId owning session
- * @param runId run identity
+ * @param runKey tenant-scoped identity of the finished run
  * @param state terminal lifecycle state
  * @param finalMessage last complete assistant message, if one was produced
- * @param newMessages messages appended by this run in persistence order
- * @param totalUsage accumulated assistant usage
- * @param turns completed model turns
- * @param duration monotonic run duration
- * @param errorMessage safe terminal error, if any
+ * @param value decoded structured output value or text payload, if available
+ * @param usage accumulated assistant token usage
+ * @param accounting full resource and budget accounting snapshot
+ * @param turnCount completed model turns
+ * @param activeDuration active execution duration excluding suspended wait time
+ * @param failure typed failure for failed or cancelled outcomes, if any
+ * @param terminationReason safe diagnostic reason describing why the run stopped
+ * @param <T> decoded terminal output type
  */
-public record AgentResult(
-        String sessionId,
-        String runId,
+public record AgentResult<T>(
+        RunKey runKey,
         RunState state,
         AssistantMessage finalMessage,
-        List<Message> newMessages,
-        Usage totalUsage,
-        int turns,
-        Duration duration,
-        String errorMessage) {
-    /** Takes defensive snapshots and validates terminal accounting. */
+        T value,
+        Usage usage,
+        RunAccounting accounting,
+        int turnCount,
+        Duration activeDuration,
+        JaException failure,
+        String terminationReason) {
+    /** Validates terminal lifecycle invariants and non-negative counters. */
     public AgentResult {
-        Objects.requireNonNull(sessionId, "sessionId");
-        Objects.requireNonNull(runId, "runId");
+        Objects.requireNonNull(runKey, "runKey");
         Objects.requireNonNull(state, "state");
-        Objects.requireNonNull(newMessages, "newMessages");
-        Objects.requireNonNull(totalUsage, "totalUsage");
-        Objects.requireNonNull(duration, "duration");
-        newMessages = List.copyOf(newMessages);
+        Objects.requireNonNull(usage, "usage");
+        Objects.requireNonNull(accounting, "accounting");
+        Objects.requireNonNull(activeDuration, "activeDuration");
         if (!state.isTerminal()) {
-            throw new IllegalArgumentException("AgentResult requires a terminal state");
+            throw new IllegalArgumentException("AgentResult requires a terminal state: " + state);
         }
-        if (turns < 0 || duration.isNegative()) {
-            throw new IllegalArgumentException("turns and duration cannot be negative");
+        if (turnCount < 0) {
+            throw new IllegalArgumentException("turnCount cannot be negative");
+        }
+        if (activeDuration.isNegative()) {
+            throw new IllegalArgumentException("activeDuration cannot be negative");
         }
     }
 
-    /** Returns whether the run completed without cancellation or failure. */
-    public boolean isSuccessful() {
-        return state == RunState.COMPLETED;
+    /** Returns whether the run completed cleanly without an attached failure. */
+    public boolean isSuccess() {
+        return state == RunState.COMPLETED && failure == null;
+    }
+
+    /** Returns the owning session identifier. */
+    public String sessionId() {
+        return runKey.sessionId();
+    }
+
+    /** Returns the unique run identifier. */
+    public String runId() {
+        return runKey.runId();
     }
 }
