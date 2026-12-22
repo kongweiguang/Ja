@@ -22,6 +22,7 @@ import io.github.kongweiguang.ja.agent.store.RunStatus;
 import io.github.kongweiguang.ja.agent.subrun.SubRunExecutor;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalPolicy;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionService;
+import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
 import io.github.kongweiguang.ja.agent.trace.TraceContext;
 import io.github.kongweiguang.ja.agent.context.CompactionOutcome;
 import io.github.kongweiguang.ja.agent.context.CompactionRequest;
@@ -1087,14 +1088,41 @@ public final class AgentSession implements AutoCloseable {
             AtomicBoolean deadlineFired = new AtomicBoolean();
             int modelCallsBefore = budgetTracker.snapshot(Duration.ZERO).modelCalls();
             try (CancellationTokenSource compactionCancel = new CancellationTokenSource();
-                    SegmentLease lease = SegmentLease.startNew(
+                    SegmentLease lease = SegmentLease.create(
                             deps.runStore(),
                             started.run().key(),
                             started.run().fence(),
                             deps.leaseDuration(),
                             deps.clock(),
                             () -> compactionCancel.cancel("Manual compaction lease lost"),
-                            intent -> compactionCancel.cancel(normalizeAbortReason(intent.reason())))) {
+                            intent -> compactionCancel.cancel(normalizeAbortReason(intent.reason())),
+                            OperationalMetrics.noop())) {
+                if (!lease.startEnsuringFreshLease()) {
+                    throw JaException.runAdmissionOutcomeUnknown(
+                            "Manual compaction lease could not be confirmed before summary invocation",
+                            null);
+                }
+                remainingForProvider = remainingDuration(absoluteDeadline, deps.clock().instant());
+                if (remainingForProvider != null
+                        && (remainingForProvider.isZero() || remainingForProvider.isNegative())) {
+                    Duration elapsed = Duration.ofNanos(Math.max(0L, System.nanoTime() - startNanos));
+                    JaException budgetError = JaException.budgetExceeded(
+                            "Manual compaction exceeded budget deadline");
+                    finishManualCompactionSuppressingSecondary(
+                            started,
+                            startCheckpoint,
+                            request,
+                            null,
+                            CompactionOutcome.failed(
+                                    "Manual compaction exceeded budget deadline",
+                                    Usage.ZERO,
+                                    elapsed),
+                            RunAccounting.ZERO,
+                            true,
+                            lease.currentFence(),
+                            budgetError);
+                    throw budgetError;
+                }
                 AutoCloseable parentLink = permit.cancellation().onCancel(
                         () -> compactionCancel.cancel(permit.cancellation().reason()));
                 ScheduledFuture<?> deadlineTimer = scheduleCompactionDeadline(
@@ -2216,7 +2244,8 @@ public final class AgentSession implements AutoCloseable {
                 return false;
             }
         }
-        completeAllObserversSilently(terminal.storedRun().key(), terminal.result());
+        completeAllObserversSilently(
+                terminal.storedRun().key(), terminal.storedRun(), terminal.result());
         return true;
     }
 
@@ -3851,7 +3880,11 @@ public final class AgentSession implements AutoCloseable {
                     failure,
                     message);
         }
-        completeAllObservers(stored.key(), resolved, run);
+        if (existing == null && stored.state() == RunState.COMPLETED) {
+            completeAllObserversFromStored(stored, resolved, run);
+        } else {
+            completeAllObservers(stored.key(), resolved, run);
+        }
     }
 
     /** Transitions a local handle safely to {@code OUTCOME_UNKNOWN}, stepping via {@code CANCEL_REQUESTED} when required. */
@@ -4038,16 +4071,107 @@ public final class AgentSession implements AutoCloseable {
     }
 
     /**
+     * Resolves a terminal {@link AgentResult} for one specific observer handle so callers holding
+     * an explicit unregistered {@link OutputContract} recover their typed DTO while corrupt or
+     * mismatched structured payloads fail observation instead of returning {@code null}.
+     */
+    private AgentResult<?> resolveTerminalResultForObserver(
+            StoredRun stored, AgentResult<?> fallbackResult, DefaultAgentRun<?> observer) {
+        if (stored.state() == RunState.COMPLETED && stored.outputContractId() != null) {
+            OutputContract<?> explicitContract = observer.outputContract();
+            if (explicitContract != null
+                    && Objects.equals(stored.outputContractId(), explicitContract.id())
+                    && Objects.equals(
+                            stored.outputContractFingerprint(), explicitContract.fingerprint())) {
+                AgentResult<?> resolved = deps.resultResolver().resolve(stored, explicitContract);
+                if (resolved == null || resolved.value() == null) {
+                    throw JaException.internalError(
+                            "Unable to restore structured output for contract '"
+                                    + stored.outputContractId() + "'",
+                            null);
+                }
+                return resolved;
+            }
+            if (fallbackResult != null && fallbackResult.value() != null) {
+                return fallbackResult;
+            }
+            if (explicitContract != null) {
+                throw JaException.internalError(
+                        "Unable to restore structured output for contract '"
+                                + stored.outputContractId() + "'",
+                        null);
+            }
+        }
+        return fallbackResult;
+    }
+
+    /**
+     * Completes all local observers from a durable {@code COMPLETED} snapshot, decoding per
+     * observer contract so explicit unregistered contracts are honored without failing sibling
+     * observers or leaking a {@code COMPLETED} result with a {@code null} structured value.
+     */
+    private void completeAllObserversFromStored(
+            StoredRun stored, AgentResult<?> fallbackResult, DefaultAgentRun<?> primary) {
+        RunKey runKey = stored.key();
+        List<DefaultAgentRun<?>> observers;
+        synchronized (stateLock) {
+            observers = drainObserversLocked(runKey.runId(), primary, false);
+        }
+        boolean publishedLive = false;
+        DefaultAgentRun<?> cachedTerminal = null;
+        for (DefaultAgentRun<?> observer : observers) {
+            try {
+                AgentResult<?> resolved =
+                        resolveTerminalResultForObserver(stored, fallbackResult, observer);
+                if (!publishedLive) {
+                    if (observer.completeInternal(resolved, true)) {
+                        publishedLive = true;
+                    }
+                } else {
+                    observer.completeSilently(resolved);
+                }
+                if (cachedTerminal == null && observer.terminalResult() != null) {
+                    cachedTerminal = observer;
+                }
+            } catch (RuntimeException decodeError) {
+                observer.failObservation(decodeError);
+            }
+        }
+        if (cachedTerminal != null) {
+            synchronized (stateLock) {
+                cacheTerminalLocked(cachedTerminal);
+            }
+        }
+        deps.admissionController().releaseRun(runKey);
+    }
+
+    /**
      * Completes all local observers for {@code runKey} without publishing to the live channel
      * because a peer runtime already committed and published the authoritative terminal event.
      */
-    private void completeAllObserversSilently(RunKey runKey, AgentResult<?> terminalResult) {
+    private void completeAllObserversSilently(
+            RunKey runKey, StoredRun stored, AgentResult<?> fallbackResult) {
         List<DefaultAgentRun<?>> observers;
         synchronized (stateLock) {
-            observers = drainObserversLocked(runKey.runId(), null, true);
+            observers = drainObserversLocked(runKey.runId(), null, false);
         }
+        DefaultAgentRun<?> cachedTerminal = null;
         for (DefaultAgentRun<?> observer : observers) {
-            observer.completeSilently(terminalResult);
+            try {
+                AgentResult<?> resolved =
+                        resolveTerminalResultForObserver(stored, fallbackResult, observer);
+                observer.completeSilently(resolved);
+                if (cachedTerminal == null && observer.terminalResult() != null) {
+                    cachedTerminal = observer;
+                }
+            } catch (RuntimeException decodeError) {
+                observer.failObservation(decodeError);
+            }
+        }
+        if (cachedTerminal != null) {
+            synchronized (stateLock) {
+                cacheTerminalLocked(cachedTerminal);
+            }
         }
         deps.admissionController().releaseRun(runKey);
     }

@@ -284,6 +284,8 @@ public final class AgentRuntime implements AutoCloseable {
             new ConcurrentLinkedQueue<>();
     private final Object pendingChildLock = new Object();
     private boolean pendingChildQueueClosed;
+    private int outstandingPendingChildDispatches;
+    volatile Runnable pendingChildPollHook;
     private final Set<RunKey> pendingResumeKeys = ConcurrentHashMap.newKeySet();
     private final ConcurrentLinkedQueue<RunKey> pendingResumeQueue = new ConcurrentLinkedQueue<>();
     private final AtomicInteger inFlightAdmissions = new AtomicInteger();
@@ -1285,21 +1287,23 @@ public final class AgentRuntime implements AutoCloseable {
         recoveryScanner.pause();
         long budgetNanos = nanosSaturated(timeout);
         while (true) {
+            // Read monotonically along the handoff chain (admission -> pending child -> active run -> tool)
+            // so a concurrent transition between stages cannot produce a false drained=true snapshot.
+            int admissions = inFlightAdmissions.get();
+            int pendingChildren;
+            synchronized (pendingChildLock) {
+                pendingChildren = outstandingPendingChildDispatches;
+            }
             int activeRuns = admissionController.activeGlobalRuns();
             int remainingTools = admissionController.activeGlobalTools();
-            int admissions = inFlightAdmissions.get();
-            boolean pendingChildrenEmpty;
-            synchronized (pendingChildLock) {
-                pendingChildrenEmpty = pendingChildDispatches.isEmpty();
-            }
-            if (activeRuns == 0 && remainingTools == 0 && admissions == 0 && pendingChildrenEmpty) {
+            if (admissions == 0 && pendingChildren == 0 && activeRuns == 0 && remainingTools == 0) {
                 return new DrainResult(
                         true,
                         0,
                         0,
                         Duration.ofNanos(Math.max(0L, System.nanoTime() - startNanos)));
             }
-            if (!pendingChildrenEmpty) {
+            if (pendingChildren > 0 && !isClosingOrClosed()) {
                 drainPendingWork();
             }
             long elapsed = Math.max(0L, System.nanoTime() - startNanos);
@@ -1822,6 +1826,7 @@ public final class AgentRuntime implements AutoCloseable {
                 settleNow = true;
             } else {
                 pendingChildDispatches.add(dispatch);
+                outstandingPendingChildDispatches++;
                 settleNow = false;
             }
         }
@@ -1941,20 +1946,60 @@ public final class AgentRuntime implements AutoCloseable {
 
     /** Performs one bounded sweep over queued child runs so a saturated tenant cannot block others. */
     private void drainPendingChildDispatchesOnce() {
-        int budget = pendingChildDispatches.size();
+        int budget;
+        synchronized (pendingChildLock) {
+            budget = pendingChildDispatches.size();
+        }
         List<PendingChildDispatch<?>> rejectedForShutdown = null;
         for (int index = 0; index < budget && !isClosingOrClosed(); index++) {
-            PendingChildDispatch<?> next = pendingChildDispatches.poll();
+            PendingChildDispatch<?> next;
+            synchronized (pendingChildLock) {
+                if (pendingChildQueueClosed || isClosingOrClosed()) {
+                    break;
+                }
+                next = pendingChildDispatches.poll();
+            }
             if (next == null) {
                 break;
             }
+            // Keep outstandingPendingChildDispatches incremented across dequeue and permit acquisition
+            // so drain() never observes a transient zero gap before activeGlobalRuns increments.
+            Runnable pollHook = pendingChildPollHook;
+            if (pollHook != null) {
+                pollHook.run();
+            }
             String tenantId = next.admission().initialRun().sessionKey().tenantId();
-            Optional<ExecutionAdmissionController.AdmissionPermit> permitOpt =
-                    runDispatcher.tryAcquireNonBlockingRunPermit(tenantId);
+            Optional<ExecutionAdmissionController.AdmissionPermit> permitOpt;
+            try {
+                permitOpt = runDispatcher.tryAcquireNonBlockingRunPermit(tenantId);
+            } catch (RuntimeException error) {
+                boolean requeued;
+                synchronized (pendingChildLock) {
+                    if (pendingChildQueueClosed || isClosingOrClosed()) {
+                        outstandingPendingChildDispatches--;
+                        requeued = false;
+                    } else {
+                        pendingChildDispatches.add(next);
+                        requeued = true;
+                    }
+                }
+                if (!requeued) {
+                    if (rejectedForShutdown == null) {
+                        rejectedForShutdown = new ArrayList<>();
+                    }
+                    rejectedForShutdown.add(next);
+                }
+                LOGGER.warn(
+                        "Failed to probe run permit for queued child {}: {}",
+                        next.admission().initialRun().key(),
+                        safeMessage(error));
+                continue;
+            }
             if (permitOpt.isEmpty()) {
                 boolean requeued;
                 synchronized (pendingChildLock) {
                     if (pendingChildQueueClosed || isClosingOrClosed()) {
+                        outstandingPendingChildDispatches--;
                         requeued = false;
                     } else {
                         pendingChildDispatches.add(next);
@@ -1969,7 +2014,12 @@ public final class AgentRuntime implements AutoCloseable {
                 }
                 continue;
             }
-            if (isClosingOrClosed()) {
+            boolean shutdownAfterPermit;
+            synchronized (pendingChildLock) {
+                outstandingPendingChildDispatches--;
+                shutdownAfterPermit = pendingChildQueueClosed || isClosingOrClosed();
+            }
+            if (shutdownAfterPermit) {
                 permitOpt.get().close();
                 if (rejectedForShutdown == null) {
                     rejectedForShutdown = new ArrayList<>();
@@ -2024,6 +2074,7 @@ public final class AgentRuntime implements AutoCloseable {
             while ((pending = pendingChildDispatches.poll()) != null) {
                 drained.add(pending);
             }
+            outstandingPendingChildDispatches -= drained.size();
         }
         for (PendingChildDispatch<?> pending : drained) {
             completePendingChildOnShutdown(pending);

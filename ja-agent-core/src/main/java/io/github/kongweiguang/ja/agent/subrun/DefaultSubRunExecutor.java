@@ -28,12 +28,16 @@ import io.github.kongweiguang.ja.agent.session.EntryType;
 import io.github.kongweiguang.ja.agent.store.JournalEventDraft;
 import io.github.kongweiguang.ja.agent.store.codec.MessageCodec;
 import io.github.kongweiguang.ja.agent.store.RunExecutionStore;
+import io.github.kongweiguang.ja.agent.session.SessionBusyException;
+import io.github.kongweiguang.ja.agent.session.SessionConflictException;
 import io.github.kongweiguang.ja.agent.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
+import io.github.kongweiguang.ja.agent.session.SessionNotFoundException;
 import io.github.kongweiguang.ja.agent.session.SessionReadView;
 import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.store.SessionStore;
 import io.github.kongweiguang.ja.agent.session.attachment.StoredAttachment;
+import io.github.kongweiguang.ja.agent.store.StoredOperation;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.store.transition.RunTransitionRules;
 import io.github.kongweiguang.ja.agent.suspension.ChildOutcomeSummary;
@@ -414,6 +418,7 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
                         .put("depth", (long) childDepth)
                         .build()));
 
+        String operationKey = "ja-subrun:" + childRunId;
         ChildRunAdmission admission = ChildRunAdmission.prepare(
                 parentRun,
                 policy.maxConcurrentChildren(),
@@ -437,17 +442,29 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
                         RunAccounting.ZERO,
                         outputProgress,
                         PendingQueues.empty()),
-                "ja-subrun:" + childRunId,
+                operationKey,
                 requestFingerprint,
                 fence,
                 events,
                 now,
                 ChildRunAdmission::decodeBase64);
 
-        if (runStore.admitChildRun(admission).isEmpty()) {
+        ChildAdmissionOutcome admissionOutcome = admitChildRunDurably(
+                admission, parentRun, childRunKey, operationKey, requestFingerprint, fence);
+        if (admissionOutcome instanceof ChildAdmissionOutcome.CapacityRejected) {
             throw JaException.invalidArgument(
                     "Active child runs reached maxConcurrentChildren "
                             + policy.maxConcurrentChildren());
+        }
+        if (admissionOutcome instanceof ChildAdmissionOutcome.AlreadyTerminal terminal) {
+            ChildRunResult<T> resolved = resolveTerminalChildResult(terminal.run(), request.output());
+            safeNotifyChildEnded(parentRun, resolved);
+            return new ChildRunHandle<>(
+                    terminal.run().key(),
+                    CompletableFuture.completedFuture(resolved),
+                    () -> {
+                        // Child run is already terminal; cooperative abort is a no-op.
+                    });
         }
 
         CancellationToken liveParentCancel = Optional.ofNullable(
@@ -1395,6 +1412,102 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
             managedStage.completeExceptionally(toUnresolvedOutcomeException(childRunKey, root));
             return;
         }
+        ChildRunResult<T> resolved = resolveTerminalChildResult(stored, output);
+        cleanupChild(childRunKey, active);
+        safeNotifyChildEnded(parentRun, resolved);
+        managedStage.complete(resolved);
+    }
+
+    /**
+     * Persists a child admission while reconciling ambiguous post-write storage failures against
+     * durable operation and run records so callers never blindly retry with a fresh key.
+     */
+    private ChildAdmissionOutcome admitChildRunDurably(
+            ChildRunAdmission admission,
+            RunKey parentRun,
+            RunKey childRunKey,
+            String operationKey,
+            String requestFingerprint,
+            ExecutionFence fence) {
+        try {
+            if (runStore.admitChildRun(admission).isEmpty()) {
+                return ChildAdmissionOutcome.CAPACITY_REJECTED;
+            }
+            return ChildAdmissionOutcome.ADMITTED_NOW;
+        } catch (RuntimeException error) {
+            if (isDefinitivePreCommitAdmissionFailure(error)) {
+                throw error;
+            }
+            return reconcileAmbiguousAdmission(
+                    admission, parentRun, childRunKey, operationKey, requestFingerprint, fence, error);
+        }
+    }
+
+    /**
+     * Reconciles an ambiguous {@code admitChildRun} failure by verifying idempotency fingerprint
+     * and parent ownership; recovers only this attempt's live {@code ACCEPTED} fence or a confirmed
+     * terminal child, failing closed with {@code C0409} for every other state.
+     */
+    private ChildAdmissionOutcome reconcileAmbiguousAdmission(
+            ChildRunAdmission admission,
+            RunKey parentRun,
+            RunKey childRunKey,
+            String operationKey,
+            String requestFingerprint,
+            ExecutionFence fence,
+            RuntimeException error) {
+        Optional<StoredOperation> existingOp;
+        Optional<StoredRun> foundOpt;
+        try {
+            existingOp = runStore.findOperation(admission.snapshot().key(), operationKey);
+            foundOpt = lookupRun(childRunKey);
+        } catch (RuntimeException lookupError) {
+            throw admissionOutcomeUnknown(childRunKey, operationKey, error, lookupError);
+        }
+        if (existingOp.isPresent()
+                && !requestFingerprint.equals(existingOp.get().requestFingerprint())) {
+            throw new SessionConflictException(
+                    admission.snapshot().key().sessionId(),
+                    "Operation key '" + operationKey
+                            + "' was already bound with a different request fingerprint");
+        }
+        if (existingOp.isPresent() && !childRunKey.runId().equals(existingOp.get().runId())) {
+            throw admissionOutcomeUnknown(childRunKey, operationKey, error, null);
+        }
+        if (foundOpt.isPresent()) {
+            StoredRun found = foundOpt.get();
+            if (!parentRun.sessionId().equals(found.parentSessionId())
+                    || !parentRun.runId().equals(found.parentRunId())) {
+                throw new SessionConflictException(
+                        admission.snapshot().key().sessionId(),
+                        "Child run '" + childRunKey.runId()
+                                + "' is bound to a different parent run");
+            }
+            ExecutionFence storedFence = found.fence();
+            boolean ownedByThisAttempt = found.runId().equals(childRunKey.runId())
+                    && found.state() == RunState.ACCEPTED
+                    && storedFence != null
+                    && storedFence.matches(fence.ownerId(), fence.generation())
+                    && !storedFence.isExpiredAt(clock.instant());
+            if (ownedByThisAttempt) {
+                LOGGER.debug(
+                        "Recovered ambiguously acknowledged admission for child run {} owned by this attempt; proceeding to handoff",
+                        found.runId());
+                return ChildAdmissionOutcome.ADMITTED_NOW;
+            }
+            if (found.state().isTerminal()) {
+                return new ChildAdmissionOutcome.AlreadyTerminal(found);
+            }
+        }
+        throw admissionOutcomeUnknown(childRunKey, operationKey, error, null);
+    }
+
+    /**
+     * Decodes a confirmed terminal durable run record into a typed {@link ChildRunResult},
+     * tolerating absent final messages or usage snapshots.
+     */
+    private <T> ChildRunResult<T> resolveTerminalChildResult(
+            StoredRun stored, OutputContract<T> output) {
         AgentResult<T> resolvedResult = adapter.resolveTerminalRun(stored, output);
         String summary = resolvedResult.finalMessage() != null
                 ? resolvedResult.finalMessage().text()
@@ -1402,16 +1515,71 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
         Usage usage = resolvedResult.usage() != null
                 ? resolvedResult.usage()
                 : stored.accounting().consumedUsage();
-        ChildRunResult<T> resolved = new ChildRunResult<>(
+        return new ChildRunResult<>(
                 stored.key(),
                 stored.state(),
                 summary,
                 resolvedResult.value(),
                 usage,
                 resolvedResult.failure());
-        cleanupChild(childRunKey, active);
-        safeNotifyChildEnded(parentRun, resolved);
-        managedStage.complete(resolved);
+    }
+
+    /** Builds a {@code C0409} exception preserving both the write failure and any lookup failure. */
+    private static JaException admissionOutcomeUnknown(
+            RunKey childRunKey,
+            String operationKey,
+            RuntimeException cause,
+            RuntimeException suppressed) {
+        JaException unknown = JaException.runAdmissionOutcomeUnknown(
+                "Child run '" + childRunKey.runId()
+                        + "' admission transaction outcome is unknown (operationKey='"
+                        + operationKey + "'); reconcile before retrying",
+                cause);
+        if (suppressed != null) {
+            unknown.addSuppressed(suppressed);
+        }
+        return unknown;
+    }
+
+    /**
+     * Identifies deterministic pre-commit rejection errors that cannot represent an ambiguous
+     * committed child-admission transaction.
+     */
+    private static boolean isDefinitivePreCommitAdmissionFailure(RuntimeException error) {
+        if (error instanceof SessionConflictException
+                || error instanceof SessionNotFoundException
+                || error instanceof SessionBusyException) {
+            return true;
+        }
+        if (error instanceof JaException ja) {
+            return switch (ja.errorCode()) {
+                case INVALID_ARGUMENT,
+                        EXECUTION_REJECTED,
+                        SUSPENSION_CONFLICT,
+                        BUDGET_EXCEEDED,
+                        CANCELLED -> true;
+                default -> false;
+            };
+        }
+        return false;
+    }
+
+    /** Outcome of durable child admission after reconciling ambiguous store failures. */
+    private sealed interface ChildAdmissionOutcome
+            permits ChildAdmissionOutcome.AdmittedNow,
+                    ChildAdmissionOutcome.CapacityRejected,
+                    ChildAdmissionOutcome.AlreadyTerminal {
+        ChildAdmissionOutcome ADMITTED_NOW = new AdmittedNow();
+        ChildAdmissionOutcome CAPACITY_REJECTED = new CapacityRejected();
+
+        record AdmittedNow() implements ChildAdmissionOutcome {
+        }
+
+        record CapacityRejected() implements ChildAdmissionOutcome {
+        }
+
+        record AlreadyTerminal(StoredRun run) implements ChildAdmissionOutcome {
+        }
     }
 
     /**

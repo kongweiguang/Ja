@@ -3810,10 +3810,15 @@ class RuntimeLifecycleHardeningTest {
                 });
 
         List<LiveRunEvent> liveEvents = new CopyOnWriteArrayList<>();
+        CountDownLatch terminalPublished = new CountDownLatch(1);
         LiveEventChannel capturingChannel = new LiveEventChannel() {
             @Override
             public void publish(RunKey key, LiveRunEvent event) {
                 liveEvents.add(event);
+                if (event.event() instanceof AgentEvent.RunCompleted
+                        || event.event() instanceof AgentEvent.RunFailed) {
+                    terminalPublished.countDown();
+                }
             }
 
             @Override
@@ -3843,6 +3848,7 @@ class RuntimeLifecycleHardeningTest {
             releaseFinish.countDown();
             AgentResult<String> result = run.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
             assertEquals(RunState.COMPLETED, result.state());
+            assertTrue(terminalPublished.await(5, TimeUnit.SECONDS));
 
             List<LiveRunEvent> terminals = liveEvents.stream()
                     .filter(ev -> ev.runKey().equals(run.runKey()))
@@ -4363,6 +4369,477 @@ class RuntimeLifecycleHardeningTest {
                 rt.close(Duration.ZERO);
                 drainMethod.invoke(rt);
                 assertFailsWithCode(stage, JaErrorCode.RUN_ADMISSION_OUTCOME_UNKNOWN);
+            }
+        }
+    }
+
+    @Test
+    void wave10P1W901PartiallyConsumedInitialLeaseRenewsSynchronouslyBeforeSummary() {
+        ModelRef model = ModelRef.mock("m-w10-p1w901");
+        ContextPolicy policy = new ContextPolicy(
+                new ContextBudget(2_000, 200, 0.80, 1),
+                true, 100, 100, 0.55, 100, 128, 4, true, true, 1);
+        AtomicReference<Instant> nowRef = new AtomicReference<>(T0);
+        Clock clock = mutableClock(nowRef);
+        InMemoryAgentStore baseStore = new InMemoryAgentStore(clock);
+        SessionKey sk = new SessionKey("t1", "u1", "s-w10-p1w901");
+        seedCompactionHistory(baseStore, sk);
+
+        AtomicInteger renewCalls = new AtomicInteger();
+        AgentStore delayedReserveStore = (AgentStore) Proxy.newProxyInstance(
+                AgentStore.class.getClassLoader(),
+                new Class<?>[] { AgentStore.class },
+                (proxy, method, args) -> {
+                    if ("renew".equals(method.getName())
+                            && args != null
+                            && args.length == 3
+                            && args[1] instanceof ExecutionFence fence) {
+                        assertFalse(
+                                fence.isExpiredAt(nowRef.get()),
+                                "Synchronous renewal must run before initial lease expires");
+                        renewCalls.incrementAndGet();
+                    }
+                    Object res = invokeStore(baseStore, method, args);
+                    if ("start".equals(method.getName())) {
+                        // Consume 25s of a 30s lease so remaining 5s <= 10s renewInterval.
+                        nowRef.set(nowRef.get().plusSeconds(25));
+                    }
+                    return res;
+                });
+
+        AtomicBoolean strategySawRenewedFence = new AtomicBoolean();
+        try (AgentRuntime rt = AgentRuntime.builder()
+                .model(model)
+                .providerRegistry(new ProviderRegistry().register(new ScriptedMockProvider()))
+                .store(delayedReserveStore)
+                .clock(clock)
+                .executingClaimLease(Duration.ofSeconds(30))
+                .compaction(policy, (tree, p, req, fixed, cur, src, cancel) -> {
+                    assertTrue(
+                            renewCalls.get() >= 1,
+                            "Compaction lease must renew synchronously before entering summary");
+                    strategySawRenewedFence.set(true);
+                    // Advance past the original T0+30s lease expiry; renewed lease keeps ownership valid.
+                    nowRef.set(T0.plusSeconds(35));
+                    assertFalse(cancel.isCancelled());
+                    return CompactionOutcome.skipped("renewed-ok");
+                })
+                .autoRecovery(false)
+                .build()) {
+            AgentSession session = rt.openSession(sk);
+            CompactionOutcome outcome = session.compact(
+                    new CompactionRequest(CompactionTrigger.MANUAL, null, "op-w10-p1w901"));
+            assertEquals(CompactionStatus.SKIPPED, outcome.status());
+            assertTrue(strategySawRenewedFence.get());
+            assertTrue(renewCalls.get() >= 1);
+            StoredRun persisted = baseStore.listRuns(sk).getFirst();
+            assertEquals(RunState.COMPLETED, persisted.state());
+            assertNull(persisted.errorCode());
+        }
+    }
+
+    @Test
+    void wave10P1W902CrossNodeReconciliationRestoresExplicitUnregisteredChildContract()
+            throws Exception {
+        ModelRef model = ModelRef.mock("m-w10-p1w902");
+        RunProfile profile = RunProfile.builder("p-w10-p1w902", model)
+                .subRunPolicy(new SubRunPolicy(2, 4, false, java.util.Set.of()))
+                .build();
+        InMemoryAgentStore store = new InMemoryAgentStore(Clock.fixed(T0, ZoneOffset.UTC));
+        SessionKey parentSk = new SessionKey("t1", "u1", "parent-w10-p1w902");
+        SessionSnapshot parentHeader = store.create(parentSk, "parent", Map.of());
+        RunKey parentRunKey = RunKey.of(parentSk, "r-parent-w10-p1w902");
+        RunProfileSnapshot parentSnap = RunProfileSnapshot.fromProfile(
+                profile, "1.0", RunFingerprints.profile(profile), parentSk);
+        ExecutionFence parentFence = new ExecutionFence("rt-a", 0L, T0.plus(Duration.ofMinutes(5)));
+        store.start(new StartRunCommand(
+                parentSk, parentHeader.version(), parentHeader.tipEntryId(),
+                EntryBatch.of(List.of()),
+                new StoredRun(
+                        parentRunKey, RunState.RUNNING, ExecutionPhase.PREPARE_TURN, 0L,
+                        parentFence, null, null, parentSnap, RunAccounting.ZERO,
+                        null, null, null, null, 0, null, null, null, T0, T0, null),
+                new RunCheckpoint(
+                        parentRunKey, 0L, ExecutionPhase.PREPARE_TURN, 0,
+                        parentHeader.tipEntryId(), null, null, parentSnap,
+                        TurnSnapshot.initial(0), RunAccounting.ZERO,
+                        OutputProgress.none(), PendingQueues.empty()),
+                "op-parent-w10-p1w902", "fp-parent-w10-p1w902", parentFence, List.of()));
+
+        OutputContract<OrderSummary> orderContract = new OutputContract<>(
+                "unregistered-order-w10-p1w902",
+                OrderSummary.class,
+                JsonObject.builder()
+                        .put("type", "object")
+                        .put("properties", JsonObject.builder()
+                                .put("orderId", JsonObject.builder().put("type", "string").build())
+                                .put("totalCents", JsonObject.builder().put("type", "integer").build())
+                                .build())
+                        .put("required", io.github.kongweiguang.ja.ai.json.JsonArray.of(
+                                new io.github.kongweiguang.ja.ai.json.JsonString("orderId"),
+                                new io.github.kongweiguang.ja.ai.json.JsonString("totalCents")))
+                        .put("additionalProperties", false)
+                        .build(),
+                OutputStrategyMode.TOOL_FALLBACK,
+                1);
+        AgentTool approveTool = new AgentTool() {
+            @Override
+            public ToolDefinition definition() {
+                return new ToolDefinition(
+                        "approve_w10_p1w902",
+                        "Approval",
+                        JsonObject.builder().put("type", "object").build());
+            }
+
+            @Override
+            public CompletionStage<ToolResult> execute(
+                    ToolCallContext context,
+                    JsonObject args,
+                    CancellationToken cancellation,
+                    ToolUpdateSink updates) {
+                return CompletableFuture.completedFuture(ToolResult.text("approved"));
+            }
+
+            @Override
+            public ToolFlags flags() {
+                return ToolFlags.builder()
+                        .readOnly(true)
+                        .concurrencySafe(true)
+                        .requiresApproval(true)
+                        .replayPolicy(ReplayPolicy.SAFE)
+                        .build();
+            }
+        };
+        ScriptedMockProvider providerA = new ScriptedMockProvider()
+                .enqueueToolCall("tc-w10-p1w902", "approve_w10_p1w902", JsonObject.empty());
+        ScriptedMockProvider providerB = new ScriptedMockProvider()
+                .enqueueToolCall(
+                        "call-order-w10-p1w902",
+                        ToolFallbackStrategy.STRUCTURED_OUTPUT_TOOL,
+                        JsonObject.builder()
+                                .put("orderId", "ORD-W10")
+                                .put("totalCents", 4567L)
+                                .build())
+                .enqueueText("order-done");
+
+        // Runtime A intentionally does NOT register orderContract globally; Runtime B does.
+        try (AgentRuntime rtA = AgentRuntime.builder()
+                .model(model)
+                .profile(profile)
+                .defaultProfile(profile.id())
+                .providerRegistry(new ProviderRegistry().register(providerA))
+                .store(store)
+                .tool(approveTool)
+                .approvalPolicy(ApprovalPolicy.defaults())
+                .clock(Clock.fixed(T0, ZoneOffset.UTC))
+                .autoRecovery(false)
+                .build();
+                AgentRuntime rtB = AgentRuntime.builder()
+                        .model(model)
+                        .profile(profile)
+                        .defaultProfile(profile.id())
+                        .outputContract(orderContract)
+                        .providerRegistry(new ProviderRegistry().register(providerB))
+                        .store(store)
+                        .tool(approveTool)
+                        .approvalPolicy(ApprovalPolicy.defaults())
+                        .clock(Clock.fixed(T0, ZoneOffset.UTC))
+                        .autoRecovery(false)
+                        .build()) {
+            ChildRunRequest<OrderSummary> request = new ChildRunRequest<>(
+                    null,
+                    UserMessage.text("summarize order"),
+                    null,
+                    false,
+                    orderContract);
+            ChildRunHandle<OrderSummary> handle = rtA.subRunExecutor().spawn(
+                    parentRunKey, parentSnap, 0, request, CancellationToken.none());
+            RunKey childKey = handle.childRunKey();
+            waitForState(store, childKey, RunState.SUSPENDED);
+
+            SuspensionBatch batch = store.findOpen(childKey).orElseThrow();
+            AgentSession sessionB = rtB.openSession(childKey.sessionKey());
+            sessionB.submitSuspension(
+                    childKey.runId(),
+                    batch.batchId(),
+                    new SuspensionSubmission(
+                            batch.items().getFirst().itemId(),
+                            batch.revision(),
+                            "op-ans-w10-p1w902",
+                            "user-1",
+                            new ApprovalAnswer(true, "approved")));
+            waitForState(store, childKey, RunState.COMPLETED);
+
+            AgentSession childSessionA = rtA.getSession(childKey.sessionKey());
+            assertTrue(childSessionA.reconcileLocalHandles() >= 1);
+
+            ChildRunResult<OrderSummary> childResult =
+                    handle.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertEquals(RunState.COMPLETED, childResult.terminalState());
+            assertNull(childResult.failure());
+            OrderSummary summary = assertInstanceOf(OrderSummary.class, childResult.value());
+            assertEquals("ORD-W10", summary.orderId());
+            assertEquals(4567, summary.totalCents());
+        }
+    }
+
+    @Test
+    void wave10P1W903AmbiguousChildAdmissionReconcilesOrSignalsOutcomeUnknown() throws Exception {
+        ModelRef model = ModelRef.mock("m-w10-p1w903");
+        RunProfile profile = RunProfile.builder("p-w10-p1w903", model)
+                .subRunPolicy(new SubRunPolicy(2, 4, false, java.util.Set.of()))
+                .build();
+        InMemoryAgentStore baseStore = new InMemoryAgentStore(Clock.fixed(T0, ZoneOffset.UTC));
+        SessionKey parentSk = new SessionKey("t1", "u1", "parent-w10-p1w903");
+        SessionSnapshot parentHeader = baseStore.create(parentSk, "parent", Map.of());
+        RunKey parentRunKey = RunKey.of(parentSk, "r-parent-w10-p1w903");
+        RunProfileSnapshot parentSnap = RunProfileSnapshot.fromProfile(
+                profile, "1.0", RunFingerprints.profile(profile), parentSk);
+        ExecutionFence parentFence = new ExecutionFence("rt-1", 0L, T0.plus(Duration.ofMinutes(5)));
+        baseStore.start(new StartRunCommand(
+                parentSk, parentHeader.version(), parentHeader.tipEntryId(),
+                EntryBatch.of(List.of()),
+                new StoredRun(
+                        parentRunKey, RunState.RUNNING, ExecutionPhase.PREPARE_TURN, 0L,
+                        parentFence, null, null, parentSnap, RunAccounting.ZERO,
+                        null, null, null, null, 0, null, null, null, T0, T0, null),
+                new RunCheckpoint(
+                        parentRunKey, 0L, ExecutionPhase.PREPARE_TURN, 0,
+                        parentHeader.tipEntryId(), null, null, parentSnap,
+                        TurnSnapshot.initial(0), RunAccounting.ZERO,
+                        OutputProgress.none(), PendingQueues.empty()),
+                "op-parent-w10-p1w903", "fp-parent-w10-p1w903", parentFence, List.of()));
+
+        // Part A: admitChildRun commits then throws SessionStorageException while ownership stays valid.
+        AtomicBoolean throwOnceOnAdmitA = new AtomicBoolean(true);
+        AgentStore ackLostStoreA = (AgentStore) Proxy.newProxyInstance(
+                AgentStore.class.getClassLoader(),
+                new Class<?>[] { AgentStore.class },
+                (proxy, method, args) -> {
+                    Object res = invokeStore(baseStore, method, args);
+                    if ("admitChildRun".equals(method.getName())
+                            && throwOnceOnAdmitA.compareAndSet(true, false)) {
+                        throw new io.github.kongweiguang.ja.agent.session.SessionStorageException(
+                                "simulated ack loss after admit commit", null);
+                    }
+                    return res;
+                });
+        try (AgentRuntime rtA = AgentRuntime.builder()
+                .model(model)
+                .profile(profile)
+                .defaultProfile(profile.id())
+                .providerRegistry(new ProviderRegistry()
+                        .register(new ScriptedMockProvider().enqueueText("recovered-child-ok")))
+                .store(ackLostStoreA)
+                .clock(Clock.fixed(T0, ZoneOffset.UTC))
+                .autoRecovery(false)
+                .build()) {
+            ChildRunHandle<String> handle = rtA.subRunExecutor().spawn(
+                    parentRunKey,
+                    parentSnap,
+                    0,
+                    ChildRunRequest.isolated("recover-after-ambiguous-admit"),
+                    CancellationToken.none());
+            ChildRunResult<String> result =
+                    handle.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertEquals(RunState.COMPLETED, result.terminalState());
+            assertNull(result.failure());
+        }
+
+        // Part B: admitChildRun commits then throws SessionStorageException and findRun fails ->
+        // DefaultSubRunExecutor throws C0409 carrying child id; DelegateSubtaskTool throws ToolOutcomeUnknownException.
+        AtomicReference<String> admittedChildId = new AtomicReference<>();
+        AgentStore unconfirmableStoreB = (AgentStore) Proxy.newProxyInstance(
+                AgentStore.class.getClassLoader(),
+                new Class<?>[] { AgentStore.class },
+                (proxy, method, args) -> {
+                    if ("admitChildRun".equals(method.getName())
+                            && args != null
+                            && args.length == 1
+                            && args[0] instanceof ChildRunAdmission admission) {
+                        admittedChildId.set(admission.initialRun().runId());
+                        invokeStore(baseStore, method, args);
+                        throw new io.github.kongweiguang.ja.agent.session.SessionStorageException(
+                                "simulated ack loss after admit commit", null);
+                    }
+                    if ("findRun".equals(method.getName())
+                            && args != null
+                            && args.length == 1
+                            && args[0] instanceof RunKey rk
+                            && rk.runId().equals(admittedChildId.get())) {
+                        throw new io.github.kongweiguang.ja.agent.session.SessionStorageException(
+                                "simulated lookup outage", null);
+                    }
+                    return invokeStore(baseStore, method, args);
+                });
+        try (AgentRuntime rtB = AgentRuntime.builder()
+                .model(model)
+                .profile(profile)
+                .defaultProfile(profile.id())
+                .providerRegistry(new ProviderRegistry().register(new ScriptedMockProvider()))
+                .store(unconfirmableStoreB)
+                .clock(Clock.fixed(T0, ZoneOffset.UTC))
+                .autoRecovery(false)
+                .build()) {
+            JaException spawnErr = assertThrows(
+                    JaException.class,
+                    () -> rtB.subRunExecutor().spawn(
+                            parentRunKey,
+                            parentSnap,
+                            0,
+                            ChildRunRequest.isolated("unconfirmable-admit"),
+                            CancellationToken.none()));
+            assertEquals(JaErrorCode.RUN_ADMISSION_OUTCOME_UNKNOWN, spawnErr.errorCode());
+            assertNotNull(admittedChildId.get());
+            assertTrue(
+                    spawnErr.getMessage().contains(admittedChildId.get()),
+                    "C0409 message must include child run id");
+
+            DelegateSubtaskTool tool = new DelegateSubtaskTool(
+                    rtB.subRunExecutor(),
+                    rk -> Optional.of(
+                            new io.github.kongweiguang.ja.agent.subrun.SubRunParentScope(
+                                    parentSnap, 0)));
+            ToolCallContext ctx = new ToolCallContext(
+                    parentSk, parentRunKey, "call-w10-p1w903", "exec-w10-p1w903", 0,
+                    CancellationToken.none(), ToolUpdateSink.noop());
+            assertThrows(
+                    io.github.kongweiguang.ja.agent.tool.ToolOutcomeUnknownException.class,
+                    () -> tool.execute(
+                            ctx,
+                            JsonObject.builder().put("task", "ambiguous subtask").build(),
+                            CancellationToken.none(),
+                            ToolUpdateSink.noop()));
+        }
+    }
+
+    @Test
+    void wave10P1W904DrainWaitsWhileQueuedChildIsBetweenDequeueAndPermitAcquisition()
+            throws Exception {
+        ModelRef model = ModelRef.mock("m-w10-p1w904");
+        RunProfile profile = RunProfile.builder("p-w10-p1w904", model)
+                .subRunPolicy(new SubRunPolicy(2, 4, false, java.util.Set.of()))
+                .build();
+        InMemoryAgentStore store = new InMemoryAgentStore(Clock.fixed(T0, ZoneOffset.UTC));
+        SessionKey parentSk = new SessionKey("t1", "u1", "parent-w10-p1w904");
+        SessionSnapshot parentHeader = store.create(parentSk, "parent", Map.of());
+        RunKey parentRunKey = RunKey.of(parentSk, "r-parent-w10-p1w904");
+        RunProfileSnapshot parentSnap = RunProfileSnapshot.fromProfile(
+                profile, "1.0", RunFingerprints.profile(profile), parentSk);
+        ExecutionFence parentFence = new ExecutionFence("rt-1", 0L, T0.plus(Duration.ofMinutes(5)));
+        store.start(new StartRunCommand(
+                parentSk, parentHeader.version(), parentHeader.tipEntryId(),
+                EntryBatch.of(List.of()),
+                new StoredRun(
+                        parentRunKey, RunState.RUNNING, ExecutionPhase.PREPARE_TURN, 0L,
+                        parentFence, null, null, parentSnap, RunAccounting.ZERO,
+                        null, null, null, null, 0, null, null, null, T0, T0, null),
+                new RunCheckpoint(
+                        parentRunKey, 0L, ExecutionPhase.PREPARE_TURN, 0,
+                        parentHeader.tipEntryId(), null, null, parentSnap,
+                        TurnSnapshot.initial(0), RunAccounting.ZERO,
+                        OutputProgress.none(), PendingQueues.empty()),
+                "op-parent-w10-p1w904", "fp-parent-w10-p1w904", parentFence, List.of()));
+
+        try (AgentRuntime rt = AgentRuntime.builder()
+                .model(model)
+                .profile(profile)
+                .defaultProfile(profile.id())
+                .providerRegistry(new ProviderRegistry()
+                        .register(new ScriptedMockProvider().enqueueText("after-drain-hook")))
+                .store(store)
+                .admissionPolicy(new ExecutionAdmissionPolicy(1, 1, 2, 2, Duration.ofSeconds(1)))
+                .clock(Clock.fixed(T0, ZoneOffset.UTC))
+                .autoRecovery(false)
+                .build()) {
+            SessionKey childSk = new SessionKey("t1", "u1", "child-w10-p1w904");
+            RunKey childRk = RunKey.of(childSk, "r-child-w10-p1w904");
+            RunProfileSnapshot childSnap = RunProfileSnapshot.fromProfile(
+                    profile, "1.0", RunFingerprints.profile(profile), childSk);
+            ExecutionFence childFence =
+                    new ExecutionFence(rt.instanceId(), 0L, T0.plus(Duration.ofMinutes(5)));
+            StoredRun childRun = new StoredRun(
+                    childRk, RunState.ACCEPTED, ExecutionPhase.PREPARE_TURN, 0L,
+                    childFence, null, null, childSnap, RunAccounting.ZERO,
+                    null, null, parentSk.sessionId(), parentRunKey.runId(), 1,
+                    null, null, null, T0, T0, null);
+            ChildRunAdmission admission = ChildRunAdmission.prepare(
+                    parentRunKey, 4, childSk, "child", Map.of(),
+                    new InitialContextSeed(parentSk, parentRunKey.runId(), 0L, null,
+                            List.of(), null, 1, T0),
+                    List.of(), List.of(UserMessage.text("queued-between-dequeue-and-permit")),
+                    childRun,
+                    tip -> new RunCheckpoint(
+                            childRk, 0L, ExecutionPhase.PREPARE_TURN, 0, tip,
+                            null, null, childSnap, TurnSnapshot.initial(0), RunAccounting.ZERO,
+                            OutputProgress.none(), PendingQueues.empty()),
+                    "op-child-w10-p1w904", "fp-child-w10-p1w904", childFence, List.of(), T0,
+                    ChildRunAdmission::decodeBase64);
+            store.admitChildRun(admission);
+
+            java.lang.reflect.Method enqueueMethod = AgentRuntime.class.getDeclaredMethod(
+                    "enqueuePendingChild",
+                    ChildRunAdmission.class,
+                    RunProfileSnapshot.class,
+                    OutputContract.class,
+                    CancellationTokenSource.class);
+            enqueueMethod.setAccessible(true);
+
+            AtomicBoolean hookFired = new AtomicBoolean();
+            CountDownLatch enteredHook = new CountDownLatch(1);
+            CountDownLatch releaseHook = new CountDownLatch(1);
+            rt.pendingChildPollHook = () -> {
+                if (hookFired.compareAndSet(false, true)) {
+                    enteredHook.countDown();
+                    try {
+                        releaseHook.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            };
+            ExecutionAdmissionController.AdmissionPermit blocker =
+                    rt.admissionController().tryAcquireRun("t1").orElseThrow();
+            try {
+                CompletableFuture<CompletionStage<ChildRunResult<String>>> enqueueFuture =
+                        CompletableFuture.supplyAsync(() -> {
+                            try {
+                                @SuppressWarnings("unchecked")
+                                CompletionStage<ChildRunResult<String>> stage =
+                                        (CompletionStage<ChildRunResult<String>>)
+                                                enqueueMethod.invoke(
+                                                        rt,
+                                                        admission,
+                                                        childSnap,
+                                                        null,
+                                                        new CancellationTokenSource());
+                                return stage;
+                            } catch (Exception error) {
+                                throw new RuntimeException(error);
+                            }
+                        });
+                assertTrue(enteredHook.await(5, TimeUnit.SECONDS));
+                // Release blocker while the dequeued child is paused before permit acquisition:
+                // queue is empty and activeGlobalRuns is 0, yet drain() MUST NOT report drained=true.
+                blocker.close();
+                blocker = null;
+
+                DrainResult midDrain = rt.drain(Duration.ofMillis(80));
+                assertFalse(midDrain.drained());
+
+                releaseHook.countDown();
+                CompletionStage<ChildRunResult<String>> stage =
+                        enqueueFuture.get(5, TimeUnit.SECONDS);
+                ChildRunResult<String> childResult =
+                        stage.toCompletableFuture().get(5, TimeUnit.SECONDS);
+                assertEquals(RunState.COMPLETED, childResult.terminalState());
+                assertTrue(rt.drain(Duration.ofSeconds(5)).drained());
+            } finally {
+                rt.pendingChildPollHook = null;
+                releaseHook.countDown();
+                if (blocker != null) {
+                    blocker.close();
+                }
             }
         }
     }

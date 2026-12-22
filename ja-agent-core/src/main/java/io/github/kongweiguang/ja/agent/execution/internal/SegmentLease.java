@@ -201,6 +201,31 @@ public final class SegmentLease implements AutoCloseable {
     }
 
     /**
+     * Creates a not-yet-started heartbeat lease using the default renewal interval (one-third of
+     * {@code leaseDuration}) so callers can gate activation on {@link #startEnsuringFreshLease()}.
+     */
+    public static SegmentLease create(
+            RunExecutionStore store,
+            RunKey runKey,
+            ExecutionFence initialFence,
+            Duration leaseDuration,
+            Clock clock,
+            Runnable onFenceLost,
+            Consumer<CancellationIntent> onCancelRequested,
+            OperationalMetrics operationalMetrics) {
+        return new SegmentLease(
+                store,
+                runKey,
+                initialFence,
+                leaseDuration,
+                defaultRenewInterval(leaseDuration),
+                clock,
+                onFenceLost,
+                onCancelRequested,
+                operationalMetrics);
+    }
+
+    /**
      * Starts and returns a new heartbeat lease immediately with fence-loss callback, cancel
      * callback, and optional operational metrics sink.
      */
@@ -213,18 +238,44 @@ public final class SegmentLease implements AutoCloseable {
             Runnable onFenceLost,
             Consumer<CancellationIntent> onCancelRequested,
             OperationalMetrics operationalMetrics) {
-        SegmentLease lease = new SegmentLease(
+        SegmentLease lease = create(
                 store,
                 runKey,
                 initialFence,
                 leaseDuration,
-                defaultRenewInterval(leaseDuration),
                 clock,
                 onFenceLost,
                 onCancelRequested,
                 operationalMetrics);
         lease.start();
         return lease;
+    }
+
+    /**
+     * Starts periodic lease renewal only after verifying the current fence is unexpired and either
+     * holds more than one renewal interval of headroom or succeeds in a synchronous renewal.
+     *
+     * <p>Prevents a segment initialized with a stale or nearly-expired fence from executing before
+     * its first scheduled heartbeat runs.
+     *
+     * @return {@code true} when ownership remains valid and renewal has been started
+     */
+    public boolean startEnsuringFreshLease() {
+        if (closed.get() || fenceLost.get()) {
+            return false;
+        }
+        ExecutionFence fence = currentFence.get();
+        Instant now = clock.instant();
+        if (fence == null || fence.isExpiredAt(now)) {
+            markFenceLost("Execution fence already expired for run " + runKey.runId());
+            return false;
+        }
+        Duration remaining = Duration.between(now, fence.leaseUntil());
+        if (remaining.compareTo(renewInterval) <= 0 && !renewNow()) {
+            return false;
+        }
+        start();
+        return !isFenceLost();
     }
 
     /** Starts periodic lease renewal once; repeated or post-close calls are no-ops. */
