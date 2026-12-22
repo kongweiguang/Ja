@@ -47,13 +47,16 @@ import io.github.kongweiguang.ja.agent.suspension.SuspensionItem;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionState;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionSubmission;
 import io.github.kongweiguang.ja.ai.error.JaException;
+import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.model.ImageContent;
 import io.github.kongweiguang.ja.ai.model.TextContent;
 import io.github.kongweiguang.ja.ai.model.UserMessage;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
@@ -198,12 +201,19 @@ class ExternalJdbcDatabaseIT {
         }
     }
 
+    /** Creates a store pinned to a deterministic UTC instant for lease and expiry tests. */
+    private JdbcAgentStore storeAt(Instant instant) {
+        return new JdbcAgentStore(
+                dataSource, new JacksonJsonCodec(), Clock.fixed(instant, ZoneOffset.UTC));
+    }
+
     /** 3. Races concurrent CAS updates and expired-lease claims on real DB row locks. */
     @Test
     void concurrentCasAndClaimRaceProduceSingleWinner() throws Exception {
         SessionKey key = SessionKey.of("concurrent-cas");
-        store.create(key, "contention", Map.of());
         Instant t0 = Instant.parse("2026-12-01T00:00:00Z");
+        JdbcAgentStore clocked = storeAt(t0);
+        clocked.create(key, "contention", Map.of());
         ExecutionFence expired = new ExecutionFence("owner-0", 1L, t0.minusSeconds(5));
         int writers = 8;
         CountDownLatch startReady = new CountDownLatch(writers);
@@ -216,7 +226,7 @@ class ExternalJdbcDatabaseIT {
                     startReady.countDown();
                     startGo.await();
                     try {
-                        store.start(JdbcV1TestFixtures.startCommand(
+                        clocked.start(JdbcV1TestFixtures.startCommand(
                                 key, 0L, null, "run-c-" + writer,
                                 "op-c-" + writer, "fp-c-" + writer, expired, t0));
                         return true;
@@ -236,7 +246,7 @@ class ExternalJdbcDatabaseIT {
             assertEquals(1, winners);
         }
 
-        RunKey winningRun = store.listRuns(key).getFirst().key();
+        RunKey winningRun = clocked.listRuns(key).getFirst().key();
         CountDownLatch claimReady = new CountDownLatch(writers);
         CountDownLatch claimGo = new CountDownLatch(1);
         List<Future<Optional<ExecutionFence>>> claimOutcomes = new ArrayList<>();
@@ -246,7 +256,7 @@ class ExternalJdbcDatabaseIT {
                 claimOutcomes.add(executor.submit(() -> {
                     claimReady.countDown();
                     claimGo.await();
-                    return store.claim(winningRun, owner, t0, t0.plusSeconds(120));
+                    return clocked.claim(winningRun, owner, t0, t0.plusSeconds(120));
                 }));
             }
             assertTrue(claimReady.await(20, TimeUnit.SECONDS));
@@ -264,27 +274,28 @@ class ExternalJdbcDatabaseIT {
     @Test
     void heartbeatRenewalBlocksStealAndLateOwnerRejected() {
         SessionKey key = SessionKey.of("heartbeat-fence");
-        store.create(key, "heartbeat", Map.of());
         Instant t0 = Instant.parse("2026-12-01T00:00:00Z");
+        JdbcAgentStore clocked = storeAt(t0);
+        clocked.create(key, "heartbeat", Map.of());
         ExecutionFence owner1 = new ExecutionFence("owner-1", 1L, t0.plusSeconds(15));
-        CommitResult started = store.start(JdbcV1TestFixtures.startCommand(
+        CommitResult started = clocked.start(JdbcV1TestFixtures.startCommand(
                 key, 0L, null, "run-hb", "op-hb", "fp-hb", owner1, t0));
         RunKey runKey = started.run().key();
 
-        assertTrue(store.renew(runKey, owner1, t0.plusSeconds(300)));
-        assertTrue(store.claim(runKey, "owner-2", t0.plusSeconds(60), t0.plusSeconds(600)).isEmpty());
+        assertTrue(clocked.renew(runKey, owner1, t0.plusSeconds(300)));
+        assertTrue(clocked.claim(runKey, "owner-2", t0.plusSeconds(60), t0.plusSeconds(600)).isEmpty());
 
-        ExecutionFence owner2 = store.claim(
+        ExecutionFence owner2 = clocked.claim(
                         runKey, "owner-2", t0.plusSeconds(301), t0.plusSeconds(600))
                 .orElseThrow();
         assertEquals(2L, owner2.generation());
-        assertFalse(store.renew(runKey, owner1, t0.plusSeconds(900)));
+        assertFalse(clocked.renew(runKey, owner1, t0.plusSeconds(900)));
 
         RunCheckpoint cp = JdbcV1TestFixtures.checkpoint(
                 runKey, 1L, ExecutionPhase.CALL_MODEL, 0, started.session().tipEntryId(), null, null);
         assertThrows(
                 SessionConflictException.class,
-                () -> store.commit(new RunCommit.AdvancePhase(
+                () -> clocked.commit(new RunCommit.AdvancePhase(
                         runKey,
                         started.run().revision(),
                         started.session().tipEntryId(),
@@ -378,16 +389,17 @@ class ExternalJdbcDatabaseIT {
     @Test
     void suspensionWorkflowAndDueSuspensionKeysetPagination() {
         Instant t0 = Instant.parse("2026-12-01T00:00:00Z");
+        JdbcAgentStore clocked = storeAt(t0);
         ExecutionFence fence = new ExecutionFence("owner", 1L, t0.plusSeconds(60));
         for (String suffix : List.of("a", "b")) {
             SessionKey key = SessionKey.of("susp-" + suffix);
-            store.create(key, suffix, Map.of());
-            CommitResult started = store.start(JdbcV1TestFixtures.startCommand(
+            clocked.create(key, suffix, Map.of());
+            CommitResult started = clocked.start(JdbcV1TestFixtures.startCommand(
                     key, 0L, null, "run-" + suffix, "op-" + suffix, "fp-" + suffix, fence, t0));
             RunKey runKey = started.run().key();
             RunCheckpoint cpRunning = JdbcV1TestFixtures.checkpoint(
                     runKey, 1L, ExecutionPhase.CALL_MODEL, 0, started.session().tipEntryId(), null, null);
-            CommitResult running = store.commit(new RunCommit.AdvancePhase(
+            CommitResult running = clocked.commit(new RunCommit.AdvancePhase(
                     runKey, 0L, started.session().tipEntryId(), fence,
                     ExecutionPhase.CALL_MODEL, RunState.RUNNING, cpRunning, List.of()));
             SuspensionItem item = new SuspensionItem(
@@ -399,18 +411,18 @@ class ExternalJdbcDatabaseIT {
             RunCheckpoint cp = JdbcV1TestFixtures.checkpoint(
                     runKey, 2L, ExecutionPhase.PREPARE_TOOLS, 0, running.session().tipEntryId(), null,
                     "batch-" + suffix);
-            store.commit(new RunCommit.PrepareToolBatch(
+            clocked.commit(new RunCommit.PrepareToolBatch(
                     runKey, running.run().revision(), running.session().tipEntryId(), fence,
                     EntryBatch.of(List.of()), List.of(), batch, RunState.SUSPENDED, (cp).phase(), cp, List.of()));
         }
 
-        List<DueSuspension> page1 = store.findDue(t0, 1, null);
+        List<DueSuspension> page1 = clocked.findDue(t0, 1, null);
         assertEquals(List.of("item-a"), page1.stream().map(DueSuspension::itemId).toList());
-        List<DueSuspension> page2 = store.findDue(t0, 5, "item-a");
+        List<DueSuspension> page2 = clocked.findDue(t0, 5, "item-a");
         assertEquals(List.of("item-b"), page2.stream().map(DueSuspension::itemId).toList());
 
         DueSuspension first = page1.getFirst();
-        SuspensionSubmitResult expired = store.submit(
+        SuspensionSubmitResult expired = clocked.submit(
                 first.runKey(),
                 first.batchId(),
                 new SuspensionSubmission(
@@ -419,7 +431,7 @@ class ExternalJdbcDatabaseIT {
                 t0);
         assertTrue(expired.becameReady());
         assertEquals(ItemState.EXPIRED, expired.item().state());
-        assertTrue(store.findRecoverable(t0, 10, null).stream()
+        assertTrue(clocked.findRecoverable(t0, 10, null).stream()
                 .anyMatch(run -> run.runId().equals(first.runKey().runId())));
     }
 
