@@ -96,6 +96,22 @@ public final class StoredRunResultResolver {
      * fingerprint-matching {@code expectedContract} is supplied.
      */
     public <T> AgentResult<T> resolve(StoredRun stored, OutputContract<T> expectedContract) {
+        return resolveInternal(stored, expectedContract, false);
+    }
+
+    /**
+     * Reconstructs a typed terminal {@link AgentResult} strictly enforcing structured-output
+     * restoration: when {@code stored} is {@code COMPLETED} and {@code expectedContract} is
+     * non-null, contract binding mismatch, missing payload, or decoding failure throws
+     * {@link JaException} ({@code INTERNAL_ERROR}) instead of returning a {@code null} value.
+     */
+    public <T> AgentResult<T> resolveStrict(StoredRun stored, OutputContract<T> expectedContract) {
+        return resolveInternal(stored, expectedContract, true);
+    }
+
+    /** Shared implementation supporting permissive history reads and strict typed restoration. */
+    private <T> AgentResult<T> resolveInternal(
+            StoredRun stored, OutputContract<T> expectedContract, boolean strictStructured) {
         Objects.requireNonNull(stored, "stored");
         if (!stored.state().isTerminal()) {
             throw JaException.invalidArgument(
@@ -104,7 +120,9 @@ public final class StoredRunResultResolver {
         AssistantMessage finalMessage = stored.state() == RunState.COMPLETED
                 ? loadFinalMessage(stored)
                 : null;
-        T decodedValue = decodeStructuredValue(stored, expectedContract);
+        T decodedValue = strictStructured
+                ? decodeStructuredValueStrict(stored, expectedContract)
+                : decodeStructuredValue(stored, expectedContract);
         JaException failure = buildStoredFailure(stored);
         Usage usage = stored.accounting().consumedUsage();
         String terminationReason = stored.state() == RunState.COMPLETED
@@ -121,6 +139,49 @@ public final class StoredRunResultResolver {
                 stored.accounting().activeDuration(),
                 failure,
                 terminationReason);
+    }
+
+    /**
+     * Strictly decodes {@code stored.terminalResultJson()} for a completed run carrying an
+     * explicit {@code expectedContract}, throwing {@code INTERNAL_ERROR} on any mismatch, absence,
+     * null result, or decoding failure.
+     */
+    private <T> T decodeStructuredValueStrict(StoredRun stored, OutputContract<T> expectedContract) {
+        if (stored.state() != RunState.COMPLETED || expectedContract == null) {
+            return null;
+        }
+        if (!Objects.equals(stored.outputContractId(), expectedContract.id())
+                || !Objects.equals(
+                        stored.outputContractFingerprint(), expectedContract.fingerprint())) {
+            throw JaException.internalError(
+                    "Stored run '" + stored.runId()
+                            + "' output contract binding does not match expected contract '"
+                            + expectedContract.id() + "'",
+                    null);
+        }
+        if (stored.terminalResultJson() == null) {
+            throw JaException.internalError(
+                    "Stored run '" + stored.runId()
+                            + "' is missing persisted structured payload for contract '"
+                            + expectedContract.id() + "'",
+                    null);
+        }
+        T decoded;
+        try {
+            decoded = decoder.decode(stored.terminalResultJson(), expectedContract.resultType());
+        } catch (RuntimeException error) {
+            throw JaException.internalError(
+                    "Failed decoding persisted structured output for run '" + stored.runId()
+                            + "' and contract '" + expectedContract.id() + "'",
+                    error);
+        }
+        if (decoded == null) {
+            throw JaException.internalError(
+                    "Decoded structured output was null for run '" + stored.runId()
+                            + "' and contract '" + expectedContract.id() + "'",
+                    null);
+        }
+        return decoded;
     }
 
     /**

@@ -2098,7 +2098,7 @@ public final class AgentSession implements AutoCloseable {
             if (stored.state().isTerminal()) {
                 @SuppressWarnings("unchecked")
                 AgentResult<T> resolved = output != null
-                        ? deps.resultResolver().resolve(stored, output)
+                        ? deps.resultResolver().resolveStrict(stored, output)
                         : (AgentResult<T>) deps.resultResolver().resolveWithRegisteredContract(stored);
                 return CompletableFuture.completedFuture(
                         new io.github.kongweiguang.ja.agent.subrun.ChildRunResult<>(
@@ -4077,29 +4077,12 @@ public final class AgentSession implements AutoCloseable {
      */
     private AgentResult<?> resolveTerminalResultForObserver(
             StoredRun stored, AgentResult<?> fallbackResult, DefaultAgentRun<?> observer) {
+        if (stored.state() == RunState.COMPLETED && observer.outputContract() != null) {
+            return deps.resultResolver().resolveStrict(stored, observer.outputContract());
+        }
         if (stored.state() == RunState.COMPLETED && stored.outputContractId() != null) {
-            OutputContract<?> explicitContract = observer.outputContract();
-            if (explicitContract != null
-                    && Objects.equals(stored.outputContractId(), explicitContract.id())
-                    && Objects.equals(
-                            stored.outputContractFingerprint(), explicitContract.fingerprint())) {
-                AgentResult<?> resolved = deps.resultResolver().resolve(stored, explicitContract);
-                if (resolved == null || resolved.value() == null) {
-                    throw JaException.internalError(
-                            "Unable to restore structured output for contract '"
-                                    + stored.outputContractId() + "'",
-                            null);
-                }
-                return resolved;
-            }
             if (fallbackResult != null && fallbackResult.value() != null) {
                 return fallbackResult;
-            }
-            if (explicitContract != null) {
-                throw JaException.internalError(
-                        "Unable to restore structured output for contract '"
-                                + stored.outputContractId() + "'",
-                        null);
             }
         }
         return fallbackResult;

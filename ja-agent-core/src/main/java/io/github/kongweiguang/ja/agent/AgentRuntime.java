@@ -1493,7 +1493,7 @@ public final class AgentRuntime implements AutoCloseable {
 
             @Override
             public <T> AgentResult<T> resolveTerminalRun(StoredRun stored, OutputContract<T> output) {
-                return resultResolver.resolve(stored, output);
+                return resultResolver.resolveStrict(stored, output);
             }
 
             @Override
@@ -2098,7 +2098,7 @@ public final class AgentRuntime implements AutoCloseable {
             if (stored.state().isTerminal()) {
                 @SuppressWarnings("unchecked")
                 AgentResult<T> resolved = pending.output() != null
-                        ? resultResolver.resolve(stored, pending.output())
+                        ? resultResolver.resolveStrict(stored, pending.output())
                         : (AgentResult<T>) resultResolver.resolveWithRegisteredContract(stored);
                 pending.future().complete(new ChildRunResult<>(
                         childKey,

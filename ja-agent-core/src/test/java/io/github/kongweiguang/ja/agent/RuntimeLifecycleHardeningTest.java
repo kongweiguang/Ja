@@ -4893,6 +4893,245 @@ class RuntimeLifecycleHardeningTest {
         store.createSeededSession(sk, "compact", Map.of(), seed, List.of());
     }
 
+    @Test
+    void wave11P1W1001DelayedSuccessfulRenewalRejectsExpiredOrStaleFenceBeforeProvider() {
+        ModelRef model = ModelRef.mock("m-w11-p1w1001");
+        ContextPolicy policy = new ContextPolicy(
+                new ContextBudget(2_000, 200, 0.80, 1),
+                true, 100, 100, 0.55, 100, 128, 4, true, true, 1);
+        long[] renewDelays = { 31L, 25L }; // T+25+31=T+56 (expired > T+55), T+25+25=T+50 (5s <= 10s interval)
+        for (int i = 0; i < renewDelays.length; i++) {
+            int caseIdx = i;
+            long renewDelaySeconds = renewDelays[i];
+            AtomicReference<Instant> nowRef = new AtomicReference<>(T0);
+            Clock clock = mutableClock(nowRef);
+            InMemoryAgentStore baseStore = new InMemoryAgentStore(clock);
+            SessionKey sk = new SessionKey("t1", "u1", "s-w11-p1w1001-" + i);
+            seedCompactionHistory(baseStore, sk);
+
+            AtomicInteger renewCalls = new AtomicInteger();
+            AgentStore delayedRenewStore = (AgentStore) Proxy.newProxyInstance(
+                    AgentStore.class.getClassLoader(),
+                    new Class<?>[] { AgentStore.class },
+                    (proxy, method, args) -> {
+                        if ("renew".equals(method.getName())) {
+                            renewCalls.incrementAndGet();
+                        }
+                        Object res = invokeStore(baseStore, method, args);
+                        if ("start".equals(method.getName())) {
+                            // Consume 25s of a 30s lease so remaining 5s <= 10s renewInterval.
+                            nowRef.set(nowRef.get().plusSeconds(25));
+                        } else if ("renew".equals(method.getName())) {
+                            // Store persists renewed lease expiring at T+55s, then ack arrives late.
+                            nowRef.set(nowRef.get().plusSeconds(renewDelaySeconds));
+                        }
+                        return res;
+                    });
+
+            AtomicInteger strategyCalls = new AtomicInteger();
+            try (AgentRuntime rt = AgentRuntime.builder()
+                    .model(model)
+                    .providerRegistry(new ProviderRegistry().register(new ScriptedMockProvider()))
+                    .store(delayedRenewStore)
+                    .clock(clock)
+                    .executingClaimLease(Duration.ofSeconds(30))
+                    .compaction(policy, (tree, p, req, fixed, cur, src, cancel) -> {
+                        strategyCalls.incrementAndGet();
+                        return CompactionOutcome.skipped("should-not-run");
+                    })
+                    .autoRecovery(false)
+                    .build()) {
+                AgentSession session = rt.openSession(sk);
+                JaException thrown = assertThrows(
+                        JaException.class,
+                        () -> session.compact(new CompactionRequest(
+                                CompactionTrigger.MANUAL, null, "op-w11-p1w1001-" + caseIdx)));
+                assertEquals(JaErrorCode.RUN_ADMISSION_OUTCOME_UNKNOWN, thrown.errorCode());
+                assertEquals(1, renewCalls.get());
+                assertEquals(0, strategyCalls.get());
+                StoredRun persisted = baseStore.listRuns(sk).getFirst();
+                assertEquals(RunState.RUNNING, persisted.state());
+                assertEquals(JaErrorCode.RUN_ADMISSION_OUTCOME_UNKNOWN.code(), persisted.errorCode());
+            }
+        }
+    }
+
+    @Test
+    void wave11P1W1002UndecodableStructuredChildFailsPublicHandleAndCleansActiveChildren()
+            throws Exception {
+        ModelRef model = ModelRef.mock("m-w11-p1w1002");
+        RunProfile profile = RunProfile.builder("p-w11-p1w1002", model)
+                .subRunPolicy(new SubRunPolicy(2, 4, false, java.util.Set.of()))
+                .build();
+        InMemoryAgentStore baseStore = new InMemoryAgentStore(Clock.fixed(T0, ZoneOffset.UTC));
+        SessionKey parentSk = new SessionKey("t1", "u1", "parent-w11-p1w1002");
+        SessionSnapshot parentHeader = baseStore.create(parentSk, "parent", Map.of());
+        RunKey parentRunKey = RunKey.of(parentSk, "r-parent-w11-p1w1002");
+        RunProfileSnapshot parentSnap = RunProfileSnapshot.fromProfile(
+                profile, "1.0", RunFingerprints.profile(profile), parentSk);
+        ExecutionFence parentFence = new ExecutionFence("rt-1", 0L, T0.plus(Duration.ofMinutes(5)));
+        baseStore.start(new StartRunCommand(
+                parentSk, parentHeader.version(), parentHeader.tipEntryId(),
+                EntryBatch.of(List.of()),
+                new StoredRun(
+                        parentRunKey, RunState.RUNNING, ExecutionPhase.PREPARE_TURN, 0L,
+                        parentFence, null, null, parentSnap, RunAccounting.ZERO,
+                        null, null, null, null, 0, null, null, null, T0, T0, null),
+                new RunCheckpoint(
+                        parentRunKey, 0L, ExecutionPhase.PREPARE_TURN, 0,
+                        parentHeader.tipEntryId(), null, null, parentSnap,
+                        TurnSnapshot.initial(0), RunAccounting.ZERO,
+                        OutputProgress.none(), PendingQueues.empty()),
+                "op-parent-w11-p1w1002", "fp-parent-w11-p1w1002", parentFence, List.of()));
+
+        OutputContract<OrderSummary> orderContract = new OutputContract<>(
+                "unregistered-order-w11-p1w1002",
+                OrderSummary.class,
+                JsonObject.builder()
+                        .put("type", "object")
+                        .put("properties", JsonObject.builder()
+                                .put("orderId", JsonObject.builder().put("type", "string").build())
+                                .put("totalCents", JsonObject.builder().put("type", "integer").build())
+                                .build())
+                        .put("required", io.github.kongweiguang.ja.ai.json.JsonArray.of(
+                                new io.github.kongweiguang.ja.ai.json.JsonString("orderId"),
+                                new io.github.kongweiguang.ja.ai.json.JsonString("totalCents")))
+                        .put("additionalProperties", false)
+                        .build(),
+                OutputStrategyMode.TOOL_FALLBACK,
+                1);
+        JsonObject corruptPayload = JsonObject.builder()
+                .put("orderId", 12345)
+                .put("totalCents", "not-an-int")
+                .build();
+        AgentTool approveTool = new AgentTool() {
+            @Override
+            public ToolDefinition definition() {
+                return new ToolDefinition(
+                        "approve_w11_p1w1002",
+                        "Approval",
+                        JsonObject.builder().put("type", "object").build());
+            }
+
+            @Override
+            public CompletionStage<ToolResult> execute(
+                    ToolCallContext context,
+                    JsonObject args,
+                    CancellationToken cancellation,
+                    ToolUpdateSink updates) {
+                return CompletableFuture.completedFuture(ToolResult.text("approved"));
+            }
+
+            @Override
+            public ToolFlags flags() {
+                return ToolFlags.builder()
+                        .readOnly(true)
+                        .concurrencySafe(true)
+                        .requiresApproval(true)
+                        .replayPolicy(ReplayPolicy.SAFE)
+                        .build();
+            }
+        };
+        ScriptedMockProvider providerA = new ScriptedMockProvider()
+                .enqueueToolCall("tc-w11-p1w1002", "approve_w11_p1w1002", JsonObject.empty());
+        ScriptedMockProvider providerB = new ScriptedMockProvider()
+                .enqueueToolCall(
+                        "call-order-w11-p1w1002",
+                        ToolFallbackStrategy.STRUCTURED_OUTPUT_TOOL,
+                        JsonObject.builder()
+                                .put("orderId", "ORD-W11")
+                                .put("totalCents", 999L)
+                                .build())
+                .enqueueText("order-done");
+
+        AtomicBoolean corruptCompletedRead = new AtomicBoolean();
+        AgentStore corruptReadStore = (AgentStore) Proxy.newProxyInstance(
+                AgentStore.class.getClassLoader(),
+                new Class<?>[] { AgentStore.class },
+                (proxy, method, args) -> {
+                    Object res = invokeStore(baseStore, method, args);
+                    if (corruptCompletedRead.get()
+                            && "findRun".equals(method.getName())
+                            && res instanceof Optional<?> opt
+                            && opt.isPresent()
+                            && opt.get() instanceof StoredRun sr
+                            && sr.state() == RunState.COMPLETED
+                            && orderContract.id().equals(sr.outputContractId())) {
+                        return Optional.of(new StoredRun(
+                                sr.key(), sr.state(), sr.phase(), sr.revision(), sr.fence(),
+                                sr.firstEntryId(), sr.finalEntryId(), sr.profile(), sr.accounting(),
+                                sr.outputContractId(), sr.outputContractFingerprint(),
+                                sr.parentSessionId(), sr.parentRunId(), sr.subrunDepth(),
+                                sr.errorCode(), sr.errorMessage(), corruptPayload,
+                                sr.createdAt(), sr.updatedAt(), sr.completedAt(), sr.cancellation()));
+                    }
+                    return res;
+                });
+
+        try (AgentRuntime rtA = AgentRuntime.builder()
+                .model(model)
+                .profile(profile)
+                .defaultProfile(profile.id())
+                .providerRegistry(new ProviderRegistry().register(providerA))
+                .store(corruptReadStore)
+                .tool(approveTool)
+                .approvalPolicy(ApprovalPolicy.defaults())
+                .clock(Clock.fixed(T0, ZoneOffset.UTC))
+                .autoRecovery(false)
+                .build();
+                AgentRuntime rtB = AgentRuntime.builder()
+                        .model(model)
+                        .profile(profile)
+                        .defaultProfile(profile.id())
+                        .outputContract(orderContract)
+                        .providerRegistry(new ProviderRegistry().register(providerB))
+                        .store(baseStore)
+                        .tool(approveTool)
+                        .approvalPolicy(ApprovalPolicy.defaults())
+                        .clock(Clock.fixed(T0, ZoneOffset.UTC))
+                        .autoRecovery(false)
+                        .build()) {
+            ChildRunRequest<OrderSummary> request = new ChildRunRequest<>(
+                    null, UserMessage.text("summarize order"), null, false, orderContract);
+            ChildRunHandle<OrderSummary> handle = rtA.subRunExecutor().spawn(
+                    parentRunKey, parentSnap, 0, request, CancellationToken.none());
+            RunKey childKey = handle.childRunKey();
+            waitForState(baseStore, childKey, RunState.SUSPENDED);
+
+            SuspensionBatch batch = baseStore.findOpen(childKey).orElseThrow();
+            AgentSession sessionB = rtB.openSession(childKey.sessionKey());
+            sessionB.submitSuspension(
+                    childKey.runId(),
+                    batch.batchId(),
+                    new SuspensionSubmission(
+                            batch.items().getFirst().itemId(),
+                            batch.revision(),
+                            "op-ans-w11-p1w1002",
+                            "user-1",
+                            new ApprovalAnswer(true, "approved")));
+            waitForState(baseStore, childKey, RunState.COMPLETED);
+
+            // Simulate an undecodable persisted structured payload matching contract ID/fingerprint.
+            corruptCompletedRead.set(true);
+            AgentSession childSessionA = rtA.getSession(childKey.sessionKey());
+            childSessionA.reconcileLocalHandles();
+
+            ExecutionException error = assertThrows(
+                    ExecutionException.class,
+                    () -> handle.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+            JaException cause = assertInstanceOf(JaException.class, error.getCause());
+            assertEquals(JaErrorCode.INTERNAL_ERROR, cause.errorCode());
+            assertEquals(RunState.COMPLETED, baseStore.findRun(childKey).orElseThrow().state());
+
+            java.lang.reflect.Field activeField =
+                    DefaultSubRunExecutor.class.getDeclaredField("activeChildren");
+            activeField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<RunKey, ?> activeChildren = (Map<RunKey, ?>) activeField.get(rtA.subRunExecutor());
+            assertFalse(activeChildren.containsKey(childKey));
+        }
+    }
+
     private static Clock mutableClock(AtomicReference<Instant> nowRef) {
         return new Clock() {
             @Override

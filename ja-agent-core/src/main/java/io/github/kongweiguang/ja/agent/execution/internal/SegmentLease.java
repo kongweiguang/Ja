@@ -252,13 +252,14 @@ public final class SegmentLease implements AutoCloseable {
     }
 
     /**
-     * Starts periodic lease renewal only after verifying the current fence is unexpired and either
-     * holds more than one renewal interval of headroom or succeeds in a synchronous renewal.
+     * Starts periodic lease renewal only after verifying the current fence is unexpired and holds
+     * more than one renewal interval of headroom (performing one bounded synchronous renewal when
+     * needed), confirming heartbeat scheduling succeeded, and validating usable ownership on exit.
      *
-     * <p>Prevents a segment initialized with a stale or nearly-expired fence from executing before
-     * its first scheduled heartbeat runs.
+     * <p>Prevents a segment initialized with a stale, nearly-expired, or slow-renewed fence from
+     * entering billable work without active ownership protection.
      *
-     * @return {@code true} when ownership remains valid and renewal has been started
+     * @return {@code true} when usable ownership is confirmed and renewal has been started
      */
     public boolean startEnsuringFreshLease() {
         if (closed.get() || fenceLost.get()) {
@@ -271,28 +272,57 @@ public final class SegmentLease implements AutoCloseable {
             return false;
         }
         Duration remaining = Duration.between(now, fence.leaseUntil());
-        if (remaining.compareTo(renewInterval) <= 0 && !renewNow()) {
+        if (remaining.compareTo(renewInterval) <= 0) {
+            if (!renewNow()) {
+                return false;
+            }
+            ExecutionFence renewed = currentFence.get();
+            Instant afterRenew = clock.instant();
+            if (renewed == null
+                    || renewed.isExpiredAt(afterRenew)
+                    || Duration.between(afterRenew, renewed.leaseUntil()).compareTo(renewInterval) <= 0) {
+                markFenceLost(
+                        "Renewed execution fence lacks sufficient headroom for run " + runKey.runId());
+                return false;
+            }
+        }
+        if (!startInternal()) {
+            markFenceLost("Failed to start lease heartbeat for run " + runKey.runId());
             return false;
         }
-        start();
+        ExecutionFence finalFence = currentFence.get();
+        if (finalFence == null || finalFence.isExpiredAt(clock.instant())) {
+            markFenceLost("Execution fence expired before lease activation completed for run " + runKey.runId());
+            return false;
+        }
         return !isFenceLost();
     }
 
     /** Starts periodic lease renewal once; repeated or post-close calls are no-ops. */
     public void start() {
-        if (closed.get() || fenceLost.get() || !started.compareAndSet(false, true)) {
-            return;
+        startInternal();
+    }
+
+    /** Starts periodic renewal and reports whether heartbeat scheduling is active and unlost. */
+    private boolean startInternal() {
+        if (closed.get() || fenceLost.get()) {
+            return false;
+        }
+        if (!started.compareAndSet(false, true)) {
+            return true;
         }
         long delayMillis = Math.max(1L, renewInterval.toMillis());
         try {
             scheduler.scheduleWithFixedDelay(
                     this::renewQuietly, delayMillis, delayMillis, TimeUnit.MILLISECONDS);
+            return true;
         } catch (RuntimeException error) {
             started.set(false);
             LOGGER.warn(
                     "Failed to start segment lease heartbeat for run {}: {}",
                     runKey.runId(),
                     safeMessage(error));
+            return false;
         }
     }
 
@@ -321,12 +351,28 @@ public final class SegmentLease implements AutoCloseable {
             }
             return switch (result.status()) {
                 case RENEWED -> {
-                    currentFence.compareAndSet(fence, result.fence());
+                    ExecutionFence updated = result.fence();
+                    currentFence.compareAndSet(fence, updated);
+                    if (updated == null || updated.isExpiredAt(clock.instant())) {
+                        recordRenewFailureQuietly();
+                        markFenceLost(
+                                "Renewed lease already expired upon acknowledgment for run "
+                                        + runKey.runId());
+                        yield false;
+                    }
                     yield true;
                 }
                 case CANCEL_REQUESTED -> {
-                    currentFence.compareAndSet(fence, result.fence());
+                    ExecutionFence updated = result.fence();
+                    currentFence.compareAndSet(fence, updated);
                     notifyCancelRequested(result.cancellation());
+                    if (updated == null || updated.isExpiredAt(clock.instant())) {
+                        recordRenewFailureQuietly();
+                        markFenceLost(
+                                "Renewed lease already expired upon acknowledgment for run "
+                                        + runKey.runId());
+                        yield false;
+                    }
                     yield true;
                 }
                 case FENCE_LOST -> {
