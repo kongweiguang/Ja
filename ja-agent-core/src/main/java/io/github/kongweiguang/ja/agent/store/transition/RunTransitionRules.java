@@ -192,6 +192,39 @@ public final class RunTransitionRules {
         return new JournalEventDraft(EVENT_RUN_OUTCOME_UNKNOWN, null, payload);
     }
 
+    /**
+     * Preserves durable {@code manual_compaction} metadata across terminal state transitions so
+     * dispatch compensation and finalization never drop compaction provenance or status fields.
+     *
+     * @param existing persisted terminal result metadata, possibly {@code null}
+     * @param terminalState target terminal run state
+     * @param reason optional failure or cancellation reason recorded when non-blank
+     * @param deadlineExceeded whether termination resulted from deadline exhaustion
+     * @return updated metadata object, or {@code null} when {@code existing} is not manual compaction
+     */
+    public static JsonObject terminalizeManualCompactionMetadata(
+            JsonObject existing, RunState terminalState, String reason, boolean deadlineExceeded) {
+        if (existing == null || !"manual_compaction".equals(existing.getString("kind"))) {
+            return null;
+        }
+        Objects.requireNonNull(terminalState, "terminalState");
+        JsonObject.Builder preserved = JsonObject.builder();
+        existing.fields().forEach(preserved::put);
+        String compactionStatus = terminalState == RunState.CANCELLED
+                ? "CANCELLED"
+                : (terminalState == RunState.FAILED ? "FAILED" : "COMPLETED");
+        preserved.put("status", compactionStatus);
+        if (reason != null && !reason.isBlank()) {
+            preserved.put("reason", reason);
+        }
+        if (deadlineExceeded) {
+            preserved.put("deadlineExceeded", true);
+        } else if (existing.get("deadlineExceeded") instanceof JsonBoolean existingFlag) {
+            preserved.put("deadlineExceeded", existingFlag.value());
+        }
+        return preserved.build();
+    }
+
     /** Verifies the session header matches the caller's expected optimistic-lock version. */
     public static void verifyVersion(SessionSnapshot session, long expectedVersion) {
         Objects.requireNonNull(session, "session");

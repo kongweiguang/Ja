@@ -6,8 +6,11 @@ import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.tool.ToolFlags;
+import io.github.kongweiguang.ja.agent.tool.ToolOutcomeUnknownException;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
+import io.github.kongweiguang.ja.ai.error.JaErrorCode;
+import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.json.JsonArray;
 import io.github.kongweiguang.ja.ai.json.JsonBoolean;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
@@ -160,6 +163,15 @@ public final class DelegateSubtaskTool implements AgentTool {
                 payload.put("profileId", profileId);
             }
             return SubRunToolSupport.text(SubRunToolSupport.json(payload.build()));
+        } catch (JaException error) {
+            if (error.errorCode() == JaErrorCode.RUN_ADMISSION_OUTCOME_UNKNOWN) {
+                throw new ToolOutcomeUnknownException(
+                        "Subtask delegation outcome is unknown: "
+                                + SubRunToolSupport.safeMessage(error),
+                        error);
+            }
+            return SubRunToolSupport.error(
+                    "Failed to delegate subtask: " + SubRunToolSupport.safeMessage(error));
         } catch (RuntimeException error) {
             return SubRunToolSupport.error(
                     "Failed to delegate subtask: " + SubRunToolSupport.safeMessage(error));

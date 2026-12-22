@@ -17,6 +17,15 @@ import io.github.kongweiguang.ja.agent.context.DefaultTokenEstimator;
 import io.github.kongweiguang.ja.agent.context.ModelSummaryGenerator;
 import io.github.kongweiguang.ja.agent.context.SummaryInput;
 import io.github.kongweiguang.ja.agent.context.SummaryOutput;
+import io.github.kongweiguang.ja.agent.delivery.DeliveryCursor;
+import io.github.kongweiguang.ja.agent.delivery.DeliverySubscription;
+import io.github.kongweiguang.ja.agent.delivery.EventDelivery;
+import io.github.kongweiguang.ja.agent.delivery.EventDeliveryOptions;
+import io.github.kongweiguang.ja.agent.delivery.EventSink;
+import io.github.kongweiguang.ja.agent.delivery.InMemoryLiveEventChannel;
+import io.github.kongweiguang.ja.agent.delivery.LiveRunEvent;
+import io.github.kongweiguang.ja.agent.delivery.WireFrame;
+import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
 import io.github.kongweiguang.ja.agent.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.execution.ExecutionPhase;
 import io.github.kongweiguang.ja.agent.execution.OutputProgress;
@@ -86,6 +95,7 @@ import io.github.kongweiguang.ja.agent.trace.ExecutionTraceBridge;
 import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
+import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.media.AttachmentPolicy;
 import io.github.kongweiguang.ja.ai.model.AssistantMessage;
@@ -124,7 +134,11 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import org.junit.jupiter.api.Test;
@@ -1410,13 +1424,17 @@ class ExecutionGovernanceHardeningTest {
     }
 
     /**
-     * P1-E: {@code StopReason.LENGTH} with unexecuted tool calls persists {@code tool.execution_end}
-     * inside {@code CommitModelResponse} before emitting live events, and emits none on conflict.
+     * P1-E / P1-05: {@code StopReason.LENGTH} with unexecuted tool calls persists
+     * {@code message.end} before {@code tool.execution_end} inside {@code CommitModelResponse},
+     * emits live events in exact committed cursor order ({@code MessageEnd} before
+     * {@code ToolExecutionEnd}), preserves full assistant content through {@link EventDelivery}
+     * without backfill discarding it, and emits none on conflict.
      */
     @Test
-    void lengthStopReasonWithToolCallsEmitsUnexecutedToolEndsOnlyAfterCommit() {
+    void lengthStopReasonWithToolCallsEmitsUnexecutedToolEndsOnlyAfterCommit() throws Exception {
         AssistantMessage truncated = new AssistantMessage(
                 List.of(
+                        TextContent.of("partial-before-limit"),
                         ToolCall.of("call-l1", "tool_one", JsonObject.empty()),
                         ToolCall.of("call-l2", "tool_two", JsonObject.empty())),
                 ModelApi.MOCK,
@@ -1459,7 +1477,8 @@ class ExecutionGovernanceHardeningTest {
             }
         };
 
-        // 1. Success path: CommitModelResponse carries both tool.execution_end drafts and cursors match.
+        // 1. Success path: CommitModelResponse carries message.end before tool.execution_end,
+        // and live events arrive in exact committed cursor order.
         InMemoryAgentStore okStore = new InMemoryAgentStore(FIXED_CLOCK);
         SessionKey okSession = new SessionKey("t", "u", "s-length-ok");
         RunKey okRunKey = RunKey.of(okSession, "r-length-ok");
@@ -1468,23 +1487,279 @@ class ExecutionGovernanceHardeningTest {
         List<AgentEvent.ToolExecutionEnd> okEnds = new ArrayList<>();
         List<Long> okCursors = new ArrayList<>();
         List<Boolean> okDurableBeforeEmit = new ArrayList<>();
+        List<String> okOrderTypes = new ArrayList<>();
+        List<Long> okOrderCursors = new ArrayList<>();
         AtomicReference<AgentResult<?>> okTerminal = new AtomicReference<>();
         RunEngine okEngine = newRunEngineWithStore(okStore, okStore, lengthThenDone);
-        RunEngine.RunHandle okHandle = toolEndCheckingHandle(
-                okStore, okRunKey, new ToolCatalog().freeze(), okTerminal, CancellationToken.none(),
-                RunEngine.StopCause.NONE, okEnds, okCursors, okDurableBeforeEmit);
+        RunEngine.RunHandle okHandle = new RunEngine.RunHandle() {
+            @Override
+            public RunKey runKey() {
+                return okRunKey;
+            }
+
+            @Override
+            public CancellationToken cancellation() {
+                return CancellationToken.none();
+            }
+
+            @Override
+            public RunEngine.StopCause stopCause() {
+                return RunEngine.StopCause.NONE;
+            }
+
+            @Override
+            public void transitionState(RunState target) {
+                // Ignored in focused unit test.
+            }
+
+            @Override
+            public void emit(AgentEvent event) {
+                emit(event, null);
+            }
+
+            @Override
+            public void emit(AgentEvent event, Long journalCursor) {
+                if (event instanceof AgentEvent.MessageEnd messageEnd
+                        && messageEnd.message() instanceof AssistantMessage assistantMsg
+                        && assistantMsg.stopReason() == StopReason.LENGTH) {
+                    okOrderTypes.add("message.end");
+                    okOrderCursors.add(journalCursor);
+                } else if (event instanceof AgentEvent.ToolExecutionEnd end) {
+                    boolean present = journalCursor != null
+                            && okStore.readAfter(okRunKey, 0L, 100).stream()
+                                    .anyMatch(je -> "tool.execution_end".equals(je.eventType())
+                                            && je.cursor() == journalCursor
+                                            && end.toolCallId().equals(
+                                                    je.payload().getString("toolCallId")));
+                    okDurableBeforeEmit.add(present);
+                    okEnds.add(end);
+                    okCursors.add(journalCursor);
+                    okOrderTypes.add("tool.execution_end:" + end.toolCallId());
+                    okOrderCursors.add(journalCursor);
+                }
+            }
+
+            @Override
+            public void complete(AgentResult<?> result) {
+                okTerminal.set(result);
+            }
+
+            @Override
+            public List<UserMessage> drainSteering(QueueDrainMode mode) {
+                return List.of();
+            }
+
+            @Override
+            public List<UserMessage> drainFollowUp(QueueDrainMode mode) {
+                return List.of();
+            }
+
+            @Override
+            public OutputContract<?> outputContract() {
+                return null;
+            }
+
+            @Override
+            public ToolCatalog currentToolCatalog() {
+                return new ToolCatalog().freeze();
+            }
+        };
         okEngine.advance(new ExecutionSegment(okHandle, okFence, null, null, null));
 
         assertEquals(2, okEnds.size());
         assertEquals(List.of(true, true), okDurableBeforeEmit);
-        List<JournalEvent> okJournalEnds = okStore.readAfter(okRunKey, 0L, 100).stream()
+        List<JournalEvent> okJournal = okStore.readAfter(okRunKey, 0L, 100);
+        JournalEvent okMessageEnd = okJournal.stream()
+                .filter(je -> "message.end".equals(je.eventType()))
+                .findFirst()
+                .orElseThrow();
+        List<JournalEvent> okJournalEnds = okJournal.stream()
                 .filter(je -> "tool.execution_end".equals(je.eventType()))
                 .toList();
         assertEquals(2, okJournalEnds.size());
         assertEquals(okJournalEnds.stream().map(JournalEvent::cursor).toList(), okCursors);
+        assertEquals(
+                List.of("message.end", "tool.execution_end:call-l1", "tool.execution_end:call-l2"),
+                okOrderTypes);
+        assertEquals(
+                List.of(
+                        okMessageEnd.cursor(),
+                        okJournalEnds.get(0).cursor(),
+                        okJournalEnds.get(1).cursor()),
+                okOrderCursors);
+        assertTrue(okOrderCursors.get(0) < okOrderCursors.get(1));
+        assertTrue(okOrderCursors.get(1) < okOrderCursors.get(2));
         assertEquals(RunState.COMPLETED, okTerminal.get().state());
 
-        // 2. Conflict path: CommitModelResponse throws SessionConflictException -> zero live events.
+        // 2. EventDelivery live SSE subscriber check: MessageEnd arrives LIVE before
+        // ToolExecutionEnd in exact cursor order and preserves full assistant content.
+        InMemoryAgentStore sseStore = new InMemoryAgentStore(FIXED_CLOCK);
+        SessionKey sseSession = new SessionKey("t", "u", "s-length-sse");
+        RunKey sseRunKey = RunKey.of(sseSession, "r-length-sse");
+        ExecutionFence sseFence = startAcceptedRunWithStartedEvent(
+                sseStore, sseSession, sseRunKey, ModelRef.mock("m"), RunBudget.unlimited());
+        InMemoryLiveEventChannel channel = new InMemoryLiveEventChannel();
+        long streamEpoch = 42L;
+        AgentEventWireCodec wireCodec = new AgentEventWireCodec(new JacksonJsonCodec());
+        EventDeliveryOptions deliveryOptions = new EventDeliveryOptions(
+                64, 50, Duration.ofSeconds(30), Duration.ofSeconds(5), Duration.ofSeconds(10));
+        CopyOnWriteArrayList<WireFrame> receivedFrames = new CopyOnWriteArrayList<>();
+        CountDownLatch startedReplayed = new CountDownLatch(1);
+        CountDownLatch toolEndsReceived = new CountDownLatch(2);
+        EventSink recordingSink = new EventSink() {
+            @Override
+            public void send(WireFrame frame) {
+                receivedFrames.add(frame);
+                if ("run.started".equals(frame.event())) {
+                    startedReplayed.countDown();
+                } else if ("tool.execution_end".equals(frame.event())) {
+                    toolEndsReceived.countDown();
+                }
+            }
+
+            @Override
+            public void complete() {
+                // Handled by subscription close.
+            }
+
+            @Override
+            public void fail(Throwable error) {
+                // Assertions verify frames received.
+            }
+        };
+        AtomicInteger sseCalls = new AtomicInteger();
+        ModelProvider sseProvider = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                AssistantMessage reply = sseCalls.getAndIncrement() == 0
+                        ? truncated
+                        : new AssistantMessage(
+                                List.of(TextContent.of("recovered")),
+                                ModelApi.MOCK,
+                                "mock",
+                                "m",
+                                null,
+                                new Usage(2L, 2L, 0L, 0L, 0L, 4L),
+                                StopReason.STOP,
+                                null,
+                                BASE_TIME,
+                                Duration.ZERO);
+                sink.accept(new AssistantMessageEvent.Done(reply.stopReason(), reply));
+                DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream =
+                        new DefaultEventStream<>();
+                stream.complete(reply);
+                return stream;
+            }
+        };
+        AtomicLong liveSequence = new AtomicLong();
+        AtomicReference<AgentResult<?>> sseTerminal = new AtomicReference<>();
+        RunEngine sseEngine = newRunEngineWithStore(sseStore, sseStore, sseProvider);
+        RunEngine.RunHandle sseHandle = new RunEngine.RunHandle() {
+            @Override
+            public RunKey runKey() {
+                return sseRunKey;
+            }
+
+            @Override
+            public CancellationToken cancellation() {
+                return CancellationToken.none();
+            }
+
+            @Override
+            public RunEngine.StopCause stopCause() {
+                return RunEngine.StopCause.NONE;
+            }
+
+            @Override
+            public void transitionState(RunState target) {
+                // Ignored in focused unit test.
+            }
+
+            @Override
+            public void emit(AgentEvent event) {
+                emit(event, null);
+            }
+
+            @Override
+            public void emit(AgentEvent event, Long journalCursor) {
+                channel.publish(
+                        sseRunKey,
+                        new LiveRunEvent(
+                                sseRunKey,
+                                streamEpoch,
+                                liveSequence.incrementAndGet(),
+                                journalCursor,
+                                event));
+            }
+
+            @Override
+            public void complete(AgentResult<?> result) {
+                sseTerminal.set(result);
+            }
+
+            @Override
+            public List<UserMessage> drainSteering(QueueDrainMode mode) {
+                return List.of();
+            }
+
+            @Override
+            public List<UserMessage> drainFollowUp(QueueDrainMode mode) {
+                return List.of();
+            }
+
+            @Override
+            public OutputContract<?> outputContract() {
+                return null;
+            }
+
+            @Override
+            public ToolCatalog currentToolCatalog() {
+                return new ToolCatalog().freeze();
+            }
+        };
+        try (EventDelivery delivery = new EventDelivery(
+                sseStore, sseStore, channel, wireCodec, deliveryOptions, streamEpoch);
+                DeliverySubscription ignored = delivery.open(
+                        sseRunKey,
+                        DeliveryCursor.START,
+                        recordingSink,
+                        Duration.ofSeconds(10),
+                        Duration.ofSeconds(5))) {
+            assertTrue(startedReplayed.await(5, TimeUnit.SECONDS), "Initial run.started replay missing");
+            sseEngine.advance(new ExecutionSegment(sseHandle, sseFence, null, null, null));
+            assertTrue(toolEndsReceived.await(5, TimeUnit.SECONDS), "Live tool.execution_end frames missing");
+        }
+        assertEquals(RunState.COMPLETED, sseTerminal.get().state());
+        List<WireFrame> sseMilestones = receivedFrames.stream()
+                .filter(frame -> "message.end".equals(frame.event())
+                        || "tool.execution_end".equals(frame.event()))
+                .toList();
+        assertTrue(sseMilestones.size() >= 3, "Expected message.end and 2 tool.execution_end frames");
+        WireFrame liveMessageEnd = sseMilestones.get(0);
+        WireFrame liveToolEnd1 = sseMilestones.get(1);
+        WireFrame liveToolEnd2 = sseMilestones.get(2);
+        assertEquals("message.end", liveMessageEnd.event());
+        assertEquals("tool.execution_end", liveToolEnd1.event());
+        assertEquals("tool.execution_end", liveToolEnd2.event());
+        assertTrue(liveMessageEnd.data().contains("\"deliveryMode\":\"LIVE\""), liveMessageEnd.data());
+        assertTrue(liveMessageEnd.data().contains("partial-before-limit"), liveMessageEnd.data());
+        assertTrue(liveMessageEnd.data().contains("call-l1"), liveMessageEnd.data());
+        assertTrue(liveMessageEnd.data().contains("call-l2"), liveMessageEnd.data());
+        assertTrue(liveToolEnd1.data().contains("\"deliveryMode\":\"LIVE\""), liveToolEnd1.data());
+        assertTrue(liveToolEnd2.data().contains("\"deliveryMode\":\"LIVE\""), liveToolEnd2.data());
+        long msgCursor = EventDelivery.parseCursor(liveMessageEnd.id()).journalCursor();
+        long end1Cursor = EventDelivery.parseCursor(liveToolEnd1.id()).journalCursor();
+        long end2Cursor = EventDelivery.parseCursor(liveToolEnd2.id()).journalCursor();
+        assertTrue(msgCursor < end1Cursor && end1Cursor < end2Cursor,
+                "Expected monotonic cursors: " + msgCursor + ", " + end1Cursor + ", " + end2Cursor);
+
+        // 3. Conflict path: CommitModelResponse throws SessionConflictException -> zero live events.
         InMemoryAgentStore conflictStore = new InMemoryAgentStore(FIXED_CLOCK);
         SessionKey conflictSession = new SessionKey("t", "u", "s-length-conflict");
         RunKey conflictRunKey = RunKey.of(conflictSession, "r-length-conflict");
@@ -2041,6 +2316,72 @@ class ExecutionGovernanceHardeningTest {
                 "fp-" + runKey.runId(),
                 fence,
                 List.of()));
+        return fence;
+    }
+
+    private static ExecutionFence startAcceptedRunWithStartedEvent(
+            InMemoryAgentStore store,
+            SessionKey sessionKey,
+            RunKey runKey,
+            ModelRef model,
+            RunBudget budget) {
+        store.create(sessionKey, "test", Map.of());
+        SessionEntry userEntry = SessionEntry.message(
+                "msg-1",
+                sessionKey.sessionId(),
+                null,
+                1L,
+                UserMessage.text("Trigger test prompt for live EventDelivery checks"),
+                BASE_TIME);
+        RunProfile profile = RunProfile.builder("p", model).defaultBudget(budget).build();
+        RunProfileSnapshot snapshot = RunProfileSnapshot.fromProfile(
+                profile, "1.0", "fp-p", sessionKey);
+        ExecutionFence fence = new ExecutionFence("node-a", 1L, BASE_TIME.plusSeconds(60L));
+        StoredRun run = new StoredRun(
+                runKey,
+                RunState.ACCEPTED,
+                ExecutionPhase.PREPARE_TURN,
+                0L,
+                fence,
+                userEntry.id(),
+                null,
+                snapshot,
+                RunAccounting.ZERO,
+                null,
+                null,
+                null,
+                null,
+                0,
+                null,
+                null,
+                null,
+                BASE_TIME,
+                BASE_TIME,
+                null);
+        RunCheckpoint cp = new RunCheckpoint(
+                runKey,
+                0L,
+                ExecutionPhase.PREPARE_TURN,
+                0,
+                userEntry.id(),
+                null,
+                null,
+                snapshot,
+                TurnSnapshot.initial(0),
+                RunAccounting.ZERO,
+                OutputProgress.none(),
+                PendingQueues.empty());
+        store.start(new StartRunCommand(
+                sessionKey,
+                0L,
+                null,
+                EntryBatch.single(userEntry),
+                run,
+                cp,
+                "op-" + runKey.runId(),
+                "fp-" + runKey.runId(),
+                fence,
+                List.of(new JournalEventDraft("run.started", null, JsonObject.empty()))));
         return fence;
     }
 

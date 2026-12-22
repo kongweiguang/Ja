@@ -186,9 +186,7 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
          * @param <T> decoded terminal output type
          * @return resolved typed terminal result
          */
-        default <T> AgentResult<T> resolveTerminalRun(StoredRun stored, OutputContract<T> output) {
-            throw new UnsupportedOperationException("resolveTerminalRun not implemented");
-        }
+        <T> AgentResult<T> resolveTerminalRun(StoredRun stored, OutputContract<T> output);
 
         /**
          * Returns the parent run's live cooperative cancellation token for long-lived async child
@@ -272,6 +270,17 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
          */
         default boolean acceptsNewWork() {
             return true;
+        }
+
+        /**
+         * Returns {@code true} when forced runtime shutdown ({@code CLOSING}/{@code CLOSED}) has
+         * begun, distinguishing it from graceful {@code DRAINING} where already-admitted child runs
+         * must finish handoff cleanly.
+         *
+         * @return {@code true} when forced shutdown prevents completing admitted child handoff
+         */
+        default boolean isRuntimeClosing() {
+            return !acceptsNewWork();
         }
 
         /**
@@ -484,7 +493,7 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
             closeRegistration(explicitCancelReg);
             closeCancellation(childCancellation);
             String reason = cancelMessage(triggered.reason());
-            if (adapter.isShutdownCancellation(parentRun) || !adapter.acceptsNewWork()) {
+            if (adapter.isShutdownCancellation(parentRun) || adapter.isRuntimeClosing()) {
                 if (cancelForwarded.compareAndSet(false, true)) {
                     adapter.interruptLocalForShutdown(childRunKey, reason);
                 }
@@ -493,12 +502,25 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
                                 + "' was durably admitted before forced shutdown; reconcile or recover before retrying",
                         null);
             }
+            CancelResult cancelResult = null;
             if (cancelForwarded.compareAndSet(false, true)) {
+                cancelResult = safeRequestCancel(
+                        parentRun,
+                        childRunKey,
+                        "subrun-parent-cancel:" + childRunKey.runId(),
+                        reason);
                 safeAbortRun(childRunKey, reason);
+                adapter.cancelLocalRun(childRunKey, reason);
             }
-            throw JaException.cancelled(reason);
+            if (isConfirmedTerminalCancelled(childRunKey, cancelResult)) {
+                throw JaException.cancelled(reason);
+            }
+            throw JaException.runAdmissionOutcomeUnknown(
+                    "Child run '" + childRunKey.runId()
+                            + "' was admitted and cancellation is pending or unconfirmed; reconcile before retrying",
+                    null);
         }
-        if (!adapter.acceptsNewWork() || adapter.isShutdownCancellation(parentRun)) {
+        if (adapter.isRuntimeClosing() || adapter.isShutdownCancellation(parentRun)) {
             closeRegistration(liveCancelReg);
             closeRegistration(explicitCancelReg);
             closeCancellation(childCancellation);
@@ -526,7 +548,7 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
                     "startChildSessionRun returned null");
         } catch (RuntimeException error) {
             cleanupChild(childRunKey, active);
-            if (adapter.isShutdownCancellation(parentRun) || !adapter.acceptsNewWork()) {
+            if (adapter.isShutdownCancellation(parentRun) || adapter.isRuntimeClosing()) {
                 adapter.interruptLocalForShutdown(
                         childRunKey, "Runtime shutting down before child dispatch");
                 throw JaException.runAdmissionOutcomeUnknown(
@@ -541,24 +563,29 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
 
         CompletableFuture<ChildRunResult<T>> managedStage = new CompletableFuture<>();
         rawStage.whenComplete((result, error) -> {
-            if (error != null) {
-                handleChildStageFailure(
-                        parentRun, childRunKey, active, request.output(), error, managedStage);
-                return;
-            }
-            if (result == null
-                    || result.terminalState() == null
-                    || !result.terminalState().isTerminal()) {
+            try {
+                if (error != null) {
+                    handleChildStageFailure(
+                            parentRun, childRunKey, active, request.output(), error, managedStage);
+                    return;
+                }
+                if (result == null
+                        || result.terminalState() == null
+                        || !result.terminalState().isTerminal()) {
+                    cleanupChild(childRunKey, active);
+                    managedStage.completeExceptionally(JaException.runAdmissionOutcomeUnknown(
+                            "Child run '" + childRunKey.runId()
+                                    + "' ended without a confirmed terminal state",
+                            null));
+                    return;
+                }
                 cleanupChild(childRunKey, active);
-                managedStage.completeExceptionally(JaException.runAdmissionOutcomeUnknown(
-                        "Child run '" + childRunKey.runId()
-                                + "' ended without a confirmed terminal state",
-                        null));
-                return;
+                safeNotifyChildEnded(parentRun, result);
+                managedStage.complete(result);
+            } catch (Throwable unexpected) {
+                cleanupChild(childRunKey, active);
+                managedStage.completeExceptionally(unexpected);
             }
-            cleanupChild(childRunKey, active);
-            safeNotifyChildEnded(parentRun, result);
-            managedStage.complete(result);
         });
 
         Runnable abortAction = () -> {
@@ -1317,7 +1344,13 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
             return;
         }
         childCancellation.cancel(reason);
+        safeRequestCancel(
+                parentRun,
+                childRunKey,
+                "subrun-parent-cancel:" + childRunKey.runId(),
+                reason);
         safeAbortRun(childRunKey, reason);
+        adapter.cancelLocalRun(childRunKey, reason);
     }
 
     /**
@@ -1442,6 +1475,42 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
                         + "' finished with unresolved outcome: "
                         + SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(root), MAX_ERROR_LENGTH),
                 root);
+    }
+
+    /**
+     * Persists a durable cancellation request independent of whether the child session is locally
+     * cached, logging and returning {@code null} if the store write fails.
+     */
+    private CancelResult safeRequestCancel(
+            RunKey parentRun, RunKey childRunKey, String operationKey, String reason) {
+        try {
+            return runStore.requestCancel(new CancelRequest(
+                    childRunKey, operationKey, "subrun:" + parentRun.runId(), reason));
+        } catch (RuntimeException error) {
+            LOGGER.warn(
+                    "Failed durable cancel request for child run {}: {}",
+                    childRunKey.runId(),
+                    SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(error), 256));
+            return null;
+        }
+    }
+
+    /** Returns {@code true} only when durable state confirms the child reached {@code CANCELLED}. */
+    private boolean isConfirmedTerminalCancelled(RunKey childRunKey, CancelResult cancelResult) {
+        if (cancelResult != null && cancelResult.terminal()) {
+            return cancelResult.state() == RunState.CANCELLED;
+        }
+        try {
+            return lookupRun(childRunKey)
+                    .map(stored -> stored.state() == RunState.CANCELLED)
+                    .orElse(false);
+        } catch (RuntimeException lookupError) {
+            LOGGER.debug(
+                    "Unable to confirm terminal cancellation for child run {}: {}",
+                    childRunKey.runId(),
+                    SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(lookupError), 256));
+            return false;
+        }
     }
 
     /** Requests durable cancellation without masking the caller's original failure path. */

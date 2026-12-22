@@ -1452,6 +1452,14 @@ class Phase10LifecycleHardeningTest {
                     }
 
                     @Override
+                    public <T> AgentResult<T> resolveTerminalRun(
+                            StoredRun stored, OutputContract<T> output) {
+                        return new io.github.kongweiguang.ja.agent.execution.internal
+                                .StoredRunResultResolver(store, id -> Optional.empty())
+                                .resolve(stored, output);
+                    }
+
+                    @Override
                     public void abortRun(RunKey runKey, String reason) {
                         abortCount.incrementAndGet();
                         abortedChildRef.set(runKey);

@@ -28,6 +28,7 @@ import io.github.kongweiguang.ja.agent.trace.TraceScope;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.error.SensitiveDataSanitizer;
+import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import java.time.Clock;
 import java.time.Instant;
@@ -384,6 +385,8 @@ public final class RunDispatcher {
                     ? JaErrorCode.EXECUTION_REJECTED.code()
                     : JaErrorCode.INTERNAL_ERROR.code();
             String safeReason = safeMessage(error);
+            JsonObject terminalResultJson = RunTransitionRules.terminalizeManualCompactionMetadata(
+                    stored.terminalResultJson(), RunState.FAILED, safeReason, false);
             StoredRun terminal = new StoredRun(
                     runKey,
                     RunState.FAILED,
@@ -401,7 +404,7 @@ public final class RunDispatcher {
                     stored.subrunDepth(),
                     errorCode,
                     safeReason,
-                    null,
+                    terminalResultJson,
                     stored.createdAt(),
                     now,
                     now,
@@ -415,7 +418,7 @@ public final class RunDispatcher {
                     terminal,
                     errorCode,
                     safeReason,
-                    null,
+                    terminalResultJson,
                     List.of(RunTransitionRules.terminalMilestoneDraft(
                             RunState.FAILED,
                             errorCode,

@@ -981,10 +981,16 @@ public final class RunEngine {
                 RunAccounting accounting = segment.budgetTracker.settle(
                         reservation, candidate, assistant.usage(), 1, 0);
                 recordProviderAnchor(segment, planned, candidate, assistant);
-                commitSuccessfulModelResponse(segment, assistant, candidate, attemptId, accounting);
-                // Emit after durable commit so MessageEnd carries its authoritative journalCursor
-                // and observers never see a committed assistant turn whose commit rolled back.
-                segment.handle.emit(new AgentEvent.MessageEnd(segment.runKey, attemptId, assistant));
+                ModelResponseCommit responseCommit =
+                        commitSuccessfulModelResponse(segment, assistant, candidate, attemptId, accounting);
+                // Emit MessageEnd before synthetic ToolExecutionEnd closes so live listeners receive
+                // events in exact committed journal-cursor order without backfill discarding the
+                // full assistant message.
+                segment.handle.emit(
+                        new AgentEvent.MessageEnd(segment.runKey, attemptId, assistant),
+                        cursorForEvent(responseCommit.committed(), "message.end"));
+                emitUnexecutedToolClosesAfterCommit(
+                        segment, responseCommit.committed(), responseCommit.unexecutedClosedIntents());
                 segment.handle.emit(new AgentEvent.ModelCallEnded(
                         segment.runKey,
                         segment.checkpoint.turnIndex(),
@@ -1489,17 +1495,9 @@ public final class RunEngine {
                                 ? jsonObject
                                 : segment.run.terminalResultJson()))
                 : null;
-        if (terminalJson == null
-                && segment.run.terminalResultJson() != null
-                && "manual_compaction".equals(segment.run.terminalResultJson().getString("kind"))) {
-            // Preserve durable manual-compaction metadata across non-COMPLETED terminal transitions.
-            JsonObject.Builder preserved = JsonObject.builder();
-            segment.run.terminalResultJson().fields().forEach(preserved::put);
-            String compactionStatus = targetState == RunState.CANCELLED
-                    ? "CANCELLED"
-                    : (targetState == RunState.FAILED ? "FAILED" : "COMPLETED");
-            preserved.put("status", compactionStatus);
-            terminalJson = preserved.build();
+        if (terminalJson == null) {
+            terminalJson = RunTransitionRules.terminalizeManualCompactionMetadata(
+                    segment.run.terminalResultJson(), targetState, errorMessage, false);
         }
         Instant completedAt = deps.clock().instant();
         StoredRun terminalRun = new StoredRun(
@@ -2118,7 +2116,7 @@ public final class RunEngine {
      * Atomically commits pending user entries plus the assistant response, closing truncated,
      * aborted, or errored tool calls without executing them.
      */
-    private void commitSuccessfulModelResponse(
+    private ModelResponseCommit commitSuccessfulModelResponse(
             SegmentState segment,
             AssistantMessage assistant,
             ModelRef candidate,
@@ -2237,12 +2235,12 @@ public final class RunEngine {
                 nextCheckpoint,
                 accounting,
                 responseEvents));
-        emitUnexecutedToolClosesAfterCommit(segment, committed, unexecutedClosedIntents);
         segment.pendingTurnMessages = List.of();
         segment.consumingFollowUp = false;
         segment.lastAssistantMessage = assistant;
         segment.lastToolResults = closedResults;
         segment.lastTurnUsage = assistant.usage();
+        return new ModelResponseCommit(committed, unexecutedClosedIntents);
     }
 
     /**
@@ -3379,6 +3377,11 @@ public final class RunEngine {
     /** Formats a {@link ChildWaitResult} using the shared bounded JSON encoder. */
     private static JsonObject formatChildWaitResult(ChildWaitResult childWait) {
         return SubRunToolSupport.encodeChildWaitResult(childWait);
+    }
+
+    /** Pairs a committed model-response result with unexecuted tool intents awaiting live close. */
+    private record ModelResponseCommit(
+            CommitResult committed, List<ToolIntent> unexecutedClosedIntents) {
     }
 
     /** Pairs pre-transition and closed intent snapshots for post-commit milestone emission. */
