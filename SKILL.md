@@ -1,16 +1,16 @@
 ---
 name: ja-agent
-description: Expert Java 21 developer skill for the Ja backend AI Agent runtime framework (`io.github.kongweiguang:ja-*`, v0.3.1). Use when building, reviewing, or debugging Java 21 agents with `Ja`, `AgentRuntime`, `AgentSession`, `AgentRun`, `@JaTool`, `ToolGuardrail`, `AgentMiddleware`, HITL approval suspend/resume, `OutputContract` structured output, multimodal attachments, sub-runs, JDBC/JSONL Tree Sessions, MCP, `SKILL.md`, Micrometer observability, `ja-agent-spring-boot-starter`, or `ja-agent-solon-starter`.
+description: Expert Java 21 developer skill for the Ja backend AI Agent runtime framework (`io.github.kongweiguang:ja-*`, v0.3.2). Use when building, reviewing, or debugging Java 21 agents with `Ja`, `AgentRuntime`, `AgentSession`, `AgentRun`, `@JaTool`, `ToolGuardrail`, `AgentMiddleware`, HITL approval suspend/resume, `OutputContract` structured output, multimodal attachments, sub-runs, JDBC/JSONL Tree Sessions, MCP, `SKILL.md`, Micrometer observability, `ja-agent-spring-boot-starter`, or `ja-agent-solon-starter`.
 license: Apache-2.0
 metadata:
   framework: Ja
   language: Java 21+
-  version: "0.3.1"
+  version: "0.3.2"
 ---
 
 <!-- @author kongweiguang -->
 
-# Ja Agent Framework Skill (v0.3.1)
+# Ja Agent Framework Skill (v0.3.2)
 
 Use this skill whenever writing, refactoring, or reviewing code built on **Ja** (`io.github.kongweiguang:ja-*`), a minimal, pure Java 21 backend AI Agent runtime inspired by Pi's dual-loop architecture.
 
@@ -40,7 +40,7 @@ Use this skill whenever writing, refactoring, or reviewing code built on **Ja** 
 
 ### API Pitfall Anti-Hallucination Checklist
 
-| Wrong / Hallucinated | Correct Ja 0.3.1 API |
+| Wrong / Hallucinated | Correct Ja 0.3.2 API |
 | --- | --- |
 | `batch.requests()` | **`batch.approvals()`** — returns `List<ApprovalView>`; call `view.request().approvalId()` |
 | `@JaParam(name = "city", description = "...")` | **`@JaParam(description = "...")`** — no `name` attribute; uses `-parameters` |
@@ -56,7 +56,7 @@ Use this skill whenever writing, refactoring, or reviewing code built on **Ja** 
 
 ---
 
-## Maven Coordinates (v0.3.1)
+## Maven Coordinates (v0.3.2)
 
 Group ID for all modules: `io.github.kongweiguang`.
 
@@ -288,7 +288,7 @@ String childSummary = child.result().toCompletableFuture().join().summary();
 
 ### 7. Spring Boot 3.5 Starter
 
-Dependency: `io.github.kongweiguang:ja-agent-spring-boot-starter:0.3.1` (+ `spring-boot-starter-web` for SSE).
+Dependency: `io.github.kongweiguang:ja-agent-spring-boot-starter:0.3.2` (+ `spring-boot-starter-web` for SSE).
 
 ```yaml
 ja:
@@ -325,7 +325,7 @@ public class ChatController {
 
 ### 8. Solon 4.1 Starter
 
-Dependency: `io.github.kongweiguang:ja-agent-solon-starter:0.3.1` (+ optional `org.noear:solon-web-sse:4.1.1` for SSE).
+Dependency: `io.github.kongweiguang:ja-agent-solon-starter:0.3.2` (+ optional `org.noear:solon-web-sse:4.1.1` for SSE).
 
 ```java
 @Controller

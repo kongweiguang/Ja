@@ -108,16 +108,16 @@ flowchart TB
 
 | Module | Maven coordinate | Purpose |
 | --- | --- | --- |
-| `ja-ai` | `io.github.kongweiguang:ja-ai:0.3.1` | Provider-neutral model, message, multimodal attachment, domain JSON, and bounded backpressure `EventStream` APIs; OpenAI Completions, OpenAI Responses, and Anthropic Messages adapters over OkHttp `4.12.0` and Jackson `2.19.4`. |
-| `ja-agent-core` | `io.github.kongweiguang:ja-agent-core:0.3.1` | DDD Agent runtime: Pi dual-loop execution, `SteeringQueue` / `FollowUpQueue`, Tree Session + CAS, HITL approval suspend/resume, typed `OutputContract<T>`, sub-run delegation, middleware/guardrails, compaction, and Memory/JSONL stores. Zero Spring/Micrometer deps. |
-| `ja-agent-store-jdbc` | `io.github.kongweiguang:ja-agent-store-jdbc:0.3.1` | Multi-tenant JDBC `SessionStore` & `ApprovalStore` adapter with transactions, CAS optimistic locking, run leases, binary attachments, and schema verification for PostgreSQL 16, MySQL 8.4, and H2. |
-| `ja-agent-mcp` | `io.github.kongweiguang:ja-agent-mcp:0.3.1` | Streamable HTTP Model Context Protocol (MCP) client and remote-tool `AgentExtension` with lazy discovery and per-server fault isolation. |
-| `ja-agent-skills` | `io.github.kongweiguang:ja-agent-skills:0.3.1` | Pluggable `SKILL.md` sources (filesystem, classpath, in-memory) with lazy directory prompt injection and on-demand `read_skill` loading. |
-| `ja-agent-observability` | `io.github.kongweiguang:ja-agent-observability:0.3.1` | Optional Micrometer Metrics and `Observation` middleware with low-cardinality tags and active/waiting run gauges. |
-| `ja-agent-spring-boot-starter` | `io.github.kongweiguang:ja-agent-spring-boot-starter:0.3.1` | Spring Boot `3.5.14` auto-configuration, `@JaTool` bean scanning, optional JDBC/Skills/Observability wiring, and reconnectable `AgentSseBridge` with recursive secret redaction. |
-| `ja-agent-solon-starter` | `io.github.kongweiguang:ja-agent-solon-starter:0.3.1` | Solon `4.1.1` SPI plugin auto-configuration, explicit `ja.agent.*` `Props` binding, `@JaTool` bean scanning, optional observability wiring, and reconnectable `solon-web-sse` `AgentSseBridge` with recursive secret redaction. |
+| `ja-ai` | `io.github.kongweiguang:ja-ai:0.3.2` | Provider-neutral model, message, multimodal attachment, domain JSON, and bounded backpressure `EventStream` APIs; OpenAI Completions, OpenAI Responses, and Anthropic Messages adapters over OkHttp `4.12.0` and Jackson `2.19.4`. |
+| `ja-agent-core` | `io.github.kongweiguang:ja-agent-core:0.3.2` | DDD Agent runtime: Pi dual-loop execution, `SteeringQueue` / `FollowUpQueue`, Tree Session + CAS, HITL approval suspend/resume, typed `OutputContract<T>`, sub-run delegation, middleware/guardrails, compaction, and Memory/JSONL stores. Zero Spring/Micrometer deps. |
+| `ja-agent-store-jdbc` | `io.github.kongweiguang:ja-agent-store-jdbc:0.3.2` | Multi-tenant JDBC `SessionStore` & `ApprovalStore` adapter with transactions, CAS optimistic locking, run leases, binary attachments, and schema verification for PostgreSQL 16, MySQL 8.4, and H2. |
+| `ja-agent-mcp` | `io.github.kongweiguang:ja-agent-mcp:0.3.2` | Streamable HTTP Model Context Protocol (MCP) client and remote-tool `AgentExtension` with lazy discovery and per-server fault isolation. |
+| `ja-agent-skills` | `io.github.kongweiguang:ja-agent-skills:0.3.2` | Pluggable `SKILL.md` sources (filesystem, classpath, in-memory) with lazy directory prompt injection and on-demand `read_skill` loading. |
+| `ja-agent-observability` | `io.github.kongweiguang:ja-agent-observability:0.3.2` | Optional Micrometer Metrics and `Observation` middleware with low-cardinality tags and active/waiting run gauges. |
+| `ja-agent-spring-boot-starter` | `io.github.kongweiguang:ja-agent-spring-boot-starter:0.3.2` | Spring Boot `3.5.14` auto-configuration, `@JaTool` bean scanning, optional JDBC/Skills/Observability wiring, and reconnectable `AgentSseBridge` with recursive secret redaction. |
+| `ja-agent-solon-starter` | `io.github.kongweiguang:ja-agent-solon-starter:0.3.2` | Solon `4.1.1` SPI plugin auto-configuration, explicit `ja.agent.*` `Props` binding, `@JaTool` bean scanning, optional observability wiring, and reconnectable `solon-web-sse` `AgentSseBridge` with recursive secret redaction. |
 
-> The parent POM (`io.github.kongweiguang:ja-parent:0.3.1`) plus these eight libraries is the
+> The parent POM (`io.github.kongweiguang:ja-parent:0.3.2`) plus these eight libraries is the
 > complete reactor. Add only the modules your service needs.
 
 ## Installation
@@ -129,43 +129,43 @@ flowchart TB
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>ja-agent-core</artifactId>
-  <version>0.3.1</version>
+  <version>0.3.2</version>
 </dependency>
 
 <!-- Or Spring Boot 3.5 starter (pulls ja-ai + ja-agent-core + auto-configuration) -->
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>ja-agent-spring-boot-starter</artifactId>
-  <version>0.3.1</version>
+  <version>0.3.2</version>
 </dependency>
 
 <!-- Or Solon 4.1 starter (pulls ja-ai + ja-agent-core + SPI plugin auto-configuration) -->
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>ja-agent-solon-starter</artifactId>
-  <version>0.3.1</version>
+  <version>0.3.2</version>
 </dependency>
 
 <!-- Optional companion modules -->
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>ja-agent-store-jdbc</artifactId>
-  <version>0.3.1</version>
+  <version>0.3.2</version>
 </dependency>
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>ja-agent-mcp</artifactId>
-  <version>0.3.1</version>
+  <version>0.3.2</version>
 </dependency>
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>ja-agent-skills</artifactId>
-  <version>0.3.1</version>
+  <version>0.3.2</version>
 </dependency>
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>ja-agent-observability</artifactId>
-  <version>0.3.1</version>
+  <version>0.3.2</version>
 </dependency>
 ```
 
@@ -173,14 +173,14 @@ flowchart TB
 
 ```kotlin
 dependencies {
-    implementation("io.github.kongweiguang:ja-agent-core:0.3.1")
+    implementation("io.github.kongweiguang:ja-agent-core:0.3.2")
     // Optional modules:
-    // implementation("io.github.kongweiguang:ja-agent-spring-boot-starter:0.3.1")
-    // implementation("io.github.kongweiguang:ja-agent-solon-starter:0.3.1")
-    // implementation("io.github.kongweiguang:ja-agent-store-jdbc:0.3.1")
-    // implementation("io.github.kongweiguang:ja-agent-mcp:0.3.1")
-    // implementation("io.github.kongweiguang:ja-agent-skills:0.3.1")
-    // implementation("io.github.kongweiguang:ja-agent-observability:0.3.1")
+    // implementation("io.github.kongweiguang:ja-agent-spring-boot-starter:0.3.2")
+    // implementation("io.github.kongweiguang:ja-agent-solon-starter:0.3.2")
+    // implementation("io.github.kongweiguang:ja-agent-store-jdbc:0.3.2")
+    // implementation("io.github.kongweiguang:ja-agent-mcp:0.3.2")
+    // implementation("io.github.kongweiguang:ja-agent-skills:0.3.2")
+    // implementation("io.github.kongweiguang:ja-agent-observability:0.3.2")
 }
 ```
 
@@ -188,14 +188,14 @@ dependencies {
 
 ```groovy
 dependencies {
-    implementation 'io.github.kongweiguang:ja-agent-core:0.3.1'
+    implementation 'io.github.kongweiguang:ja-agent-core:0.3.2'
     // Optional modules:
-    // implementation 'io.github.kongweiguang:ja-agent-spring-boot-starter:0.3.1'
-    // implementation 'io.github.kongweiguang:ja-agent-solon-starter:0.3.1'
-    // implementation 'io.github.kongweiguang:ja-agent-store-jdbc:0.3.1'
-    // implementation 'io.github.kongweiguang:ja-agent-mcp:0.3.1'
-    // implementation 'io.github.kongweiguang:ja-agent-skills:0.3.1'
-    // implementation 'io.github.kongweiguang:ja-agent-observability:0.3.1'
+    // implementation 'io.github.kongweiguang:ja-agent-spring-boot-starter:0.3.2'
+    // implementation 'io.github.kongweiguang:ja-agent-solon-starter:0.3.2'
+    // implementation 'io.github.kongweiguang:ja-agent-store-jdbc:0.3.2'
+    // implementation 'io.github.kongweiguang:ja-agent-mcp:0.3.2'
+    // implementation 'io.github.kongweiguang:ja-agent-skills:0.3.2'
+    // implementation 'io.github.kongweiguang:ja-agent-observability:0.3.2'
 }
 ```
 
@@ -459,7 +459,7 @@ try (McpExtension mcp = new McpExtension(
 
 ## AI Coding Skill (`SKILL.md`)
 
-Ja ships a ready-to-use AI coding skill at [`SKILL.md`](SKILL.md) with verified `0.3.1` coordinates,
+Ja ships a ready-to-use AI coding skill at [`SKILL.md`](SKILL.md) with verified `0.3.2` coordinates,
 API pitfall checks, and copy-pasteable recipes for Claude Code, Cursor, Codex, and Antigravity. Copy
 it into your project's `.agents/skills/ja-agent/SKILL.md` (or `.claude/skills/ja-agent/SKILL.md`) to
 give coding assistants accurate Ja conventions out of the box.
