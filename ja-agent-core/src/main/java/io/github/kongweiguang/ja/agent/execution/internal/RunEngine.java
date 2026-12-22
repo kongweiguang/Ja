@@ -1427,7 +1427,10 @@ public final class RunEngine {
             return;
         }
 
-        if (contract != null && !segment.returnDirectRequested && segment.validatedStructuredValue == null) {
+        if (contract != null
+                && (segment.validatedStructuredValue == null
+                        || (segment.validatedStructuredJson == null
+                                && !(segment.validatedStructuredValue instanceof JsonObject)))) {
             throw JaException.outputValidationFailed(
                     "Structured output contract '"
                             + contract.id()
@@ -1495,6 +1498,7 @@ public final class RunEngine {
                                 ? jsonObject
                                 : segment.run.terminalResultJson()))
                 : null;
+        ensureStructuredOutputSatisfiedForCompletion(segment, targetState, terminalJson);
         if (terminalJson == null) {
             terminalJson = RunTransitionRules.terminalizeManualCompactionMetadata(
                     segment.run.terminalResultJson(), targetState, errorMessage, false);
@@ -1560,6 +1564,30 @@ public final class RunEngine {
         segment.handle.complete(result);
         deps.admissionController().releaseRun(segment.runKey);
         segment.finished = true;
+    }
+
+    /**
+     * Enforces the typed terminalization invariant at the single {@code COMPLETED} boundary so
+     * ordinary execution, direct-return tool termination ({@code returnDirect} /
+     * {@code ToolResult.terminate()}), and recovery can never persist a completed contract-bound
+     * run without its required durable JSON payload.
+     */
+    private static void ensureStructuredOutputSatisfiedForCompletion(
+            SegmentState segment, RunState targetState, JsonObject terminalJson) {
+        if (targetState != RunState.COMPLETED) {
+            return;
+        }
+        OutputContract<?> contract = segment.handle.outputContract();
+        String requiredContractId = contract != null ? contract.id() : segment.run.outputContractId();
+        if (requiredContractId == null) {
+            return;
+        }
+        if (terminalJson == null || (contract != null && segment.validatedStructuredValue == null)) {
+            throw JaException.outputValidationFailed(
+                    "Structured output contract '"
+                            + requiredContractId
+                            + "' was not satisfied before run completion");
+        }
     }
 
     /** Drains pending steering (or outer follow-up) messages into the current turn planning list. */

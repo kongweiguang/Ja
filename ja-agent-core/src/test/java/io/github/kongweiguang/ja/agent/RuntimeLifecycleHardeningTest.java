@@ -5132,6 +5132,284 @@ class RuntimeLifecycleHardeningTest {
         }
     }
 
+    @Test
+    void wave12P1W1101TypedReturnDirectFailsConsistentlyLocallyAndAcrossPeerApproval()
+            throws Exception {
+        ModelRef model = ModelRef.mock("m-w12-p1w1101");
+        RunProfile profile = RunProfile.builder("p-w12-p1w1101", model)
+                .subRunPolicy(new SubRunPolicy(2, 4, false, java.util.Set.of()))
+                .build();
+        InMemoryAgentStore store = new InMemoryAgentStore(Clock.fixed(T0, ZoneOffset.UTC));
+        SessionKey parentSk = new SessionKey("t1", "u1", "parent-w12-p1w1101");
+        SessionSnapshot parentHeader = store.create(parentSk, "parent", Map.of());
+        RunKey parentRunKey = RunKey.of(parentSk, "r-parent-w12-p1w1101");
+        RunProfileSnapshot parentSnap = RunProfileSnapshot.fromProfile(
+                profile, "1.0", RunFingerprints.profile(profile), parentSk);
+        ExecutionFence parentFence = new ExecutionFence("rt-1", 0L, T0.plus(Duration.ofMinutes(5)));
+        store.start(new StartRunCommand(
+                parentSk, parentHeader.version(), parentHeader.tipEntryId(),
+                EntryBatch.of(List.of()),
+                new StoredRun(
+                        parentRunKey, RunState.RUNNING, ExecutionPhase.PREPARE_TURN, 0L,
+                        parentFence, null, null, parentSnap, RunAccounting.ZERO,
+                        null, null, null, null, 0, null, null, null, T0, T0, null),
+                new RunCheckpoint(
+                        parentRunKey, 0L, ExecutionPhase.PREPARE_TURN, 0,
+                        parentHeader.tipEntryId(), null, null, parentSnap,
+                        TurnSnapshot.initial(0), RunAccounting.ZERO,
+                        OutputProgress.none(), PendingQueues.empty()),
+                "op-parent-w12-p1w1101", "fp-parent-w12-p1w1101", parentFence, List.of()));
+
+        OutputContract<OrderSummary> orderContract = new OutputContract<>(
+                "unregistered-order-w12-p1w1101",
+                OrderSummary.class,
+                JsonObject.builder()
+                        .put("type", "object")
+                        .put("properties", JsonObject.builder()
+                                .put("orderId", JsonObject.builder().put("type", "string").build())
+                                .put("totalCents", JsonObject.builder().put("type", "integer").build())
+                                .build())
+                        .put("required", io.github.kongweiguang.ja.ai.json.JsonArray.of(
+                                new io.github.kongweiguang.ja.ai.json.JsonString("orderId"),
+                                new io.github.kongweiguang.ja.ai.json.JsonString("totalCents")))
+                        .put("additionalProperties", false)
+                        .build(),
+                OutputStrategyMode.TOOL_FALLBACK,
+                1);
+
+        AgentTool approveReturnDirectTool = new AgentTool() {
+            @Override
+            public ToolDefinition definition() {
+                return new ToolDefinition(
+                        "approve_direct_w12_p1w1101",
+                        "Approval direct return",
+                        JsonObject.builder().put("type", "object").build());
+            }
+
+            @Override
+            public CompletionStage<ToolResult> execute(
+                    ToolCallContext context,
+                    JsonObject args,
+                    CancellationToken cancellation,
+                    ToolUpdateSink updates) {
+                return CompletableFuture.completedFuture(ToolResult.text("approved"));
+            }
+
+            @Override
+            public ToolFlags flags() {
+                return ToolFlags.builder()
+                        .readOnly(true)
+                        .concurrencySafe(true)
+                        .requiresApproval(true)
+                        .returnDirect(true)
+                        .replayPolicy(ReplayPolicy.SAFE)
+                        .build();
+            }
+        };
+        AgentTool terminateResultTool = new AgentTool() {
+            @Override
+            public ToolDefinition definition() {
+                return new ToolDefinition(
+                        "terminate_result_w12_p1w1101",
+                        "Terminate result without returnDirect flag",
+                        JsonObject.builder().put("type", "object").build());
+            }
+
+            @Override
+            public CompletionStage<ToolResult> execute(
+                    ToolCallContext context,
+                    JsonObject args,
+                    CancellationToken cancellation,
+                    ToolUpdateSink updates) {
+                return CompletableFuture.completedFuture(
+                        ToolResult.text("terminated").withTerminate(true));
+            }
+
+            @Override
+            public ToolFlags flags() {
+                return ToolFlags.builder()
+                        .readOnly(true)
+                        .concurrencySafe(true)
+                        .replayPolicy(ReplayPolicy.SAFE)
+                        .build();
+            }
+        };
+        AgentTool plainReturnDirectTool = new AgentTool() {
+            @Override
+            public ToolDefinition definition() {
+                return new ToolDefinition(
+                        "plain_direct_w12_p1w1101",
+                        "Unstructured direct return",
+                        JsonObject.builder().put("type", "object").build());
+            }
+
+            @Override
+            public CompletionStage<ToolResult> execute(
+                    ToolCallContext context,
+                    JsonObject args,
+                    CancellationToken cancellation,
+                    ToolUpdateSink updates) {
+                return CompletableFuture.completedFuture(ToolResult.text("direct-ok"));
+            }
+
+            @Override
+            public ToolFlags flags() {
+                return ToolFlags.builder()
+                        .readOnly(true)
+                        .concurrencySafe(true)
+                        .returnDirect(true)
+                        .replayPolicy(ReplayPolicy.SAFE)
+                        .build();
+            }
+        };
+
+        // Case 1: local approval on rtB (contract registered) fails with OUTPUT_VALIDATION_FAILED.
+        // Case 2: spawn on rtA (contract unregistered) + peer approval on rtB produces identical FAILED semantics.
+        // Case 3: typed ToolResult.withTerminate(true) fails identically.
+        // Case 4: unstructured returnDirect child still completes cleanly in one model call.
+        ScriptedMockProvider localScript = new ScriptedMockProvider()
+                .enqueueToolCall("tc-peer-w12", "approve_direct_w12_p1w1101", JsonObject.empty());
+        AtomicInteger localModelCalls = new AtomicInteger();
+        ModelProvider providerLocal = new ModelProvider() {
+            @Override
+            public String api() {
+                return localScript.api();
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                localModelCalls.incrementAndGet();
+                return localScript.stream(request, cancellation, sink);
+            }
+        };
+        ScriptedMockProvider peerScript = new ScriptedMockProvider()
+                .enqueueToolCall("tc-local-w12", "approve_direct_w12_p1w1101", JsonObject.empty())
+                .enqueueToolCall("tc-term-w12", "terminate_result_w12_p1w1101", JsonObject.empty())
+                .enqueueToolCall("tc-plain-w12", "plain_direct_w12_p1w1101", JsonObject.empty());
+        AtomicInteger peerModelCalls = new AtomicInteger();
+        ModelProvider providerPeer = new ModelProvider() {
+            @Override
+            public String api() {
+                return peerScript.api();
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                peerModelCalls.incrementAndGet();
+                return peerScript.stream(request, cancellation, sink);
+            }
+        };
+
+        try (AgentRuntime rtA = AgentRuntime.builder()
+                .model(model)
+                .profile(profile)
+                .defaultProfile(profile.id())
+                .providerRegistry(new ProviderRegistry().register(providerLocal))
+                .store(store)
+                .tool(approveReturnDirectTool)
+                .tool(terminateResultTool)
+                .tool(plainReturnDirectTool)
+                .approvalPolicy(ApprovalPolicy.defaults())
+                .clock(Clock.fixed(T0, ZoneOffset.UTC))
+                .autoRecovery(false)
+                .build();
+                AgentRuntime rtB = AgentRuntime.builder()
+                        .model(model)
+                        .profile(profile)
+                        .defaultProfile(profile.id())
+                        .outputContract(orderContract)
+                        .providerRegistry(new ProviderRegistry().register(providerPeer))
+                        .store(store)
+                        .tool(approveReturnDirectTool)
+                        .tool(terminateResultTool)
+                        .tool(plainReturnDirectTool)
+                        .approvalPolicy(ApprovalPolicy.defaults())
+                        .clock(Clock.fixed(T0, ZoneOffset.UTC))
+                        .autoRecovery(false)
+                        .build()) {
+            ChildRunRequest<OrderSummary> typedReq = new ChildRunRequest<>(
+                    null, UserMessage.text("summarize order"), null, false, orderContract);
+
+            // 1. Local approval of typed returnDirect child on rtB
+            ChildRunHandle<OrderSummary> localHandle = rtB.subRunExecutor().spawn(
+                    parentRunKey, parentSnap, 0, typedReq, CancellationToken.none());
+            RunKey localKey = localHandle.childRunKey();
+            waitForState(store, localKey, RunState.SUSPENDED);
+            SuspensionBatch localBatch = store.findOpen(localKey).orElseThrow();
+            rtB.getSession(localKey.sessionKey()).submitSuspension(
+                    localKey.runId(),
+                    localBatch.batchId(),
+                    new SuspensionSubmission(
+                            localBatch.items().getFirst().itemId(),
+                            localBatch.revision(),
+                            "op-ans-local-w12",
+                            "user-1",
+                            new ApprovalAnswer(true, "approved")));
+            ChildRunResult<OrderSummary> localResult =
+                    localHandle.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertEquals(RunState.FAILED, localResult.terminalState());
+            assertNull(localResult.value());
+            assertNotNull(localResult.failure());
+            assertEquals(JaErrorCode.OUTPUT_VALIDATION_FAILED, localResult.failure().errorCode());
+            StoredRun localStored = store.findRun(localKey).orElseThrow();
+            assertEquals(RunState.FAILED, localStored.state());
+            assertEquals(JaErrorCode.OUTPUT_VALIDATION_FAILED.code(), localStored.errorCode());
+            assertNull(localStored.terminalResultJson());
+
+            // 2. Peer approval of the exact same typed returnDirect child (spawned on rtA, approved on rtB)
+            ChildRunHandle<OrderSummary> peerHandle = rtA.subRunExecutor().spawn(
+                    parentRunKey, parentSnap, 0, typedReq, CancellationToken.none());
+            RunKey peerKey = peerHandle.childRunKey();
+            waitForState(store, peerKey, RunState.SUSPENDED);
+            SuspensionBatch peerBatch = store.findOpen(peerKey).orElseThrow();
+            rtB.openSession(peerKey.sessionKey()).submitSuspension(
+                    peerKey.runId(),
+                    peerBatch.batchId(),
+                    new SuspensionSubmission(
+                            peerBatch.items().getFirst().itemId(),
+                            peerBatch.revision(),
+                            "op-ans-peer-w12",
+                            "user-1",
+                            new ApprovalAnswer(true, "approved")));
+            waitForState(store, peerKey, RunState.FAILED);
+            assertTrue(rtA.getSession(peerKey.sessionKey()).reconcileLocalHandles() >= 1);
+            ChildRunResult<OrderSummary> peerResult =
+                    peerHandle.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertEquals(RunState.FAILED, peerResult.terminalState());
+            assertNull(peerResult.value());
+            assertNotNull(peerResult.failure());
+            assertEquals(JaErrorCode.OUTPUT_VALIDATION_FAILED, peerResult.failure().errorCode());
+            StoredRun peerStored = store.findRun(peerKey).orElseThrow();
+            assertEquals(RunState.FAILED, peerStored.state());
+            assertEquals(JaErrorCode.OUTPUT_VALIDATION_FAILED.code(), peerStored.errorCode());
+            assertNull(peerStored.terminalResultJson());
+
+            // 3. Typed ToolResult.withTerminate(true) fails identically
+            ChildRunHandle<OrderSummary> termHandle = rtB.subRunExecutor().spawn(
+                    parentRunKey, parentSnap, 0, typedReq, CancellationToken.none());
+            ChildRunResult<OrderSummary> termResult =
+                    termHandle.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertEquals(RunState.FAILED, termResult.terminalState());
+            assertNull(termResult.value());
+            assertNotNull(termResult.failure());
+            assertEquals(JaErrorCode.OUTPUT_VALIDATION_FAILED, termResult.failure().errorCode());
+
+            // 4. Unstructured returnDirect child still completes cleanly in one model call
+            ChildRunRequest<Object> plainReq = new ChildRunRequest<>(
+                    null, UserMessage.text("plain direct"), null, false, null);
+            ChildRunHandle<Object> plainHandle = rtB.subRunExecutor().spawn(
+                    parentRunKey, parentSnap, 0, plainReq, CancellationToken.none());
+            ChildRunResult<Object> plainResult =
+                    plainHandle.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertEquals(RunState.COMPLETED, plainResult.terminalState());
+            assertNull(plainResult.failure());
+            assertEquals(1, localModelCalls.get());
+            assertEquals(3, peerModelCalls.get());
+        }
+    }
+
     private static Clock mutableClock(AtomicReference<Instant> nowRef) {
         return new Clock() {
             @Override
