@@ -114,4 +114,27 @@ class SensitiveDataSanitizerTest {
         assertTrue(sanitizedNested.contains("\"x-api-key\":\"[redacted]\""));
         assertTrue(sanitizedNested.contains("\"max_tokens\":12"));
     }
+
+    /** Verifies an unmatched quote before a JSON payload never hides a following sensitive key. */
+    @Test
+    void redactsJsonSecretAfterUnmatchedQuote() {
+        String text = "size=5\" payload={\"password\":\"example-secret\"}";
+
+        String sanitized = SensitiveDataSanitizer.sanitize(text);
+
+        assertFalse(sanitized.contains("example-secret"));
+        assertTrue(sanitized.contains("\"password\":\"[redacted]\""));
+        assertEquals(sanitized, SensitiveDataSanitizer.sanitize(sanitized));
+    }
+
+    /** Verifies 16 KB+ quoted JSON values scan linearly without StackOverflowError and still redact later keys. */
+    @Test
+    void redactsJsonSecretAfterLargeQuotedValueWithoutStackOverflow() {
+        String text = "{\"summary\":\"" + "a".repeat(16_384) + "\",\"apiKey\":\"sk-secret-123\"}";
+
+        String sanitized = SensitiveDataSanitizer.sanitize(text);
+
+        assertFalse(sanitized.contains("sk-secret-123"));
+        assertTrue(sanitized.contains("\"apiKey\":\"[redacted]\""));
+    }
 }

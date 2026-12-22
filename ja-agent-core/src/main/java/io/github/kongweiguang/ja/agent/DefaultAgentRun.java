@@ -76,10 +76,12 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
     private final Consumer<DefaultAgentRun<?>> parkCallback;
     private final Consumer<DefaultAgentRun<?>> terminalCallback;
     private final List<AgentMiddleware> middlewares;
+    private final boolean restoredSnapshot;
 
     private final AtomicReference<RunState> state;
     private final AtomicReference<AgentResult<T>> terminalResult = new AtomicReference<>();
     private final AtomicReference<ExecutionFence> fence = new AtomicReference<>();
+    private final AtomicBoolean pendingCancelWhileParking = new AtomicBoolean();
     private final AtomicLong liveSequence = new AtomicLong();
     private final Object publishLock = new Object();
     private final Object observerLock = new Object();
@@ -128,6 +130,51 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
             Consumer<DefaultAgentRun<?>> parkCallback,
             Consumer<DefaultAgentRun<?>> terminalCallback,
             List<AgentMiddleware> middlewares) {
+        this(
+                runKey,
+                initialState,
+                liveEventChannel,
+                clock,
+                cancellation,
+                outputContract,
+                toolCatalogSupplier,
+                systemPrompt,
+                promptSectionsSupplier,
+                turnCatalogSnapshotSupplier,
+                contextManager,
+                maxTokens,
+                temperature,
+                steeringDrainer,
+                followUpDrainer,
+                abortCallback,
+                parkCallback,
+                terminalCallback,
+                middlewares,
+                false);
+    }
+
+    /** Creates a live or store-restored run handle with explicit restored-snapshot ownership. */
+    private DefaultAgentRun(
+            RunKey runKey,
+            RunState initialState,
+            LiveEventChannel liveEventChannel,
+            Clock clock,
+            CancellationTokenSource cancellation,
+            OutputContract<T> outputContract,
+            Supplier<ToolCatalog> toolCatalogSupplier,
+            String systemPrompt,
+            Supplier<List<PromptSection>> promptSectionsSupplier,
+            Supplier<RunEngine.TurnCatalogSnapshot> turnCatalogSnapshotSupplier,
+            ContextManager contextManager,
+            Integer maxTokens,
+            Double temperature,
+            Function<QueueDrainMode, List<UserMessage>> steeringDrainer,
+            Function<QueueDrainMode, List<UserMessage>> followUpDrainer,
+            BiConsumer<DefaultAgentRun<?>, String> abortCallback,
+            Consumer<DefaultAgentRun<?>> parkCallback,
+            Consumer<DefaultAgentRun<?>> terminalCallback,
+            List<AgentMiddleware> middlewares,
+            boolean restoredSnapshot) {
         this.runKey = Objects.requireNonNull(runKey, "runKey");
         this.state = new AtomicReference<>(Objects.requireNonNull(initialState, "initialState"));
         this.liveEventChannel = liveEventChannel;
@@ -147,6 +194,7 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
         this.parkCallback = parkCallback;
         this.terminalCallback = terminalCallback;
         this.middlewares = middlewares == null ? List.of() : List.copyOf(middlewares);
+        this.restoredSnapshot = restoredSnapshot;
         this.events = new DefaultEventStream<>(
                 DefaultEventStream.DEFAULT_SUBSCRIBER_CAPACITY,
                 DefaultEventStream.DEFAULT_HISTORY_CAPACITY,
@@ -253,7 +301,8 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
                 abortCallback,
                 null,
                 null,
-                List.of());
+                List.of(),
+                true);
         if (stored.fence() != null) {
             handle.fence.set(stored.fence());
         }
@@ -346,6 +395,11 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
         return cancellation;
     }
 
+    /** Consumes whether cancellation raced with parking into {@code SUSPENDED}. */
+    boolean consumePendingCancelWhileParking() {
+        return pendingCancelWhileParking.getAndSet(false);
+    }
+
     /** Returns the tenant-scoped run identity. */
     @Override
     public RunKey runKey() {
@@ -398,7 +452,7 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
         }
         cancellation.cancel(effectiveReason);
         if (abortCallback != null
-                && (previous == RunState.SUSPENDED || previous == RunState.ACCEPTED)) {
+                && (restoredSnapshot || previous == RunState.SUSPENDED || previous == RunState.ACCEPTED)) {
             abortCallback.accept(this, effectiveReason);
         }
     }
@@ -429,6 +483,11 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
             }
             if (current == RunState.CANCEL_REQUESTED
                     && (target == RunState.RUNNING || target == RunState.SUSPENDED)) {
+                if (target == RunState.SUSPENDED) {
+                    // Preserve the race signal so onSegmentExited/dispatchSegment converges the
+                    // durably parked batch instead of leaving it silently suspended and cancelled.
+                    pendingCancelWhileParking.set(true);
+                }
                 return;
             }
             RunState next = current.transitionTo(target);

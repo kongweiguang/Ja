@@ -3,7 +3,6 @@ package io.github.kongweiguang.ja.agent.subrun;
 
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.store.RunExecutionStore;
-import io.github.kongweiguang.ja.agent.suspension.ChildOutcomeSummary;
 import io.github.kongweiguang.ja.agent.suspension.ChildWaitResult;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
@@ -160,29 +159,7 @@ public final class WaitSubtasksTool implements AgentTool {
             }
             ChildWaitResult result = executor.waitForChildren(
                     parentRun, childKeys, requireAll, Duration.ofSeconds(timeoutSeconds), effectiveCancel);
-            List<JsonValue> outcomeJson = new ArrayList<>(result.outcomes().size());
-            for (ChildOutcomeSummary summary : result.outcomes()) {
-                JsonObject.Builder item = JsonObject.builder()
-                        .put("childSessionId", summary.childKey().sessionId())
-                        .put("childRunId", summary.childKey().runId())
-                        .put("state", summary.state().name())
-                        .put("summary", SubRunToolSupport.boundSummary(summary.summaryText()));
-                if (summary.structuredValue() == null) {
-                    item.putNull("structuredValue");
-                } else {
-                    item.put("structuredValue", summary.structuredValue());
-                }
-                if (summary.errorMessage() == null) {
-                    item.putNull("errorMessage");
-                } else {
-                    item.put("errorMessage", SubRunToolSupport.sanitize(summary.errorMessage()));
-                }
-                outcomeJson.add(item.build());
-            }
-            JsonObject payload = JsonObject.builder()
-                    .put("timedOut", result.timedOut())
-                    .put("outcomes", JsonArray.of(outcomeJson))
-                    .build();
+            JsonObject payload = SubRunToolSupport.encodeChildWaitResult(result);
             return SubRunToolSupport.text(SubRunToolSupport.json(payload));
         } catch (RuntimeException error) {
             return SubRunToolSupport.error(

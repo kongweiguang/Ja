@@ -595,10 +595,11 @@ final class SessionState {
                 continue;
             }
             for (SuspensionItem item : batch.items()) {
-                if (item.state() != ItemState.PENDING || item.expiresAt() == null) {
+                Instant effectiveExpiry = item.effectiveExpiresAt();
+                if (item.state() != ItemState.PENDING || effectiveExpiry == null) {
                     continue;
                 }
-                if (item.expiresAt().isAfter(now)) {
+                if (effectiveExpiry.isAfter(now)) {
                     continue;
                 }
                 if (afterItemId != null && item.itemId().compareTo(afterItemId) <= 0) {
@@ -940,16 +941,17 @@ final class SessionState {
                             + current.kind());
         }
 
-        boolean expired = current.expiresAt() != null && !current.expiresAt().isAfter(now);
+        Instant effectiveExpiry = current.effectiveExpiresAt();
+        boolean expired = effectiveExpiry != null && !effectiveExpiry.isAfter(now);
         boolean isExpiryActor = SYSTEM_EXPIRY_ACTOR.equals(submission.actor());
         if (expired && !isExpiryActor) {
             throw JaException.suspensionExpired(
-                    "Suspension item '" + current.itemId() + "' expired at " + current.expiresAt());
+                    "Suspension item '" + current.itemId() + "' expired at " + effectiveExpiry);
         }
         if (!expired && isExpiryActor) {
             throw JaException.suspensionConflict(
                     "Cannot expire suspension item '" + current.itemId() + "' before "
-                            + current.expiresAt());
+                            + effectiveExpiry);
         }
 
         ItemState nextItemState;
@@ -1166,6 +1168,10 @@ final class SessionState {
             StoredRun run, RunCommit.CommitModelResponse c, long nextRevision, Instant now) {
         run.state().transitionTo(c.targetState());
         run.phase().transitionTo(c.nextPhase());
+        RunState nextState = c.targetState() != null ? c.targetState() : run.state();
+        if (nextState != run.state()) {
+            run.state().transitionTo(nextState);
+        }
         verifyCheckpointRun(c.checkpoint(), run.key());
         List<SessionEntry> validatedEntries = validateEntries(
                 snapshot.version(), snapshot.tipEntryId(), c.entries().entries());
@@ -1425,6 +1431,10 @@ final class SessionState {
     private CommitDelta applyCommitToolBatch(
             StoredRun run, RunCommit.CommitToolBatch c, long nextRevision, Instant now) {
         run.phase().transitionTo(c.nextPhase());
+        RunState nextState = c.targetState() != null ? c.targetState() : run.state();
+        if (nextState != run.state()) {
+            run.state().transitionTo(nextState);
+        }
         verifyCheckpointRun(c.checkpoint(), run.key());
         List<ToolIntent> sortedIntents = validateIntentsForRun(run.key(), c.intents());
         for (ToolIntent intent : sortedIntents) {
@@ -1493,17 +1503,20 @@ final class SessionState {
         for (SuspensionBatch consumed : updatedSuspensions) {
             suspensions.put(new RunBatchKey(run.runId(), consumed.batchId()), consumed);
         }
+        ExecutionFence nextFence = nextState.isBlocked() ? null : run.fence();
+        String nextErrorCode = c.errorCode() != null ? c.errorCode() : run.errorCode();
+        String nextErrorMessage = c.errorMessage() != null ? c.errorMessage() : run.errorMessage();
         StoredRun updatedRun = copyRun(
                 run,
-                run.state(),
+                nextState,
                 c.nextPhase(),
                 nextRevision,
-                run.fence(),
+                nextFence,
                 run.firstEntryId(),
                 run.finalEntryId(),
                 c.accounting(),
-                run.errorCode(),
-                run.errorMessage(),
+                nextErrorCode,
+                nextErrorMessage,
                 run.terminalResultJson(),
                 now,
                 run.completedAt());
@@ -1672,6 +1685,13 @@ final class SessionState {
             throw JaException.invalidArgument("FinishRun requires a terminal target run state");
         }
         run.state().transitionTo(requested.state());
+        RunCheckpoint activeCheckpoint = checkpoints.get(run.runId());
+        if (activeCheckpoint != null && activeCheckpoint.batchId() != null) {
+            RunTransitionRules.verifyNoUnresolvedInFlightIntents(
+                    run,
+                    activeCheckpoint,
+                    intents.get(new RunBatchKey(run.runId(), activeCheckpoint.batchId())));
+        }
         List<SessionEntry> validatedEntries = validateEntries(
                 snapshot.version(), snapshot.tipEntryId(), c.finalBatch().entries());
         validateAttachments(c.finalBatch().attachments(), validatedEntries);

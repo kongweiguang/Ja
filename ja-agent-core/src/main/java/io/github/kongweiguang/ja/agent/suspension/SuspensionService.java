@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.suspension;
 
+import io.github.kongweiguang.ja.agent.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.store.SuspensionStore;
 import io.github.kongweiguang.ja.agent.store.command.SuspensionSubmitResult;
@@ -13,6 +14,8 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -40,10 +43,12 @@ public final class SuspensionService {
     private final JsonSchemaValidator schemaValidator;
     private final Clock clock;
     private final Consumer<RunKey> resumeCallback;
+    private final BiConsumer<RunKey, AgentEvent> eventPublisher;
+    private final BiFunction<RunKey, ChildWaitRequest, ChildWaitResult> childWaitTimeoutEvaluator;
 
     /**
      * Creates a suspension service wired directly to {@link SuspensionStore#findDue} which returns
-     * owning run and batch coordinates on every overdue item.
+     * owning run and batch coordinates on every overdue item, with no event publisher attached.
      *
      * @param suspensionStore durable suspension storage port
      * @param schemaValidator JSON Schema validator used for {@link InputSubmission} payloads
@@ -55,10 +60,62 @@ public final class SuspensionService {
             JsonSchemaValidator schemaValidator,
             Clock clock,
             Consumer<RunKey> resumeCallback) {
+        this(suspensionStore, schemaValidator, clock, resumeCallback, (runKey, event) -> {
+            // No-op when caller does not wire live event publishing.
+        });
+    }
+
+    /**
+     * Creates a suspension service publishing {@link AgentEvent.SuspensionItemResolved} on every
+     * non-replay item resolution before invoking {@code resumeCallback}.
+     *
+     * @param suspensionStore durable suspension storage port
+     * @param schemaValidator JSON Schema validator used for {@link InputSubmission} payloads
+     * @param clock authoritative runtime clock
+     * @param resumeCallback invoked when a batch transitions from {@code OPEN} to {@code READY}
+     * @param eventPublisher receives live lifecycle events for owning runs
+     */
+    public SuspensionService(
+            SuspensionStore suspensionStore,
+            JsonSchemaValidator schemaValidator,
+            Clock clock,
+            Consumer<RunKey> resumeCallback,
+            BiConsumer<RunKey, AgentEvent> eventPublisher) {
+        this(
+                suspensionStore,
+                schemaValidator,
+                clock,
+                resumeCallback,
+                eventPublisher,
+                (runKey, request) -> new ChildWaitResult(List.of(), true));
+    }
+
+    /**
+     * Creates a suspension service publishing {@link AgentEvent.SuspensionItemResolved} and
+     * evaluating overdue {@link ChildWaitRequest} items through {@code childWaitTimeoutEvaluator}
+     * so timed-out child waits preserve observed partial child outcomes.
+     *
+     * @param suspensionStore durable suspension storage port
+     * @param schemaValidator JSON Schema validator used for {@link InputSubmission} payloads
+     * @param clock authoritative runtime clock
+     * @param resumeCallback invoked when a batch transitions from {@code OPEN} to {@code READY}
+     * @param eventPublisher receives live lifecycle events for owning runs
+     * @param childWaitTimeoutEvaluator computes partial child outcomes when a {@code CHILD_WAIT} expires
+     */
+    public SuspensionService(
+            SuspensionStore suspensionStore,
+            JsonSchemaValidator schemaValidator,
+            Clock clock,
+            Consumer<RunKey> resumeCallback,
+            BiConsumer<RunKey, AgentEvent> eventPublisher,
+            BiFunction<RunKey, ChildWaitRequest, ChildWaitResult> childWaitTimeoutEvaluator) {
         this.suspensionStore = Objects.requireNonNull(suspensionStore, "suspensionStore");
         this.schemaValidator = Objects.requireNonNull(schemaValidator, "schemaValidator");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.resumeCallback = Objects.requireNonNull(resumeCallback, "resumeCallback");
+        this.eventPublisher = Objects.requireNonNull(eventPublisher, "eventPublisher");
+        this.childWaitTimeoutEvaluator =
+                Objects.requireNonNull(childWaitTimeoutEvaluator, "childWaitTimeoutEvaluator");
     }
 
     /**
@@ -96,6 +153,7 @@ public final class SuspensionService {
         }
         SuspensionSubmitResult result =
                 suspensionStore.submit(runKey, batchId, submission, clock.instant());
+        publishItemResolvedIfNew(runKey, result);
         if (result.becameReady()) {
             notifyReady(runKey);
         }
@@ -122,6 +180,7 @@ public final class SuspensionService {
         }
         SuspensionSubmitResult result =
                 suspensionStore.submit(runKey, batchId, submission, clock.instant());
+        publishItemResolvedIfNew(runKey, result);
         if (result.becameReady()) {
             notifyReady(runKey);
         }
@@ -194,10 +253,11 @@ public final class SuspensionService {
                     current.revision(),
                     EXPIRY_OPERATION_PREFIX + item.itemId(),
                     SYSTEM_EXPIRY_ACTOR,
-                    syntheticExpiredAnswer(item));
+                    syntheticExpiredAnswer(runKey, item));
             SuspensionSubmitResult result =
                     suspensionStore.submit(runKey, current.batchId(), submission, now);
             current = result.batch();
+            publishItemResolvedIfNew(runKey, result);
             if (!result.idempotentReplay()) {
                 expired++;
             }
@@ -228,28 +288,41 @@ public final class SuspensionService {
                 batch.revision(),
                 EXPIRY_OPERATION_PREFIX + latest.itemId(),
                 SYSTEM_EXPIRY_ACTOR,
-                syntheticExpiredAnswer(latest));
+                syntheticExpiredAnswer(due.runKey(), latest));
         SuspensionSubmitResult result =
                 suspensionStore.submit(due.runKey(), batch.batchId(), submission, now);
+        publishItemResolvedIfNew(due.runKey(), result);
         if (result.becameReady()) {
             notifyReady(due.runKey());
         }
         return !result.idempotentReplay();
     }
 
-    /** Returns whether an item is still pending and has reached its expiry deadline. */
+    /** Returns whether an item is still pending and has reached its effective expiry deadline. */
     private static boolean isDue(SuspensionItem item, Instant now) {
+        Instant deadline = item.effectiveExpiresAt();
         return item.state() == ItemState.PENDING
-                && item.expiresAt() != null
-                && !now.isBefore(item.expiresAt());
+                && deadline != null
+                && !now.isBefore(deadline);
     }
 
-    /** Produces a kind-matching synthetic answer used when closing an expired item. */
-    private static SuspensionAnswer syntheticExpiredAnswer(SuspensionItem item) {
+    /**
+     * Produces a kind-matching synthetic answer when closing an expired item, always enforcing
+     * {@code timedOut = true} with real observed partial child outcomes for {@code CHILD_WAIT}.
+     */
+    private SuspensionAnswer syntheticExpiredAnswer(RunKey runKey, SuspensionItem item) {
         return switch (item.request()) {
             case ApprovalRequest ignored -> new ApprovalAnswer(false, EXPIRED_APPROVAL_REASON);
             case InputRequest ignored -> new InputSubmission(JsonObject.empty());
-            case ChildWaitRequest ignored -> new ChildWaitResult(List.of(), true);
+            case ChildWaitRequest waitRequest -> {
+                ChildWaitResult evaluated = childWaitTimeoutEvaluator.apply(runKey, waitRequest);
+                if (evaluated == null) {
+                    yield new ChildWaitResult(List.of(), true);
+                }
+                yield evaluated.timedOut()
+                        ? evaluated
+                        : new ChildWaitResult(evaluated.outcomes(), true);
+            }
             default -> throw JaException.internalError(
                     "Unsupported suspension request type: " + item.request().getClass().getName(),
                     null);
@@ -265,6 +338,26 @@ public final class SuspensionService {
         }
         throw JaException.invalidArgument(
                 "Suspension item '" + itemId + "' not found in batch '" + batch.batchId() + "'");
+    }
+
+    /**
+     * Emits {@link AgentEvent.SuspensionItemResolved} only for non-replay state transitions and
+     * before any resume callback so observers record resolution prior to {@code RunResumed}.
+     */
+    private void publishItemResolvedIfNew(RunKey runKey, SuspensionSubmitResult result) {
+        if (result.idempotentReplay()) {
+            return;
+        }
+        try {
+            AgentEvent.SuspensionItemResolved event = new AgentEvent.SuspensionItemResolved(
+                    runKey, result.batch().batchId(), result.item(), result.batch().revision());
+            eventPublisher.accept(runKey, event);
+        } catch (RuntimeException error) {
+            LOGGER.warn(
+                    "Event publisher failed for SuspensionItemResolved on run {}: {}",
+                    runKey.runId(),
+                    safeMessage(error));
+        }
     }
 
     /** Invokes the resume callback without allowing observer failures to mask durable commits. */

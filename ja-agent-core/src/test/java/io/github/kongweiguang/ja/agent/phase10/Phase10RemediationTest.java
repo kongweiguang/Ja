@@ -244,48 +244,26 @@ class Phase10RemediationTest {
         assertEquals(RunState.COMPLETED, terminal.get().state());
     }
 
-    /** P1-02: Parallel fence loss on Tool 1 unwinds immediately without waiting for slow Tool 0 or starting Tool 2. */
+    /** P1-02: Parallel fence loss unwinds immediately without waiting for the sleeping peer or starting the 3rd tool. */
     @Test
     void parallelFenceLossCancelsPeersWithoutWaitingSlowToolZero() {
-        CountDownLatch slowStarted = new CountDownLatch(1);
-        AtomicInteger tool2Runs = new AtomicInteger();
-        AgentTool slowTool0 = Phase9TestFixtures.tool(
-                "slow_0",
-                ToolFlags.builder().readOnly(true).concurrencySafe(true).replayPolicy(ReplayPolicy.SAFE).build(),
-                (ctx, args) -> {
-                    slowStarted.countDown();
-                    CompletableFuture<ToolResult> future = new CompletableFuture<>();
-                    Thread.ofVirtual().start(() -> {
-                        try {
-                            Thread.sleep(5_000L);
-                            future.complete(ToolResult.text("late"));
-                        } catch (InterruptedException interrupted) {
-                            future.cancel(true);
-                        }
-                    });
-                    return future;
-                });
-        AgentTool fenceTool1 = Phase9TestFixtures.tool(
-                "fence_1",
-                ToolFlags.builder().readOnly(true).concurrencySafe(true).replayPolicy(ReplayPolicy.SAFE).build(),
-                (ctx, args) -> CompletableFuture.completedFuture(ToolResult.text("should-not-run")));
-        AgentTool neverTool2 = Phase9TestFixtures.tool(
-                "never_2",
-                ToolFlags.builder().readOnly(true).concurrencySafe(true).replayPolicy(ReplayPolicy.SAFE).build(),
-                (ctx, args) -> {
-                    tool2Runs.incrementAndGet();
-                    return CompletableFuture.completedFuture(ToolResult.text("never"));
-                });
+        CountDownLatch firstSleeping = new CountDownLatch(1);
+        AtomicInteger startedOrder = new AtomicInteger();
+        AtomicInteger sleeperCallIndex = new AtomicInteger(-1);
+        AtomicInteger thirdRuns = new AtomicInteger();
+        AgentTool tool0 = slowParallelTool(0, sleeperCallIndex, firstSleeping, thirdRuns);
+        AgentTool tool1 = slowParallelTool(1, sleeperCallIndex, firstSleeping, thirdRuns);
+        AgentTool tool2 = slowParallelTool(2, sleeperCallIndex, firstSleeping, thirdRuns);
         ToolCatalog catalog = new ToolCatalog()
-                .register(slowTool0)
-                .register(fenceTool1)
-                .register(neverTool2)
+                .register(tool0)
+                .register(tool1)
+                .register(tool2)
                 .freeze();
         RunKey runKey = RunKey.of(new SessionKey("t", "u", "par-fence"), "r1");
         ApprovalPolicy policy = ApprovalPolicy.defaults();
-        ToolIntent i0 = preparedIntent(runKey, "b1", 0, "c0", slowTool0, policy);
-        ToolIntent i1 = preparedIntent(runKey, "b1", 1, "c1", fenceTool1, policy);
-        ToolIntent i2 = preparedIntent(runKey, "b1", 2, "c2", neverTool2, policy);
+        ToolIntent i0 = preparedIntent(runKey, "b1", 0, "c0", tool0, policy);
+        ToolIntent i1 = preparedIntent(runKey, "b1", 1, "c1", tool1, policy);
+        ToolIntent i2 = preparedIntent(runKey, "b1", 2, "c2", tool2, policy);
 
         ToolBatchExecutor executor = new ToolBatchExecutor();
         ToolExecutionPolicy execPolicy = new ToolExecutionPolicy(
@@ -293,14 +271,26 @@ class Phase10RemediationTest {
         ToolBatchExecutor.IntentLifecycleListener listener = new ToolBatchExecutor.IntentLifecycleListener() {
             @Override
             public void onRunning(ToolIntent runningIntent, int attempt) {
-                if (runningIntent.callIndex() == 1) {
-                    try {
-                        slowStarted.await(2L, TimeUnit.SECONDS);
-                    } catch (InterruptedException ignored) {
-                        Thread.currentThread().interrupt();
-                    }
-                    throw new ToolBatchExecutor.IntentFenceLostException("fence lost on tool 1");
+                int order = startedOrder.incrementAndGet();
+                if (order == 1) {
+                    sleeperCallIndex.set(runningIntent.callIndex());
+                    return;
                 }
+                if (order == 2) {
+                    // Hold permit #2 until permit #1 is actively sleeping so the 3rd tool is
+                    // mathematically guaranteed to remain blocked on concurrencyGate.acquire().
+                    try {
+                        assertTrue(
+                                firstSleeping.await(2L, TimeUnit.SECONDS),
+                                "first tool did not enter sleep");
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError("Interrupted waiting for first tool", interrupted);
+                    }
+                    throw new ToolBatchExecutor.IntentFenceLostException(
+                            "fence lost on tool " + runningIntent.callIndex());
+                }
+                thirdRuns.incrementAndGet();
             }
 
             @Override
@@ -324,7 +314,39 @@ class Phase10RemediationTest {
                         listener));
         long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
         assertTrue(elapsedMillis < 3_000L, "Expected fast unwind on fence loss, took " + elapsedMillis + "ms");
-        assertEquals(0, tool2Runs.get());
+        assertEquals(0, thirdRuns.get());
+    }
+
+    /** Creates an identical parallel tool whose body sleeps 5s unless cancelled, tracking leaked peers. */
+    private static AgentTool slowParallelTool(
+            int callIndex,
+            AtomicInteger sleeperCallIndex,
+            CountDownLatch firstSleeping,
+            AtomicInteger thirdRuns) {
+        return Phase9TestFixtures.tool(
+                "parallel_" + callIndex,
+                ToolFlags.builder().readOnly(true).concurrencySafe(true).replayPolicy(ReplayPolicy.SAFE).build(),
+                (ctx, args) -> {
+                    if (sleeperCallIndex.get() == callIndex) {
+                        firstSleeping.countDown();
+                    } else {
+                        thirdRuns.incrementAndGet();
+                    }
+                    CompletableFuture<ToolResult> future = new CompletableFuture<>();
+                    Thread sleeper = Thread.ofVirtual().start(() -> {
+                        try {
+                            Thread.sleep(5_000L);
+                            future.complete(ToolResult.text("late-" + callIndex));
+                        } catch (InterruptedException interrupted) {
+                            future.cancel(true);
+                        }
+                    });
+                    ctx.cancellation().onCancel(() -> {
+                        sleeper.interrupt();
+                        future.cancel(true);
+                    });
+                    return future;
+                });
     }
 
     /** P1-02: Tool admission permits are strictly enforced and never leaked on timeout or cancellation. */

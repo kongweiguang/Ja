@@ -45,6 +45,23 @@ public record SuspensionItem(
         }
     }
 
+    /**
+     * Returns the effective expiry deadline for this item: explicit {@link #expiresAt()} when
+     * present, otherwise {@link ChildWaitRequest#waitUntil()} for {@code CHILD_WAIT} items.
+     *
+     * <p>Centralizing this rule keeps deadline scheduling, due scans, and store-side expiry
+     * validation consistent for recovered records that populate only {@code waitUntil()}.
+     */
+    public Instant effectiveExpiresAt() {
+        if (expiresAt != null) {
+            return expiresAt;
+        }
+        if (request instanceof ChildWaitRequest waitRequest) {
+            return waitRequest.waitUntil();
+        }
+        return null;
+    }
+
     /** Returns whether this item has reached a final resolved state. */
     public boolean isResolved() {
         return state.isResolved();

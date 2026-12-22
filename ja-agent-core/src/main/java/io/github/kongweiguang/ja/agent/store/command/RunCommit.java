@@ -198,7 +198,15 @@ public sealed interface RunCommit permits
         }
     }
 
-    /** Atomically closes a tool batch in original order, optionally consuming its suspension batch. */
+    /**
+     * Atomically closes a tool batch in original order, optionally consuming its suspension batch
+     * and recording terminal failure/cancellation intent metadata in the same transaction.
+     *
+     * <p>Passing {@code targetState}, {@code errorCode}, and {@code errorMessage} when transitioning
+     * to {@link ExecutionPhase#FINALIZE_RUN} eliminates the crash window where a restarted worker
+     * would otherwise observe {@code RUNNING + errorCode=null + FINALIZE_RUN} and misreport the
+     * run as {@code COMPLETED}.
+     */
     record CommitToolBatch(
             RunKey runKey,
             long expectedRevision,
@@ -210,7 +218,40 @@ public sealed interface RunCommit permits
             ExecutionPhase nextPhase,
             RunCheckpoint checkpoint,
             RunAccounting accounting,
-            List<JournalEventDraft> events) implements RunCommit {
+            List<JournalEventDraft> events,
+            RunState targetState,
+            String errorCode,
+            String errorMessage) implements RunCommit {
+        /** Creates a batch commit preserving the run's current state and error metadata. */
+        public CommitToolBatch(
+                RunKey runKey,
+                long expectedRevision,
+                String expectedTipEntryId,
+                ExecutionFence fence,
+                EntryBatch toolResultsBatch,
+                List<ToolIntent> intents,
+                String consumedSuspensionBatchId,
+                ExecutionPhase nextPhase,
+                RunCheckpoint checkpoint,
+                RunAccounting accounting,
+                List<JournalEventDraft> events) {
+            this(
+                    runKey,
+                    expectedRevision,
+                    expectedTipEntryId,
+                    fence,
+                    toolResultsBatch,
+                    intents,
+                    consumedSuspensionBatchId,
+                    nextPhase,
+                    checkpoint,
+                    accounting,
+                    events,
+                    null,
+                    null,
+                    null);
+        }
+
         /** Validates common commit preconditions, batch entries, intents, and checkpoint. */
         public CommitToolBatch {
             runKey = requireKey(runKey);
@@ -224,6 +265,11 @@ public sealed interface RunCommit permits
             checkpoint = Objects.requireNonNull(checkpoint, "checkpoint");
             accounting = Objects.requireNonNull(accounting, "accounting");
             events = List.copyOf(Objects.requireNonNull(events, "events"));
+            errorCode = optionalText(errorCode, "errorCode");
+            if (targetState != null && targetState.isTerminal()) {
+                throw new IllegalArgumentException(
+                        "CommitToolBatch targetState cannot be terminal; use FinishRun");
+            }
         }
     }
 

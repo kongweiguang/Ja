@@ -13,6 +13,7 @@ import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.store.command.RunCommit;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionItem;
+import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.json.JsonArray;
@@ -156,6 +157,30 @@ public final class RunTransitionRules {
                             "Suspension item '" + item.itemId() + "' references missing intentId '"
                                     + item.intentId() + "'");
                 }
+            }
+        }
+    }
+
+    /**
+     * Guards {@link RunCommit.FinishRun} from deleting checkpoints and closing a run while its
+     * active batch still holds an unresolved {@code OUTCOME_UNKNOWN} or non-{@code SAFE}
+     * {@code RUNNING} intent.
+     */
+    public static void verifyNoUnresolvedInFlightIntents(
+            StoredRun run, RunCheckpoint checkpoint, List<ToolIntent> activeBatchIntents) {
+        Objects.requireNonNull(run, "run");
+        if (checkpoint == null || checkpoint.batchId() == null || activeBatchIntents == null) {
+            return;
+        }
+        for (ToolIntent intent : activeBatchIntents) {
+            if (intent.state() == ToolIntentState.OUTCOME_UNKNOWN
+                    || (intent.state() == ToolIntentState.RUNNING
+                            && intent.replayPolicy() != ReplayPolicy.SAFE)) {
+                throw JaException.runOutcomeUnknown(
+                        "Cannot finish run '" + run.runId()
+                                + "' while intent '" + intent.intentId()
+                                + "' is still " + intent.state()
+                                + " (replayPolicy=" + intent.replayPolicy() + ")");
             }
         }
     }

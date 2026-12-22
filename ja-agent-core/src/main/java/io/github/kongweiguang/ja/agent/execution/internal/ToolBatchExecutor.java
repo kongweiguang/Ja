@@ -317,7 +317,7 @@ public final class ToolBatchExecutor {
                 futurePlans.put(future, plan);
             }
             List<CompletedCall> completed = new ArrayList<>(plans.size());
-            IntentFenceLostException fenceLost = null;
+            RuntimeException batchAbort = null;
             for (int index = 0; index < plans.size(); index++) {
                 Future<CompletedCall> future;
                 try {
@@ -334,18 +334,18 @@ public final class ToolBatchExecutor {
                 try {
                     completed.add(awaitFuture(
                             runKey, plan, future, batchCancellation, batchAbortedByFence, events, lifecycle));
-                } catch (IntentFenceLostException error) {
-                    fenceLost = error;
+                } catch (IntentFenceLostException | IntentPersistenceException error) {
+                    batchAbort = error;
                     batchAbortedByFence.set(true);
-                    batchCancellation.cancel("Execution fence lost in parallel tool batch");
+                    batchCancellation.cancel(abortReason(error));
                     for (Future<CompletedCall> pending : futures) {
                         pending.cancel(true);
                     }
                     break;
                 }
             }
-            if (fenceLost != null) {
-                throw fenceLost;
+            if (batchAbort != null) {
+                throw batchAbort;
             }
             return completed;
         } finally {
@@ -402,12 +402,12 @@ public final class ToolBatchExecutor {
             }
             return executeExecutable(
                     runKey, plan, policy, batchCancellation, batchAbortedByFence, callerTrace, events, lifecycle);
-        } catch (IntentFenceLostException fenceLost) {
-            // Set the fence-loss flag and cancel the shared batch token BEFORE releasing the
+        } catch (IntentFenceLostException | IntentPersistenceException abort) {
+            // Set the abort flag and cancel the shared batch token BEFORE releasing the
             // semaphore so queued sibling tasks wake up observing aborted state and never dispatch.
             batchAbortedByFence.set(true);
-            batchCancellation.cancel("Execution fence lost in parallel tool batch");
-            throw fenceLost;
+            batchCancellation.cancel(abortReason(abort));
+            throw abort;
         } finally {
             concurrencyGate.release();
         }
@@ -865,7 +865,7 @@ public final class ToolBatchExecutor {
                         "afterToolCall result");
             }
             result = outputProjector.project(callContext, tool, result);
-        } catch (IntentFenceLostException | SessionConflictException fatal) {
+        } catch (IntentFenceLostException | IntentPersistenceException | SessionConflictException fatal) {
             throw fatal;
         } catch (RuntimeException error) {
             result = ToolResult.error(safeError(
@@ -950,6 +950,9 @@ public final class ToolBatchExecutor {
             Throwable cause = unwrap(error);
             if (cause instanceof IntentFenceLostException fenceLost) {
                 throw fenceLost;
+            }
+            if (cause instanceof IntentPersistenceException persistenceFailure) {
+                throw persistenceFailure;
             }
             if (cause instanceof SessionConflictException conflict) {
                 throw conflict;
@@ -1100,6 +1103,34 @@ public final class ToolBatchExecutor {
         public IntentFenceLostException(String message, Throwable cause) {
             super(message, cause);
         }
+    }
+
+    /**
+     * Signals that persisting a durable intent transition ({@code onRunning} or {@code onOutcome})
+     * failed with a non-fence storage error.
+     *
+     * <p>{@code ToolBatchExecutor} propagates this directly out of {@code execute(...)} without
+     * turning it into a tool error or retrying {@code onOutcome}, allowing {@code RunEngine} to
+     * park the run in {@code OUTCOME_UNKNOWN} (or exit with the durable {@code RUNNING} intent
+     * intact) instead of falsely closing the run as {@code FAILED}.
+     */
+    public static final class IntentPersistenceException extends RuntimeException {
+        /** Creates an intent-persistence failure signal with diagnostic context. */
+        public IntentPersistenceException(String message) {
+            super(message);
+        }
+
+        /** Creates an intent-persistence failure signal preserving the underlying storage error. */
+        public IntentPersistenceException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    /** Formats the cancellation reason for a parallel-batch abort exception. */
+    private static String abortReason(RuntimeException error) {
+        return error instanceof IntentFenceLostException
+                ? "Execution fence lost in parallel tool batch"
+                : "Intent persistence failure in parallel tool batch";
     }
 
     /** Shared no-op lifecycle listener. */

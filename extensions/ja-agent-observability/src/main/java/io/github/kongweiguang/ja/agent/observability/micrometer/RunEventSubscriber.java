@@ -96,6 +96,10 @@ public final class RunEventSubscriber implements EventSubscriber<AgentEvent>, Au
     private record ToolStart(String toolName, long startNanos) {
     }
 
+    /** Composite key isolating creation timestamps when distinct batches reuse item IDs. */
+    private record SuspensionKey(String batchId, String itemId) {
+    }
+
     private final MicrometerAgentMetrics metrics;
     private final MicrometerAgentObservation.RunObservation observationSession;
     private final LongSupplier nanoClock;
@@ -112,7 +116,7 @@ public final class RunEventSubscriber implements EventSubscriber<AgentEvent>, Au
     private final ConcurrentHashMap<String, ToolStart> toolStarts = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, PendingModelCall> modelCalls =
             new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, Instant> suspensionCreatedAt =
+    private final ConcurrentHashMap<SuspensionKey, Instant> suspensionCreatedAt =
             new ConcurrentHashMap<>();
 
     /**
@@ -513,7 +517,8 @@ public final class RunEventSubscriber implements EventSubscriber<AgentEvent>, Au
             } else if (firstKind != kind) {
                 mixedKinds = true;
             }
-            Instant previous = suspensionCreatedAt.putIfAbsent(item.itemId(), createdAt);
+            Instant previous = suspensionCreatedAt.putIfAbsent(
+                    new SuspensionKey(batch.batchId(), item.itemId()), createdAt);
             if (previous == null && metrics != null) {
                 String approvalTool = item.request() instanceof ApprovalRequest req
                         ? req.toolName()
@@ -529,18 +534,29 @@ public final class RunEventSubscriber implements EventSubscriber<AgentEvent>, Au
         }
     }
 
-    /** Records suspension item resolution decision and wait duration using batch creation time. */
+    /**
+     * Records suspension item resolution decision and wait duration using batch creation time.
+     *
+     * <p>When the subscriber did not observe {@link AgentEvent.SuspensionOpened} (for example after
+     * a restart, since {@link SuspensionItem} and {@link AgentEvent.SuspensionItemResolved} do not
+     * carry the owning batch's {@code createdAt}), falls back safely to {@link Duration#ZERO} so
+     * {@code APPROVAL_RESOLVED} and {@code APPROVAL_WAIT_DURATION} are still recorded.
+     */
     private void handleSuspensionItemResolved(AgentEvent.SuspensionItemResolved resolved) {
         if (state.get() == LifecycleState.TERMINAL) {
             return;
         }
         SuspensionItem item = resolved.item();
-        Instant created = suspensionCreatedAt.remove(item.itemId());
-        Instant resolvedAt = item.decidedAt() != null
-                ? item.decidedAt()
-                : Instant.now(wallClock);
+        if (item == null) {
+            return;
+        }
+        Instant created = suspensionCreatedAt.remove(
+                new SuspensionKey(resolved.batchId(), item.itemId()));
         Duration wait = Duration.ZERO;
-        if (created != null && resolvedAt != null) {
+        if (created != null) {
+            Instant resolvedAt = item.decidedAt() != null
+                    ? item.decidedAt()
+                    : Instant.now(wallClock);
             Duration measured = Duration.between(created, resolvedAt);
             if (!measured.isNegative()) {
                 wait = measured;

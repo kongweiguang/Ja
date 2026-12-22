@@ -32,6 +32,7 @@ import io.github.kongweiguang.ja.agent.store.SessionStore;
 import io.github.kongweiguang.ja.agent.session.attachment.StoredAttachment;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.suspension.ChildOutcomeSummary;
+import io.github.kongweiguang.ja.agent.suspension.ChildWaitRequest;
 import io.github.kongweiguang.ja.agent.suspension.ChildWaitResult;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
@@ -176,6 +177,42 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
         Optional<StoredRun> findRun(RunKey runKey);
 
         /**
+         * Returns the parent run's live cooperative cancellation token for long-lived async child
+         * runs, or {@link CancellationToken#none()} when no active parent handle is loaded.
+         *
+         * @param parentRun tenant-scoped parent run identity
+         * @return live cooperative cancellation token bound to the parent run
+         */
+        default CancellationToken parentRunCancellation(RunKey parentRun) {
+            return CancellationToken.none();
+        }
+
+        /**
+         * Computes the authoritative fingerprint for a registered {@link RunProfile} matching
+         * admission and recovery validation checks.
+         *
+         * @param profile registered target profile
+         * @return deterministic SHA-256 fingerprint string
+         */
+        default String profileFingerprint(RunProfile profile) {
+            return computeRegisteredProfileFingerprint(profile);
+        }
+
+        /**
+         * Notifies the runtime after a child run reaches a terminal state so {@code SubRunEnded}
+         * events and durable {@code CHILD_WAIT} suspensions can be driven cleanly.
+         *
+         * @param parentRun tenant-scoped parent run identity
+         * @param childRun tenant-scoped child run identity
+         * @param terminalState terminal lifecycle state reached by the child
+         * @param errorCode safe error code when the child failed or cancelled, or {@code null}
+         */
+        default void onChildRunEnded(
+                RunKey parentRun, RunKey childRun, RunState terminalState, String errorCode) {
+            // Optional hook implemented by AgentRuntime.
+        }
+
+        /**
          * Requests cooperative cancellation of a run with a safe diagnostic reason.
          *
          * @param runKey tenant-scoped run identity to cancel
@@ -228,7 +265,7 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
         SessionKey childKey = new SessionKey(
                 parentKey.tenantId(), parentKey.userId(), "sub-" + UUID.randomUUID());
         RunProfileSnapshot effectiveProfile = buildEffectiveProfile(
-                parentProfile, childProfile, policy, childKey, request.output());
+                parentProfile, childProfile, policy, childKey, request.output(), adapter);
 
         Instant now = clock.instant();
         InitialContextSeed seed = buildContextSeed(
@@ -323,22 +360,59 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
                             + policy.maxConcurrentChildren());
         }
 
+        CancellationToken liveParentCancel = Optional.ofNullable(
+                        adapter.parentRunCancellation(parentRun))
+                .orElse(CancellationToken.none());
         CancellationTokenSource childCancellation = new CancellationTokenSource();
-        AutoCloseable parentCancelReg = effectiveParentCancel.onCancel(() -> {
-            String reason = cancelMessage(effectiveParentCancel.reason());
-            childCancellation.cancel(reason);
-            safeAbortRun(childRunKey, reason);
-        });
-        // Guard the narrow window where the parent cancelled while admission was being persisted.
-        if (effectiveParentCancel.isCancelled()) {
-            closeRegistration(parentCancelReg);
+        AtomicBoolean cancelForwarded = new AtomicBoolean();
+        AutoCloseable explicitCancelReg = null;
+        AutoCloseable liveCancelReg = null;
+        try {
+            // Propagate both explicit parentCancellation (for custom adapters honoring the
+            // SubRunExecutor contract) and adapter.parentRunCancellation (for DelegateSubtaskTool,
+            // which passes CancellationToken.none() after tool admission).
+            if (effectiveParentCancel != CancellationToken.none()) {
+                explicitCancelReg = effectiveParentCancel.onCancel(() -> {
+                    if (cancelForwarded.compareAndSet(false, true)) {
+                        String reason = cancelMessage(effectiveParentCancel.reason());
+                        childCancellation.cancel(reason);
+                        safeAbortRun(childRunKey, reason);
+                    }
+                });
+            }
+            if (liveParentCancel != CancellationToken.none()
+                    && liveParentCancel != effectiveParentCancel) {
+                liveCancelReg = liveParentCancel.onCancel(() -> {
+                    if (cancelForwarded.compareAndSet(false, true)) {
+                        String reason = cancelMessage(liveParentCancel.reason());
+                        childCancellation.cancel(reason);
+                        safeAbortRun(childRunKey, reason);
+                    }
+                });
+            }
+        } catch (RuntimeException error) {
+            closeRegistration(liveCancelReg);
+            closeRegistration(explicitCancelReg);
             closeCancellation(childCancellation);
-            String reason = cancelMessage(effectiveParentCancel.reason());
-            safeAbortRun(childRunKey, reason);
+            throw error;
+        }
+        // Guard the narrow window where either parent cancellation source fired during admission.
+        CancellationToken triggered = effectiveParentCancel.isCancelled()
+                ? effectiveParentCancel
+                : (liveParentCancel.isCancelled() ? liveParentCancel : null);
+        if (triggered != null) {
+            closeRegistration(liveCancelReg);
+            closeRegistration(explicitCancelReg);
+            closeCancellation(childCancellation);
+            String reason = cancelMessage(triggered.reason());
+            if (cancelForwarded.compareAndSet(false, true)) {
+                safeAbortRun(childRunKey, reason);
+            }
             throw JaException.cancelled(reason);
         }
 
-        ActiveChild active = new ActiveChild(parentRun, childCancellation, parentCancelReg);
+        ActiveChild active = new ActiveChild(
+                parentRun, childCancellation, explicitCancelReg, liveCancelReg);
         activeChildren.put(childRunKey, active);
 
         CompletionStage<ChildRunResult<T>> rawStage;
@@ -363,6 +437,7 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
                     ? result
                     : failedResult(childRunKey, error);
             cleanupChild(childRunKey, active);
+            safeNotifyChildEnded(parentRun, outcome);
             managedStage.complete(outcome);
         });
 
@@ -464,18 +539,75 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
     }
 
     /**
+     * Evaluates a durable {@code CHILD_WAIT} item against current owned child states, returning a
+     * {@link ChildWaitResult} only once the wait condition is satisfied.
+     *
+     * @param parentRun tenant-scoped parent run identity
+     * @param request durable child-wait specification
+     * @return satisfied wait result, or empty when more children must complete first
+     */
+    public Optional<ChildWaitResult> evaluateChildWait(
+            RunKey parentRun, ChildWaitRequest request) {
+        Objects.requireNonNull(parentRun, "parentRun");
+        Objects.requireNonNull(request, "request");
+        List<RunKey> uniqueChildren = deduplicateAndValidateOwnership(parentRun, request.childRuns());
+        List<ChildOutcomeSummary> outcomes = new ArrayList<>(uniqueChildren.size());
+        int terminalCount = 0;
+        for (RunKey childKey : uniqueChildren) {
+            Optional<StoredRun> found = findOwnedChild(parentRun, childKey);
+            if (found.isEmpty()) {
+                return Optional.empty();
+            }
+            StoredRun stored = found.get();
+            if (stored.state().isTerminal()) {
+                terminalCount++;
+            }
+            outcomes.add(toOutcomeSummary(stored));
+        }
+        boolean satisfied = request.requireAll()
+                ? terminalCount == uniqueChildren.size()
+                : terminalCount > 0;
+        return satisfied ? Optional.of(new ChildWaitResult(outcomes, false)) : Optional.empty();
+    }
+
+    /**
+     * Evaluates an expired durable {@code CHILD_WAIT} item and returns {@code timedOut = true}
+     * carrying every owned child outcome observed so far so completed children are never dropped.
+     *
+     * @param parentRun tenant-scoped parent run identity
+     * @param request durable child-wait specification
+     * @return timeout result preserving real partial child outcomes
+     */
+    public ChildWaitResult evaluateChildWaitForTimeout(
+            RunKey parentRun, ChildWaitRequest request) {
+        Objects.requireNonNull(parentRun, "parentRun");
+        Objects.requireNonNull(request, "request");
+        List<RunKey> uniqueChildren = deduplicateAndValidateOwnership(parentRun, request.childRuns());
+        List<ChildOutcomeSummary> outcomes = new ArrayList<>(uniqueChildren.size());
+        for (RunKey childKey : uniqueChildren) {
+            findOwnedChild(parentRun, childKey)
+                    .map(this::toOutcomeSummary)
+                    .ifPresent(outcomes::add);
+        }
+        return new ChildWaitResult(outcomes, true);
+    }
+
+    /**
      * Builds the child's frozen effective profile snapshot enforcing strict permission intersection.
      *
      * <p>Because {@link RunProfileSnapshot#allowedTools()} treats an empty set as unrestricted, any
      * non-empty input allowlists that intersect to empty fail closed with
-     * {@link JaException#executionRejected(String)} rather than widening permissions.
+     * {@link JaException#executionRejected(String)} rather than widening permissions. The recorded
+     * fingerprint matches the registered target profile's authoritative {@code "v1"} fingerprint
+     * so recovery validation passes for narrowed child snapshots.
      */
     private static RunProfileSnapshot buildEffectiveProfile(
             RunProfileSnapshot parentProfile,
             RunProfile childProfile,
             SubRunPolicy parentPolicy,
             SessionKey childKey,
-            OutputContract<?> requestedOutput) {
+            OutputContract<?> requestedOutput,
+            SubRunRuntimeAdapter adapter) {
         Set<String> childAllowed = childProfile == null ? Set.of() : childProfile.allowedTools();
         Set<String> effectiveTools = intersectAllowedTools(
                 parentProfile.allowedTools(), childAllowed, parentPolicy.allowedTools());
@@ -533,8 +665,11 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
         String outputContractId = requestedOutput != null
                 ? requestedOutput.id()
                 : (childProfile == null ? null : childProfile.defaultOutputContractId());
-        String fingerprint = computeProfileFingerprint(
-                profileId, version, defaultModel, candidateModels, effectiveTools, effectiveMcp, outputContractId);
+        // Preserve the registered profile's authoritative fingerprint so RecoveryValidator
+        // accepts narrowed child snapshots while still catching active-profile drift.
+        String fingerprint = childProfile == null
+                ? parentProfile.fingerprint()
+                : adapter.profileFingerprint(childProfile);
 
         return new RunProfileSnapshot(
                 profileId,
@@ -583,14 +718,24 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
     }
 
     /**
-     * Intersects MCP server allowlists so children can never gain server visibility absent from the parent.
+     * Intersects MCP server allowlists where an empty set means no restriction added by that layer.
+     * Fails closed when both layers restrict servers and their intersection is empty so permissions
+     * can never silently widen back to unrestricted access.
      */
     private static Set<String> intersectMcpServers(Set<String> parentServers, Set<String> childServers) {
-        if (parentServers.isEmpty() || childServers.isEmpty()) {
-            return Set.of();
+        if (parentServers.isEmpty()) {
+            return childServers;
+        }
+        if (childServers.isEmpty()) {
+            return parentServers;
         }
         Set<String> intersection = new LinkedHashSet<>(parentServers);
         intersection.retainAll(childServers);
+        if (intersection.isEmpty()) {
+            throw JaException.executionRejected(
+                    "Effective child MCP server permissions are empty after intersecting parent "
+                            + "and child profiles");
+        }
         return Set.copyOf(intersection);
     }
 
@@ -991,23 +1136,26 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
         return "Subtask";
     }
 
-    /** Computes a deterministic SHA-256 fingerprint for the effective frozen child profile. */
-    private static String computeProfileFingerprint(
-            String profileId,
-            String version,
-            ModelRef defaultModel,
-            List<ModelRef> candidateModels,
-            Set<String> effectiveTools,
-            Set<String> effectiveMcp,
-            String outputContractId) {
-        List<String> sortedTools = effectiveTools.stream().sorted(Comparator.naturalOrder()).toList();
-        List<String> sortedMcp = effectiveMcp.stream().sorted(Comparator.naturalOrder()).toList();
+    /**
+     * Computes a deterministic SHA-256 fingerprint for a registered {@link RunProfile} using the
+     * unified {@code "v1"} format shared with {@code AgentRuntime.profileFingerprint}.
+     */
+    static String computeRegisteredProfileFingerprint(RunProfile profile) {
+        Objects.requireNonNull(profile, "profile");
+        List<String> sortedTools = profile.allowedTools().stream()
+                .sorted(Comparator.naturalOrder())
+                .toList();
+        List<String> sortedMcp = profile.mcpServerIds().stream()
+                .sorted(Comparator.naturalOrder())
+                .toList();
+        ModelRef defaultModel = profile.defaultModel();
+        String outputContractId = profile.defaultOutputContractId();
         String material = String.join(
                 "|",
-                profileId,
-                version,
+                profile.id(),
+                "v1",
                 defaultModel.provider() + ":" + defaultModel.api() + ":" + defaultModel.model(),
-                candidateModels.stream()
+                profile.candidateModels().stream()
                         .map(m -> m.provider() + ":" + m.api() + ":" + m.model())
                         .toList()
                         .toString(),
@@ -1070,9 +1218,27 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
             return;
         }
         activeChildren.remove(childRunKey, active);
-        closeRegistration(active.parentCancelRegistration);
+        closeRegistration(active.liveCancelRegistration);
+        closeRegistration(active.explicitCancelRegistration);
         closeCancellation(active.childCancellation);
         active.notifyDone();
+    }
+
+    /** Publishes child terminal completion to the runtime hook without masking the child result. */
+    private void safeNotifyChildEnded(RunKey parentRun, ChildRunResult<?> outcome) {
+        if (outcome == null || !outcome.terminalState().isTerminal()) {
+            return;
+        }
+        String rawCode = outcome.failure() == null ? null : outcome.failure().code();
+        String errorCode = rawCode == null || rawCode.isBlank() ? null : rawCode;
+        try {
+            adapter.onChildRunEnded(parentRun, outcome.childRunKey(), outcome.terminalState(), errorCode);
+        } catch (RuntimeException error) {
+            LOGGER.warn(
+                    "Child-run completion callback failed for child {}: {}",
+                    outcome.childRunKey().runId(),
+                    SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(error), 256));
+        }
     }
 
     /** Requests durable cancellation without masking the caller's original failure path. */
@@ -1147,7 +1313,8 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
     private static final class ActiveChild {
         private final RunKey parentRun;
         private final CancellationTokenSource childCancellation;
-        private final AutoCloseable parentCancelRegistration;
+        private final AutoCloseable explicitCancelRegistration;
+        private final AutoCloseable liveCancelRegistration;
         private final AtomicBoolean cleaned = new AtomicBoolean();
         private final Set<Runnable> doneListeners = ConcurrentHashMap.newKeySet();
 
@@ -1155,10 +1322,12 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
         private ActiveChild(
                 RunKey parentRun,
                 CancellationTokenSource childCancellation,
-                AutoCloseable parentCancelRegistration) {
+                AutoCloseable explicitCancelRegistration,
+                AutoCloseable liveCancelRegistration) {
             this.parentRun = parentRun;
             this.childCancellation = childCancellation;
-            this.parentCancelRegistration = parentCancelRegistration;
+            this.explicitCancelRegistration = explicitCancelRegistration;
+            this.liveCancelRegistration = liveCancelRegistration;
         }
 
         /** Registers a callback triggered when this child terminates; fires immediately if already done. */

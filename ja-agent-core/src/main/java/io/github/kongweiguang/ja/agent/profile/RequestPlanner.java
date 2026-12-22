@@ -11,6 +11,7 @@ import io.github.kongweiguang.ja.agent.middleware.AgentMiddleware;
 import io.github.kongweiguang.ja.agent.middleware.ContextContribution;
 import io.github.kongweiguang.ja.agent.middleware.ContextContributor;
 import io.github.kongweiguang.ja.agent.middleware.TurnPlanner;
+import io.github.kongweiguang.ja.agent.output.StructuredOutputJson;
 import io.github.kongweiguang.ja.agent.run.TurnContext;
 import io.github.kongweiguang.ja.agent.session.attachment.AttachmentResolver;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
@@ -694,7 +695,7 @@ public final class RequestPlanner {
                 turnContext.toolResults());
     }
 
-    /** Resolves schema token overhead from explicit input or estimates it from the JSON Schema. */
+    /** Resolves schema token overhead from explicit input or estimates it from canonical JSON Schema. */
     private long resolveResponseSchemaTokens(TurnPlanningInput input) {
         if (input.outputSchemaTokens() > 0L) {
             return input.outputSchemaTokens();
@@ -702,7 +703,7 @@ public final class RequestPlanner {
         if (input.responseFormat() == null) {
             return 0L;
         }
-        return tokenEstimator.estimateText(input.responseFormat().schema().toString());
+        return tokenEstimator.estimateText(StructuredOutputJson.canonical(input.responseFormat().schema()));
     }
 
     /** Reserves budget capacity when a {@link BudgetReserver} is configured. */

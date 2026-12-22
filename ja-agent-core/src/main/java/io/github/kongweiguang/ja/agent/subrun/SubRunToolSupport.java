@@ -4,12 +4,17 @@ package io.github.kongweiguang.ja.agent.subrun;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.store.RunExecutionStore;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
+import io.github.kongweiguang.ja.agent.suspension.ChildOutcomeSummary;
+import io.github.kongweiguang.ja.agent.suspension.ChildWaitResult;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.ai.error.SensitiveDataSanitizer;
+import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
+import io.github.kongweiguang.ja.ai.json.JsonArray;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.json.JsonString;
 import io.github.kongweiguang.ja.ai.json.JsonValue;
-import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -21,12 +26,46 @@ import java.util.concurrent.CompletionStage;
  *
  * @author kongweiguang
  */
-final class SubRunToolSupport {
+public final class SubRunToolSupport {
     static final int MAX_SUMMARY_CHARS = 8_000;
     private static final JacksonJsonCodec JSON = new JacksonJsonCodec();
 
     /** Prevents instantiation. */
     private SubRunToolSupport() {
+    }
+
+    /**
+     * Encodes a {@link ChildWaitResult} into the canonical bounded JSON schema shared by both
+     * synchronous {@code wait_subtasks} tool calls and resumed {@code CHILD_WAIT} suspensions.
+     *
+     * <p>Summary truncation and diagnostic sanitization protect parent context windows and keep
+     * raw failure details from leaking across parent/child boundaries.
+     */
+    public static JsonObject encodeChildWaitResult(ChildWaitResult result) {
+        Objects.requireNonNull(result, "result");
+        List<JsonValue> outcomeJson = new ArrayList<>(result.outcomes().size());
+        for (ChildOutcomeSummary summary : result.outcomes()) {
+            JsonObject.Builder item = JsonObject.builder()
+                    .put("childSessionId", summary.childKey().sessionId())
+                    .put("childRunId", summary.childKey().runId())
+                    .put("state", summary.state().name())
+                    .put("summary", boundSummary(summary.summaryText()));
+            if (summary.structuredValue() == null) {
+                item.putNull("structuredValue");
+            } else {
+                item.put("structuredValue", summary.structuredValue());
+            }
+            if (summary.errorMessage() == null) {
+                item.putNull("errorMessage");
+            } else {
+                item.put("errorMessage", sanitize(summary.errorMessage()));
+            }
+            outcomeJson.add(item.build());
+        }
+        return JsonObject.builder()
+                .put("timedOut", result.timedOut())
+                .put("outcomes", JsonArray.of(outcomeJson))
+                .build();
     }
 
     /** Serializes one deterministic JSON object for model-facing tool output. */

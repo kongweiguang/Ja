@@ -224,7 +224,9 @@ public final class RunRecoveryScanner implements AutoCloseable {
             }
             RunCheckpoint checkpoint = runExecutionStore.findCheckpoint(run.key()).orElse(null);
             SuspensionBatch openSuspension = run.state() == RunState.SUSPENDED
-                    ? suspensionStore.findOpen(run.key()).orElse(null)
+                    ? (checkpoint != null && checkpoint.batchId() != null
+                            ? suspensionStore.findBatch(run.key(), checkpoint.batchId()).orElse(null)
+                            : suspensionStore.findOpen(run.key()).orElse(null))
                     : null;
             RecoveryValidationResult validation =
                     recoveryValidator.validate(run, checkpoint, sessionOpt.get(), openSuspension);

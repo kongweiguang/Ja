@@ -181,7 +181,7 @@ public final class JdbcSuspensionDao {
                 JdbcValues.setNullableString(insertItem, 8, item.intentId());
                 insertItem.setString(9, item.kind().name());
                 insertItem.setString(10, item.state().name());
-                JdbcValues.setNullableInstantMs(insertItem, 11, item.expiresAt());
+                JdbcValues.setNullableInstantMs(insertItem, 11, item.effectiveExpiresAt());
                 insertItem.setString(12, codec.encodeSuspensionRequest(item.request()));
                 JdbcValues.setNullableString(
                         insertItem,

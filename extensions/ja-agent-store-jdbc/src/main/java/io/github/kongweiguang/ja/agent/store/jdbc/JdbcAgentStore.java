@@ -778,17 +778,18 @@ public final class JdbcAgentStore implements AgentStore {
                                 + current.kind());
             }
 
-            boolean expired = current.expiresAt() != null && !current.expiresAt().isAfter(now);
+            Instant effectiveExpiry = current.effectiveExpiresAt();
+            boolean expired = effectiveExpiry != null && !effectiveExpiry.isAfter(now);
             boolean isExpiryActor = SYSTEM_EXPIRY_ACTOR.equals(submission.actor());
             if (expired && !isExpiryActor) {
                 throw JaException.suspensionExpired(
                         "Suspension item '" + current.itemId() + "' expired at "
-                                + current.expiresAt());
+                                + effectiveExpiry);
             }
             if (!expired && isExpiryActor) {
                 throw JaException.suspensionConflict(
                         "Cannot expire suspension item '" + current.itemId() + "' before "
-                                + current.expiresAt());
+                                + effectiveExpiry);
             }
 
             ItemState nextItemState;
@@ -990,6 +991,10 @@ public final class JdbcAgentStore implements AgentStore {
             Instant now) throws SQLException {
         run.state().transitionTo(c.targetState());
         run.phase().transitionTo(c.nextPhase());
+        RunState nextState = c.targetState() != null ? c.targetState() : run.state();
+        if (nextState != run.state()) {
+            run.state().transitionTo(nextState);
+        }
         verifyCheckpointRun(c.checkpoint(), run.key());
         List<SessionEntry> entries = validateEntries(
                 connection, session, session.version(), session.tipEntryId(), c.entries().entries());
@@ -1217,6 +1222,10 @@ public final class JdbcAgentStore implements AgentStore {
             Instant now,
             boolean forUpdate) throws SQLException {
         run.phase().transitionTo(c.nextPhase());
+        RunState nextState = c.targetState() != null ? c.targetState() : run.state();
+        if (nextState != run.state()) {
+            run.state().transitionTo(nextState);
+        }
         verifyCheckpointRun(c.checkpoint(), run.key());
         List<ToolIntent> sortedIntents = validateIntentsForRun(run.key(), c.intents());
         String batchId = sortedIntents.isEmpty()
@@ -1291,17 +1300,20 @@ public final class JdbcAgentStore implements AgentStore {
         if (consumedBatch != null) {
             suspensionDao.updateBatch(connection, consumedBatch, now);
         }
+        ExecutionFence nextFence = nextState.isBlocked() ? null : run.fence();
+        String nextErrorCode = c.errorCode() != null ? c.errorCode() : run.errorCode();
+        String nextErrorMessage = c.errorMessage() != null ? c.errorMessage() : run.errorMessage();
         StoredRun updatedRun = copyRun(
                 run,
-                run.state(),
+                nextState,
                 c.nextPhase(),
                 nextRevision,
-                run.fence(),
+                nextFence,
                 run.firstEntryId(),
                 run.finalEntryId(),
                 c.accounting(),
-                run.errorCode(),
-                run.errorMessage(),
+                nextErrorCode,
+                nextErrorMessage,
                 run.terminalResultJson(),
                 now,
                 run.completedAt());
@@ -1462,6 +1474,13 @@ public final class JdbcAgentStore implements AgentStore {
             throw JaException.invalidArgument("FinishRun requires a terminal target run state");
         }
         run.state().transitionTo(requested.state());
+        RunCheckpoint activeCheckpoint = checkpointDao.find(connection, run.key()).orElse(null);
+        if (activeCheckpoint != null && activeCheckpoint.batchId() != null) {
+            RunTransitionRules.verifyNoUnresolvedInFlightIntents(
+                    run,
+                    activeCheckpoint,
+                    intentDao.findBatch(connection, run.key(), activeCheckpoint.batchId()));
+        }
         List<SessionEntry> entries = validateEntries(
                 connection,
                 session,

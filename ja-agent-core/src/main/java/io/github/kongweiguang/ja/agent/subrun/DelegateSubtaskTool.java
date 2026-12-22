@@ -146,8 +146,11 @@ public final class DelegateSubtaskTool implements AgentTool {
                             "Parent run scope not available: " + parentRun.runId()));
             ChildRunRequest<String> request = new ChildRunRequest<>(
                     profileId, UserMessage.text(task), backgroundSummary, inheritContext, null);
+            // Pass CancellationToken.none() because effectiveCancel is an ephemeral per-tool-call
+            // token closed immediately when execute() returns; DefaultSubRunExecutor links async
+            // child lifetime to the parent run's live cancellation token instead.
             ChildRunHandle<String> handle = executor.spawn(
-                    parentRun, scope.profile(), scope.depth(), request, effectiveCancel);
+                    parentRun, scope.profile(), scope.depth(), request, CancellationToken.none());
             JsonObject.Builder payload = JsonObject.builder()
                     .put("childSessionId", handle.childRunKey().sessionId())
                     .put("childRunId", handle.childRunKey().runId());

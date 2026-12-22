@@ -46,6 +46,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 
 /**
@@ -70,7 +71,7 @@ public final class ToolBatchPreflight {
     private final List<ToolGuardrail> guardrails;
     private final List<AgentMiddleware> middlewares;
     private final Clock clock;
-    private final Function<ToolCall, Optional<ChildWaitRequest>> childWaitResolver;
+    private final BiFunction<RunKey, ToolCall, Optional<ChildWaitRequest>> childWaitResolver;
 
     /**
      * Creates a preflight evaluator with default approval policy, UTC clock, and no child-wait
@@ -86,7 +87,7 @@ public final class ToolBatchPreflight {
                 guardrails,
                 middlewares,
                 Clock.systemUTC(),
-                call -> Optional.empty());
+                (runKey, call) -> Optional.empty());
     }
 
     /** Creates a preflight evaluator with all policy, clock, and child-wait ports explicit. */
@@ -97,13 +98,48 @@ public final class ToolBatchPreflight {
             List<AgentMiddleware> middlewares,
             Clock clock,
             Function<ToolCall, Optional<ChildWaitRequest>> childWaitResolver) {
+        this(
+                schemaValidator,
+                approvalPolicy,
+                guardrails,
+                middlewares,
+                clock,
+                childWaitResolver == null
+                        ? (runKey, call) -> Optional.empty()
+                        : (runKey, call) -> childWaitResolver.apply(call));
+    }
+
+    /**
+     * Creates a preflight evaluator whose child-wait resolver receives both the owning parent
+     * {@link RunKey} and the validated {@link ToolCall} so ownership and current child states can
+     * be checked before parking the parent run.
+     */
+    public static ToolBatchPreflight withScopedChildWait(
+            JsonSchemaValidator schemaValidator,
+            ApprovalPolicy approvalPolicy,
+            List<ToolGuardrail> guardrails,
+            List<AgentMiddleware> middlewares,
+            Clock clock,
+            BiFunction<RunKey, ToolCall, Optional<ChildWaitRequest>> childWaitResolver) {
+        return new ToolBatchPreflight(
+                schemaValidator, approvalPolicy, guardrails, middlewares, clock, childWaitResolver);
+    }
+
+    /** Private canonical constructor backing both unscoped and parent-scoped resolvers. */
+    private ToolBatchPreflight(
+            JsonSchemaValidator schemaValidator,
+            ApprovalPolicy approvalPolicy,
+            List<ToolGuardrail> guardrails,
+            List<AgentMiddleware> middlewares,
+            Clock clock,
+            BiFunction<RunKey, ToolCall, Optional<ChildWaitRequest>> childWaitResolver) {
         this.schemaValidator = Objects.requireNonNull(schemaValidator, "schemaValidator");
         this.approvalPolicy = Objects.requireNonNull(approvalPolicy, "approvalPolicy");
         this.guardrails = List.copyOf(Objects.requireNonNull(guardrails, "guardrails"));
         this.middlewares = List.copyOf(Objects.requireNonNull(middlewares, "middlewares"));
         this.clock = Objects.requireNonNull(clock, "clock");
         this.childWaitResolver = childWaitResolver == null
-                ? call -> Optional.empty()
+                ? (runKey, call) -> Optional.empty()
                 : childWaitResolver;
     }
 
@@ -341,7 +377,23 @@ public final class ToolBatchPreflight {
         AgentTool tool = resolveTool(tools, call.name());
         if (tool == null) {
             if (WAIT_SUBTASKS_TOOL.equals(call.name())) {
-                Optional<ChildWaitRequest> delegated = childWaitResolver.apply(call);
+                if (approvalPolicy.requiresApproval(call.name())) {
+                    return resolved(
+                            runKey,
+                            batchId,
+                            callIndex,
+                            call,
+                            call.arguments(),
+                            fallbackFingerprint(call.name()),
+                            ReplayPolicy.NEVER,
+                            executionKey,
+                            ToolIntentState.REJECTED,
+                            safeError("Tool '" + call.name()
+                                    + "' requires explicit approval and cannot be bypassed by "
+                                    + "built-in suspension tool '" + call.name() + "'"),
+                            now);
+                }
+                Optional<ChildWaitRequest> delegated = childWaitResolver.apply(runKey, call);
                 if (delegated.isPresent()) {
                     ChildWaitRequest waitRequest = delegated.get();
                     ToolIntent intent = preparedIntent(
@@ -511,6 +563,29 @@ public final class ToolBatchPreflight {
             String executionKey,
             int nextSuspensionOrdinal,
             Instant now) {
+        boolean policyApproval = approvalPolicy.requiresApproval(tool);
+        if ((policyApproval || state.askApproval != null)
+                && (state.askInput != null
+                        || AskUserTool.TOOL_NAME.equals(call.name())
+                        || WAIT_SUBTASKS_TOOL.equals(call.name()))) {
+            String bypassSource = state.askInput != null
+                    ? "AskInput"
+                    : "built-in suspension tool '" + call.name() + "'";
+            return resolved(
+                    runKey,
+                    batchId,
+                    callIndex,
+                    call,
+                    state.arguments,
+                    fingerprint,
+                    replayPolicy,
+                    executionKey,
+                    ToolIntentState.REJECTED,
+                    safeError("Tool '" + call.name()
+                            + "' requires explicit approval and cannot be bypassed by "
+                            + bypassSource),
+                    now);
+        }
         if (AskUserTool.TOOL_NAME.equals(call.name())) {
             InputRequest request;
             try {
@@ -548,7 +623,8 @@ public final class ToolBatchPreflight {
             return new PreparedCall(intent, item);
         }
         if (WAIT_SUBTASKS_TOOL.equals(call.name())) {
-            Optional<ChildWaitRequest> delegated = childWaitResolver.apply(call);
+            ToolCall effectiveCall = new ToolCall(call.id(), call.name(), state.arguments, null);
+            Optional<ChildWaitRequest> delegated = childWaitResolver.apply(runKey, effectiveCall);
             if (delegated.isPresent()) {
                 ChildWaitRequest waitRequest = delegated.get();
                 ToolIntent intent = preparedIntent(
@@ -569,22 +645,6 @@ public final class ToolBatchPreflight {
                         waitRequest.waitUntil());
                 return new PreparedCall(intent, item);
             }
-        }
-        boolean policyApproval = approvalPolicy.requiresApproval(tool);
-        if (state.askInput != null && (policyApproval || state.askApproval != null)) {
-            return resolved(
-                    runKey,
-                    batchId,
-                    callIndex,
-                    call,
-                    state.arguments,
-                    fingerprint,
-                    replayPolicy,
-                    executionKey,
-                    ToolIntentState.REJECTED,
-                    safeError("Tool '" + call.name()
-                            + "' requires explicit approval and cannot be bypassed by AskInput"),
-                    now);
         }
         if (state.askInput != null) {
             InputRequest inputRequest = new InputRequest(

@@ -21,8 +21,6 @@ public final class SensitiveDataSanitizer {
             "apikey", "authorization", "token", "secret", "secrets", "password",
             "passwd", "pwd", "credential", "credentials", "privatekey", "secretkey", "cookie");
 
-    private static final Pattern JSON_KEY_CANDIDATE = Pattern.compile(
-            "\"((?:[^\"\\\\]|\\\\.)*)\"(\\s*:\\s*)");
     private static final Pattern AUTHORIZATION_SCHEME = Pattern.compile(
             "(?i)\\b(bearer|basic)\\s+[^\\s,;}\"']+");
     private static final Pattern SK_KEY = Pattern.compile(
@@ -113,20 +111,50 @@ public final class SensitiveDataSanitizer {
         return sanitized.substring(0, maxChars - 3) + "...";
     }
 
-    /** Replaces quoted JSON credential values while preserving the key name for readability. */
+    /**
+     * Replaces quoted JSON credential values while preserving the key name for readability.
+     *
+     * <p>Uses a linear character scan instead of a regex alternation loop so long quoted JSON
+     * strings (e.g. 8 KB tool summaries) never trigger {@link StackOverflowError} in Java's
+     * backtracking {@code Pattern} engine.
+     */
     private static String replaceJsonSecrets(String text) {
-        Matcher matcher = JSON_KEY_CANDIDATE.matcher(text);
         StringBuilder output = new StringBuilder(text.length());
+        int length = text.length();
         int scanPosition = 0;
         int copyPosition = 0;
-        while (matcher.find(scanPosition)) {
-            if (!isSensitiveKeyName(matcher.group(1))) {
-                // Resume at the value so credentials nested inside non-sensitive objects remain visible.
-                scanPosition = matcher.end();
+        while (scanPosition < length) {
+            int keyQuoteStart = text.indexOf('"', scanPosition);
+            if (keyQuoteStart < 0) {
+                break;
+            }
+            int keyEndExclusive = scanQuoted(text, keyQuoteStart, '"');
+            // Unterminated quote at EOF cannot be a JSON object key.
+            if (keyEndExclusive <= keyQuoteStart + 1 || text.charAt(keyEndExclusive - 1) != '"') {
+                break;
+            }
+            int colonIndex = keyEndExclusive;
+            while (colonIndex < length && Character.isWhitespace(text.charAt(colonIndex))) {
+                colonIndex++;
+            }
+            if (colonIndex >= length || text.charAt(colonIndex) != ':') {
+                // Step back onto the closing quote so an unmatched quote like
+                // size=5" payload={"password":"x"} restarts at the real key's opening quote
+                // instead of skipping past it, while staying strictly O(n).
+                scanPosition = Math.max(keyQuoteStart + 1, keyEndExclusive - 1);
                 continue;
             }
-            int valueStart = matcher.end();
-            if (valueStart >= text.length()) {
+            int valueStart = colonIndex + 1;
+            while (valueStart < length && Character.isWhitespace(text.charAt(valueStart))) {
+                valueStart++;
+            }
+            String keyName = text.substring(keyQuoteStart + 1, keyEndExclusive - 1);
+            if (!isSensitiveKeyName(keyName)) {
+                // Resume at the value so credentials nested inside non-sensitive objects remain visible.
+                scanPosition = valueStart;
+                continue;
+            }
+            if (valueStart >= length) {
                 break;
             }
             char first = text.charAt(valueStart);
@@ -148,7 +176,7 @@ public final class SensitiveDataSanitizer {
                 scanPosition = valueEnd;
             }
         }
-        output.append(text, copyPosition, text.length());
+        output.append(text, copyPosition, length);
         return output.toString();
     }
 

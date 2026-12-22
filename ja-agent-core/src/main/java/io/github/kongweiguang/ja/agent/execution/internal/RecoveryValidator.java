@@ -276,6 +276,22 @@ public final class RecoveryValidator {
                         true);
             }
         }
+        if (!activeProfile.mcpServerIds().isEmpty()) {
+            if (snapshot.mcpServerIds().isEmpty()) {
+                return rejected(
+                        "MCP_PERMISSION_CHANGED",
+                        "Active profile narrowed MCP server allowlist below the frozen snapshot",
+                        true);
+            }
+            for (String serverId : snapshot.mcpServerIds()) {
+                if (!activeProfile.mcpServerIds().contains(serverId)) {
+                    return rejected(
+                            "MCP_PERMISSION_CHANGED",
+                            "MCP server '" + serverId + "' is no longer permitted for recovery",
+                            true);
+                }
+            }
+        }
         return null;
     }
 

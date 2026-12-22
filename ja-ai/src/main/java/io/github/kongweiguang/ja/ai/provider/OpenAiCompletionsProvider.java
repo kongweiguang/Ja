@@ -625,7 +625,7 @@ public final class OpenAiCompletionsProvider extends AbstractStreamingProvider {
                     type = nestedType;
                 }
                 String nestedMessage = ProviderRequestSupport.optionalString(object, "message");
-                rawMessage = nestedMessage != null ? nestedMessage : error.toString();
+                rawMessage = nestedMessage != null ? nestedMessage : codec().toJson(error);
             } else if (error instanceof JsonString string) {
                 rawMessage = string.value();
             } else {

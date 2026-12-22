@@ -12,6 +12,7 @@ import io.github.kongweiguang.ja.agent.subrun.SubRunExecutor;
 
 import io.github.kongweiguang.ja.agent.delivery.EventDelivery;
 import io.github.kongweiguang.ja.agent.delivery.InMemoryLiveEventChannel;
+import io.github.kongweiguang.ja.agent.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.governance.ExecutionAdmissionController;
 import io.github.kongweiguang.ja.agent.output.ToolFallbackStrategy;
 import io.github.kongweiguang.ja.agent.profile.BudgetReserver;
@@ -34,7 +35,6 @@ import io.github.kongweiguang.ja.agent.context.PromptSection;
 import io.github.kongweiguang.ja.agent.context.TokenEstimator;
 import io.github.kongweiguang.ja.agent.delivery.RuntimeSettings;
 import io.github.kongweiguang.ja.agent.execution.RecoveryValidationResult;
-import io.github.kongweiguang.ja.agent.execution.RunCheckpoint;
 import io.github.kongweiguang.ja.agent.extension.AgentExtension;
 import io.github.kongweiguang.ja.agent.governance.CostEstimator;
 import io.github.kongweiguang.ja.agent.governance.ExecutionAdmissionPolicy;
@@ -52,6 +52,7 @@ import io.github.kongweiguang.ja.agent.profile.ValidationIssue;
 import io.github.kongweiguang.ja.agent.profile.ValidationReport;
 import io.github.kongweiguang.ja.agent.run.ExecutionFence;
 import io.github.kongweiguang.ja.agent.run.RunKey;
+import io.github.kongweiguang.ja.agent.run.RunState;
 import io.github.kongweiguang.ja.agent.store.AgentStore;
 import io.github.kongweiguang.ja.agent.store.command.ChildRunAdmission;
 import io.github.kongweiguang.ja.agent.delivery.LiveEventChannel;
@@ -64,7 +65,14 @@ import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.subrun.ChildRunResult;
 import io.github.kongweiguang.ja.agent.subrun.SubRunPolicy;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalPolicy;
+import io.github.kongweiguang.ja.agent.suspension.ChildWaitRequest;
+import io.github.kongweiguang.ja.agent.store.command.SuspensionSubmitResult;
+import io.github.kongweiguang.ja.agent.suspension.ChildWaitResult;
+import io.github.kongweiguang.ja.agent.suspension.ItemState;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionItem;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionState;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionSubmission;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.DefaultToolOutputProjector;
 import io.github.kongweiguang.ja.agent.tool.JsonSchemaValidator;
@@ -76,14 +84,22 @@ import io.github.kongweiguang.ja.agent.tool.internal.NetworkntJsonSchemaValidato
 import io.github.kongweiguang.ja.agent.store.local.InMemoryAgentStore;
 import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
 import io.github.kongweiguang.ja.ai.media.AttachmentPolicy;
+import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.error.SensitiveDataSanitizer;
+import io.github.kongweiguang.ja.ai.json.JsonArray;
+import io.github.kongweiguang.ja.ai.json.JsonBoolean;
+import io.github.kongweiguang.ja.ai.json.JsonNumber;
+import io.github.kongweiguang.ja.ai.json.JsonObject;
+import io.github.kongweiguang.ja.ai.json.JsonString;
+import io.github.kongweiguang.ja.ai.json.JsonValue;
 import io.github.kongweiguang.ja.ai.model.AttachmentLimits;
 import io.github.kongweiguang.ja.ai.model.ModelApi;
 import io.github.kongweiguang.ja.ai.model.ModelCapabilities;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.model.PromptCachePolicy;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
+import io.github.kongweiguang.ja.ai.model.ToolCall;
 import io.github.kongweiguang.ja.ai.model.ToolDefinition;
 import io.github.kongweiguang.ja.ai.model.UserMessage;
 import io.github.kongweiguang.ja.ai.spi.CredentialResolver;
@@ -91,7 +107,9 @@ import io.github.kongweiguang.ja.ai.spi.Credentials;
 import io.github.kongweiguang.ja.ai.spi.FallbackModelRouter;
 import io.github.kongweiguang.ja.ai.spi.ModelRouter;
 import io.github.kongweiguang.ja.ai.spi.ProviderRegistry;
+import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.CancellationTokenSource;
+import io.github.kongweiguang.ja.ai.stream.SequencedEvent;
 import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -105,6 +123,7 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -114,6 +133,9 @@ import java.util.UUID;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -149,6 +171,19 @@ public final class AgentRuntime implements AutoCloseable {
     private static final String DEFAULT_TITLE = "New session";
     private static final int MAX_CLOSED_INSTANCES = 1_024;
     private static final int MAX_DIAGNOSTIC_CHARS = 256;
+    private static final int MAX_CHILD_WAIT_IDS = 32;
+    private static final int DEFAULT_CHILD_WAIT_TIMEOUT_SECONDS = 30;
+    private static final int MAX_CHILD_WAIT_TIMEOUT_SECONDS = 3_600;
+    private static final int MAX_CHILD_WAIT_RETRIES = 3;
+    private static final int RECONCILE_PAGE_SIZE = 128;
+    private static final long MIN_DEADLINE_RETRY_MILLIS = 10L;
+    private static final long DEADLINE_ERROR_RETRY_BASE_MILLIS = 250L;
+    private static final long DEADLINE_ERROR_RETRY_MAX_MILLIS = 5_000L;
+    private static final int MAX_DEADLINE_ERROR_RETRIES = 6;
+    private static final String SYSTEM_CHILD_WAIT_ACTOR = "system:child-wait";
+    private static final String CHILD_WAIT_OP_PREFIX = "child-wait:";
+    private static final Set<String> WAIT_SUBTASKS_FIELDS =
+            Set.of("childRunIds", "requireAll", "timeoutSeconds");
     private static final String SETTINGS_CREDENTIAL_ID = "JA_SETTINGS_API_KEY";
     private static final Set<String> BUILTIN_TOOL_NAMES = Set.of(
             AskUserTool.TOOL_NAME,
@@ -217,7 +252,10 @@ public final class AgentRuntime implements AutoCloseable {
     private final Duration executingClaimLease;
     private final ExecutorService executor;
     private final ExecutorService toolExecutor;
-    private final SubRunExecutor subRunExecutor;
+    private final ScheduledExecutorService deadlineScheduler;
+    private final ConcurrentHashMap<String, ScheduledFuture<?>> scheduledDeadlines =
+            new ConcurrentHashMap<>();
+    private final DefaultSubRunExecutor subRunExecutor;
     private final ToolBatchPreflight toolBatchPreflight;
     private final ToolBatchExecutor toolBatchExecutor;
     private final SuspensionService suspensionService;
@@ -228,6 +266,7 @@ public final class AgentRuntime implements AutoCloseable {
     private final ConcurrentHashMap<SessionKey, Long> sessionAccessOrder =
             new ConcurrentHashMap<>();
     private final AtomicLong accessSequence = new AtomicLong();
+    private final AtomicLong liveFallbackSequence = new AtomicLong();
     private final Object evictionLock = new Object();
     private final AtomicBoolean closed = new AtomicBoolean();
 
@@ -322,6 +361,8 @@ public final class AgentRuntime implements AutoCloseable {
                 TimeUnit.SECONDS,
                 new SynchronousQueue<>(),
                 new NamedVirtualThreadFactory("ja-tool-invoke-"));
+        deadlineScheduler = Executors.newSingleThreadScheduledExecutor(
+                Thread.ofVirtual().name("ja-deadline-", 0L).factory());
         subRunExecutor = new DefaultSubRunExecutor(
                 store,
                 store,
@@ -334,13 +375,13 @@ public final class AgentRuntime implements AutoCloseable {
         extensionRegistry.currentToolCatalog(baseTools);
         extensionRegistry.currentPromptSections(basePromptSections);
 
-        toolBatchPreflight = new ToolBatchPreflight(
+        toolBatchPreflight = ToolBatchPreflight.withScopedChildWait(
                 schemaValidator,
                 approvalPolicy,
                 guardrails,
                 middlewares,
                 clock,
-                call -> Optional.empty());
+                this::resolveChildWait);
         toolBatchExecutor = new ToolBatchExecutor(
                 toolOutputProjector,
                 approvalPolicy,
@@ -355,7 +396,12 @@ public final class AgentRuntime implements AutoCloseable {
                 this::isModelRegistered,
                 null);
         suspensionService = new SuspensionService(
-                store, schemaValidator, clock, this::onSuspensionReady);
+                store,
+                schemaValidator,
+                clock,
+                this::onSuspensionReady,
+                this::publishRunEvent,
+                subRunExecutor::evaluateChildWaitForTimeout);
         ContextManager runContextManager = new ContextManager(tokenEstimator);
         runEngine = new RunEngine(new RunEngine.Dependencies(
                 store,
@@ -397,6 +443,7 @@ public final class AgentRuntime implements AutoCloseable {
 
         OPEN_INSTANCES.add(instanceId);
         CLOSED_INSTANCES.remove(instanceId);
+        reconcileOpenChildWaits();
         if (autoRecovery) {
             recoveryScanner.start();
         }
@@ -1125,8 +1172,12 @@ public final class AgentRuntime implements AutoCloseable {
             }
             sessions.clear();
             sessionAccessOrder.clear();
+            scheduledDeadlines.values().forEach(future -> future.cancel(false));
+            scheduledDeadlines.clear();
+            deadlineScheduler.shutdownNow();
             executor.shutdownNow();
             toolExecutor.shutdownNow();
+            awaitExecutorTermination("ja-deadline", deadlineScheduler, startNanos, budgetNanos);
             awaitExecutorTermination("ja-run", executor, startNanos, budgetNanos);
             awaitExecutorTermination("ja-tool-invoke", toolExecutor, startNanos, budgetNanos);
             closeQuietly("extensionRegistry", extensionRegistry::closeOwned);
@@ -1194,6 +1245,26 @@ public final class AgentRuntime implements AutoCloseable {
             }
 
             @Override
+            public CancellationToken parentRunCancellation(RunKey parentRun) {
+                AgentSession cached = sessions.get(parentRun.sessionKey());
+                if (cached == null) {
+                    return CancellationToken.none();
+                }
+                return cached.liveCancellation(parentRun.runId());
+            }
+
+            @Override
+            public String profileFingerprint(RunProfile profile) {
+                return AgentRuntime.profileFingerprint(profile);
+            }
+
+            @Override
+            public void onChildRunEnded(
+                    RunKey parentRun, RunKey childRun, RunState terminalState, String errorCode) {
+                AgentRuntime.this.onChildRunEnded(parentRun, childRun, terminalState, errorCode);
+            }
+
+            @Override
             public void abortRun(RunKey runKey, String reason) {
                 AgentSession cached = sessions.get(runKey.sessionKey());
                 if (cached != null) {
@@ -1203,37 +1274,569 @@ public final class AgentRuntime implements AutoCloseable {
         };
     }
 
+    /**
+     * Resolves a {@code wait_subtasks} tool call into a durable {@link ChildWaitRequest} only when
+     * every referenced child is owned by {@code parentRun}, timeout is positive, and the wait
+     * condition is not already satisfied; otherwise returns empty so {@link WaitSubtasksTool}
+     * handles validation errors or immediate completion inline.
+     */
+    private Optional<ChildWaitRequest> resolveChildWait(RunKey parentRun, ToolCall call) {
+        JsonObject arguments = call.arguments();
+        if (arguments == null) {
+            return Optional.empty();
+        }
+        for (String field : arguments.fields().keySet()) {
+            if (!WAIT_SUBTASKS_FIELDS.contains(field)) {
+                return Optional.empty();
+            }
+        }
+        JsonValue idsValue = arguments.get("childRunIds");
+        if (!(idsValue instanceof JsonArray idsArray)
+                || idsArray.size() == 0
+                || idsArray.size() > MAX_CHILD_WAIT_IDS) {
+            return Optional.empty();
+        }
+        LinkedHashSet<String> childRunIds = new LinkedHashSet<>();
+        for (JsonValue element : idsArray.values()) {
+            if (!(element instanceof JsonString idString) || idString.value().isBlank()) {
+                return Optional.empty();
+            }
+            childRunIds.add(idString.value());
+        }
+        boolean requireAll = true;
+        if (arguments.containsKey("requireAll")) {
+            if (!(arguments.get("requireAll") instanceof JsonBoolean flag)) {
+                return Optional.empty();
+            }
+            requireAll = flag.value();
+        }
+        int timeoutSeconds = DEFAULT_CHILD_WAIT_TIMEOUT_SECONDS;
+        if (arguments.containsKey("timeoutSeconds")) {
+            if (!(arguments.get("timeoutSeconds") instanceof JsonNumber number)) {
+                return Optional.empty();
+            }
+            try {
+                timeoutSeconds = number.intValueExact();
+            } catch (ArithmeticException overflow) {
+                return Optional.empty();
+            }
+            if (timeoutSeconds <= 0 || timeoutSeconds > MAX_CHILD_WAIT_TIMEOUT_SECONDS) {
+                return Optional.empty();
+            }
+        }
+        Map<String, StoredRun> ownedById = new LinkedHashMap<>();
+        for (StoredRun child : store.findChildren(parentRun)) {
+            ownedById.put(child.runId(), child);
+        }
+        List<RunKey> childKeys = new ArrayList<>(childRunIds.size());
+        int terminalCount = 0;
+        for (String childRunId : childRunIds) {
+            StoredRun owned = ownedById.get(childRunId);
+            if (owned == null) {
+                return Optional.empty();
+            }
+            childKeys.add(owned.key());
+            if (owned.state().isTerminal()) {
+                terminalCount++;
+            }
+        }
+        boolean satisfied = requireAll ? terminalCount == childKeys.size() : terminalCount > 0;
+        if (satisfied) {
+            return Optional.empty();
+        }
+        Instant waitUntil = clock.instant().plus(Duration.ofSeconds(timeoutSeconds));
+        return Optional.of(new ChildWaitRequest(childKeys, requireAll, waitUntil));
+    }
+
+    /**
+     * Emits {@link AgentEvent.SubRunEnded} on the parent run timeline before checking whether an
+     * open durable {@code CHILD_WAIT} suspension can now be resolved or deferred until the parent
+     * releases its local session permit.
+     */
+    private void onChildRunEnded(
+            RunKey parentRun, RunKey childRun, RunState terminalState, String errorCode) {
+        if (terminalState != null && terminalState.isTerminal()) {
+            String safeCode = errorCode == null || errorCode.isBlank() ? null : errorCode;
+            publishRunEvent(
+                    parentRun,
+                    new AgentEvent.SubRunEnded(parentRun, childRun, terminalState, safeCode));
+        }
+        AgentSession cached = sessions.get(parentRun.sessionKey());
+        if (cached != null && cached.deferChildWaitIfBusy(parentRun)) {
+            return;
+        }
+        tryWakeChildWait(parentRun);
+    }
+
+    /**
+     * Re-checks open durable {@code CHILD_WAIT} suspensions after a parent parks in
+     * {@code SUSPENDED} asynchronously so a child completing during parking can never strand it.
+     */
+    private void onRunParked(RunKey runKey) {
+        if (closed.get()) {
+            return;
+        }
+        try {
+            executor.execute(() -> {
+                try {
+                    tryWakeChildWait(runKey);
+                } catch (RuntimeException error) {
+                    LOGGER.debug(
+                            "Post-park child-wait check failed for {}: {}",
+                            runKey,
+                            safeMessage(error));
+                }
+            });
+        } catch (RuntimeException error) {
+            LOGGER.debug(
+                    "Unable to schedule post-park child-wait check for {}: {}",
+                    runKey,
+                    safeMessage(error));
+        }
+    }
+
+    /**
+     * Scans durable sessions for {@code SUSPENDED} runs holding open {@code CHILD_WAIT} items so
+     * children completed on another instance immediately wake restarted parents and still-pending
+     * waits receive deadline timers even when {@link #autoRecovery()} is disabled.
+     *
+     * @return number of open {@code CHILD_WAIT} runs inspected
+     */
+    public int reconcileOpenChildWaits() {
+        if (closed.get()) {
+            return 0;
+        }
+        int inspected = 0;
+        int offset = 0;
+        while (!closed.get()) {
+            List<SessionSnapshot> page;
+            try {
+                page = store.listAllSessions(RECONCILE_PAGE_SIZE, offset);
+            } catch (RuntimeException error) {
+                LOGGER.debug("Open child-wait scan failed: {}", safeMessage(error));
+                break;
+            }
+            if (page.isEmpty()) {
+                break;
+            }
+            for (SessionSnapshot session : page) {
+                if (closed.get()) {
+                    break;
+                }
+                try {
+                    for (StoredRun run : store.listRuns(session.key())) {
+                        if (run.state() != RunState.SUSPENDED) {
+                            continue;
+                        }
+                        Optional<SuspensionBatch> openOpt = store.findOpen(run.key());
+                        if (openOpt.isEmpty() || openOpt.get().state() != SuspensionState.OPEN) {
+                            continue;
+                        }
+                        if (hasPendingChildWait(openOpt.get())) {
+                            inspected++;
+                            tryWakeChildWait(run.key());
+                        }
+                    }
+                } catch (RuntimeException error) {
+                    LOGGER.debug(
+                            "Skipping open child-wait reconciliation for session {}: {}",
+                            session.sessionId(),
+                            safeMessage(error));
+                }
+            }
+            if (page.size() < RECONCILE_PAGE_SIZE) {
+                break;
+            }
+            offset += page.size();
+        }
+        return inspected;
+    }
+
+    /**
+     * Evaluates any pending {@code CHILD_WAIT} items on {@code parentRun}'s open suspension batch,
+     * advancing the tracked batch revision after every accepted submission so multiple items in
+     * one batch complete in a single wake pass, routing overdue waits through the expiry path so
+     * partial child outcomes are preserved instead of stranding the run, and scheduling deadline
+     * timers for still-pending waits.
+     */
+    private void tryWakeChildWait(RunKey parentRun) {
+        if (closed.get()) {
+            return;
+        }
+        for (int attempt = 0; attempt < MAX_CHILD_WAIT_RETRIES; attempt++) {
+            Optional<SuspensionBatch> openOpt = store.findOpen(parentRun);
+            if (openOpt.isEmpty() || openOpt.get().state() != SuspensionState.OPEN) {
+                return;
+            }
+            SuspensionBatch batch = openOpt.get();
+            boolean retried = false;
+            List<PendingChildWaitDeadline> pendingDeadlines = new ArrayList<>();
+            for (SuspensionItem item : batch.items()) {
+                if (item.state() != ItemState.PENDING
+                        || !(item.request() instanceof ChildWaitRequest waitRequest)) {
+                    continue;
+                }
+                Instant now = clock.instant();
+                Instant effectiveDeadline = item.effectiveExpiresAt();
+                if (effectiveDeadline != null && !effectiveDeadline.isAfter(now)) {
+                    // Route overdue waits directly through expiry even when children already finished
+                    // because non-expiry actors are rejected with SUSPENSION_EXPIRED by the store.
+                    if (!expireOverdueChildWait(parentRun, item, now)) {
+                        scheduleSiblingChildWaitDeadlines(parentRun, batch, item.itemId(), now);
+                        return;
+                    }
+                    retried = true;
+                    break;
+                }
+                Optional<ChildWaitResult> satisfied =
+                        subRunExecutor.evaluateChildWait(parentRun, waitRequest);
+                if (satisfied.isEmpty()) {
+                    if (effectiveDeadline != null) {
+                        pendingDeadlines.add(new PendingChildWaitDeadline(item.itemId(), effectiveDeadline));
+                    }
+                    continue;
+                }
+                SuspensionSubmission submission = new SuspensionSubmission(
+                        item.itemId(),
+                        batch.revision(),
+                        CHILD_WAIT_OP_PREFIX + batch.batchId() + ":" + item.itemId(),
+                        SYSTEM_CHILD_WAIT_ACTOR,
+                        satisfied.get());
+                try {
+                    SuspensionSubmitResult result = suspensionService.submitChildWaitResult(
+                            parentRun, batch.batchId(), submission);
+                    batch = result.batch();
+                    if (result.becameReady() || batch.state() != SuspensionState.OPEN) {
+                        return;
+                    }
+                } catch (SessionConflictException conflict) {
+                    retried = true;
+                    break;
+                } catch (JaException error) {
+                    if (error.errorCode() == JaErrorCode.SUSPENSION_CONFLICT) {
+                        retried = true;
+                        break;
+                    }
+                    if (error.errorCode() == JaErrorCode.SUSPENSION_EXPIRED) {
+                        Instant expiryNow = clock.instant();
+                        if (effectiveDeadline != null && effectiveDeadline.isAfter(expiryNow)) {
+                            expiryNow = effectiveDeadline;
+                        }
+                        if (!expireOverdueChildWait(parentRun, item, expiryNow)) {
+                            scheduleSiblingChildWaitDeadlines(parentRun, batch, item.itemId(), expiryNow);
+                            return;
+                        }
+                        retried = true;
+                        break;
+                    }
+                    throw error;
+                }
+            }
+            if (!retried) {
+                for (PendingChildWaitDeadline pending : pendingDeadlines) {
+                    scheduleChildWaitDeadline(parentRun, pending.itemId(), pending.deadline());
+                }
+                return;
+            }
+        }
+    }
+
+    /**
+     * Expires overdue suspension items for {@code parentRun} via
+     * {@link SuspensionService#expireOpenForRun} so {@code CHILD_WAIT} records
+     * {@code timedOut = true} with observed partial outcomes. Returns {@code true} when the caller
+     * should reload the open batch (success or optimistic conflict), or {@code false} when the run
+     * is missing, the runtime is closing, or a transient failure has been handed off to bounded
+     * exponential-backoff retry so startup reconciliation never strands overdue waits.
+     */
+    private boolean expireOverdueChildWait(RunKey parentRun, SuspensionItem item, Instant now) {
+        try {
+            suspensionService.expireOpenForRun(parentRun, now);
+            return true;
+        } catch (SessionNotFoundException notFound) {
+            LOGGER.debug(
+                    "Child-wait expiry skipped because run/session is missing for {}: {}",
+                    parentRun,
+                    safeMessage(notFound));
+            return false;
+        } catch (SessionConflictException conflict) {
+            // Caller reloads the open batch and converges on the updated revision or terminal state.
+            return true;
+        } catch (RuntimeException error) {
+            if (closed.get()) {
+                return false;
+            }
+            if (error instanceof JaException ja
+                    && ja.errorCode() == JaErrorCode.SUSPENSION_CONFLICT) {
+                return true;
+            }
+            Instant retryDeadline = item.effectiveExpiresAt() != null ? item.effectiveExpiresAt() : now;
+            retryChildWaitDeadline(
+                    childWaitDeadlineKey(parentRun, item.itemId()),
+                    parentRun,
+                    item.itemId(),
+                    retryDeadline,
+                    1,
+                    error);
+            return false;
+        }
+    }
+
+    /** Returns whether a suspension batch contains at least one pending {@code CHILD_WAIT} item. */
+    private static boolean hasPendingChildWait(SuspensionBatch batch) {
+        for (SuspensionItem item : batch.items()) {
+            if (item.state() == ItemState.PENDING && item.request() instanceof ChildWaitRequest) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Builds the deduplication key for a {@code CHILD_WAIT} item's scheduled deadline timer. */
+    private static String childWaitDeadlineKey(RunKey parentRun, String itemId) {
+        return parentRun.tenantId() + ":" + parentRun.userId() + ":"
+                + parentRun.sessionId() + ":" + parentRun.runId() + ":" + itemId;
+    }
+
+    /** Schedules a lightweight one-shot deadline wakeup for an unsatisfied {@code CHILD_WAIT} item. */
+    private void scheduleChildWaitDeadline(RunKey parentRun, String itemId, Instant deadline) {
+        if (closed.get() || deadline == null) {
+            return;
+        }
+        String key = childWaitDeadlineKey(parentRun, itemId);
+        long delayMillis = Math.max(0L, Duration.between(clock.instant(), deadline).toMillis());
+        armDeadlineTask(key, parentRun, itemId, deadline, delayMillis, 0);
+    }
+
+    /**
+     * Registers a one-shot deadline task when the runtime is open and no active task is already
+     * scheduled for {@code key}, keeping scheduler rejection non-fatal during shutdown.
+     */
+    private void armDeadlineTask(
+            String key,
+            RunKey parentRun,
+            String itemId,
+            Instant deadline,
+            long delayMillis,
+            int errorAttempt) {
+        if (closed.get()) {
+            return;
+        }
+        scheduledDeadlines.compute(key, (ignored, existing) -> {
+            if (closed.get() || (existing != null && !existing.isDone())) {
+                return existing;
+            }
+            try {
+                return deadlineScheduler.schedule(
+                        () -> fireChildWaitDeadline(key, parentRun, itemId, deadline, errorAttempt),
+                        Math.max(0L, delayMillis),
+                        TimeUnit.MILLISECONDS);
+            } catch (RuntimeException error) {
+                LOGGER.debug(
+                        "Unable to schedule child-wait deadline for {}: {}",
+                        parentRun,
+                        safeMessage(error));
+                return null;
+            }
+        });
+    }
+
+    /**
+     * Arms deadline timers for pending sibling {@code CHILD_WAIT} items whose deadlines lie in
+     * the future when an earlier overdue item is handed off to retry, preventing siblings from
+     * losing their timers when {@code autoRecovery(false)}.
+     */
+    private void scheduleSiblingChildWaitDeadlines(
+            RunKey parentRun, SuspensionBatch batch, String excludedItemId, Instant now) {
+        for (SuspensionItem sibling : batch.items()) {
+            if (sibling.itemId().equals(excludedItemId)
+                    || sibling.state() != ItemState.PENDING
+                    || !(sibling.request() instanceof ChildWaitRequest)) {
+                continue;
+            }
+            Instant siblingDeadline = sibling.effectiveExpiresAt();
+            if (siblingDeadline != null && siblingDeadline.isAfter(now)) {
+                scheduleChildWaitDeadline(parentRun, sibling.itemId(), siblingDeadline);
+            }
+        }
+    }
+
+    /**
+     * Re-evaluates any remaining open {@code CHILD_WAIT} items after a deadline callback finishes
+     * so sibling waits in a multi-item batch always keep their timers armed.
+     */
+    private void reevaluateOpenChildWaitsAfterDeadline(RunKey parentRun) {
+        if (closed.get()) {
+            return;
+        }
+        try {
+            tryWakeChildWait(parentRun);
+        } catch (RuntimeException wakeError) {
+            LOGGER.debug(
+                    "Post-deadline child-wait re-evaluation deferred for {}: {}",
+                    parentRun,
+                    safeMessage(wakeError));
+        }
+    }
+
+    /**
+     * Expires overdue items for {@code parentRun}, rescheduling briefly on early timer wakeup and
+     * re-arming bounded backoff retries on transient store errors so runs are not stranded.
+     */
+    private void fireChildWaitDeadline(
+            String key, RunKey parentRun, String itemId, Instant deadline, int errorAttempt) {
+        scheduledDeadlines.remove(key);
+        if (closed.get()) {
+            return;
+        }
+        try {
+            Optional<SuspensionBatch> openOpt = store.findOpen(parentRun);
+            if (openOpt.isEmpty() || openOpt.get().state() != SuspensionState.OPEN) {
+                return;
+            }
+            boolean stillPending = openOpt.get().items().stream()
+                    .anyMatch(item -> item.itemId().equals(itemId) && item.state() == ItemState.PENDING);
+            if (!stillPending) {
+                reevaluateOpenChildWaitsAfterDeadline(parentRun);
+                return;
+            }
+            Instant now = clock.instant();
+            if (now.isBefore(deadline)) {
+                long remainingMillis = Math.max(
+                        MIN_DEADLINE_RETRY_MILLIS, Duration.between(now, deadline).toMillis());
+                armDeadlineTask(key, parentRun, itemId, deadline, remainingMillis, 0);
+                return;
+            }
+            suspensionService.expireOpenForRun(parentRun, now);
+            reevaluateOpenChildWaitsAfterDeadline(parentRun);
+        } catch (SessionNotFoundException notFound) {
+            LOGGER.debug(
+                    "Child-wait deadline skipped because run/session is missing for {}: {}",
+                    parentRun,
+                    safeMessage(notFound));
+        } catch (SessionConflictException conflict) {
+            if (isChildWaitStillPending(parentRun, itemId)) {
+                retryChildWaitDeadline(key, parentRun, itemId, deadline, errorAttempt, conflict);
+            } else {
+                reevaluateOpenChildWaitsAfterDeadline(parentRun);
+            }
+        } catch (RuntimeException error) {
+            if (closed.get()) {
+                return;
+            }
+            if (error instanceof JaException ja
+                    && ja.errorCode() == JaErrorCode.SUSPENSION_CONFLICT
+                    && !isChildWaitStillPending(parentRun, itemId)) {
+                reevaluateOpenChildWaitsAfterDeadline(parentRun);
+                return;
+            }
+            retryChildWaitDeadline(key, parentRun, itemId, deadline, errorAttempt, error);
+        }
+    }
+
+    /**
+     * Re-checks whether {@code itemId} remains pending after a conflict error, treating transient
+     * read failures as still pending so the deadline retry loop stays conservative.
+     */
+    private boolean isChildWaitStillPending(RunKey parentRun, String itemId) {
+        if (closed.get()) {
+            return false;
+        }
+        try {
+            Optional<SuspensionBatch> openOpt = store.findOpen(parentRun);
+            return openOpt.isPresent()
+                    && openOpt.get().state() == SuspensionState.OPEN
+                    && openOpt.get().items().stream().anyMatch(
+                            item -> item.itemId().equals(itemId) && item.state() == ItemState.PENDING);
+        } catch (SessionNotFoundException notFound) {
+            return false;
+        } catch (RuntimeException readError) {
+            return true;
+        }
+    }
+
+    /** Schedules a bounded exponential-backoff retry after a transient deadline callback error. */
+    private void retryChildWaitDeadline(
+            String key,
+            RunKey parentRun,
+            String itemId,
+            Instant deadline,
+            int errorAttempt,
+            RuntimeException error) {
+        if (closed.get()) {
+            return;
+        }
+        if (errorAttempt >= MAX_DEADLINE_ERROR_RETRIES) {
+            LOGGER.warn(
+                    "Child-wait deadline expiry exhausted {} retries for {}: {}",
+                    MAX_DEADLINE_ERROR_RETRIES,
+                    parentRun,
+                    safeMessage(error));
+            return;
+        }
+        long delayMillis = deadlineRetryDelayMillis(errorAttempt);
+        LOGGER.debug(
+                "Child-wait deadline expiry failed for {} (attempt {}/{}), retrying in {}ms: {}",
+                parentRun,
+                errorAttempt + 1,
+                MAX_DEADLINE_ERROR_RETRIES,
+                delayMillis,
+                safeMessage(error));
+        armDeadlineTask(key, parentRun, itemId, deadline, delayMillis, errorAttempt + 1);
+    }
+
+    /** Computes capped exponential backoff for transient child-wait deadline retry attempts. */
+    private static long deadlineRetryDelayMillis(int errorAttempt) {
+        int shift = Math.min(Math.max(errorAttempt, 0), 5);
+        long delay = DEADLINE_ERROR_RETRY_BASE_MILLIS << shift;
+        return Math.min(DEADLINE_ERROR_RETRY_MAX_MILLIS, delay);
+    }
+
+    /** Tracks one unsatisfied {@code CHILD_WAIT} item needing a scheduled deadline expiry task. */
+    private record PendingChildWaitDeadline(String itemId, Instant deadline) {
+    }
+
+    /**
+     * Publishes a runtime-originated lifecycle event through the owning session's live or
+     * suspended handle so middleware observers ({@code observeRun}) and {@link LiveEventChannel}
+     * both receive it, falling back to the live channel when no session facade is cached.
+     */
+    private void publishRunEvent(RunKey runKey, AgentEvent event) {
+        AgentSession cached = sessions.get(runKey.sessionKey());
+        if (cached != null) {
+            cached.publishRunEvent(runKey, event);
+            return;
+        }
+        if (liveEventChannel == null) {
+            return;
+        }
+        SequencedEvent<AgentEvent> envelope = new SequencedEvent<>(
+                liveFallbackSequence.incrementAndGet(), clock.instant(), event);
+        try {
+            liveEventChannel.publish(runKey, envelope);
+        } catch (RuntimeException error) {
+            LOGGER.debug(
+                    "Failed fallback live event publish for {}: {}",
+                    runKey,
+                    safeMessage(error));
+        }
+    }
+
     /** Resolves parent profile and depth for built-in delegation tools. */
     private Optional<SubRunParentScope> resolveParentScope(RunKey parentRun) {
         return store.findRun(parentRun)
                 .map(run -> new SubRunParentScope(run.profile(), run.subrunDepth()));
     }
 
-    /** Validates, claims, and dispatches a run whose suspension batch transitioned to READY. */
+    /**
+     * Routes a {@code READY} suspension wakeup through {@link AgentSession#resumeReadyRun(RunKey)}
+     * so local permit acquisition strictly precedes {@code store.claim(...)}.
+     */
     private void onSuspensionReady(RunKey runKey) {
         if (closed.get()) {
             return;
         }
-        Optional<StoredRun> storedRun = store.findRun(runKey);
-        if (storedRun.isEmpty()) {
-            return;
-        }
-        Optional<SessionSnapshot> session = store.find(runKey.sessionKey());
-        if (session.isEmpty()) {
-            return;
-        }
-        RunCheckpoint checkpoint = store.findCheckpoint(runKey).orElse(null);
-        SuspensionBatch openBatch = store.findOpen(runKey).orElse(null);
-        RecoveryValidationResult validation =
-                recoveryValidator.validate(storedRun.get(), checkpoint, session.get(), openBatch);
-        if (validation instanceof RecoveryValidationResult.Rejected rejected) {
-            logRecoveryRejection(runKey, rejected);
-            return;
-        }
-        Instant now = clock.instant();
-        Optional<ExecutionFence> claimed =
-                store.claim(runKey, instanceId, now, now.plus(executingClaimLease));
-        claimed.ifPresent(fence -> dispatchAdvance(runKey, fence));
+        findSession(runKey.sessionKey()).ifPresent(session -> session.resumeReadyRun(runKey));
     }
 
     /** Submits one fenced {@code RunEngine.advance} execution onto the virtual-thread executor. */
@@ -1293,6 +1896,7 @@ public final class AgentRuntime implements AutoCloseable {
                 defaultProfile(),
                 this::findOutputContract,
                 this::tools,
+                approvalPolicy,
                 systemPrompt,
                 basePromptSections,
                 extensionRegistry::currentPromptSections,
@@ -1304,7 +1908,9 @@ public final class AgentRuntime implements AutoCloseable {
                 instanceId,
                 executingClaimLease,
                 shutdownTimeout,
-                this::removeSession);
+                this::removeSession,
+                this::onRunParked,
+                admissionController);
     }
 
     /** Logs pre-claim recovery rejections with sanitized diagnostics. */

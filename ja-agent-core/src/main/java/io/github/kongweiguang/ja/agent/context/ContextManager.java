@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.context;
 
+import io.github.kongweiguang.ja.agent.output.StructuredOutputJson;
 import io.github.kongweiguang.ja.agent.session.attachment.AttachmentResolver;
 import io.github.kongweiguang.ja.agent.session.EntryType;
 import io.github.kongweiguang.ja.agent.store.codec.MessageCodec;
@@ -737,7 +738,7 @@ public final class ContextManager {
             List<ToolDefinition> sortedTools = new ArrayList<>(tools);
             sortedTools.sort(Comparator.comparing(ToolDefinition::name));
             for (ToolDefinition tool : sortedTools) {
-                String parameters = tool.parameters().toString();
+                String parameters = StructuredOutputJson.canonical(tool.parameters());
                 updateLengthPrefixed(digest, tool.name());
                 updateLengthPrefixed(digest, tool.description() == null ? "" : tool.description());
                 updateLengthPrefixed(digest, Integer.toString(parameters.length()));
@@ -747,7 +748,7 @@ public final class ContextManager {
             if (responseFormat == null) {
                 updateLengthPrefixed(digest, "null");
             } else {
-                String schema = responseFormat.schema().toString();
+                String schema = StructuredOutputJson.canonical(responseFormat.schema());
                 updateLengthPrefixed(digest, responseFormat.name());
                 updateLengthPrefixed(digest, Boolean.toString(responseFormat.strict()));
                 updateLengthPrefixed(digest, schema);
@@ -1002,7 +1003,7 @@ public final class ContextManager {
                     tokens = safeAdd(tokens, estimator.estimateText(nonNull(optionalString(block, "name"))));
                     JsonValue args = block.get("arguments");
                     if (args != null) {
-                        tokens = safeAdd(tokens, estimator.estimateText(args.toString()));
+                        tokens = safeAdd(tokens, estimator.estimateText(StructuredOutputJson.canonical(args)));
                     }
                     String argsError = optionalString(block, "argumentsError");
                     if (argsError != null) {
@@ -1080,7 +1081,7 @@ public final class ContextManager {
                                         safeAdd(
                                                 estimator.estimateText(call.id()),
                                                 estimator.estimateText(call.name())),
-                                        estimator.estimateText(call.arguments().toString()))));
+                                        estimator.estimateText(StructuredOutputJson.canonical(call.arguments())))));
                 if (call.argumentsError() != null) {
                     tokens = safeAdd(tokens, estimator.estimateText(call.argumentsError()));
                 }

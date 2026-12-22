@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.context;
 
+import io.github.kongweiguang.ja.agent.output.StructuredOutputJson;
 import io.github.kongweiguang.ja.agent.session.attachment.AttachmentRef;
 import io.github.kongweiguang.ja.ai.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.model.ContentBlock;
@@ -12,6 +13,7 @@ import io.github.kongweiguang.ja.ai.model.SystemMessage;
 import io.github.kongweiguang.ja.ai.model.TextContent;
 import io.github.kongweiguang.ja.ai.model.ThinkingContent;
 import io.github.kongweiguang.ja.ai.model.ToolCall;
+import io.github.kongweiguang.ja.ai.model.ToolDefinition;
 import io.github.kongweiguang.ja.ai.model.ToolResultMessage;
 import io.github.kongweiguang.ja.ai.model.UserMessage;
 import java.util.List;
@@ -94,13 +96,28 @@ public final class DefaultTokenEstimator implements TokenEstimator {
                 tokens += estimateDocument(document);
             } else if (block instanceof ToolCall call) {
                 tokens += TOOL_CALL_OVERHEAD + estimateText(call.id()) + estimateText(call.name())
-                        + estimateText(call.arguments().toString());
+                        + estimateText(StructuredOutputJson.canonical(call.arguments()));
                 if (call.argumentsError() != null) {
                     tokens += estimateText(call.argumentsError());
                 }
             }
         }
         return tokens;
+    }
+
+    /**
+     * Estimates a tool declaration using canonical wire JSON for parameters so schema overhead
+     * reflects serialized tokens rather than Java record {@code toString()} output.
+     */
+    @Override
+    public long estimateTool(ToolDefinition definition) {
+        Objects.requireNonNull(definition, "definition");
+        return Math.addExact(
+                estimateText(
+                        definition.name()
+                                + definition.description()
+                                + StructuredOutputJson.canonical(definition.parameters())),
+                4L);
     }
 
     /**
