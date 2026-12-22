@@ -20,7 +20,7 @@
 
 核心库（`ja-ai`、`ja-agent-core`）**不依赖 Spring、Solon 或 Micrometer**；可选扩展模块提供 PostgreSQL / MySQL / H2 多租户 JDBC 持久化、Streamable HTTP MCP 客户端、懒加载 `SKILL.md` 目录、Micrometer 可观测性，以及支持断线重连 SSE 的 Spring Boot 3.5 与 Solon 4.1 Starter。
 
-[为什么选择 Ja？](#为什么选择-ja) · [整体架构](#整体架构) · [模块总览](#模块总览) · [安装依赖](#安装依赖) · [快速开始](#快速开始) · [进阶示例](#进阶示例) · [核心不变量](#运行时与并发不变量) · [构建与测试](#构建与测试) · [在线文档](https://kongweiguang.github.io/ja-docs/)
+[为什么选择 Ja？](#为什么选择-ja) · [整体架构](#整体架构) · [模块总览](#模块总览) · [安装依赖](#安装依赖) · [快速开始](#快速开始) · [进阶示例](#进阶示例) · [AI 编程 Skill](#ai-编程-skillskillmd) · [核心不变量](#运行时与并发不变量) · [构建与测试](#构建与测试) · [在线文档](https://kongweiguang.github.io/ja-docs/)
 
 ---
 
@@ -339,6 +339,7 @@ try (AgentRuntime runtime = Ja.agent()
 ```java
 import io.github.kongweiguang.ja.agent.Ja;
 import io.github.kongweiguang.ja.agent.application.AgentRuntime;
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalDecision;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalPolicy;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalSubmission;
 import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
@@ -353,8 +354,13 @@ try (AgentRuntime runtime = Ja.agent()
     run.result().toCompletableFuture().join();
 
     session.pendingApprovals().ifPresent(batch -> {
-        // 展示 batch.requests() 交由人工审批，再恢复同一运行：
-        ApprovalSubmission submission = /* 构造对应审批批次的批准或拒绝决策 */;
+        // 展示 batch.approvals() 交由人工审批，再恢复同一运行：
+        var view = batch.approvals().getFirst();
+        ApprovalSubmission submission = new ApprovalSubmission(
+                view.request().approvalId(),
+                batch.expectedSessionVersion(),
+                ApprovalDecision.APPROVE,
+                "审核通过");
         var resumed = session.resume(submission, "operator-alice");
         System.out.println(resumed.result().toCompletableFuture().join().finalMessage().text());
     });
@@ -417,6 +423,10 @@ try (McpExtension mcp = new McpExtension(
 ```
 
 </details>
+
+## AI 编程 Skill（`SKILL.md`）
+
+仓库根目录提供了面向 AI 编程助手的 [`SKILL.md`](SKILL.md)，涵盖 Ja `0.3.0` 的全部模块坐标、常见 API 防错清单以及纯 Java / Spring Boot / Solon / HITL / 结构化输出代码模板。将其复制到业务仓库的 `.agents/skills/ja-agent/SKILL.md`（或 `.claude/skills/ja-agent/SKILL.md`），即可让 Claude Code、Cursor、Codex、Antigravity 按最新约定生成正确的 Ja 代码。
 
 ## 运行时与并发不变量
 

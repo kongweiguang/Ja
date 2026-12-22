@@ -26,7 +26,7 @@ Core libraries (`ja-ai`, `ja-agent-core`) have **zero Spring, Solon, or Micromet
 companion modules add PostgreSQL/MySQL/H2 JDBC persistence, Streamable HTTP MCP, lazy `SKILL.md`
 catalogs, Micrometer observability, a Spring Boot 3.5 starter, and a Solon 4.1 starter with reconnectable SSE.
 
-[Why Ja?](#why-ja) · [Architecture](#architecture) · [Modules](#modules) · [Installation](#installation) · [Quick Start](#quick-start) · [Recipes](#recipes) · [Runtime Invariants](#runtime--concurrency-invariants) · [Building & Testing](#building--testing) · [CI & Release](#continuous-integration--release)
+[Why Ja?](#why-ja) · [Architecture](#architecture) · [Modules](#modules) · [Installation](#installation) · [Quick Start](#quick-start) · [Recipes](#recipes) · [AI Coding Skill](#ai-coding-skill-skillmd) · [Runtime Invariants](#runtime--concurrency-invariants) · [Building & Testing](#building--testing) · [CI & Release](#continuous-integration--release)
 
 ---
 
@@ -372,6 +372,7 @@ frozen batch, and resume the exact same `AgentRun` after human approval or rejec
 ```java
 import io.github.kongweiguang.ja.agent.Ja;
 import io.github.kongweiguang.ja.agent.application.AgentRuntime;
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalDecision;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalPolicy;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalSubmission;
 import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
@@ -386,8 +387,13 @@ try (AgentRuntime runtime = Ja.agent()
     run.result().toCompletableFuture().join();
 
     session.pendingApprovals().ifPresent(batch -> {
-        // Inspect batch.requests(), collect human decision, then resume the exact same run:
-        ApprovalSubmission submission = /* approved or rejected decisions for batch */;
+        // Inspect batch.approvals(), collect human decision, then resume the exact same run:
+        var view = batch.approvals().getFirst();
+        ApprovalSubmission submission = new ApprovalSubmission(
+                view.request().approvalId(),
+                batch.expectedSessionVersion(),
+                ApprovalDecision.APPROVE,
+                "Approved by operator");
         var resumed = session.resume(submission, "operator-alice");
         System.out.println(resumed.result().toCompletableFuture().join().finalMessage().text());
     });
@@ -450,6 +456,13 @@ try (McpExtension mcp = new McpExtension(
 ```
 
 </details>
+
+## AI Coding Skill (`SKILL.md`)
+
+Ja ships a ready-to-use AI coding skill at [`SKILL.md`](SKILL.md) with verified `0.3.0` coordinates,
+API pitfall checks, and copy-pasteable recipes for Claude Code, Cursor, Codex, and Antigravity. Copy
+it into your project's `.agents/skills/ja-agent/SKILL.md` (or `.claude/skills/ja-agent/SKILL.md`) to
+give coding assistants accurate Ja conventions out of the box.
 
 ## Runtime & Concurrency Invariants
 

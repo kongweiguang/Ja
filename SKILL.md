@@ -1,0 +1,384 @@
+---
+name: ja-agent
+description: Expert Java 21 developer skill for the Ja backend AI Agent runtime framework (`io.github.kongweiguang:ja-*`, v0.3.0). Use when building, reviewing, or debugging Java 21 agents with `Ja`, `AgentRuntime`, `AgentSession`, `AgentRun`, `@JaTool`, `ToolGuardrail`, `AgentMiddleware`, HITL approval suspend/resume, `OutputContract` structured output, multimodal attachments, sub-runs, JDBC/JSONL Tree Sessions, MCP, `SKILL.md`, Micrometer observability, `ja-agent-spring-boot-starter`, or `ja-agent-solon-starter`.
+license: Apache-2.0
+metadata:
+  framework: Ja
+  language: Java 21+
+  version: "0.3.0"
+---
+
+<!-- @author kongweiguang -->
+
+# Ja Agent Framework Skill (v0.3.0)
+
+Use this skill whenever writing, refactoring, or reviewing code built on **Ja** (`io.github.kongweiguang:ja-*`), a minimal, pure Java 21 backend AI Agent runtime inspired by Pi's dual-loop architecture.
+
+---
+
+## CRITICAL RULES — NEVER VIOLATE THESE
+
+### NEVER
+
+1. **NEVER create a new `AgentRuntime` per request.** Build one shared `AgentRuntime` at startup and close it on shutdown; open sessions per request via `runtime.openSession(sessionKey)`.
+2. **NEVER hardcode API keys in `ModelRef` or source code.** `ModelRef` holds a `credentialId` (e.g. `"OPENAI_API_KEY"`, `"DEEPSEEK_API_KEY"`), never a secret. Resolve secrets via `CredentialResolver` (default `Credentials.fromEnvironment()`).
+3. **NEVER mix vendor AI SDKs or Jackson 3.** Do not add `com.openai:*`, `com.anthropic:*`, or `tools.jackson.core:*`. Maven Enforcer bans them transitively.
+4. **NEVER store session or tenant state in `ThreadLocal`.** Core execution runs across JDK 21 virtual threads; pass `SessionKey`, `ToolCallContext`, and `CancellationToken` explicitly.
+5. **NEVER abort `AgentRun` on SSE disconnect or timeout.** Closing an SSE emitter only releases that subscriber; call `run.abort(...)` / `session.abort(...)` only for explicit business cancellation.
+6. **NEVER trust a client-supplied `sessionId` or `tenantId` alone.** Authorize ownership server-side first, then construct `new SessionKey(tenantId, userId, sessionId)`.
+7. **NEVER skip `-parameters` when compiling `@JaTool` classes.** `Ja` derives JSON Schema property names from compiled Java parameter names.
+8. **NEVER assume `batch.requests()` or `@JaParam(name = "...")` exist.** Check the exact API pitfalls table below.
+
+### ALWAYS
+
+1. **Compile with Java 21 (`--release 21`) and `-parameters`.** No `--enable-preview` flags are required.
+2. **Use `SessionKey(tenantId, userId, sessionId)`** for multi-tenant isolation across Memory, JSONL, and JDBC stores.
+3. **Use `operationKey`** (`session.prompt(msg, operationKey)`) on user-facing write endpoints so network retries return the existing run instead of duplicating side effects.
+4. **Treat tool arguments as untrusted input.** Enforce tenant authorization, business invariants, and transactions inside `ToolGuardrail` and your service layer.
+5. **Use `OutputContracts.forRecord(id, MyRecord.class)`** for Java Record structured output (strict Draft 2020-12 JSON Schema generated automatically).
+6. **Use `ModelRef.mock(...)` or `MockModelProvider`** in unit tests for fast, deterministic, credential-free tests.
+
+### API Pitfall Anti-Hallucination Checklist
+
+| Wrong / Hallucinated | Correct Ja 0.3.0 API |
+| --- | --- |
+| `batch.requests()` | **`batch.approvals()`** — returns `List<ApprovalView>`; call `view.request().approvalId()` |
+| `@JaParam(name = "city", description = "...")` | **`@JaParam(description = "...")`** — no `name` attribute; uses `-parameters` |
+| `new ApprovalSubmission(id, decision)` | **`new ApprovalSubmission(approvalId, batch.expectedSessionVersion(), ApprovalDecision.APPROVE, reason)`** |
+| `GuardrailDecision.allow()` / `.deny(...)` | **`new GuardrailDecision.Allow()`** / **`new GuardrailDecision.Deny(reason, terminate)`** / **`new GuardrailDecision.Transform(updatedArgs)`** / **`new GuardrailDecision.Ask(reason)`** |
+| `new PromptSection(name, content, order)` | **`new PromptSection(name, order, content)`** (`order` comes before `content`) |
+| `session.prompt(text, operationKey)` | **`session.prompt(UserMessage.text(text), operationKey)`** |
+| `run.events().onEvent(event -> ...)` expecting `AgentEvent` | Callback receives **`SequencedEvent<AgentEvent>`**; unwrap with **`sequenced.event()`** |
+| `OutputStrategyMode.NATIVE_SCHEMA` | **`OutputStrategyMode.NATIVE_JSON_SCHEMA`** (or `AUTO` / `TOOL_FALLBACK`) |
+| `new OkHttpTransport()` typed as `AutoCloseable` via `HttpTransport` | `HttpTransport` does NOT extend `AutoCloseable`; keep the `OkHttpTransport` reference to close it |
+| `new JaException(code, msg, ...)` | Use static factories such as `JaException.invalidArgument(...)`, `JaException.of(...)` |
+| Spring `org.springframework.web.servlet...SseEmitter` in Solon | Solon uses **`org.noear.solon.web.sse.SseEmitter`** (optional `solon-web-sse`) |
+
+---
+
+## Maven Coordinates (v0.3.0)
+
+Group ID for all modules: `io.github.kongweiguang`.
+
+| Module | Artifact ID | Purpose |
+| --- | --- | --- |
+| Model & streaming | `ja-ai` | `ModelRef`, `Message`, `AttachmentLimits`, `JsonObject`, `EventStream`, OpenAI Completions / Responses / Anthropic / Mock adapters |
+| Core runtime | `ja-agent-core` | `Ja`, `AgentRuntime`, `AgentSession`, `AgentRun`, `@JaTool`, `ToolGuardrail`, `AgentMiddleware`, Tree Session, HITL, `OutputContracts`, Sub-runs, Memory & JSONL stores |
+| JDBC persistence | `ja-agent-store-jdbc` | Multi-tenant PostgreSQL 16 / MySQL 8.4 / H2 `JdbcSessionStore` & `ApprovalStore` (7 `ja_*` tables) |
+| MCP client | `ja-agent-mcp` | Streamable HTTP `McpExtension` with lazy discovery and per-server fault isolation |
+| Skills catalog | `ja-agent-skills` | `SkillsExtension` loading `SKILL.md` lazily via `read_skill` |
+| Observability | `ja-agent-observability` | `JaObservability.middleware(...)` for Micrometer metrics & `Observation` |
+| Spring Boot Starter | `ja-agent-spring-boot-starter` | Spring Boot `3.5.14` auto-config, `@JaTool` scan, optional observability, `AgentSseBridge` |
+| Solon Starter | `ja-agent-solon-starter` | Solon `4.1.1` SPI plugin auto-config, explicit `Props` binding, `@JaTool` scan, optional observability & `solon-web-sse` `AgentSseBridge` |
+
+Core libraries (`ja-ai`, `ja-agent-core`) have **zero Spring, Solon, or Micrometer dependencies**.
+
+Always enable `-parameters` in Maven:
+
+```xml
+<plugin>
+  <groupId>org.apache.maven.plugins</groupId>
+  <artifactId>maven-compiler-plugin</artifactId>
+  <version>3.13.0</version>
+  <configuration>
+    <release>21</release>
+    <parameters>true</parameters>
+  </configuration>
+</plugin>
+```
+
+---
+
+## Mental Model
+
+```text
+AgentRuntime  (1 per app, thread-safe, holds frozen config & shared executors)
+  └── AgentSession  (1 per SessionKey(tenantId, userId, sessionId), serializes runs)
+        └── AgentRun  (1 per prompt, exposes state(), events(), result(), abort())
+              └── EventStream<AgentEvent, AgentResult>  (bounded replay + isolated subscribers)
+```
+
+---
+
+## Verified Recipes
+
+### 1. Standalone Runtime & Real Providers
+
+```java
+import io.github.kongweiguang.ja.agent.Ja;
+import io.github.kongweiguang.ja.agent.application.AgentRuntime;
+import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
+import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
+import io.github.kongweiguang.ja.agent.infrastructure.store.JsonlSessionStore;
+import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
+import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
+import java.nio.file.Path;
+
+// Choose one route:
+// ModelRef model = ModelRef.mock("quickstart"); // zero-credential local test
+// ModelRef model = ModelRef.openAi("gpt-4.1-mini"); // reads OPENAI_API_KEY
+// ModelRef model = ModelRef.openAiResponses("gpt-4.1-mini"); // Responses API
+// ModelRef model = ModelRef.anthropic("claude-sonnet-4-5"); // reads ANTHROPIC_API_KEY
+ModelRef model = ModelRef.openAiCompatible(
+        "deepseek", "deepseek-chat", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY");
+
+try (AgentRuntime runtime = Ja.agent()
+        .model(model)
+        .systemPrompt("你是一个严谨的后端助手。")
+        .sessionStore(new JsonlSessionStore(Path.of(".ja-sessions")))
+        .build()) {
+    SessionKey key = new SessionKey("tenant-acme", "user-42", "session-001");
+    var session = runtime.openSession(key);
+
+    // Optional idempotency key prevents duplicate runs on network retries.
+    var run = session.prompt(UserMessage.text("总结一下最近的发布变更。"), "req-2026-001");
+    AgentResult result = run.result().toCompletableFuture().join();
+    System.out.println(result.finalMessage().text());
+}
+```
+
+### 2. Streaming Events (Java 21 Pattern Matching)
+
+```java
+import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
+import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
+import io.github.kongweiguang.ja.ai.domain.stream.AssistantMessageEvent;
+
+AgentRun run = session.prompt("查一下上海的天气并整理成三条建议。");
+try (AutoCloseable sub = run.events().onEvent(sequenced -> {
+    switch (sequenced.event()) {
+        case AgentEvent.MessageDelta delta -> {
+            if (delta.delta() instanceof AssistantMessageEvent.TextDelta text) {
+                System.out.print(text.delta());
+            } else if (delta.delta() instanceof AssistantMessageEvent.ThinkingDelta thinking) {
+                System.out.print(thinking.delta());
+            }
+        }
+        case AgentEvent.ToolExecutionStart start ->
+                System.out.println("\n[tool start] " + start.toolName());
+        case AgentEvent.ToolExecutionEnd end ->
+                System.out.println("[tool end] " + end.toolName() + " error=" + end.result().isError());
+        case AgentEvent.RunFailed failed ->
+                System.err.println("\n[failed] " + failed.error().getMessage());
+        default -> {
+        }
+    }
+})) {
+    run.result().toCompletableFuture().join();
+}
+```
+
+### 3. Tools (`@JaTool` & `Tools.define`), Guardrail & Middleware
+
+```java
+import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
+import io.github.kongweiguang.ja.agent.domain.middleware.GuardrailDecision;
+import io.github.kongweiguang.ja.agent.domain.middleware.ToolGuardrail;
+import io.github.kongweiguang.ja.agent.domain.tool.JaParam;
+import io.github.kongweiguang.ja.agent.domain.tool.JaTool;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolFlags;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
+import io.github.kongweiguang.ja.agent.domain.tool.Tools;
+import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
+import java.math.BigDecimal;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+
+public class OrderTools {
+    @JaTool(name = "query_order", description = "按订单号查询状态", readOnly = true)
+    public String queryOrder(
+            @JaParam(description = "订单编号，例如 ORD-1024") String orderId,
+            ToolCallContext ctx) { // Injected by Ja; excluded from JSON Schema
+        String tenantId = ctx.sessionKey().tenantId();
+        return "tenant=" + tenantId + ", order=" + orderId + ", status=PAID";
+    }
+
+    @JaTool(name = "refund_order", description = "发起订单退款", requiresApproval = true)
+    public String refundOrder(
+            @JaParam(description = "订单编号") String orderId,
+            @JaParam(description = "退款金额（元）") BigDecimal amount) {
+        return "refunded " + orderId + " amount=" + amount;
+    }
+}
+
+// Programmatic tool (no reflection):
+var pingTool = Tools.define(
+        "ping",
+        "返回服务健康状态",
+        JsonObject.builder().put("type", "object").build(),
+        ToolFlags.builder().readOnly(true).concurrencySafe(true).build(),
+        (ctx, args, cancel, updates) -> CompletableFuture.completedFuture(ToolResult.text("pong")));
+
+// Guardrail evaluated before every tool execution:
+ToolGuardrail guardrail = (ctx, tool, args) -> {
+    if ("refund_order".equals(tool.definition().name())) {
+        return new GuardrailDecision.Ask("退款操作需要人工复核");
+    }
+    return new GuardrailDecision.Allow();
+};
+```
+
+### 4. HITL Approval Suspend & Resume
+
+```java
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchView;
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalDecision;
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalPolicy;
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalSubmission;
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalView;
+import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
+
+AgentRun run = session.prompt("给订单 ORD-1024 退款 128 元");
+run.result().toCompletableFuture().join();
+
+session.pendingApprovals().ifPresent((ApprovalBatchView batch) -> {
+    for (ApprovalView view : batch.approvals()) {
+        // Inspect view.request().toolName(), view.request().reason(), view.request().argumentSummary()
+        ApprovalSubmission submission = new ApprovalSubmission(
+                view.request().approvalId(),
+                batch.expectedSessionVersion(),
+                ApprovalDecision.APPROVE, // or ApprovalDecision.DENY
+                "Reviewed by finance");
+        AgentRun resumed = session.resume(submission, "operator-alice");
+        System.out.println(resumed.result().toCompletableFuture().join().finalMessage().text());
+    }
+});
+```
+
+### 5. Typed Structured Output (`OutputContracts.forRecord`)
+
+```java
+import io.github.kongweiguang.ja.agent.application.OutputContracts;
+import io.github.kongweiguang.ja.agent.domain.output.OutputContract;
+import io.github.kongweiguang.ja.agent.domain.output.StructuredAgentRun;
+import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
+
+public record IncidentReport(String severity, String summary) {}
+
+OutputContract<IncidentReport> contract =
+        OutputContracts.forRecord("incident_report_v1", IncidentReport.class);
+
+StructuredAgentRun<IncidentReport> run = session.promptStructured(
+        UserMessage.text("分析这次超时故障，按 severity 和 summary 输出。"), contract);
+IncidentReport report = run.structuredResult().toCompletableFuture().join().value();
+```
+
+### 6. Multimodal Attachments & Sub-Runs
+
+```java
+import io.github.kongweiguang.ja.agent.domain.subrun.ChildRunHandle;
+import io.github.kongweiguang.ja.agent.domain.subrun.ChildRunRequest;
+import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
+import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
+import io.github.kongweiguang.ja.ai.domain.model.TextContent;
+import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
+import java.util.List;
+
+UserMessage multimodal = new UserMessage(List.of(
+        TextContent.of("对比截图和 PDF 账单里的金额是否一致。"),
+        new ImageContent(imageBase64, "image/png"),
+        new DocumentContent(pdfBase64, "application/pdf", "invoice.pdf")));
+session.prompt(multimodal);
+
+// Code-driven isolated sub-run (or enableSubtaskTool(true) for model-driven delegate_subtask):
+ChildRunHandle child = session.spawnChild(parentRunId, ChildRunRequest.isolated("总结这份日志的报错根因"));
+String childSummary = child.result().toCompletableFuture().join().summary();
+```
+
+### 7. Spring Boot 3.5 Starter
+
+Dependency: `io.github.kongweiguang:ja-agent-spring-boot-starter:0.3.0` (+ `spring-boot-starter-web` for SSE).
+
+```yaml
+ja:
+  agent:
+    model:
+      provider: deepseek
+      name: deepseek-chat
+      api: openai-completions
+      endpoint: https://api.deepseek.com/v1/chat/completions
+      credential-id: DEEPSEEK_API_KEY
+```
+
+```java
+@RestController
+public class ChatController {
+    private final AgentRuntime runtime;
+    private final AgentSseBridge sseBridge;
+
+    public ChatController(AgentRuntime runtime, AgentSseBridge sseBridge) {
+        this.runtime = runtime;
+        this.sseBridge = sseBridge;
+    }
+
+    @PostMapping(path = "/chat", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter chat(
+            @RequestBody String prompt,
+            @RequestHeader(name = "Last-Event-ID", required = false) String lastEventId,
+            @RequestHeader(name = "X-Ja-Stream-Epoch", required = false) String streamEpoch) {
+        AgentRun run = runtime.openSession().prompt(prompt);
+        return sseBridge.bridge(run, lastEventId, streamEpoch, Duration.ofMinutes(5));
+    }
+}
+```
+
+### 8. Solon 4.1 Starter
+
+Dependency: `io.github.kongweiguang:ja-agent-solon-starter:0.3.0` (+ optional `org.noear:solon-web-sse:4.1.1` for SSE).
+
+```java
+@Controller
+public class ChatController {
+    @Inject
+    private AgentRuntime runtime;
+
+    @Inject
+    private AgentSseBridge sseBridge;
+
+    @Post
+    @Mapping("/chat")
+    public SseEmitter chat(
+            String prompt,
+            @Header("Last-Event-ID") String lastEventId,
+            @Header("X-Ja-Stream-Epoch") String streamEpoch) {
+        AgentRun run = runtime.openSession().prompt(prompt);
+        return sseBridge.bridge(run, lastEventId, streamEpoch, Duration.ofMinutes(5));
+    }
+}
+```
+
+### 9. Production Companion Modules
+
+```java
+// JDBC (PostgreSQL 16 / MySQL 8.4 / H2)
+JdbcSessionSchema.install(dataSource);
+JdbcSessionStore store = new JdbcSessionStore(dataSource);
+
+// MCP (Streamable HTTP)
+McpExtension mcp = new McpExtension(new McpServerConfig("docs", URI.create("https://mcp.example.com/mcp")));
+
+// Skills (lazy SKILL.md directory + read_skill tool)
+SkillsExtension skills = new SkillsExtension(new FileSystemSkillSource(Path.of("skills")));
+
+// Micrometer Observability
+AgentMiddleware metrics = JaObservability.middleware(meterRegistry);
+```
+
+### 10. Deterministic Unit Testing
+
+```java
+MockModelProvider provider = new MockModelProvider()
+        .enqueueToolCall("c1", "query_order", JsonObject.builder().put("orderId", "ORD-1024").build());
+
+try (AgentRuntime runtime = Ja.agent()
+        .model(ModelRef.mock("test-model"))
+        .providerRegistry(ProviderRegistry.createDefault(
+                transport, new JacksonJsonCodec(), Credentials.fromEnvironment(), RetryPolicy.none())
+                .register(provider))
+        .toolsFromObject(new OrderTools())
+        .build()) {
+    var result = runtime.openSession().prompt("查订单 ORD-1024").result().toCompletableFuture().join();
+    assertThat(result.state()).isEqualTo(RunState.COMPLETED);
+}
+```
