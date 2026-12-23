@@ -6144,7 +6144,7 @@ class RuntimeLifecycleHardeningTest {
                         ToolFallbackStrategy.STRUCTURED_OUTPUT_TOOL,
                         JsonObject.builder().put("answer", "fixed").build());
         ProviderRegistry registry = new ProviderRegistry().register(provider);
-        List<LiveRunEvent> liveEvents = java.util.Collections.synchronizedList(new ArrayList<>());
+        List<LiveRunEvent> liveEvents = new CopyOnWriteArrayList<>();
         LiveEventChannel recordingChannel = new LiveEventChannel() {
             @Override
             public void publish(RunKey key, LiveRunEvent event) {
@@ -6178,7 +6178,8 @@ class RuntimeLifecycleHardeningTest {
             assertEquals(RunState.COMPLETED, result.state());
             assertEquals("fixed", result.value().answer());
 
-            List<JournalEvent> journalCorrections = store.readAfter(run.runKey(), 0L, 200).stream()
+            List<JournalEvent> allJournal = store.readAfter(run.runKey(), 0L, 200);
+            List<JournalEvent> journalCorrections = allJournal.stream()
                     .filter(event -> "output.correction_requested".equals(event.eventType()))
                     .toList();
             assertEquals(1, journalCorrections.size());
@@ -6187,6 +6188,13 @@ class RuntimeLifecycleHardeningTest {
             assertEquals(2, persisted.payload().getInt("maxAttempts"));
             assertEquals(0, persisted.payload().getInt("turnIndex"));
             assertEquals("order_summary", persisted.payload().getString("contractId"));
+            assertEquals("TOOL_FALLBACK", persisted.payload().getString("strategyUsed"));
+
+            List<JournalEvent> journalCompleted = allJournal.stream()
+                    .filter(event -> "run.completed".equals(event.eventType()))
+                    .toList();
+            assertEquals(1, journalCompleted.size());
+            assertEquals("TOOL_FALLBACK", journalCompleted.get(0).payload().getString("strategyUsed"));
 
             List<LiveRunEvent> liveCorrections = liveEvents.stream()
                     .filter(live -> live.event() instanceof AgentEvent.OutputCorrectionRequested)
@@ -6196,6 +6204,61 @@ class RuntimeLifecycleHardeningTest {
                     (AgentEvent.OutputCorrectionRequested) liveCorrections.get(0).event();
             assertEquals(1, liveEvent.attempt());
             assertEquals(persisted.cursor(), liveCorrections.get(0).journalCursor());
+        }
+    }
+
+    @Test
+    void zeroCorrectionStructuredRunPersistsStrategyUsedOnCompleted() throws Exception {
+        OutputContract<SummaryDto> contract = new OutputContract<>(
+                "order_summary_direct",
+                SummaryDto.class,
+                JsonObject.builder()
+                        .put("type", "object")
+                        .put("properties", JsonObject.builder()
+                                .put("answer", JsonObject.builder().put("type", "string").build())
+                                .build())
+                        .put("required", io.github.kongweiguang.ja.ai.json.JsonArray.of(
+                                new io.github.kongweiguang.ja.ai.json.JsonString("answer")))
+                        .put("additionalProperties", false)
+                        .build(),
+                OutputStrategyMode.TOOL_FALLBACK,
+                2);
+        ModelRef model = ModelRef.mock("mock-direct-strategy");
+        ScriptedMockProvider provider = new ScriptedMockProvider()
+                .enqueueToolCall(
+                        "call-ok",
+                        ToolFallbackStrategy.STRUCTURED_OUTPUT_TOOL,
+                        JsonObject.builder().put("answer", "clean").build());
+        ProviderRegistry registry = new ProviderRegistry().register(provider);
+        InMemoryAgentStore store = new InMemoryAgentStore();
+
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .model(model)
+                .store(store)
+                .outputContract(contract)
+                .providerRegistry(registry)
+                .autoRecovery(false)
+                .build()) {
+            AgentSession session = runtime.openSession();
+            AgentRun<SummaryDto> run = session.start(new RunRequest<>(
+                    UserMessage.text("summarize"),
+                    "op-direct-strategy",
+                    null,
+                    RunOptions.empty(),
+                    contract));
+            AgentResult<SummaryDto> result =
+                    run.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertEquals(RunState.COMPLETED, result.state());
+            assertEquals("clean", result.value().answer());
+
+            List<JournalEvent> allJournal = store.readAfter(run.runKey(), 0L, 200);
+            assertTrue(allJournal.stream()
+                    .noneMatch(event -> "output.correction_requested".equals(event.eventType())));
+            List<JournalEvent> journalCompleted = allJournal.stream()
+                    .filter(event -> "run.completed".equals(event.eventType()))
+                    .toList();
+            assertEquals(1, journalCompleted.size());
+            assertEquals("TOOL_FALLBACK", journalCompleted.get(0).payload().getString("strategyUsed"));
         }
     }
 

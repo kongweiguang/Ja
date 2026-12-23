@@ -90,6 +90,33 @@ public final class RunTransitionRules {
             String reason,
             String actor,
             String operationKey) {
+        return terminalMilestoneDraft(
+                terminalState, errorCode, errorMessage, reason, actor, operationKey, null);
+    }
+
+    /**
+     * Builds the canonical transaction-owned terminal milestone journal draft for a terminal
+     * {@link RunState}, optionally recording the structured-output strategy mode selected for the
+     * run so audit journals retain strategy provenance after checkpoint deletion.
+     *
+     * @param terminalState terminal target state ({@code COMPLETED}, {@code CANCELLED}, or {@code FAILED})
+     * @param errorCode optional safe error code
+     * @param errorMessage optional safe diagnostic error message
+     * @param reason optional cancellation or termination reason
+     * @param actor optional actor identifier
+     * @param operationKey optional idempotency key
+     * @param strategyUsed optional structured-output strategy mode name
+     * @return canonical milestone draft
+     * @throws IllegalArgumentException when {@code terminalState} is not terminal
+     */
+    public static JournalEventDraft terminalMilestoneDraft(
+            RunState terminalState,
+            String errorCode,
+            String errorMessage,
+            String reason,
+            String actor,
+            String operationKey,
+            String strategyUsed) {
         Objects.requireNonNull(terminalState, "terminalState");
         if (!terminalState.isTerminal()) {
             throw new IllegalArgumentException(
@@ -118,6 +145,9 @@ public final class RunTransitionRules {
         }
         if (operationKey != null) {
             payload.put("operationKey", operationKey);
+        }
+        if (strategyUsed != null && !strategyUsed.isBlank()) {
+            payload.put("strategyUsed", strategyUsed);
         }
         return new JournalEventDraft(eventType, null, payload.build());
     }

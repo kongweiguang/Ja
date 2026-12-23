@@ -1626,7 +1626,10 @@ public final class RunEngine {
                 errorMessage,
                 targetState == RunState.COMPLETED ? null : segment.terminationReason,
                 null,
-                null);
+                null,
+                segment.selectedOutputStrategy != null
+                        ? segment.selectedOutputStrategy.name()
+                        : null);
         segment.commit(new RunCommit.FinishRun(
                 segment.runKey,
                 segment.run.revision(),
@@ -2729,6 +2732,7 @@ public final class RunEngine {
         boolean hasBusinessTools = !ensureTurnCatalog(segment).toolCatalog().isEmpty();
         StructuredOutputStrategy strategy = deps.structuredOutputCoordinator()
                 .selectStrategy(effectiveContract, caps, hasBusinessTools);
+        segment.selectedOutputStrategy = strategy.mode();
         OutputCandidate candidate = strategy.extract(assistant, effectiveContract);
         if (candidate instanceof OutputCandidate.BusinessTools) {
             return new OutputCheckOutcome(null, segment.checkpoint.output(), null, null);
@@ -2759,7 +2763,8 @@ public final class RunEngine {
                     .put("turnIndex", event.turnIndex())
                     .put("attempt", event.attempt())
                     .put("maxAttempts", event.maxAttempts())
-                    .put("reason", event.reason());
+                    .put("reason", event.reason())
+                    .put("strategyUsed", strategy.mode().name());
             if (event.contractId() != null) {
                 payload.put("contractId", event.contractId());
             }
@@ -2817,6 +2822,7 @@ public final class RunEngine {
         segment.returnDirectRequested = false;
         segment.validatedStructuredValue = null;
         segment.validatedStructuredJson = null;
+        segment.selectedOutputStrategy = null;
         return committed;
     }
 
@@ -3896,6 +3902,7 @@ public final class RunEngine {
         private Usage lastTurnUsage = Usage.ZERO;
         private boolean returnDirectRequested;
         private boolean nativeFallbackUsed;
+        private OutputStrategyMode selectedOutputStrategy;
         private List<OutputViolation> pendingOutputViolations = List.of();
         private Object validatedStructuredValue;
         private JsonObject validatedStructuredJson;

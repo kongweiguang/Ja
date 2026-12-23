@@ -418,8 +418,8 @@ class DockerWorkspaceFilesTest {
         assertEquals(5, listing.scannedEntries());
         assertEquals(5, listing.entries().size());
         long invocations = Files.readAllLines(countFile, StandardCharsets.UTF_8).size();
-        // 1 call for real_dir + 5 scanned + at most 1 lookahead + 1 EPIPE probe (never all 50).
-        assertTrue(invocations <= 8, "Expected early producer stop, but readlink ran " + invocations + " times");
+        // 1 call for real_dir + 5 scanned; zero readlink calls on the lookahead entry or beyond.
+        assertEquals(6, invocations, "Expected exact readlink count (1 dir + 5 scanned)");
     }
 
     @Test
@@ -457,7 +457,8 @@ class DockerWorkspaceFilesTest {
         assertEquals(4, listing.scannedEntries());
         assertEquals(4, listing.entries().size());
         long invocations = Files.readAllLines(countFile, StandardCharsets.UTF_8).size();
-        assertTrue(invocations <= 7, "Expected early producer stop, but readlink ran " + invocations + " times");
+        // 1 call for real_dir + 4 accepted; zero readlink calls on the lookahead entry or beyond.
+        assertEquals(5, invocations, "Expected exact readlink count (1 dir + 4 accepted)");
     }
 
     @Test
@@ -551,8 +552,8 @@ class DockerWorkspaceFilesTest {
         Path workDir = Files.createDirectories(tempDir.resolve("work"));
         Path fakeBin = Files.createDirectories(tempDir.resolve("bin"));
         writeExecutable(fakeBin.resolve("find"), "#!/bin/sh\n"
-                + "printf 'F\\t2\\t1700000001\\ta.txt\\n'\n"
-                + "printf 'F\\t2\\t1700000002\\tb.txt\\n'\n"
+                + "printf '%s/a.txt\\n' \"$1\"\n"
+                + "printf '%s/b.txt\\n' \"$1\"\n"
                 + "echo 'find: I/O error' >&2\n"
                 + "exit 1\n");
 
@@ -574,25 +575,24 @@ class DockerWorkspaceFilesTest {
 
         String script = DockerWorkspaceFiles.LIST_SCRIPT;
         int encStart = script.indexOf("      nl=\"\n");
-        int encEnd = script.indexOf("      printf \"%s\\t%s\\t%s\\t%s\\n\"", encStart);
+        int encEnd = script.indexOf("      printf \"%s\\n\" \"$out\"", encStart);
         int decStart = script.indexOf("      case \"$enc\" in\n");
-        int decEnd = script.indexOf("      printf '%s\\t%s\\t%s\\t%s\\0'", decStart);
+        int decEnd = script.indexOf("      if ! real_entry_s=", decStart);
         assertTrue(encStart >= 0 && encEnd > encStart);
         assertTrue(decStart >= 0 && decEnd > decStart);
 
-        // Execute the exact encoder + decoder snippets from LIST_SCRIPT (skipping re-declaring bs='\\'
-        // so roundTrip uses the same single-backslash bs='\' that LIST_SCRIPT passes to inner sh).
+        // Execute the exact encoder + decoder snippets from LIST_SCRIPT verbatim.
         String encSnippet = script.substring(encStart, encEnd);
         String decSnippet = script.substring(decStart, decEnd);
         String roundTrip = "set -eu\n"
                 + "nl='\n'\n"
                 + "bs='\\'\n"
-                + "name=$(cat; printf x)\n"
-                + "name=${name%x}\n"
+                + "entry=$(cat; printf x)\n"
+                + "entry=${entry%x}\n"
                 + encSnippet
-                + "enc=\"$name\"\n"
+                + "enc=\"$out\"\n"
                 + decSnippet
-                + "printf '%s' \"$name\"\n";
+                + "printf '%s' \"$entry\"\n";
 
         List<String> samples = List.of(
                 "a\\b",
@@ -635,7 +635,7 @@ class DockerWorkspaceFilesTest {
 
         Path fakeBin = Files.createDirectories(tempDir.resolve("bin"));
         writeExecutable(fakeBin.resolve("find"), "#!/bin/sh\n"
-                + "for i in 1 2 3 4 5 6; do printf 'F\\t2\\t1700000001\\tf%s.txt\\n' \"$i\"; done\n"
+                + "for i in 1 2 3 4 5 6; do printf '%s/f%s.txt\\n' \"$1\" \"$i\"; done\n"
                 + "echo 'find: I/O error' >&2\n"
                 + "exit 1\n");
         DockerCliRunner runner = posixShellRunner(sh, fakeBin);
@@ -646,6 +646,99 @@ class DockerWorkspaceFilesTest {
         assertEquals(50, raw.exitCode());
         assertTrue(raw.stderrUtf8().contains("I/O error"));
         assertFalse(raw.stdoutUtf8().contains("META\t"));
+    }
+
+    @Test
+    void listScriptPreservesTrailingNewlineFilenamesForStatAndMetadata(@TempDir Path tempDir)
+            throws Exception {
+        String sh = findPosixShell();
+        assumeTrue(sh != null, "POSIX sh is required to execute LIST_SCRIPT");
+
+        Path workDir = Files.createDirectories(tempDir.resolve("work"));
+        Path fakeBin = Files.createDirectories(tempDir.resolve("bin"));
+        Path statLog = tempDir.resolve("stat-size.arg");
+        String rootPosix = toPosixPath(sh, workDir);
+        String statLogPosix = toPosixPath(sh, statLog);
+        String expectedName = "a\\b\nc\n";
+        String expectedEntry = rootPosix + "/" + expectedName;
+
+        // Fake find invokes LIST_SCRIPT's real inner sh -c encoder with the raw path containing \, \n, and trailing \n.
+        writeExecutable(fakeBin.resolve("find"), "#!/bin/sh\n"
+                + "while [ \"$#\" -gt 0 ] && [ \"$1\" != \"-exec\" ]; do shift; done\n"
+                + "shift\n"
+                + "sh_cmd=\"$1\"; shift\n"
+                + "sh_flag=\"$1\"; shift\n"
+                + "sh_script=\"$1\"; shift\n"
+                + "sh_arg0=\"$1\"; shift\n"
+                + "nl='\n'\n"
+                + "bs='\\'\n"
+                + "entry_s=$(printf '%s/a%sb%sc%s' '" + rootPosix + "' \"$bs\" \"$nl\" \"$nl\" && printf x)\n"
+                + "entry=${entry_s%x}\n"
+                + "exec \"$sh_cmd\" \"$sh_flag\" \"$sh_script\" \"$sh_arg0\" \"$entry\"\n");
+        // Fake readlink preserves backslashes, embedded newlines, and trailing newlines without stripping.
+        writeExecutable(fakeBin.resolve("readlink"), "#!/bin/sh\n"
+                + "if [ \"$1\" = \"-f\" ]; then shift; fi\n"
+                + "if [ \"$1\" = \"--\" ]; then shift; fi\n"
+                + "printf '%s\\n' \"$1\"\n");
+        // Fake stat records the exact path passed for -c %s and returns deterministic metadata.
+        writeExecutable(fakeBin.resolve("stat"), "#!/bin/sh\n"
+                + "fmt=\"$2\"\n"
+                + "target=\"$4\"\n"
+                + "if [ \"$fmt\" = \"%s\" ]; then\n"
+                + "  printf '%s' \"$target\" > '" + statLogPosix + "'\n"
+                + "  printf '321\\n'\n"
+                + "elif [ \"$fmt\" = \"%Y\" ]; then\n"
+                + "  printf '1700000009\\n'\n"
+                + "else\n"
+                + "  exit 1\n"
+                + "fi\n");
+
+        // On Windows NTFS filenames cannot contain \ or \n, so shim [ -e/-d ] solely in the test runner
+        // wrapper for this synthetic path while leaving LIST_SCRIPT itself unmodified.
+        String testWrapperPrefix = "ja_nl='\n'\n"
+                + "ja_bs='\\'\n"
+                + "ja_mock_s=$(printf '%s/a%sb%sc%s' '" + rootPosix + "' \"$ja_bs\" \"$ja_nl\" \"$ja_nl\" && printf x)\n"
+                + "ja_mock_entry=${ja_mock_s%x}\n"
+                + "[() {\n"
+                + "  if builtin [ \"$#\" -eq 3 ] && builtin [ \"$1\" = \"-e\" ] && builtin [ \"$2\" = \"$ja_mock_entry\" ]; then\n"
+                + "    return 0\n"
+                + "  fi\n"
+                + "  if builtin [ \"$#\" -eq 3 ] && builtin [ \"$1\" = \"-d\" ] && builtin [ \"$2\" = \"$ja_mock_entry\" ]; then\n"
+                + "    return 1\n"
+                + "  fi\n"
+                + "  builtin [ \"$@\"\n"
+                + "}\n";
+        DockerCliRunner runner = (argv, stdin, timeout, maxBytes, cancel) -> {
+            int scriptIdx = argv.indexOf("-c") + 1;
+            String script = testWrapperPrefix + argv.get(scriptIdx);
+            List<String> scriptArgs = argv.subList(scriptIdx + 2, argv.size());
+            try {
+                return execScript(sh, script, scriptArgs, stdin, maxBytes, fakeBin);
+            } catch (IOException | InterruptedException error) {
+                throw new RuntimeException(error);
+            }
+        };
+
+        DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20")
+                .workspaceDir(rootPosix)
+                .policy(WorkspacePolicy.builder()
+                        .allowCommands(true)
+                        .maxListEntries(10)
+                        .maxScannedEntries(10)
+                        .build())
+                .build();
+        DockerWorkspaceFiles files = new DockerWorkspaceFiles("cid-test", options, runner);
+
+        DirectoryListing listing = files.listWithMetadata("", CancellationToken.none());
+        assertFalse(listing.truncated());
+        assertEquals(1, listing.scannedEntries());
+        assertEquals(1, listing.entries().size());
+        FileInfo entry = listing.entries().get(0);
+        assertFalse(entry.directory());
+        assertEquals(expectedName, entry.path());
+        assertEquals(321L, entry.sizeBytes());
+        assertEquals(Instant.ofEpochSecond(1700000009L), entry.lastModified());
+        assertEquals(expectedEntry, Files.readString(statLog, StandardCharsets.UTF_8));
     }
 
     @Test
