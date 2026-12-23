@@ -21,6 +21,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -651,15 +652,64 @@ class DockerWorkspaceFilesTest {
     @Test
     void listScriptPreservesTrailingNewlineFilenamesForStatAndMetadata(@TempDir Path tempDir)
             throws Exception {
-        String sh = findPosixShell();
-        assumeTrue(sh != null, "POSIX sh is required to execute LIST_SCRIPT");
-
         Path workDir = Files.createDirectories(tempDir.resolve("work"));
         Path fakeBin = Files.createDirectories(tempDir.resolve("bin"));
         Path statLog = tempDir.resolve("stat-size.arg");
-        String rootPosix = toPosixPath(sh, workDir);
-        String statLogPosix = toPosixPath(sh, statLog);
         String expectedName = "a\\b\nc\n";
+        boolean createdRealFile;
+        try {
+            Files.writeString(
+                    workDir.resolve(expectedName),
+                    "x".repeat(321),
+                    StandardCharsets.UTF_8);
+            createdRealFile = true;
+        } catch (InvalidPathException | IOException ignored) {
+            createdRealFile = false;
+        }
+
+        if (createdRealFile) {
+            String sh = findPosixShell();
+            assumeTrue(sh != null, "POSIX sh is required to execute LIST_SCRIPT");
+            String rootPosix = toPosixPath(sh, workDir);
+            String statLogPosix = toPosixPath(sh, statLog);
+            String expectedEntry = rootPosix + "/" + expectedName;
+            String realStat = resolveCommandPath(sh, "stat");
+            // Pure POSIX wrapper records the exact path passed for stat -c %s before delegating to real stat.
+            writeExecutable(fakeBin.resolve("stat"), "#!/bin/sh\n"
+                    + "if [ \"$#\" -ge 4 ] && [ \"$2\" = \"%s\" ]; then\n"
+                    + "  printf '%s' \"$4\" > '" + statLogPosix + "'\n"
+                    + "fi\n"
+                    + "exec '" + realStat + "' \"$@\"\n");
+
+            DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20")
+                    .workspaceDir(rootPosix)
+                    .policy(WorkspacePolicy.builder()
+                            .allowCommands(true)
+                            .maxListEntries(10)
+                            .maxScannedEntries(10)
+                            .build())
+                    .build();
+            DockerWorkspaceFiles files = new DockerWorkspaceFiles(
+                    "cid-test", options, posixShellRunner(sh, fakeBin));
+
+            DirectoryListing listing = files.listWithMetadata("", CancellationToken.none());
+            assertFalse(listing.truncated());
+            assertEquals(1, listing.scannedEntries());
+            assertEquals(1, listing.entries().size());
+            FileInfo entry = listing.entries().get(0);
+            assertFalse(entry.directory());
+            assertEquals(expectedName, entry.path());
+            assertEquals(321L, entry.sizeBytes());
+            assertEquals(expectedEntry, Files.readString(statLog, StandardCharsets.UTF_8));
+            return;
+        }
+
+        // Windows NTFS forbids \ and \n in filenames; run the synthetic [ wrapper solely under bash
+        // so Dash /bin/sh never executes bash-specific syntax.
+        String bash = findBashShell();
+        assumeTrue(bash != null, "bash is required for synthetic trailing-newline fallback test");
+        String rootPosix = toPosixPath(bash, workDir);
+        String statLogPosix = toPosixPath(bash, statLog);
         String expectedEntry = rootPosix + "/" + expectedName;
 
         // Fake find invokes LIST_SCRIPT's real inner sh -c encoder with the raw path containing \, \n, and trailing \n.
@@ -693,8 +743,6 @@ class DockerWorkspaceFilesTest {
                 + "  exit 1\n"
                 + "fi\n");
 
-        // On Windows NTFS filenames cannot contain \ or \n, so shim [ -e/-d ] solely in the test runner
-        // wrapper for this synthetic path while leaving LIST_SCRIPT itself unmodified.
         String testWrapperPrefix = "ja_nl='\n'\n"
                 + "ja_bs='\\'\n"
                 + "ja_mock_s=$(printf '%s/a%sb%sc%s' '" + rootPosix + "' \"$ja_bs\" \"$ja_nl\" \"$ja_nl\" && printf x)\n"
@@ -713,7 +761,7 @@ class DockerWorkspaceFilesTest {
             String script = testWrapperPrefix + argv.get(scriptIdx);
             List<String> scriptArgs = argv.subList(scriptIdx + 2, argv.size());
             try {
-                return execScript(sh, script, scriptArgs, stdin, maxBytes, fakeBin);
+                return execScript(bash, script, scriptArgs, stdin, maxBytes, fakeBin);
             } catch (IOException | InterruptedException error) {
                 throw new RuntimeException(error);
             }
@@ -831,6 +879,29 @@ class DockerWorkspaceFilesTest {
         return null;
     }
 
+    /**
+     * Locates {@code bash} explicitly for tests requiring bash builtins on non-POSIX filesystems
+     * (such as Windows NTFS) so ordinary Dash {@code /bin/sh} paths never receive bash syntax.
+     */
+    private static String findBashShell() {
+        for (Path candidate : List.of(
+                Path.of("C:\\Program Files\\Git\\bin\\bash.exe"),
+                Path.of("C:\\Program Files\\Git\\usr\\bin\\bash.exe"))) {
+            if (Files.isRegularFile(candidate)) {
+                return candidate.toString();
+            }
+        }
+        try {
+            DockerCliRunner.DockerCliResult check = execProcess(List.of("bash", "-c", "echo ok"), 64);
+            if (check.exitCode() == 0 && "ok".equals(check.stdoutUtf8().trim())) {
+                return "bash";
+            }
+        } catch (IOException | InterruptedException ignored) {
+            // Unavailable on this host.
+        }
+        return null;
+    }
+
     private static String toPosixPath(String sh, Path path) throws IOException, InterruptedException {
         String normalized = path.toAbsolutePath().toString().replace('\\', '/');
         String helper = "if command -v cygpath >/dev/null 2>&1; then p=$(cygpath -u \"$1\"); else p=\"$1\"; fi\n"
@@ -905,16 +976,24 @@ class DockerWorkspaceFilesTest {
         java.util.Map<String, String> env = pb.environment();
         env.put("MSYS_NO_PATHCONV", "1");
         env.put("MSYS2_ARG_CONV_EXCL", "*");
-        if (fakeBin != null) {
-            String prefix = fakeBin.toAbsolutePath().toString();
-            Path gitUsrBin = Path.of("C:\\Program Files\\Git\\usr\\bin");
+        Path gitUsrBin = Path.of("C:\\Program Files\\Git\\usr\\bin");
+        if (fakeBin != null || Files.isDirectory(gitUsrBin)) {
             String existing = env.getOrDefault("PATH", env.getOrDefault("Path", ""));
-            StringBuilder pathBuilder = new StringBuilder(prefix);
+            StringBuilder pathBuilder = new StringBuilder();
+            if (fakeBin != null) {
+                pathBuilder.append(fakeBin.toAbsolutePath());
+            }
             if (Files.isDirectory(gitUsrBin)) {
-                pathBuilder.append(java.io.File.pathSeparator).append(gitUsrBin);
+                if (!pathBuilder.isEmpty()) {
+                    pathBuilder.append(java.io.File.pathSeparator);
+                }
+                pathBuilder.append(gitUsrBin);
             }
             if (!existing.isEmpty()) {
-                pathBuilder.append(java.io.File.pathSeparator).append(existing);
+                if (!pathBuilder.isEmpty()) {
+                    pathBuilder.append(java.io.File.pathSeparator);
+                }
+                pathBuilder.append(existing);
             }
             String updated = pathBuilder.toString();
             env.put("PATH", updated);

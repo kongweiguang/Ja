@@ -128,8 +128,11 @@ import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.media.AttachmentPolicy;
 import io.github.kongweiguang.ja.ai.model.AssistantMessage;
+import io.github.kongweiguang.ja.ai.model.AttachmentLimits;
 import io.github.kongweiguang.ja.ai.model.CompletionRequest;
+import io.github.kongweiguang.ja.ai.model.MediaModality;
 import io.github.kongweiguang.ja.ai.model.ModelApi;
+import io.github.kongweiguang.ja.ai.model.ModelCapabilities;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.model.ModelRouteSupport;
 import io.github.kongweiguang.ja.ai.model.StopReason;
@@ -164,6 +167,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -6259,6 +6263,109 @@ class RuntimeLifecycleHardeningTest {
                     .toList();
             assertEquals(1, journalCompleted.size());
             assertEquals("TOOL_FALLBACK", journalCompleted.get(0).payload().getString("strategyUsed"));
+        }
+    }
+
+    @Test
+    void autoStructuredOutputUsesVisibleFilteredToolsForValidationAndJournalStrategy() throws Exception {
+        ModelCapabilities noSchemaWithTools = new ModelCapabilities(
+                true,
+                true,
+                false,
+                true,
+                Set.of(MediaModality.TEXT),
+                Set.of(),
+                AttachmentLimits.defaults());
+        ModelRef model = ModelRef.mock("mock-auto-filtered-tools").withCapabilities(noSchemaWithTools);
+        AgentTool hiddenTool = new AgentTool() {
+            @Override
+            public ToolDefinition definition() {
+                return new ToolDefinition(
+                        "hidden_tool",
+                        "Hidden by profile allowlist",
+                        JsonObject.builder().put("type", "object").build());
+            }
+
+            @Override
+            public CompletionStage<ToolResult> execute(
+                    ToolCallContext context,
+                    JsonObject arguments,
+                    CancellationToken cancellation,
+                    ToolUpdateSink updates) {
+                return CompletableFuture.completedFuture(ToolResult.text("should not execute"));
+            }
+        };
+        OutputContract<SummaryDto> contract = new OutputContract<>(
+                "auto_summary_filtered",
+                SummaryDto.class,
+                JsonObject.builder()
+                        .put("type", "object")
+                        .put("properties", JsonObject.builder()
+                                .put("answer", JsonObject.builder().put("type", "string").build())
+                                .build())
+                        .put("required", io.github.kongweiguang.ja.ai.json.JsonArray.of(
+                                new io.github.kongweiguang.ja.ai.json.JsonString("answer")))
+                        .put("additionalProperties", false)
+                        .build(),
+                OutputStrategyMode.AUTO,
+                2);
+        // Hide the registered business tool via a non-empty allowlist containing only an unrelated name.
+        RunProfile profile = RunProfile.builder("filtered-auto-profile", model)
+                .allowedTools(Set.of("unrelated_tool_only"))
+                .build();
+        AtomicReference<CompletionRequest> capturedRequest = new AtomicReference<>();
+        ModelProvider provider = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                capturedRequest.set(request);
+                return new MockModelProvider()
+                        .enqueueText("{\"answer\":\"native-ok\"}")
+                        .stream(request, cancellation, sink);
+            }
+        };
+        ProviderRegistry registry = new ProviderRegistry().register(provider);
+        InMemoryAgentStore store = new InMemoryAgentStore();
+
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .model(model)
+                .profile(profile)
+                .defaultProfile(profile.id())
+                .tool(hiddenTool)
+                .store(store)
+                .outputContract(contract)
+                .providerRegistry(registry)
+                .autoRecovery(false)
+                .build()) {
+            AgentSession session = runtime.openSession();
+            AgentRun<SummaryDto> run = session.start(new RunRequest<>(
+                    UserMessage.text("summarize"),
+                    "op-auto-filtered",
+                    null,
+                    RunOptions.empty(),
+                    contract));
+            AgentResult<SummaryDto> result =
+                    run.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertEquals(RunState.COMPLETED, result.state());
+            assertEquals("native-ok", result.value().answer());
+
+            CompletionRequest outbound = capturedRequest.get();
+            assertNotNull(outbound);
+            assertNotNull(outbound.responseFormat());
+            assertTrue(outbound.tools().isEmpty());
+
+            List<JournalEvent> journalCompleted = store.readAfter(run.runKey(), 0L, 200).stream()
+                    .filter(event -> "run.completed".equals(event.eventType()))
+                    .toList();
+            assertEquals(1, journalCompleted.size());
+            assertEquals(
+                    "NATIVE_JSON_SCHEMA",
+                    journalCompleted.get(0).payload().getString("strategyUsed"));
         }
     }
 

@@ -2729,7 +2729,7 @@ public final class RunEngine {
                 : segment.checkpoint.profile().defaultModel();
         ModelProvider provider = deps.providerRegistry().resolve(model);
         ModelCapabilities caps = provider.capabilities(model).intersect(model.capabilities());
-        boolean hasBusinessTools = !ensureTurnCatalog(segment).toolCatalog().isEmpty();
+        boolean hasBusinessTools = hasVisibleBusinessTools(segment);
         StructuredOutputStrategy strategy = deps.structuredOutputCoordinator()
                 .selectStrategy(effectiveContract, caps, hasBusinessTools);
         segment.selectedOutputStrategy = strategy.mode();
@@ -3334,10 +3334,30 @@ public final class RunEngine {
                 : contract;
         ModelProvider provider = deps.providerRegistry().resolve(model);
         ModelCapabilities caps = provider.capabilities(model).intersect(model.capabilities());
-        boolean hasBusinessTools = !ensureTurnCatalog(segment).toolCatalog().isEmpty();
+        boolean hasBusinessTools = hasVisibleBusinessTools(segment);
         return deps.structuredOutputCoordinator()
                 .selectStrategy(effectiveContract, caps, hasBusinessTools)
                 .mode() == OutputStrategyMode.TOOL_FALLBACK;
+    }
+
+    /**
+     * Checks whether any business tool is visible to the model for this turn.
+     *
+     * <p>Reuses the planned request's filtered {@code executableTools} when present so strategy
+     * selection matches the outbound request; falls back to filtering the turn catalog through the
+     * frozen profile when recovering directly into {@code FINALIZE_TURN}.
+     */
+    private boolean hasVisibleBusinessTools(SegmentState segment) {
+        if (segment.currentPlannedRequest != null) {
+            return !segment.currentPlannedRequest.executableTools().isEmpty();
+        }
+        RunProfileSnapshot profile = segment.checkpoint.profile();
+        for (AgentTool tool : ensureTurnCatalog(segment).toolCatalog().tools()) {
+            if (profile.permits(tool)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
