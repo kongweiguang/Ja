@@ -49,6 +49,23 @@ public interface OperationalMetrics {
     }
 
     /**
+     * Records the outcome (including skipped candidates) and elapsed duration of one recovery-scan
+     * pass.
+     *
+     * <p>Defaults to {@link #recordRecoveryScan(int, int, Duration)} so existing implementations
+     * remain source-compatible while newer recorders align the backlog gauge with skipped
+     * candidates only (excluding pre-claim rejections).
+     *
+     * @param scanned number of candidate runs inspected
+     * @param recovered number of runs reclaimed or reconciled
+     * @param skipped number of recovery candidates skipped during the scan
+     * @param duration non-negative scan elapsed duration
+     */
+    default void recordRecoveryScan(int scanned, int recovered, int skipped, Duration duration) {
+        recordRecoveryScan(scanned, recovered, duration);
+    }
+
+    /**
      * Records time spent waiting for an execution admission permit.
      *
      * @param waitDuration non-negative admission wait duration
@@ -86,7 +103,10 @@ public interface OperationalMetrics {
         // Intentional no-op default.
     }
 
-    /** Binds a live gauge supplier reporting the current pending recovery backlog count. */
+    /**
+     * Binds a live gauge supplier reporting recovery candidates skipped during the most recent
+     * scan.
+     */
     default void bindRecoveryBacklog(IntSupplier countSupplier) {
         // Intentional no-op default.
     }

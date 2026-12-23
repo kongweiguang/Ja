@@ -228,6 +228,29 @@ class ProductionMetricsTest {
 
     /** Verifies disabled metrics avoid registering meters and never throw on null registries. */
     @Test
+    void recoveryBacklogDescriptionAndSkippedOnlyFallbackMatchScannerSemantics() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        MicrometerAgentMetrics metrics = new MicrometerAgentMetrics(
+                registry, JaObservabilityOptions.defaults());
+        OperationalMetrics spi = metrics;
+
+        assertEquals(
+                "Recovery candidates skipped during the most recent scan",
+                registry.get(MicrometerAgentMetrics.RECOVERY_BACKLOG).gauge().getId().getDescription());
+
+        // 5 scanned = 2 claimed + 2 rejected + 1 skipped -> backlog reports only the 1 skipped.
+        spi.recordRecoveryScan(5, 2, 1, Duration.ofMillis(12));
+        assertAll(
+                () -> assertEquals(
+                        1.0,
+                        registry.get(MicrometerAgentMetrics.RECOVERY_BACKLOG).gauge().value()),
+                () -> assertEquals(1L, metrics.recoveryBacklog()),
+                () -> assertTimerMillis(
+                        registry.get(MicrometerAgentMetrics.RECOVERY_SCAN_DURATION).timer(),
+                        12.0));
+    }
+
+    @Test
     void disabledOrNullRegistryIsSafeNoOp() {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         MicrometerAgentMetrics disabled = new MicrometerAgentMetrics(

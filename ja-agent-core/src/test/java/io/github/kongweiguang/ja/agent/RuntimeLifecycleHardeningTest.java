@@ -14,6 +14,7 @@ import io.github.kongweiguang.ja.agent.context.CompactionRequest;
 import io.github.kongweiguang.ja.agent.context.CompactionStatus;
 import io.github.kongweiguang.ja.agent.context.CompactionTrigger;
 import io.github.kongweiguang.ja.agent.context.ContextBudget;
+import io.github.kongweiguang.ja.agent.context.ContextManager;
 import io.github.kongweiguang.ja.agent.context.ContextPolicy;
 import io.github.kongweiguang.ja.agent.context.DefaultCompactionStrategy;
 import io.github.kongweiguang.ja.agent.context.DefaultTokenEstimator;
@@ -29,6 +30,7 @@ import io.github.kongweiguang.ja.agent.execution.intent.ToolIntent;
 import io.github.kongweiguang.ja.agent.execution.intent.ToolIntentState;
 import io.github.kongweiguang.ja.agent.delivery.LiveEventChannel;
 import io.github.kongweiguang.ja.agent.delivery.LiveRunEvent;
+import io.github.kongweiguang.ja.agent.delivery.RuntimeSettings;
 import io.github.kongweiguang.ja.agent.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.execution.internal.ExecutionSegment;
 import io.github.kongweiguang.ja.agent.execution.internal.RecoveryValidator;
@@ -38,6 +40,8 @@ import io.github.kongweiguang.ja.agent.execution.internal.RunReconciler;
 import io.github.kongweiguang.ja.agent.execution.internal.RunRecoveryScanner;
 import io.github.kongweiguang.ja.agent.execution.internal.SegmentLease;
 import io.github.kongweiguang.ja.agent.execution.internal.StoredRunResultResolver;
+import io.github.kongweiguang.ja.agent.execution.internal.ToolBatchExecutor;
+import io.github.kongweiguang.ja.agent.execution.internal.ToolBatchPreflight;
 import io.github.kongweiguang.ja.agent.governance.CostEstimator;
 import io.github.kongweiguang.ja.agent.governance.CostPolicy;
 import io.github.kongweiguang.ja.agent.governance.ExecutionAdmissionController;
@@ -47,11 +51,14 @@ import io.github.kongweiguang.ja.agent.governance.PendingQueuePolicy;
 import io.github.kongweiguang.ja.agent.governance.RunAccounting;
 import io.github.kongweiguang.ja.agent.governance.RunBudget;
 import io.github.kongweiguang.ja.agent.internal.PendingMessageQueue;
+import io.github.kongweiguang.ja.agent.internal.QueueDrainMode;
 import io.github.kongweiguang.ja.agent.internal.SessionLifecycle;
 import io.github.kongweiguang.ja.agent.middleware.AgentMiddleware;
 import io.github.kongweiguang.ja.agent.output.OutputContract;
 import io.github.kongweiguang.ja.agent.output.OutputStrategyMode;
+import io.github.kongweiguang.ja.agent.output.StructuredOutputCoordinator;
 import io.github.kongweiguang.ja.agent.output.ToolFallbackStrategy;
+import io.github.kongweiguang.ja.agent.profile.RequestPlanner;
 import io.github.kongweiguang.ja.agent.profile.RunFingerprints;
 import io.github.kongweiguang.ja.agent.profile.RunProfile;
 import io.github.kongweiguang.ja.agent.profile.RunProfileSnapshot;
@@ -106,27 +113,32 @@ import io.github.kongweiguang.ja.agent.suspension.SuspensionSubmission;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
+import io.github.kongweiguang.ja.agent.tool.ToolCatalog;
 import io.github.kongweiguang.ja.agent.tool.ToolFlags;
 import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
 import io.github.kongweiguang.ja.agent.tool.ToolOutputProjector;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
 import io.github.kongweiguang.ja.agent.tool.internal.NetworkntJsonSchemaValidator;
+import io.github.kongweiguang.ja.agent.trace.ExecutionTraceBridge;
 import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
 import io.github.kongweiguang.ja.agent.trace.TraceContext;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
+import io.github.kongweiguang.ja.ai.media.AttachmentPolicy;
 import io.github.kongweiguang.ja.ai.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.model.CompletionRequest;
 import io.github.kongweiguang.ja.ai.model.ModelApi;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
+import io.github.kongweiguang.ja.ai.model.ModelRouteSupport;
 import io.github.kongweiguang.ja.ai.model.StopReason;
 import io.github.kongweiguang.ja.ai.model.TextContent;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.model.ToolDefinition;
 import io.github.kongweiguang.ja.ai.model.ToolResultMessage;
 import io.github.kongweiguang.ja.ai.provider.MockModelProvider;
+import io.github.kongweiguang.ja.ai.spi.FallbackModelRouter;
 import io.github.kongweiguang.ja.ai.spi.ModelProvider;
 import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.stream.DefaultEventStream;
@@ -5620,6 +5632,489 @@ class RuntimeLifecycleHardeningTest {
             assertEquals("ORD-B", s3.terminalResultJson().getString("orderId"));
             assertEquals(2500, s3.terminalResultJson().getInt("totalCents"));
         }
+    }
+
+    @Test
+    void runtimeSettingsAssignsDefaultCredentialsOnlyForOfficialOrigins() {
+        // Custom origins without an explicit API key must never inherit vendor env credentials.
+        assertSettingsCredential(ModelApi.OPENAI_COMPLETIONS, "https://proxy.example.com/v1", null, null);
+        assertSettingsCredential(ModelApi.OPENAI_COMPLETIONS, "http://api.openai.com/v1", null, null);
+        assertSettingsCredential(ModelApi.OPENAI_COMPLETIONS, "https://user@api.openai.com/v1", null, null);
+        assertSettingsCredential(
+                ModelApi.OPENAI_COMPLETIONS,
+                "https://api.openai.com/v1",
+                null,
+                ModelRouteSupport.OPENAI_CREDENTIAL_ID);
+        assertSettingsCredential(
+                ModelApi.OPENAI_COMPLETIONS,
+                "https://proxy.example.com/v1",
+                "sk-custom",
+                "JA_SETTINGS_API_KEY");
+        assertSettingsCredential(
+                ModelApi.OPENAI_COMPLETIONS,
+                null,
+                null,
+                ModelRouteSupport.OPENAI_CREDENTIAL_ID);
+
+        assertSettingsCredential(ModelApi.OPENAI_RESPONSES, "https://proxy.example.com/v1/responses", null, null);
+        assertSettingsCredential(
+                ModelApi.OPENAI_RESPONSES,
+                "https://api.openai.com/v1/responses",
+                null,
+                ModelRouteSupport.OPENAI_CREDENTIAL_ID);
+
+        assertSettingsCredential(ModelApi.ANTHROPIC_MESSAGES, "https://proxy.example.com/v1/messages", null, null);
+        assertSettingsCredential(
+                ModelApi.ANTHROPIC_MESSAGES,
+                "https://api.anthropic.com/v1/messages",
+                null,
+                ModelRouteSupport.ANTHROPIC_CREDENTIAL_ID);
+
+        ModelRef customGemini = resolveModelFromSettings(
+                ModelApi.GOOGLE_GEMINI, "gemini-2.5-flash", "https://proxy.example.com/v1beta", null);
+        assertNull(customGemini.credentialId());
+        assertEquals(
+                "https://proxy.example.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+                customGemini.endpoint().toString());
+        assertSettingsCredential(
+                ModelApi.GOOGLE_GEMINI,
+                "https://generativelanguage.googleapis.com/v1beta",
+                null,
+                ModelRouteSupport.GEMINI_CREDENTIAL_ID);
+        assertSettingsCredential(
+                ModelApi.GOOGLE_GEMINI,
+                null,
+                null,
+                ModelRouteSupport.GEMINI_CREDENTIAL_ID);
+
+        RuntimeSettings conflictingGemini = RuntimeSettings.builder()
+                .apiProtocol(ModelApi.GOOGLE_GEMINI)
+                .model("gemini-2.5-flash")
+                .baseUrl("https://proxy.example.com/v1beta/models/other-model:streamGenerateContent")
+                .build();
+        JaException conflict = assertThrows(
+                JaException.class,
+                () -> AgentRuntime.builder().settings(conflictingGemini).autoRecovery(false).build());
+        assertEquals(JaErrorCode.INVALID_ARGUMENT, conflict.errorCode());
+    }
+
+    @Test
+    void runEngineRejectsCheckpointAndLiveMergeExceedingPendingQueuePolicy() {
+        Clock clock = Clock.fixed(T0, ZoneOffset.UTC);
+        InMemoryAgentStore store = new InMemoryAgentStore(clock);
+        PendingQueuePolicy queuePolicy = new PendingQueuePolicy(2, 1024L);
+        ModelRef model = ModelRef.mock("m-queue-bounds");
+        RunProfile profile = RunProfile.builder("queue-bounds", model).build();
+        ProviderRegistry registry = new ProviderRegistry().register(new ScriptedMockProvider());
+        DefaultTokenEstimator estimator = new DefaultTokenEstimator();
+        ContextManager contextManager = new ContextManager(estimator);
+        ContextPolicy contextPolicy = ContextPolicy.defaults();
+        RequestPlanner planner = new RequestPlanner(
+                registry,
+                AttachmentPolicy.withDefaults(),
+                estimator,
+                contextManager,
+                contextPolicy,
+                null,
+                null,
+                List.of(),
+                List.of(),
+                FallbackModelRouter.defaults(),
+                null,
+                null);
+        RunEngine engine = new RunEngine(
+                new RunEngine.Dependencies(
+                        store,
+                        store,
+                        store,
+                        registry,
+                        FallbackModelRouter.defaults(),
+                        planner,
+                        contextManager,
+                        (tree, policy, req, fixed, current, src, cancel) ->
+                                CompactionOutcome.skipped("not needed", Usage.ZERO, Duration.ZERO),
+                        contextPolicy,
+                        new ToolBatchPreflight(new NetworkntJsonSchemaValidator(), List.of(), List.of()),
+                        new ToolBatchExecutor(),
+                        new StructuredOutputCoordinator(),
+                        List.of(),
+                        ApprovalPolicy.defaults(),
+                        CostEstimator.none(),
+                        new ExecutionAdmissionController(ExecutionAdmissionPolicy.defaults()),
+                        ExecutionTraceBridge.noop(),
+                        clock,
+                        Duration.ofMinutes(5L),
+                        8,
+                        QueueDrainMode.ONE_AT_A_TIME,
+                        QueueDrainMode.ONE_AT_A_TIME,
+                        queuePolicy),
+                null,
+                OperationalMetrics.noop());
+
+        // Case A: checkpoint holds 2 steering items and live steer adds 1 during FINALIZE_TURN merge.
+        SessionKey mergeKey = new SessionKey("t1", "u1", "s-queue-merge");
+        SessionSnapshot mergeSnap = store.create(mergeKey, "merge", Map.of());
+        RunKey mergeRunKey = RunKey.of(mergeKey, "r-queue-merge");
+        RunProfileSnapshot profileSnap = RunProfileSnapshot.fromProfile(
+                profile, "1.0", RunFingerprints.profile(profile), mergeKey, null, null);
+        ExecutionFence mergeFence = new ExecutionFence("owner-a", 1L, T0.plus(Duration.ofMinutes(5)));
+        StoredRun mergeRun = new StoredRun(
+                mergeRunKey,
+                RunState.RUNNING,
+                ExecutionPhase.FINALIZE_TURN,
+                0L,
+                mergeFence,
+                null,
+                null,
+                profileSnap,
+                RunAccounting.ZERO,
+                null,
+                null,
+                null,
+                null,
+                0,
+                null,
+                null,
+                null,
+                T0,
+                T0,
+                null);
+        RunCheckpoint mergeCheckpoint = new RunCheckpoint(
+                mergeRunKey,
+                0L,
+                ExecutionPhase.FINALIZE_TURN,
+                0,
+                mergeSnap.tipEntryId(),
+                null,
+                null,
+                profileSnap,
+                TurnSnapshot.initial(0),
+                RunAccounting.ZERO,
+                OutputProgress.none(),
+                new PendingQueues(
+                        List.of(UserMessage.text("one"), UserMessage.text("two")),
+                        List.of()));
+        store.start(new StartRunCommand(
+                mergeKey,
+                mergeSnap.version(),
+                mergeSnap.tipEntryId(),
+                EntryBatch.of(List.of()),
+                mergeRun,
+                mergeCheckpoint,
+                "op-queue-merge",
+                "fp-queue-merge",
+                mergeFence,
+                List.of()));
+        AtomicReference<AgentResult<?>> mergeResult = new AtomicReference<>();
+        AtomicBoolean liveDrained = new AtomicBoolean();
+        engine.advance(
+                queueTestHandle(
+                        mergeRunKey,
+                        mergeResult,
+                        () -> liveDrained.compareAndSet(false, true)
+                                ? List.of(UserMessage.text("three"))
+                                : List.of()),
+                mergeFence);
+        StoredRun finishedMerge = store.findRun(mergeRunKey).orElseThrow();
+        assertEquals(RunState.FAILED, finishedMerge.state());
+        assertEquals(JaErrorCode.EXECUTION_REJECTED.code(), finishedMerge.errorCode());
+        assertNotNull(mergeResult.get());
+        assertEquals(RunState.FAILED, mergeResult.get().state());
+
+        // Case B: checkpoint restoration alone exceeds maxItems -> rejected cleanly before turn work.
+        SessionKey restoreKey = new SessionKey("t1", "u1", "s-queue-restore");
+        SessionSnapshot restoreSnap = store.create(restoreKey, "restore", Map.of());
+        RunKey restoreRunKey = RunKey.of(restoreKey, "r-queue-restore");
+        RunProfileSnapshot restoreProfileSnap = RunProfileSnapshot.fromProfile(
+                profile, "1.0", RunFingerprints.profile(profile), restoreKey, null, null);
+        ExecutionFence restoreFence = new ExecutionFence("owner-a", 1L, T0.plus(Duration.ofMinutes(5)));
+        StoredRun restoreRun = new StoredRun(
+                restoreRunKey,
+                RunState.RUNNING,
+                ExecutionPhase.PREPARE_TURN,
+                0L,
+                restoreFence,
+                null,
+                null,
+                restoreProfileSnap,
+                RunAccounting.ZERO,
+                null,
+                null,
+                null,
+                null,
+                0,
+                null,
+                null,
+                null,
+                T0,
+                T0,
+                null);
+        RunCheckpoint restoreCheckpoint = new RunCheckpoint(
+                restoreRunKey,
+                0L,
+                ExecutionPhase.PREPARE_TURN,
+                0,
+                restoreSnap.tipEntryId(),
+                null,
+                null,
+                restoreProfileSnap,
+                TurnSnapshot.initial(0),
+                RunAccounting.ZERO,
+                OutputProgress.none(),
+                new PendingQueues(
+                        List.of(
+                                UserMessage.text("one"),
+                                UserMessage.text("two"),
+                                UserMessage.text("three")),
+                        List.of()));
+        store.start(new StartRunCommand(
+                restoreKey,
+                restoreSnap.version(),
+                restoreSnap.tipEntryId(),
+                EntryBatch.of(List.of()),
+                restoreRun,
+                restoreCheckpoint,
+                "op-queue-restore",
+                "fp-queue-restore",
+                restoreFence,
+                List.of()));
+        AtomicReference<AgentResult<?>> restoreResult = new AtomicReference<>();
+        engine.advance(queueTestHandle(restoreRunKey, restoreResult, List::of), restoreFence);
+        StoredRun finishedRestore = store.findRun(restoreRunKey).orElseThrow();
+        assertEquals(RunState.FAILED, finishedRestore.state());
+        assertEquals(JaErrorCode.EXECUTION_REJECTED.code(), finishedRestore.errorCode());
+        assertNotNull(restoreResult.get());
+        assertEquals(RunState.FAILED, restoreResult.get().state());
+    }
+
+    @Test
+    void compactionReplayWaitRecomputesRemainingDeadlineAndReturnsTerminalImmediately()
+            throws Exception {
+        ModelRef mainModel = ModelRef.mock("m-replay-dl-main");
+        ModelRef summaryModel = ModelRef.mock("m-replay-dl-sum");
+        ContextPolicy policy = new ContextPolicy(
+                new ContextBudget(2_000, 200, 0.80, 1),
+                true, 100, 100, 0.55, 100, 128, 4, true, true, 1);
+        InMemoryAgentStore sharedStore = new InMemoryAgentStore(Clock.fixed(T0, ZoneOffset.UTC));
+        SessionKey sk = new SessionKey("t1", "u1", "s-replay-deadline");
+        seedCompactionHistory(sharedStore, sk);
+
+        CountDownLatch summaryEntered = new CountDownLatch(1);
+        CountDownLatch releaseSummary = new CountDownLatch(1);
+        ModelProvider gatedSummary = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                summaryEntered.countDown();
+                try {
+                    assertTrue(releaseSummary.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                return new MockModelProvider()
+                        .enqueueText("Much longer summary than removed messages. ".repeat(40))
+                        .enqueueUsage(new Usage(90L, 60L, 0L, 0L, 0L, 150L))
+                        .stream(request, cancellation, sink);
+            }
+        };
+
+        CompactionRequest req = new CompactionRequest(
+                CompactionTrigger.MANUAL, null, "op-replay-deadline");
+        AtomicReference<Instant> clockNow = new AtomicReference<>(T0);
+        AtomicBoolean advanceOnFindOperation = new AtomicBoolean();
+        AgentStore wrappedStore = (AgentStore) Proxy.newProxyInstance(
+                AgentStore.class.getClassLoader(),
+                new Class<?>[] { AgentStore.class },
+                (proxy, method, args) -> {
+                    try {
+                        Object result = method.invoke(sharedStore, args);
+                        if ("findOperation".equals(method.getName())
+                                && advanceOnFindOperation.getAndSet(false)) {
+                            // Simulate time spent before entering resolveReplayedManualCompaction.
+                            clockNow.set(T0.plusMillis(200));
+                        }
+                        return result;
+                    } catch (InvocationTargetException ex) {
+                        throw ex.getTargetException();
+                    }
+                });
+
+        RunProfile replayProfile = RunProfile.builder("replay-dl", mainModel)
+                .defaultBudget(RunBudget.builder().deadline(T0.plusMillis(120)).build())
+                .build();
+        try (AgentRuntime rt1 = AgentRuntime.builder()
+                .model(mainModel)
+                .providerRegistry(new ProviderRegistry().register(new ScriptedMockProvider()))
+                .store(sharedStore)
+                .compaction(policy, new DefaultCompactionStrategy(
+                        new DefaultTokenEstimator(),
+                        new ModelSummaryGenerator(gatedSummary, summaryModel, ThinkingLevel.OFF)))
+                .clock(Clock.fixed(T0, ZoneOffset.UTC))
+                .autoRecovery(false)
+                .build();
+                AgentRuntime rt2 = AgentRuntime.builder()
+                        .model(mainModel)
+                        .profile(replayProfile)
+                        .defaultProfile(replayProfile.id())
+                        .providerRegistry(new ProviderRegistry().register(new ScriptedMockProvider()))
+                        .store(wrappedStore)
+                        .compaction(policy, new DefaultCompactionStrategy(
+                                new DefaultTokenEstimator(),
+                                new ModelSummaryGenerator(
+                                        new ScriptedMockProvider(), summaryModel, ThinkingLevel.OFF)))
+                        .clock(mutableClock(clockNow))
+                        .autoRecovery(false)
+                        .build()) {
+            CompletableFuture<CompactionOutcome> firstFuture = CompletableFuture.supplyAsync(
+                    () -> rt1.getSession(sk).compact(req));
+            assertTrue(summaryEntered.await(5, TimeUnit.SECONDS));
+
+            // Non-terminal replay with remaining budget exhausted during lookup fails fast.
+            advanceOnFindOperation.set(true);
+            long waitStartNanos = System.nanoTime();
+            JaException unknown = assertThrows(
+                    JaException.class, () -> rt2.getSession(sk).compact(req));
+            long waitElapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - waitStartNanos);
+            assertEquals(JaErrorCode.RUN_ADMISSION_OUTCOME_UNKNOWN, unknown.errorCode());
+            assertTrue(waitElapsedMillis < 1_000L, "replay wait took " + waitElapsedMillis + "ms");
+
+            // Once terminal, replay returns immediately even when absoluteDeadline has already passed.
+            releaseSummary.countDown();
+            CompactionOutcome first = firstFuture.get(5, TimeUnit.SECONDS);
+            assertEquals(CompactionStatus.SKIPPED, first.status());
+            clockNow.set(T0.plusSeconds(60));
+            CompactionOutcome replay = rt2.getSession(sk).compact(req);
+            assertEquals(CompactionStatus.SKIPPED, replay.status());
+        } finally {
+            releaseSummary.countDown();
+        }
+    }
+
+    @Test
+    void compactionAdmissionWaitHonorsTighterCallerDeadline() {
+        ModelRef mainModel = ModelRef.mock("m-admit-dl-main");
+        ContextPolicy policy = new ContextPolicy(
+                new ContextBudget(2_000, 200, 0.80, 1),
+                true, 100, 100, 0.55, 100, 128, 4, true, true, 1);
+        InMemoryAgentStore store = new InMemoryAgentStore(Clock.fixed(T0, ZoneOffset.UTC));
+        SessionKey sk = new SessionKey("t1", "u1", "s-admit-deadline");
+        seedCompactionHistory(store, sk);
+        AtomicInteger rejectedAdmissionWaits = new AtomicInteger();
+        OperationalMetrics metrics = new OperationalMetrics() {
+            @Override
+            public void recordAdmissionWait(Duration waitDuration, boolean admitted) {
+                if (!admitted) {
+                    rejectedAdmissionWaits.incrementAndGet();
+                }
+            }
+        };
+        RunProfile profile = RunProfile.builder("admit-dl", mainModel)
+                .defaultBudget(RunBudget.builder().maxActiveDuration(Duration.ofMillis(120)).build())
+                .build();
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .model(mainModel)
+                .profile(profile)
+                .defaultProfile(profile.id())
+                .providerRegistry(new ProviderRegistry().register(new ScriptedMockProvider()))
+                .store(store)
+                .compaction(policy, new DefaultCompactionStrategy(
+                        new DefaultTokenEstimator(),
+                        new ModelSummaryGenerator(
+                                new ScriptedMockProvider(), mainModel, ThinkingLevel.OFF)))
+                .admissionPolicy(new ExecutionAdmissionPolicy(1, 1, 2, 2, Duration.ofSeconds(10)))
+                .operationalMetrics(metrics)
+                .autoRecovery(false)
+                .build();
+                ExecutionAdmissionController.AdmissionPermit heldPermit =
+                        runtime.admissionController().acquireRun("other-tenant", null)) {
+            AgentSession session = runtime.getSession(sk);
+            long startNanos = System.nanoTime();
+            JaException exceeded = assertThrows(
+                    JaException.class, () -> session.compact(CompactionRequest.manual()));
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            assertEquals(JaErrorCode.BUDGET_EXCEEDED, exceeded.errorCode());
+            assertTrue(elapsedMillis < 2_000L, "admission wait took " + elapsedMillis + "ms");
+            assertEquals(1, rejectedAdmissionWaits.get());
+        }
+    }
+
+    private static void assertSettingsCredential(
+            String apiProtocol, String baseUrl, String apiKey, String expectedCredentialId) {
+        ModelRef resolved = resolveModelFromSettings(apiProtocol, "test-model", baseUrl, apiKey);
+        assertEquals(expectedCredentialId, resolved.credentialId());
+    }
+
+    private static ModelRef resolveModelFromSettings(
+            String apiProtocol, String model, String baseUrl, String apiKey) {
+        RuntimeSettings settings = RuntimeSettings.builder()
+                .apiProtocol(apiProtocol)
+                .model(model)
+                .baseUrl(baseUrl)
+                .apiKey(apiKey)
+                .build();
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .settings(settings)
+                .autoRecovery(false)
+                .build()) {
+            return runtime.model();
+        }
+    }
+
+    private static RunEngine.RunHandle queueTestHandle(
+            RunKey runKey,
+            AtomicReference<AgentResult<?>> terminal,
+            java.util.function.Supplier<List<UserMessage>> steeringSupplier) {
+        return new RunEngine.RunHandle() {
+            @Override
+            public RunKey runKey() {
+                return runKey;
+            }
+
+            @Override
+            public CancellationToken cancellation() {
+                return CancellationToken.none();
+            }
+
+            @Override
+            public void transitionState(RunState target) {
+                // Ignored in focused queue-bounds unit test.
+            }
+
+            @Override
+            public void emit(AgentEvent event) {
+                // Ignored in focused queue-bounds unit test.
+            }
+
+            @Override
+            public void complete(AgentResult<?> result) {
+                terminal.set(result);
+            }
+
+            @Override
+            public List<UserMessage> drainSteering(QueueDrainMode mode) {
+                return steeringSupplier.get();
+            }
+
+            @Override
+            public List<UserMessage> drainFollowUp(QueueDrainMode mode) {
+                return List.of();
+            }
+
+            @Override
+            public OutputContract<?> outputContract() {
+                return null;
+            }
+
+            @Override
+            public ToolCatalog currentToolCatalog() {
+                return new ToolCatalog();
+            }
+        };
     }
 
     private static Clock mutableClock(AtomicReference<Instant> nowRef) {

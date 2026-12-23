@@ -414,4 +414,132 @@ class OkHttpTransportTest {
             shared.connectionPool().evictAll();
         }
     }
+
+    /**
+     * Verifies P1-02: a 503 response with {@code Retry-After: 0} triggers exactly one HTTP POST
+     * inside a single transport call (no silent replay by OkHttp's RetryAndFollowUpInterceptor).
+     */
+    @Test
+    void post503WithZeroRetryAfterIsNotReplayedInternally() {
+        server.enqueue(new MockResponse()
+                .setResponseCode(503)
+                .setHeader("Retry-After", "0")
+                .setBody("unavailable"));
+        server.enqueue(new MockResponse()
+                .setResponseCode(200)
+                .setBody("{\"ok\":true}"));
+
+        JaException error = assertThrows(JaException.class, () -> transport.execute(
+                HttpRequestSpec.post(
+                        URI.create(server.url("/v1/chat/completions").toString()),
+                        Map.of("Content-Type", "application/json"),
+                        "{\"messages\":[]}"),
+                CancellationToken.none()));
+
+        assertEquals(503, error.httpStatus());
+        assertTrue(error.retryable());
+        assertEquals(1, server.getRequestCount());
+    }
+
+    /**
+     * Verifies P1-02: streaming SSE POSTs also use one-shot bodies so OkHttp does not replay on
+     * {@code 503} with {@code Retry-After: 0}.
+     */
+    @Test
+    void streamSsePost503WithZeroRetryAfterIsNotReplayedInternally() {
+        server.enqueue(new MockResponse()
+                .setResponseCode(503)
+                .setHeader("Retry-After", "0")
+                .setBody("unavailable"));
+        server.enqueue(new MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody("data: should-not-run\n\n"));
+
+        JaException error = assertThrows(JaException.class, () -> transport.streamSse(
+                HttpRequestSpec.post(
+                        URI.create(server.url("/v1/responses").toString()),
+                        Map.of("Content-Type", "application/json"),
+                        "{\"input\":\"hi\"}"),
+                event -> {
+                },
+                CancellationToken.none()));
+
+        assertEquals(503, error.httpStatus());
+        assertTrue(error.retryable());
+        assertEquals(1, server.getRequestCount());
+    }
+
+    /**
+     * Verifies P1-02: framework-owned clients do not follow 302 redirects, surfacing 302 directly
+     * while leaving the redirect target untouched.
+     */
+    @Test
+    void doesNotFollowRedirectsOnFrameworkOwnedClient() {
+        AtomicInteger targetHits = new AtomicInteger();
+        server.setDispatcher(new Dispatcher() {
+            @Override
+            public MockResponse dispatch(RecordedRequest request) {
+                if ("/start".equals(request.getPath())) {
+                    return new MockResponse()
+                            .setResponseCode(302)
+                            .setHeader("Location", server.url("/target").toString())
+                            .setBody("redirect");
+                }
+                if ("/target".equals(request.getPath())) {
+                    targetHits.incrementAndGet();
+                    return new MockResponse().setResponseCode(200).setBody("ok");
+                }
+                return new MockResponse().setResponseCode(404);
+            }
+        });
+
+        JaException error = assertThrows(JaException.class, () -> transport.execute(
+                HttpRequestSpec.post(
+                        URI.create(server.url("/start").toString()),
+                        Map.of("Authorization", "Bearer test-only"),
+                        "{\"prompt\":\"hi\"}"),
+                CancellationToken.none()));
+
+        assertEquals(302, error.httpStatus());
+        assertFalse(error.retryable());
+        assertEquals(1, server.getRequestCount());
+        assertEquals(0, targetHits.get());
+    }
+
+    /**
+     * Verifies P1-02: caller-supplied {@link OkHttpClient} instances retain their redirect policy
+     * when wrapped by {@link OkHttpTransport}.
+     */
+    @Test
+    void preservesCallerOwnedClientRedirectPolicy() {
+        AtomicInteger targetHits = new AtomicInteger();
+        server.setDispatcher(new Dispatcher() {
+            @Override
+            public MockResponse dispatch(RecordedRequest request) {
+                if ("/start".equals(request.getPath())) {
+                    return new MockResponse()
+                            .setResponseCode(302)
+                            .setHeader("Location", server.url("/target").toString());
+                }
+                if ("/target".equals(request.getPath())) {
+                    targetHits.incrementAndGet();
+                    return new MockResponse().setResponseCode(200).setBody("followed");
+                }
+                return new MockResponse().setResponseCode(404);
+            }
+        });
+        OkHttpClient callerClient = new OkHttpClient.Builder().followRedirects(true).build();
+        try (OkHttpTransport wrapper = new OkHttpTransport(callerClient)) {
+            var response = wrapper.execute(
+                    new HttpRequestSpec(URI.create(server.url("/start").toString()), "GET", Map.of(), null),
+                    CancellationToken.none());
+            assertEquals(200, response.statusCode());
+            assertEquals("followed", response.body());
+            assertEquals(1, targetHits.get());
+        } finally {
+            callerClient.dispatcher().executorService().shutdown();
+            callerClient.connectionPool().evictAll();
+        }
+    }
 }

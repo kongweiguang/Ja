@@ -6,6 +6,8 @@ import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
 import io.github.kongweiguang.ja.agent.governance.BudgetTracker;
 import io.github.kongweiguang.ja.agent.governance.ExecutionAdmissionController;
 import io.github.kongweiguang.ja.agent.governance.LoopGuardEngine;
+import io.github.kongweiguang.ja.agent.governance.PendingQueuePolicy;
+import io.github.kongweiguang.ja.agent.internal.PendingMessageQueue;
 import io.github.kongweiguang.ja.agent.output.StructuredOutputCoordinator;
 import io.github.kongweiguang.ja.agent.output.StructuredOutputJson;
 import io.github.kongweiguang.ja.agent.output.StructuredOutputValidator;
@@ -250,7 +252,58 @@ public final class RunEngine {
             Duration leaseDuration,
             int maxTurns,
             QueueDrainMode steeringMode,
-            QueueDrainMode followUpMode) {
+            QueueDrainMode followUpMode,
+            PendingQueuePolicy pendingQueuePolicy) {
+        /** Backward-compatible constructor defaulting queue bounds to {@link PendingQueuePolicy#defaults()}. */
+        public Dependencies(
+                SessionStore sessionStore,
+                RunExecutionStore runExecutionStore,
+                SuspensionStore suspensionStore,
+                ProviderRegistry providerRegistry,
+                ModelRouter modelRouter,
+                RequestPlanner requestPlanner,
+                ContextManager contextManager,
+                CompactionStrategy compactionStrategy,
+                ContextPolicy contextPolicy,
+                ToolBatchPreflight toolBatchPreflight,
+                ToolBatchExecutor toolBatchExecutor,
+                StructuredOutputCoordinator structuredOutputCoordinator,
+                List<AgentMiddleware> middlewares,
+                ApprovalPolicy approvalPolicy,
+                CostEstimator costEstimator,
+                ExecutionAdmissionController admissionController,
+                ExecutionTraceBridge traceBridge,
+                Clock clock,
+                Duration leaseDuration,
+                int maxTurns,
+                QueueDrainMode steeringMode,
+                QueueDrainMode followUpMode) {
+            this(
+                    sessionStore,
+                    runExecutionStore,
+                    suspensionStore,
+                    providerRegistry,
+                    modelRouter,
+                    requestPlanner,
+                    contextManager,
+                    compactionStrategy,
+                    contextPolicy,
+                    toolBatchPreflight,
+                    toolBatchExecutor,
+                    structuredOutputCoordinator,
+                    middlewares,
+                    approvalPolicy,
+                    costEstimator,
+                    admissionController,
+                    traceBridge,
+                    clock,
+                    leaseDuration,
+                    maxTurns,
+                    steeringMode,
+                    followUpMode,
+                    PendingQueuePolicy.defaults());
+        }
+
         /** Validates required collaborators, fills safe defaults, and freezes middleware order. */
         public Dependencies {
             Objects.requireNonNull(sessionStore, "sessionStore");
@@ -280,6 +333,9 @@ public final class RunEngine {
             }
             Objects.requireNonNull(steeringMode, "steeringMode");
             Objects.requireNonNull(followUpMode, "followUpMode");
+            pendingQueuePolicy = pendingQueuePolicy == null
+                    ? PendingQueuePolicy.defaults()
+                    : pendingQueuePolicy;
         }
     }
 
@@ -646,6 +702,11 @@ public final class RunEngine {
     /** Loops across orthogonal execution phases until terminal completion, block, or fence loss. */
     private void driveLoop(SegmentState segment) {
         try {
+            PendingQueues restoredQueues = segment.checkpoint.queues();
+            PendingMessageQueue.validate(
+                    deps.pendingQueuePolicy(), restoredQueues.steering(), "Restored steering queue");
+            PendingMessageQueue.validate(
+                    deps.pendingQueuePolicy(), restoredQueues.followUp(), "Restored follow-up queue");
             while (!segment.finished && !segment.lease.isFenceLost()) {
                 ExecutionPhase phase = segment.checkpoint.phase();
                 switch (phase) {
@@ -1401,6 +1462,8 @@ public final class RunEngine {
         List<UserMessage> mergedSteering = new ArrayList<>(currentQueues.steering());
         mergedSteering.addAll(segment.handle.drainSteering(deps.steeringMode()));
         mergedSteering.addAll(steeringAdditions);
+        PendingMessageQueue.validate(
+                deps.pendingQueuePolicy(), mergedSteering, "Merged steering queue");
 
         boolean innerToolContinuation = !toolResults.isEmpty()
                 && !syntheticOutputTurn
@@ -1419,6 +1482,8 @@ public final class RunEngine {
 
         List<UserMessage> mergedFollowUp = new ArrayList<>(currentQueues.followUp());
         mergedFollowUp.addAll(segment.handle.drainFollowUp(deps.followUpMode()));
+        PendingMessageQueue.validate(
+                deps.pendingQueuePolicy(), mergedFollowUp, "Merged follow-up queue");
         if (!mergedFollowUp.isEmpty()) {
             PendingQueues nextQueues = new PendingQueues(List.of(), mergedFollowUp);
             advanceToNextTurn(segment, turnIndex + 1, nextOutputProgress, nextQueues, accounting);
@@ -1596,6 +1661,8 @@ public final class RunEngine {
         PendingQueues queues = segment.checkpoint.queues();
         List<UserMessage> steering = new ArrayList<>(queues.steering());
         steering.addAll(segment.handle.drainSteering(deps.steeringMode()));
+        PendingMessageQueue.validate(
+                deps.pendingQueuePolicy(), steering, "Merged steering queue");
         if (!steering.isEmpty()) {
             segment.pendingTurnMessages = steering;
             segment.consumingFollowUp = false;

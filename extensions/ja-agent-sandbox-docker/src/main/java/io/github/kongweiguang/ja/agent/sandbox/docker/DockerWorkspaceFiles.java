@@ -5,6 +5,7 @@ import io.github.kongweiguang.ja.agent.tool.ToolOutcomeUnknownException;
 import io.github.kongweiguang.ja.agent.workspace.WorkspaceException;
 import io.github.kongweiguang.ja.agent.workspace.WorkspaceFiles;
 import io.github.kongweiguang.ja.agent.workspace.WorkspacePolicy;
+import io.github.kongweiguang.ja.agent.workspace.file.DirectoryListing;
 import io.github.kongweiguang.ja.agent.workspace.file.FileContent;
 import io.github.kongweiguang.ja.agent.workspace.file.FileInfo;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
@@ -53,28 +54,96 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
                     + "mtime=$(stat -c %Y -- \"$target\" 2>/dev/null || date -r \"$target\" +%s 2>/dev/null || echo 0)\n"
                     + "printf '%s\\t%s\\t%s\\n' \"$kind\" \"$size\" \"$mtime\"\n";
 
-    /** Fixed POSIX script: emits NUL-delimited {@code kind\tsize\tmtime\tname} entries. */
+    /**
+     * Fixed POSIX script: enumerates direct children via {@code find} without shell glob
+     * expansion, stops early once {@code max_scan} ({@code $4}) or {@code max_list} ({@code $3})
+     * would be exceeded, emits NUL-delimited {@code kind\tsize\tmtime\tname} records, and appends
+     * a {@code META\t<scanned>\t<truncated>} trailer.
+     *
+     * <p>Backslashes and newlines in filenames are escaped only across the internal producer pipe
+     * using POSIX parameter expansion so both Alpine BusyBox {@code ash} and Debian {@code dash}
+     * handle arbitrary filenames without {@code read -d ''} or temporary files (supporting
+     * read-only root filesystems).
+     */
     static final String LIST_SCRIPT =
             "set -eu\n"
                     + "dir=\"$1\"\n"
                     + "root=\"$2\"\n"
-                    + "limit=\"$3\"\n"
+                    + "max_list=\"$3\"\n"
+                    + "max_scan=\"$4\"\n"
                     + "if [ ! -e \"$dir\" ] && [ ! -L \"$dir\" ]; then exit 44; fi\n"
                     + "if [ ! -d \"$dir\" ]; then exit 46; fi\n"
                     + "real_dir=$(readlink -f -- \"$dir\" 2>/dev/null) || exit 45\n"
                     + "case \"$real_dir\" in \"$root\"|\"$root\"/*) ;; *) exit 45 ;; esac\n"
-                    + "count=0\n"
-                    + "for entry in \"$dir\"/* \"$dir\"/.[!.]* \"$dir\"/..?*; do\n"
-                    + "  if [ ! -e \"$entry\" ] && [ ! -L \"$entry\" ]; then continue; fi\n"
-                    + "  if [ \"$count\" -ge \"$limit\" ]; then break; fi\n"
-                    + "  real_entry=$(readlink -f -- \"$entry\" 2>/dev/null) || continue\n"
-                    + "  case \"$real_entry\" in \"$root\"|\"$root\"/*) ;; *) continue ;; esac\n"
-                    + "  name=${entry##*/}\n"
-                    + "  if [ -d \"$entry\" ]; then kind=D; size=0; else kind=F; size=$(wc -c < \"$entry\" | tr -d ' '); fi\n"
-                    + "  mtime=$(stat -c %Y -- \"$entry\" 2>/dev/null || date -r \"$entry\" +%s 2>/dev/null || echo 0)\n"
-                    + "  printf '%s\\t%s\\t%s\\t%s\\0' \"$kind\" \"$size\" \"$mtime\" \"$name\"\n"
-                    + "  count=$((count + 1))\n"
-                    + "done\n";
+                    + "nl='\n'\n"
+                    + "prefix=\"${real_dir%/}\"\n"
+                    + "find \"$prefix/.\" ! -name . -prune -exec sh -c '\n"
+                    + "  nl=\"\n\"\n"
+                    + "  for entry do\n"
+                    + "    case \"$entry\" in\n"
+                    + "      *\\\\*|*\"$nl\"*)\n"
+                    + "        rest=\"$entry\"; out=\"\"\n"
+                    + "        while :; do\n"
+                    + "          case \"$rest\" in\n"
+                    + "            *\\\\*) head=${rest%%\\\\*}; out=\"${out}${head}\\\\\"; rest=${rest#*\\\\} ;;\n"
+                    + "            *) out=\"${out}${rest}\"; break ;;\n"
+                    + "          esac\n"
+                    + "        done\n"
+                    + "        rest=\"$out\"; out=\"\"\n"
+                    + "        while :; do\n"
+                    + "          case \"$rest\" in\n"
+                    + "            *\"$nl\"*) head=${rest%%\"$nl\"*}; out=\"${out}${head}\\\\n\"; rest=${rest#*\"$nl\"} ;;\n"
+                    + "            *) out=\"${out}${rest}\"; break ;;\n"
+                    + "          esac\n"
+                    + "        done\n"
+                    + "        printf \"%s\\n\" \"$out\"\n"
+                    + "        ;;\n"
+                    + "      *)\n"
+                    + "        printf \"%s\\n\" \"$entry\"\n"
+                    + "        ;;\n"
+                    + "    esac\n"
+                    + "  done\n"
+                    + "' _ {} + | {\n"
+                    + "  scanned=0\n"
+                    + "  accepted=0\n"
+                    + "  truncated=0\n"
+                    + "  while IFS= read -r enc; do\n"
+                    + "    if [ \"$scanned\" -ge \"$max_scan\" ] || [ \"$accepted\" -ge \"$max_list\" ]; then\n"
+                    + "      truncated=1\n"
+                    + "      break\n"
+                    + "    fi\n"
+                    + "    scanned=$((scanned + 1))\n"
+                    + "    case \"$enc\" in\n"
+                    + "      *\\\\*)\n"
+                    + "        rest=\"$enc\"; entry=\"\"\n"
+                    + "        while :; do\n"
+                    + "          case \"$rest\" in\n"
+                    + "            *\\\\*)\n"
+                    + "              head=${rest%%\\\\*}\n"
+                    + "              tail=${rest#*\\\\}\n"
+                    + "              case \"$tail\" in\n"
+                    + "                n*) entry=\"${entry}${head}${nl}\"; rest=${tail#n} ;;\n"
+                    + "                \\\\*) entry=\"${entry}${head}\\\\\"; rest=${tail#\\\\} ;;\n"
+                    + "                *) entry=\"${entry}${head}\\\\${tail}\"; break ;;\n"
+                    + "              esac\n"
+                    + "              ;;\n"
+                    + "            *) entry=\"${entry}${rest}\"; break ;;\n"
+                    + "          esac\n"
+                    + "        done\n"
+                    + "        ;;\n"
+                    + "      *) entry=\"$enc\" ;;\n"
+                    + "    esac\n"
+                    + "    real_entry=$(readlink -f -- \"$entry\" 2>/dev/null) || continue\n"
+                    + "    case \"$real_entry\" in \"$root\"|\"$root\"/*) ;; *) continue ;; esac\n"
+                    + "    if [ ! -e \"$entry\" ]; then continue; fi\n"
+                    + "    name=${entry##*/}\n"
+                    + "    if [ -d \"$entry\" ]; then kind=D; size=0; else kind=F; size=$(wc -c < \"$entry\" | tr -d ' '); fi\n"
+                    + "    mtime=$(stat -c %Y -- \"$entry\" 2>/dev/null || date -r \"$entry\" +%s 2>/dev/null || echo 0)\n"
+                    + "    printf '%s\\t%s\\t%s\\t%s\\0' \"$kind\" \"$size\" \"$mtime\" \"$name\"\n"
+                    + "    accepted=$((accepted + 1))\n"
+                    + "  done\n"
+                    + "  printf 'META\\t%s\\t%s\\0' \"$scanned\" \"$truncated\"\n"
+                    + "}\n";
 
     /** Fixed POSIX script: verifies confinement and byte budget before streaming raw bytes. */
     static final String READ_SCRIPT =
@@ -163,6 +232,16 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
     /** Lists direct entries sorted deterministically by logical path up to {@code maxListEntries}. */
     @Override
     public List<FileInfo> list(String path, CancellationToken cancellation) {
+        return listWithMetadata(path, cancellation).entries();
+    }
+
+    /**
+     * Lists direct entries inside {@code path} along with explicit scan and truncation metadata,
+     * passing both {@link WorkspacePolicy#maxListEntries()} and
+     * {@link WorkspacePolicy#maxScannedEntries()} as positional arguments to {@link #LIST_SCRIPT}.
+     */
+    @Override
+    public DirectoryListing listWithMetadata(String path, CancellationToken cancellation) {
         CancellationToken token = safeToken(cancellation);
         token.throwIfCancelled();
         String logical = normalizeLogicalPath(path);
@@ -172,7 +251,8 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
                 LIST_SCRIPT,
                 target,
                 options.workspaceDir(),
-                Integer.toString(policy.maxListEntries()));
+                Integer.toString(policy.maxListEntries()),
+                Integer.toString(policy.maxScannedEntries()));
         DockerCliRunner.DockerCliResult result = runCli(
                 argv, new byte[0], policy.maxCommandOutputBytes(), token);
         if (result.exitCode() != 0) {
@@ -183,9 +263,7 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
                     "Docker workspace directory listing truncated for '" + displayPath(logical) + "'",
                     null);
         }
-        List<FileInfo> entries = parseListOutput(logical, result.stdoutUtf8(), policy.maxListEntries());
-        entries.sort(Comparator.comparing(FileInfo::path));
-        return List.copyOf(entries);
+        return parseListOutput(logical, result.stdoutUtf8(), policy.maxListEntries());
     }
 
     /** Reads a regular file enforcing {@code maxReadBytes} both inside the container and locally. */
@@ -503,26 +581,51 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
         }
     }
 
-    private static List<FileInfo> parseListOutput(String parentLogical, String output, int limit) {
-        List<FileInfo> entries = new ArrayList<>();
+    private static DirectoryListing parseListOutput(
+            String parentLogical, String output, int maxListEntries) {
         if (output.isEmpty()) {
-            return entries;
+            throw WorkspaceException.ioFailure(
+                    "Incomplete directory listing output from Docker container (missing metadata record)",
+                    null);
         }
         if (output.charAt(output.length() - 1) != '\0') {
             throw WorkspaceException.ioFailure(
                     "Incomplete directory listing output from Docker container (missing NUL terminator)",
                     null);
         }
+        List<FileInfo> entries = new ArrayList<>();
         String[] records = output.split("\0");
+        int rawEntries = 0;
+        boolean metaSeen = false;
+        int metaScanned = 0;
+        boolean metaTruncated = false;
+        boolean localTruncated = false;
         for (String record : records) {
             if (record.isEmpty()) {
                 continue;
             }
-            if (entries.size() >= limit) {
-                break;
+            if (metaSeen) {
+                throw WorkspaceException.ioFailure(
+                        "Unexpected record after metadata trailer in Docker directory listing", null);
+            }
+            if (record.startsWith("META\t")) {
+                String[] meta = record.split("\t", -1);
+                if (meta.length != 3) {
+                    throw WorkspaceException.ioFailure(
+                            "Malformed metadata record from Docker container", null);
+                }
+                metaScanned = parseNonNegativeInt(meta[1], "scannedEntries");
+                if ("1".equals(meta[2])) {
+                    metaTruncated = true;
+                } else if (!"0".equals(meta[2])) {
+                    throw WorkspaceException.ioFailure(
+                            "Invalid truncated flag in Docker metadata record: " + meta[2], null);
+                }
+                metaSeen = true;
+                continue;
             }
             String[] fields = record.split("\t", 4);
-            if (fields.length != 4) {
+            if (fields.length != 4 || (!"D".equals(fields[0]) && !"F".equals(fields[0]))) {
                 throw WorkspaceException.ioFailure(
                         "Malformed directory listing record from Docker container", null);
             }
@@ -533,10 +636,41 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
             if (name.isEmpty() || ".".equals(name) || "..".equals(name)) {
                 continue;
             }
+            rawEntries++;
+            if (entries.size() >= maxListEntries) {
+                localTruncated = true;
+                continue;
+            }
             String entryLogical = parentLogical.isEmpty() ? name : parentLogical + "/" + name;
             entries.add(new FileInfo(entryLogical, isDir, size, Instant.ofEpochSecond(mtimeEpoch)));
         }
-        return entries;
+        if (!metaSeen) {
+            throw WorkspaceException.ioFailure(
+                    "Incomplete directory listing output from Docker container (missing metadata record)",
+                    null);
+        }
+        if (metaScanned < rawEntries) {
+            throw WorkspaceException.ioFailure(
+                    "Inconsistent Docker directory listing metadata: scannedEntries="
+                            + metaScanned + " < entries=" + rawEntries,
+                    null);
+        }
+        entries.sort(Comparator.comparing(FileInfo::path));
+        return new DirectoryListing(entries, metaScanned, metaTruncated || localTruncated);
+    }
+
+    private static int parseNonNegativeInt(String raw, String fieldName) {
+        try {
+            long value = Long.parseLong(raw.trim());
+            if (value < 0L || value > Integer.MAX_VALUE) {
+                throw WorkspaceException.ioFailure(
+                        "Invalid " + fieldName + " from Docker container: " + raw, null);
+            }
+            return (int) value;
+        } catch (NumberFormatException error) {
+            throw WorkspaceException.ioFailure(
+                    "Invalid numeric " + fieldName + " from Docker container: " + raw, error);
+        }
     }
 
     private static FileInfo parseStatLine(String logical, String output) {

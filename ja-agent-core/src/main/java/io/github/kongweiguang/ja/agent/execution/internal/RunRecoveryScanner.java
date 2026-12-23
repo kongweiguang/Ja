@@ -228,7 +228,7 @@ public final class RunRecoveryScanner implements AutoCloseable {
                 Thread.ofVirtual().name("ja-recovery-scanner-", 0L).factory());
     }
 
-    /** Returns the number of recoverable candidate runs skipped during the most recent sweep. */
+    /** Returns the number of recovery candidates skipped during the most recent scan. */
     public int lastBacklogCount() {
         return lastBacklogCount.get();
     }
@@ -305,7 +305,7 @@ public final class RunRecoveryScanner implements AutoCloseable {
         lastBacklogCount.set(skipped);
         Duration elapsed = Duration.ofNanos(Math.max(0L, System.nanoTime() - startNanos));
         try {
-            operationalMetrics.recordRecoveryScan(scanned, claimed, elapsed);
+            operationalMetrics.recordRecoveryScan(scanned, claimed, skipped, elapsed);
         } catch (RuntimeException error) {
             LOGGER.debug("Operational metrics recovery scan hook failed: {}", safeMessage(error));
         }

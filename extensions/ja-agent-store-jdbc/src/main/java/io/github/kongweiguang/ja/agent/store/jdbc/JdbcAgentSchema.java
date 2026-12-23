@@ -169,8 +169,9 @@ public final class JdbcAgentSchema {
             varchar("owner_id", ACTOR_WIDTH, true),
             bigintWithDefault("generation", "0"),
             bigint("lease_until_ms", true),
-            // Nullable to support entryless accounting-only runs (for example, billable non-applied compactions).
-            varchar("first_entry_id", ENTRY_ID_WIDTH, true),
+            // Contractually nullable to support entryless accounting-only runs (e.g. billable
+            // non-applied manual compactions).
+            varcharRequiredNullable("first_entry_id", ENTRY_ID_WIDTH),
             varchar("final_entry_id", ENTRY_ID_WIDTH, true),
             varchar("parent_session_id", SESSION_ID_WIDTH, true),
             varchar("parent_run_id", RUN_ID_WIDTH, true),
@@ -642,7 +643,7 @@ public final class JdbcAgentSchema {
             TableRef tableRef = resolveTable(connection, dialect, spec.name());
             resolved.put(spec.name(), tableRef);
             Map<String, ColumnInfo> actualColumns = columns(connection, tableRef, spec.name());
-            verifyColumnsAndNullability(actualColumns, spec);
+            verifyColumnsAndNullability(actualColumns, spec, dialect);
             requirePrimaryKey(connection, tableRef, spec.name(), spec.primaryKey());
             for (UniqueSpec unique : spec.uniqueConstraints()) {
                 requireIndex(
@@ -779,7 +780,7 @@ public final class JdbcAgentSchema {
                 continue;
             }
             Map<String, ColumnInfo> actualColumns = columns(connection, existing, spec.name());
-            verifyColumnsAndNullability(actualColumns, spec);
+            verifyColumnsAndNullability(actualColumns, spec, dialect);
             requirePrimaryKey(connection, existing, spec.name(), spec.primaryKey());
         }
     }
@@ -815,9 +816,14 @@ public final class JdbcAgentSchema {
         execute(connection, idempotentSql);
     }
 
-    /** Verifies every declared column is present and enforces NOT NULL where specified. */
+    /**
+     * Verifies every declared column is present and enforces bidirectional nullability where
+     * declared: NOT NULL columns reject nullable definitions, while contractually nullable columns
+     * ({@code requireNullable}) reject NOT NULL definitions with a dialect-specific migration hint.
+     * Columns reporting {@link DatabaseMetaData#columnNullableUnknown} are never rejected.
+     */
     private static void verifyColumnsAndNullability(
-            Map<String, ColumnInfo> actual, TableSpec spec) {
+            Map<String, ColumnInfo> actual, TableSpec spec, JdbcDialect dialect) {
         for (ColumnSpec column : spec.columns()) {
             ColumnInfo info = actual.get(normalize(column.name()));
             if (info == null) {
@@ -831,7 +837,27 @@ public final class JdbcAgentSchema {
                                 + " must be NOT NULL",
                         null);
             }
+            if (column.requireNullable() && !info.nullable() && !info.nullabilityUnknown()) {
+                throw new SessionStorageException(
+                        "Invalid NOT NULL column on " + spec.name() + ": " + column.name()
+                                + " must be nullable; migrate with: "
+                                + nullableMigrationHint(spec.name(), column, dialect),
+                        null);
+            }
         }
+    }
+
+    /** Builds an actionable, dialect-specific ALTER statement to allow NULL on a column. */
+    private static String nullableMigrationHint(
+            String table, ColumnSpec column, JdbcDialect dialect) {
+        return switch (dialect) {
+            case POSTGRESQL, H2 ->
+                    "ALTER TABLE " + table + " ALTER COLUMN " + column.name() + " DROP NOT NULL";
+            case MYSQL ->
+                    "ALTER TABLE " + table + " MODIFY COLUMN " + column.name() + " "
+                            + column.sqlType(dialect, false) + " NULL";
+            default -> throw new IllegalStateException("Unexpected JDBC dialect: " + dialect);
+        };
     }
 
     /** Requires a large-JSON column to use a dialect-appropriate unbounded large-object type. */
@@ -1338,6 +1364,9 @@ public final class JdbcAgentSchema {
                 if (name == null) {
                     continue;
                 }
+                int nullability = rows.getInt("NULLABLE");
+                boolean nullabilityUnknown =
+                        rows.wasNull() || nullability == DatabaseMetaData.columnNullableUnknown;
                 columns.putIfAbsent(
                         normalize(name),
                         new ColumnInfo(
@@ -1345,7 +1374,9 @@ public final class JdbcAgentSchema {
                                 rows.getString("TYPE_NAME"),
                                 rows.getInt("DATA_TYPE"),
                                 rows.getLong("COLUMN_SIZE"),
-                                rows.getInt("NULLABLE") == DatabaseMetaData.columnNullable));
+                                !nullabilityUnknown
+                                        && nullability == DatabaseMetaData.columnNullable,
+                                nullabilityUnknown));
             }
         }
         if (columns.isEmpty()) {
@@ -1440,27 +1471,32 @@ public final class JdbcAgentSchema {
     }
 
     private static ColumnSpec varchar(String name, int width, boolean nullable) {
-        return new ColumnSpec(name, ColumnKind.VARCHAR, width, nullable, null);
+        return new ColumnSpec(name, ColumnKind.VARCHAR, width, nullable, false, null);
+    }
+
+    /** Declares a VARCHAR column that runtime writes contractually require to allow NULL. */
+    private static ColumnSpec varcharRequiredNullable(String name, int width) {
+        return new ColumnSpec(name, ColumnKind.VARCHAR, width, true, true, null);
     }
 
     private static ColumnSpec bigint(String name, boolean nullable) {
-        return new ColumnSpec(name, ColumnKind.BIGINT, 0, nullable, null);
+        return new ColumnSpec(name, ColumnKind.BIGINT, 0, nullable, false, null);
     }
 
     private static ColumnSpec bigintWithDefault(String name, String defaultValue) {
-        return new ColumnSpec(name, ColumnKind.BIGINT, 0, false, defaultValue);
+        return new ColumnSpec(name, ColumnKind.BIGINT, 0, false, false, defaultValue);
     }
 
     private static ColumnSpec integer(String name, boolean nullable) {
-        return new ColumnSpec(name, ColumnKind.INT, 0, nullable, null);
+        return new ColumnSpec(name, ColumnKind.INT, 0, nullable, false, null);
     }
 
     private static ColumnSpec largeJson(String name, boolean nullable) {
-        return new ColumnSpec(name, ColumnKind.LARGE_JSON, 0, nullable, null);
+        return new ColumnSpec(name, ColumnKind.LARGE_JSON, 0, nullable, false, null);
     }
 
     private static ColumnSpec binary(String name, boolean nullable) {
-        return new ColumnSpec(name, ColumnKind.BINARY, 0, nullable, null);
+        return new ColumnSpec(name, ColumnKind.BINARY, 0, nullable, false, null);
     }
 
     private static ForeignKeySpec sameNameFk(
@@ -1482,10 +1518,22 @@ public final class JdbcAgentSchema {
 
     /** Declarative column specification shared by DDL generation, verification, and key sizing. */
     private record ColumnSpec(
-            String name, ColumnKind kind, int width, boolean nullable, String defaultValue) {
-        /** Renders this column's portable SQL declaration for the target dialect. */
-        private String ddl(JdbcDialect dialect, boolean h2PostgresMode) {
-            String type = switch (kind) {
+            String name,
+            ColumnKind kind,
+            int width,
+            boolean nullable,
+            boolean requireNullable,
+            String defaultValue) {
+        private ColumnSpec {
+            if (requireNullable && !nullable) {
+                throw new IllegalArgumentException(
+                        "Column " + name + " cannot require nullable when declared NOT NULL");
+            }
+        }
+
+        /** Renders this column's portable SQL type declaration for the target dialect. */
+        private String sqlType(JdbcDialect dialect, boolean h2PostgresMode) {
+            return switch (kind) {
                 case VARCHAR -> "VARCHAR(" + width + ")";
                 case BIGINT -> "BIGINT";
                 case INT -> "INT";
@@ -1493,8 +1541,12 @@ public final class JdbcAgentSchema {
                 case BINARY -> dialect.binaryType(h2PostgresMode);
                 default -> throw new IllegalStateException("Unexpected column kind: " + kind);
             };
+        }
+
+        /** Renders this column's portable SQL declaration for the target dialect. */
+        private String ddl(JdbcDialect dialect, boolean h2PostgresMode) {
             StringBuilder definition = new StringBuilder(64);
-            definition.append(name).append(' ').append(type);
+            definition.append(name).append(' ').append(sqlType(dialect, h2PostgresMode));
             if (!nullable) {
                 definition.append(" NOT NULL");
             }
@@ -1605,7 +1657,12 @@ public final class JdbcAgentSchema {
 
     /** Explicit column metadata used for presence, nullability, and type-capacity verification. */
     private record ColumnInfo(
-            String name, String typeName, int dataType, long size, boolean nullable) {
+            String name,
+            String typeName,
+            int dataType,
+            long size,
+            boolean nullable,
+            boolean nullabilityUnknown) {
     }
 
     /** Mutable accumulator for one imported foreign key while reading metadata rows. */

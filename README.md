@@ -380,7 +380,7 @@ ja:
       max-items: 64
       max-bytes: 2097152
     budget:
-      cost-policy: track-if-available # promoted to REQUIRE_PRICING automatically when max-cost is set
+      cost-policy: track-if-available # promoted to REQUIRE_PRICING automatically when max-cost-amount and max-cost-currency are set
 ```
 
 You can also declare `AgentStore` or `SkillsExtension` as explicit Spring beans to customize setup:
@@ -506,29 +506,45 @@ try (AgentRuntime runtime = Ja.agent()
 }
 ```
 
+> **Schema upgrade & startup note:** When upgrading a pre-1.0 `ja_run` table where
+> `first_entry_id` was `NOT NULL`, run `ALTER TABLE ja_run ALTER COLUMN first_entry_id DROP NOT NULL`
+> (PostgreSQL/H2) or `ALTER TABLE ja_run MODIFY COLUMN first_entry_id VARCHAR(128) NULL` (MySQL)
+> before running `JdbcAgentSchema.verify(dataSource)` (entryless accounting-only runs leave
+> `first_entry_id` null). Note also that on startup `AgentRuntime` calls
+> `reconcileOpenChildWaits()`, which scans `store.listAllSessions(128, offset)` and inspects
+> `SUSPENDED` runs even when `autoRecovery` is `false`.
+
 </details>
 
 <details>
-<summary><strong>HITL approval suspend &amp; resume (non-blocking)</strong></summary>
+<summary><strong>HITL approval suspend &amp; resume (bounded &amp; terminal-aware)</strong></summary>
 
-A suspended `AgentRun` keeps its `result()` future open until human decisions arrive. Listen for
-`AgentEvent.RunSuspended` (or poll/handle approval from your HTTP endpoint), submit decisions via
-`session.submitSuspension(...)`, then await `run.result()`:
+A suspended `AgentRun` keeps its `result()` future open until human decisions arrive. Poll
+`session.openSuspension(run.runId())` inside a bounded, terminal-aware loop checking
+`resultFuture.isDone()` and `run.state().isTerminal()` (or trigger the same check from
+`AgentEvent.SuspensionOpened` / an HTTP approval endpoint), and match
+`item.request() instanceof ApprovalRequest` before submitting `ApprovalAnswer`:
 
 ```java
 import io.github.kongweiguang.ja.agent.AgentRuntime;
 import io.github.kongweiguang.ja.agent.Ja;
-import io.github.kongweiguang.ja.agent.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.run.AgentResult;
 import io.github.kongweiguang.ja.agent.run.AgentRun;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalAnswer;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalPolicy;
+import io.github.kongweiguang.ja.agent.suspension.ApprovalRequest;
 import io.github.kongweiguang.ja.agent.suspension.ItemState;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionItem;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionState;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionSubmission;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 try (AgentRuntime runtime = Ja.agent()
         .model(ModelRef.openAi("gpt-4.1-mini"))
@@ -537,32 +553,45 @@ try (AgentRuntime runtime = Ja.agent()
         .build()) {
     var session = runtime.openSession();
     AgentRun<String> run = session.prompt("Refund order ORD-1024 for 128.00 due to damaged package.");
-    CompletableFuture<SuspensionBatch> suspended = new CompletableFuture<>();
-    try (AutoCloseable sub = run.events().onEvent(sequenced -> {
-        if (sequenced.event() instanceof AgentEvent.SuspensionOpened opened) {
-            suspended.complete(opened.batch());
+    CompletableFuture<AgentResult<String>> resultFuture = run.result().toCompletableFuture();
+    Instant deadline = Instant.now().plus(Duration.ofMinutes(2));
+
+    while (!resultFuture.isDone() && !run.state().isTerminal()) {
+        if (!Instant.now().isBefore(deadline)) {
+            run.abort("Timed out waiting for approval");
+            throw new TimeoutException("Run did not finish before deadline: " + run.runId());
         }
-    })) {
-        SuspensionBatch batch = suspended.join();
-        long revision = batch.revision();
-        for (SuspensionItem item : batch.items()) {
-            if (item.state() == ItemState.PENDING) {
-                var submitted = session.submitSuspension(
-                        run.runId(),
-                        batch.batchId(),
-                        new SuspensionSubmission(
-                                item.itemId(),
-                                revision,
-                                "approve-" + item.itemId(),
-                                "operator-alice",
-                                new ApprovalAnswer(true, "Approved by finance")));
-                revision = submitted.batch().revision();
+        boolean handled = false;
+        Optional<SuspensionBatch> open = session.openSuspension(run.runId());
+        if (open.isPresent() && open.get().state() == SuspensionState.OPEN) {
+            SuspensionBatch batch = open.get();
+            long revision = batch.revision();
+            for (SuspensionItem item : batch.items()) {
+                if (item.state() == ItemState.PENDING && item.request() instanceof ApprovalRequest approval) {
+                    var submitted = session.submitSuspension(
+                            run.runId(),
+                            batch.batchId(),
+                            new SuspensionSubmission(
+                                    item.itemId(),
+                                    revision,
+                                    "approve-" + item.itemId(),
+                                    "operator-alice",
+                                    new ApprovalAnswer(true, "Approved " + approval.toolName())));
+                    revision = submitted.batch().revision();
+                    handled = true;
+                }
             }
         }
-        AgentResult<String> result = run.result().toCompletableFuture().join();
-        if (result.isSuccess() && result.finalMessage() != null) {
-            System.out.println(result.finalMessage().text());
+        if (!handled) {
+            Thread.sleep(50L);
         }
+    }
+
+    Duration remaining = Duration.between(Instant.now(), deadline);
+    long timeoutMs = Math.max(1L, remaining.toMillis());
+    AgentResult<String> result = resultFuture.get(timeoutMs, TimeUnit.MILLISECONDS);
+    if (result.isSuccess() && result.finalMessage() != null) {
+        System.out.println(result.finalMessage().text());
     }
 }
 ```
@@ -639,6 +668,8 @@ import io.github.kongweiguang.ja.agent.Ja;
 import io.github.kongweiguang.ja.agent.mcp.McpExtension;
 import io.github.kongweiguang.ja.agent.mcp.McpServerConfig;
 import io.github.kongweiguang.ja.agent.observability.JaObservability;
+import io.github.kongweiguang.ja.agent.observability.JaObservabilityOptions;
+import io.github.kongweiguang.ja.agent.observability.ObservabilityMiddleware;
 import io.github.kongweiguang.ja.agent.skills.SkillsExtension;
 import io.github.kongweiguang.ja.agent.skills.source.FileSystemSkillSource;
 import io.github.kongweiguang.ja.agent.workspace.WorkspaceExtension;
@@ -646,11 +677,14 @@ import io.github.kongweiguang.ja.agent.workspace.WorkspacePolicy;
 import io.github.kongweiguang.ja.agent.workspace.local.LocalWorkspaceProvider;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.observation.ObservationRegistry;
 import java.net.URI;
 import java.nio.file.Path;
 
 var workspaceProvider = LocalWorkspaceProvider.sandboxed(
         Path.of(".ja-workspaces"), WorkspacePolicy.defaults());
+ObservabilityMiddleware observability = JaObservability.create(
+        meterRegistry, ObservationRegistry.NOOP, JaObservabilityOptions.defaults());
 
 try (McpExtension mcp = new McpExtension(
              new McpServerConfig("docs", URI.create("http://localhost:8090/mcp")));
@@ -659,9 +693,10 @@ try (McpExtension mcp = new McpExtension(
              .extension(mcp)
              .extension(new SkillsExtension(new FileSystemSkillSource("fs", Path.of("skills"))))
              .extension(new WorkspaceExtension(workspaceProvider))
-             .middleware(JaObservability.middleware(meterRegistry))
+             .middleware(observability)
+             .operationalMetrics(observability.metrics())
              .build()) {
-    // Ready with MCP tools, lazy SKILL.md catalog + read_skill, sandboxed Workspace, and metrics.
+    // Ready with MCP tools, lazy SKILL.md catalog + read_skill, sandboxed Workspace, and metrics/gauges.
 }
 ```
 
@@ -748,9 +783,13 @@ For MySQL 8.4, set `-Dja.jdbc.it.dialect=MYSQL` and
   and MySQL-only `ExternalMysqlSkillCollationIT` (`>= 1`) with `skipped == 0`.
 - **Release** ([`.github/workflows/publish.yml`](.github/workflows/publish.yml)) triggers on `v*`
   tags (or manual `workflow_dispatch` dry-run), gates on PostgreSQL 16 and MySQL 8.4 integration
-  tests, verifies tag/POM alignment, runs real `gpg --batch --no-tty --verify` and deterministic
-  SHA-256 manifest checks across all **50** PGP `.asc` signatures, publishes to Maven Central via
-  `-Possrh`, and creates a GitHub Release.
+  tests, verifies tag/POM alignment, stages and signs all modules once via `clean verify` +
+  `maven-deploy-plugin:3.1.2:deploy` (`-Possrh`), runs real `gpg --batch --no-tty --verify` and
+  deterministic SHA-256 manifest checks across all **50** `.jar`/`.pom` artifacts and **50** `.asc`
+  signatures (100 files total), builds `central-bundle.zip` strictly from that staged directory and
+  verifies every `.jar`/`.pom`/`.asc` entry in the zip matches the manifest before uploading the
+  verified bundle to the Sonatype Central Portal API (polling until `PUBLISHED`, skipped on
+  `dry_run`), and creates a GitHub Release.
 
 ## Reference Application
 

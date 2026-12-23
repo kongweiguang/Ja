@@ -101,6 +101,21 @@ public class PendingMessageQueue {
     }
 
     /**
+     * Validates that {@code messages} satisfies {@code policy} item and aggregate byte bounds
+     * without mutating any queue state.
+     *
+     * <p>Sharing this check across live enqueue, checkpoint restoration, and turn-finalization
+     * merges keeps every entry path subject to the same {@link PendingQueuePolicy} limits.
+     *
+     * @throws JaException with {@code EXECUTION_REJECTED} when {@code messages} exceeds
+     *     {@link PendingQueuePolicy#maxItems()} or {@link PendingQueuePolicy#maxBytes()}
+     */
+    public static void validate(
+            PendingQueuePolicy policy, List<UserMessage> messages, String queueName) {
+        validateAndMeasure(policy, messages, queueName, null, null);
+    }
+
+    /**
      * Replaces the queue contents with the supplied messages in order.
      *
      * <p>All elements and aggregate bounds are validated before mutating existing state so a
@@ -108,31 +123,54 @@ public class PendingMessageQueue {
      */
     public synchronized void restore(List<UserMessage> restored) {
         Objects.requireNonNull(restored, "restored");
-        if (restored.size() > policy.maxItems()) {
-            throw JaException.executionRejected(
-                    "Restored pending messages (" + restored.size()
-                            + ") exceed maxItems limit (" + policy.maxItems() + ")");
-        }
         List<UserMessage> validated = new ArrayList<>(restored.size());
         List<Long> validatedSizes = new ArrayList<>(restored.size());
-        long candidateBytes = 0L;
-        for (UserMessage message : restored) {
-            Objects.requireNonNull(message, "message");
-            long bytes = estimateMessageBytes(message);
-            if (bytes > policy.maxBytes() - candidateBytes) {
-                throw JaException.executionRejected(
-                        "Restored pending messages exceed maxBytes limit ("
-                                + policy.maxBytes() + ")");
-            }
-            validated.add(message);
-            validatedSizes.add(bytes);
-            candidateBytes += bytes;
-        }
+        long candidateBytes = validateAndMeasure(
+                policy, restored, "Restored pending messages", validated, validatedSizes);
         messages.clear();
         messageSizes.clear();
         messages.addAll(validated);
         messageSizes.addAll(validatedSizes);
         totalBytes = candidateBytes;
+    }
+
+    /**
+     * Validates item count, non-null entries, and saturating cumulative byte size against
+     * {@code policy}, optionally populating snapshot lists for atomic restore.
+     */
+    private static long validateAndMeasure(
+            PendingQueuePolicy policy,
+            List<UserMessage> candidate,
+            String queueName,
+            List<UserMessage> validatedOut,
+            List<Long> sizesOut) {
+        Objects.requireNonNull(policy, "policy");
+        Objects.requireNonNull(candidate, "messages");
+        String label = queueName == null || queueName.isBlank()
+                ? "Pending message queue"
+                : queueName;
+        if (candidate.size() > policy.maxItems()) {
+            throw JaException.executionRejected(
+                    label + " (" + candidate.size()
+                            + ") exceeds maxItems limit (" + policy.maxItems() + ")");
+        }
+        long candidateBytes = 0L;
+        for (UserMessage message : candidate) {
+            Objects.requireNonNull(message, "message");
+            long bytes = estimateMessageBytes(message);
+            if (bytes > policy.maxBytes() - candidateBytes) {
+                throw JaException.executionRejected(
+                        label + " exceeds maxBytes limit (" + policy.maxBytes() + ")");
+            }
+            if (validatedOut != null) {
+                validatedOut.add(message);
+            }
+            if (sizesOut != null) {
+                sizesOut.add(bytes);
+            }
+            candidateBytes += bytes;
+        }
+        return candidateBytes;
     }
 
     /** Removes every pending message and resets byte accounting. */

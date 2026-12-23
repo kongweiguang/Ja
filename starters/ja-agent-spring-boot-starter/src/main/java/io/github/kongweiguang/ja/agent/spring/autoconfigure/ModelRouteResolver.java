@@ -5,8 +5,8 @@ import io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties;
 import io.github.kongweiguang.ja.ai.model.CompatibilityProfile;
 import io.github.kongweiguang.ja.ai.model.ModelApi;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
+import io.github.kongweiguang.ja.ai.model.ModelRouteSupport;
 import java.net.URI;
-import java.util.Locale;
 
 /**
  * Safe protocol- and origin-aware resolver for primary and summary {@link ModelRef} routes.
@@ -22,10 +22,6 @@ final class ModelRouteResolver {
     /** Fallback credential id binding an explicit {@code model.api-key} on non-official routes. */
     static final String EXPLICIT_API_KEY_CREDENTIAL_ID = "JA_AGENT_EXPLICIT_API_KEY";
 
-    private static final String OPENAI_ORIGIN = "https://api.openai.com:443";
-    private static final String ANTHROPIC_ORIGIN = "https://api.anthropic.com:443";
-    private static final String GEMINI_ORIGIN = "https://generativelanguage.googleapis.com:443";
-
     private static final URI LOCAL_ENDPOINT = URI.create("http://localhost/ja-agent");
     private static final URI OPENAI_COMPLETIONS_ENDPOINT =
             URI.create("https://api.openai.com/v1/chat/completions");
@@ -33,8 +29,6 @@ final class ModelRouteResolver {
             URI.create("https://api.openai.com/v1/responses");
     private static final URI ANTHROPIC_ENDPOINT =
             URI.create("https://api.anthropic.com/v1/messages");
-    private static final URI GEMINI_DEFAULT_ENDPOINT =
-            URI.create("https://generativelanguage.googleapis.com/v1beta");
     private static final URI MOCK_ENDPOINT = URI.create("http://localhost/mock");
 
     private ModelRouteResolver() {
@@ -90,14 +84,8 @@ final class ModelRouteResolver {
                 ? summary.getModelApi()
                 : primaryModel.api();
         boolean apiChanged = !api.equals(primaryModel.api());
-        URI endpoint = summary.getModelEndpoint() != null
-                ? summary.getModelEndpoint()
-                : (apiChanged ? defaultEndpoint(api) : primaryModel.endpoint());
-
         if (ModelApi.GOOGLE_GEMINI.equals(api)) {
-            ModelRef gemini = summary.getModelEndpoint() != null
-                    ? ModelRef.gemini(name, summary.getModelEndpoint())
-                    : (apiChanged ? ModelRef.gemini(name) : ModelRef.gemini(name, primaryModel.endpoint()));
+            ModelRef gemini = resolveGeminiSummary(name, summary.getModelEndpoint(), primaryModel, apiChanged);
             boolean originChanged = !sameOrigin(gemini.endpoint(), primaryModel.endpoint());
             String credentialId = resolveSummaryCredentialId(
                     api, gemini.endpoint(), summary.getModelCredentialId(), primaryModel, apiChanged, originChanged);
@@ -111,6 +99,9 @@ final class ModelRouteResolver {
                     gemini.capabilities());
         }
 
+        URI endpoint = summary.getModelEndpoint() != null
+                ? summary.getModelEndpoint()
+                : (apiChanged ? defaultEndpoint(api) : primaryModel.endpoint());
         boolean originChanged = !sameOrigin(endpoint, primaryModel.endpoint());
         String credentialId = resolveSummaryCredentialId(
                 api, endpoint, summary.getModelCredentialId(), primaryModel, apiChanged, originChanged);
@@ -143,44 +134,17 @@ final class ModelRouteResolver {
      * the official vendor host over HTTPS on its canonical port.
      */
     static String officialDefaultCredentialId(String api, URI endpoint) {
-        String origin = normalizedOrigin(endpoint);
-        if (origin == null || endpoint.getUserInfo() != null) {
-            return null;
-        }
-        return switch (api) {
-            case ModelApi.OPENAI_COMPLETIONS, ModelApi.OPENAI_RESPONSES ->
-                    OPENAI_ORIGIN.equals(origin) ? "OPENAI_API_KEY" : null;
-            case ModelApi.ANTHROPIC_MESSAGES ->
-                    ANTHROPIC_ORIGIN.equals(origin) ? "ANTHROPIC_API_KEY" : null;
-            case ModelApi.GOOGLE_GEMINI ->
-                    GEMINI_ORIGIN.equals(origin) ? "GEMINI_API_KEY" : null;
-            default -> null;
-        };
+        return ModelRouteSupport.defaultCredentialId(api, endpoint);
     }
 
     /** Computes {@code scheme://host:effectivePort} in lower case, or {@code null} when incomplete. */
     static String normalizedOrigin(URI uri) {
-        if (uri == null || uri.getScheme() == null || uri.getHost() == null) {
-            return null;
-        }
-        String scheme = uri.getScheme().toLowerCase(Locale.ROOT);
-        String host = uri.getHost().toLowerCase(Locale.ROOT);
-        int port = uri.getPort();
-        if (port == -1) {
-            if ("https".equals(scheme)) {
-                port = 443;
-            } else if ("http".equals(scheme)) {
-                port = 80;
-            }
-        }
-        return scheme + "://" + host + ":" + port;
+        return ModelRouteSupport.normalizedOrigin(uri);
     }
 
     /** Compares two endpoints by normalized origin, treating missing origins as distinct. */
     static boolean sameOrigin(URI left, URI right) {
-        String leftOrigin = normalizedOrigin(left);
-        String rightOrigin = normalizedOrigin(right);
-        return leftOrigin != null && leftOrigin.equals(rightOrigin);
+        return ModelRouteSupport.sameOrigin(left, right);
     }
 
     /** Returns the standard endpoint for built-in protocols and a harmless local route for extensions. */
@@ -189,10 +153,28 @@ final class ModelRouteResolver {
             case ModelApi.OPENAI_COMPLETIONS -> OPENAI_COMPLETIONS_ENDPOINT;
             case ModelApi.OPENAI_RESPONSES -> OPENAI_RESPONSES_ENDPOINT;
             case ModelApi.ANTHROPIC_MESSAGES -> ANTHROPIC_ENDPOINT;
-            case ModelApi.GOOGLE_GEMINI -> GEMINI_DEFAULT_ENDPOINT;
+            case ModelApi.GOOGLE_GEMINI -> ModelRouteSupport.DEFAULT_GEMINI_BASE_URL;
             case ModelApi.MOCK -> MOCK_ENDPOINT;
             default -> LOCAL_ENDPOINT;
         };
+    }
+
+    /**
+     * Resolves a Gemini summary route from an explicit override, default base URL (on protocol
+     * switch), or the primary route's extracted base URL so name-only overrides never inherit the
+     * primary model's expanded {@code :streamGenerateContent} path.
+     */
+    private static ModelRef resolveGeminiSummary(
+            String name, URI summaryEndpoint, ModelRef primaryModel, boolean apiChanged) {
+        if (summaryEndpoint != null) {
+            return ModelRef.gemini(name, summaryEndpoint);
+        }
+        if (apiChanged) {
+            return ModelRef.gemini(name);
+        }
+        String primaryBaseUrl = ModelRouteSupport.extractGeminiBaseUrl(primaryModel.endpoint().toString());
+        URI endpoint = ModelRouteSupport.resolveGeminiEndpoint(name, primaryBaseUrl);
+        return ModelRef.gemini(name, endpoint);
     }
 
     /** Resolves the primary credential id without falling back to vendor keys on custom origins. */

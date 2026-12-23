@@ -345,7 +345,7 @@ ja:
       max-items: 64
       max-bytes: 2097152
     budget:
-      cost-policy: track-if-available # 配置 max-cost 时自动升级为 REQUIRE_PRICING
+      cost-policy: track-if-available # 配置 max-cost-amount 与 max-cost-currency 时自动升级为 REQUIRE_PRICING
 ```
 
 如需自定义装配，也可显式声明 `AgentStore` 或 `SkillsExtension` Bean：
@@ -469,27 +469,43 @@ try (AgentRuntime runtime = Ja.agent()
 }
 ```
 
+> **Schema 升级与启动对账说明**：若从早期 `ja_run.first_entry_id` 为 `NOT NULL` 的表升级，需在执行
+> `JdbcAgentSchema.verify(dataSource)` 前先调整为可空：PostgreSQL/H2 执行
+> `ALTER TABLE ja_run ALTER COLUMN first_entry_id DROP NOT NULL`，MySQL 执行
+> `ALTER TABLE ja_run MODIFY COLUMN first_entry_id VARCHAR(128) NULL`（用于支持无 Entry 的纯计费运行）。
+> 此外，`AgentRuntime` 启动时会调用 `reconcileOpenChildWaits()`，分页扫描
+> `store.listAllSessions(128, offset)` 并检查 `SUSPENDED` 运行（即使 `autoRecovery=false`）。
+
 </details>
 
 <details>
-<summary><strong>HITL 人工审批挂起与恢复（非阻塞事件监听）</strong></summary>
+<summary><strong>HITL 人工审批挂起与恢复（有界且感知终态）</strong></summary>
 
-挂起后的 `AgentRun.result()` 会持续等待审批完成。通过监听 `AgentEvent.SuspensionOpened`（或在独立 HTTP 审批入口读取 `session.openSuspension(runId)`）提交决策，再等待原始 `run.result()`：
+挂起后的 `AgentRun.result()` 会持续等待审批完成。在有界且感知终态的循环中检查
+`resultFuture.isDone()` 与 `run.state().isTerminal()`，轮询 `session.openSuspension(run.runId())`
+（生产环境也可结合 `AgentEvent.SuspensionOpened` 或独立 HTTP 审批入口），并在提交
+`ApprovalAnswer` 前通过 `item.request() instanceof ApprovalRequest` 确认请求类型：
 
 ```java
 import io.github.kongweiguang.ja.agent.AgentRuntime;
 import io.github.kongweiguang.ja.agent.Ja;
-import io.github.kongweiguang.ja.agent.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.run.AgentResult;
 import io.github.kongweiguang.ja.agent.run.AgentRun;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalAnswer;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalPolicy;
+import io.github.kongweiguang.ja.agent.suspension.ApprovalRequest;
 import io.github.kongweiguang.ja.agent.suspension.ItemState;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionItem;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionState;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionSubmission;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 try (AgentRuntime runtime = Ja.agent()
         .model(ModelRef.openAi("gpt-4.1-mini"))
@@ -498,32 +514,45 @@ try (AgentRuntime runtime = Ja.agent()
         .build()) {
     var session = runtime.openSession();
     AgentRun<String> run = session.prompt("为订单 ORD-1024 退款 128.00 元，原因：商品运输破损。");
-    CompletableFuture<SuspensionBatch> suspended = new CompletableFuture<>();
-    try (AutoCloseable sub = run.events().onEvent(sequenced -> {
-        if (sequenced.event() instanceof AgentEvent.SuspensionOpened opened) {
-            suspended.complete(opened.batch());
+    CompletableFuture<AgentResult<String>> resultFuture = run.result().toCompletableFuture();
+    Instant deadline = Instant.now().plus(Duration.ofMinutes(2));
+
+    while (!resultFuture.isDone() && !run.state().isTerminal()) {
+        if (!Instant.now().isBefore(deadline)) {
+            run.abort("Timed out waiting for approval");
+            throw new TimeoutException("Run did not finish before deadline: " + run.runId());
         }
-    })) {
-        SuspensionBatch batch = suspended.join();
-        long revision = batch.revision();
-        for (SuspensionItem item : batch.items()) {
-            if (item.state() == ItemState.PENDING) {
-                var submitted = session.submitSuspension(
-                        run.runId(),
-                        batch.batchId(),
-                        new SuspensionSubmission(
-                                item.itemId(),
-                                revision,
-                                "approve-" + item.itemId(),
-                                "operator-alice",
-                                new ApprovalAnswer(true, "审核通过")));
-                revision = submitted.batch().revision();
+        boolean handled = false;
+        Optional<SuspensionBatch> open = session.openSuspension(run.runId());
+        if (open.isPresent() && open.get().state() == SuspensionState.OPEN) {
+            SuspensionBatch batch = open.get();
+            long revision = batch.revision();
+            for (SuspensionItem item : batch.items()) {
+                if (item.state() == ItemState.PENDING && item.request() instanceof ApprovalRequest approval) {
+                    var submitted = session.submitSuspension(
+                            run.runId(),
+                            batch.batchId(),
+                            new SuspensionSubmission(
+                                    item.itemId(),
+                                    revision,
+                                    "approve-" + item.itemId(),
+                                    "operator-alice",
+                                    new ApprovalAnswer(true, "Approved " + approval.toolName())));
+                    revision = submitted.batch().revision();
+                    handled = true;
+                }
             }
         }
-        AgentResult<String> result = run.result().toCompletableFuture().join();
-        if (result.isSuccess() && result.finalMessage() != null) {
-            System.out.println(result.finalMessage().text());
+        if (!handled) {
+            Thread.sleep(50L);
         }
+    }
+
+    Duration remaining = Duration.between(Instant.now(), deadline);
+    long timeoutMs = Math.max(1L, remaining.toMillis());
+    AgentResult<String> result = resultFuture.get(timeoutMs, TimeUnit.MILLISECONDS);
+    if (result.isSuccess() && result.finalMessage() != null) {
+        System.out.println(result.finalMessage().text());
     }
 }
 ```
@@ -597,6 +626,8 @@ import io.github.kongweiguang.ja.agent.Ja;
 import io.github.kongweiguang.ja.agent.mcp.McpExtension;
 import io.github.kongweiguang.ja.agent.mcp.McpServerConfig;
 import io.github.kongweiguang.ja.agent.observability.JaObservability;
+import io.github.kongweiguang.ja.agent.observability.JaObservabilityOptions;
+import io.github.kongweiguang.ja.agent.observability.ObservabilityMiddleware;
 import io.github.kongweiguang.ja.agent.skills.SkillsExtension;
 import io.github.kongweiguang.ja.agent.skills.source.FileSystemSkillSource;
 import io.github.kongweiguang.ja.agent.workspace.WorkspaceExtension;
@@ -604,11 +635,14 @@ import io.github.kongweiguang.ja.agent.workspace.WorkspacePolicy;
 import io.github.kongweiguang.ja.agent.workspace.local.LocalWorkspaceProvider;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.observation.ObservationRegistry;
 import java.net.URI;
 import java.nio.file.Path;
 
 var workspaceProvider = LocalWorkspaceProvider.sandboxed(
         Path.of(".ja-workspaces"), WorkspacePolicy.defaults());
+ObservabilityMiddleware observability = JaObservability.create(
+        meterRegistry, ObservationRegistry.NOOP, JaObservabilityOptions.defaults());
 
 try (McpExtension mcp = new McpExtension(
              new McpServerConfig("docs", URI.create("http://localhost:8090/mcp")));
@@ -617,9 +651,10 @@ try (McpExtension mcp = new McpExtension(
              .extension(mcp)
              .extension(new SkillsExtension(new FileSystemSkillSource("fs", Path.of("skills"))))
              .extension(new WorkspaceExtension(workspaceProvider))
-             .middleware(JaObservability.middleware(meterRegistry))
+             .middleware(observability)
+             .operationalMetrics(observability.metrics())
              .build()) {
-    // 已同时挂载 MCP 远程工具、懒加载 SKILL.md 目录、沙箱 Workspace 与 Micrometer 指标采集。
+    // 已同时挂载 MCP 远程工具、懒加载 SKILL.md 目录、沙箱 Workspace 与 Micrometer 指标/实时 Gauge 采集。
 }
 ```
 
@@ -678,7 +713,7 @@ MySQL 8.4 将 `-Dja.jdbc.it.dialect=MYSQL` 且 `-Dja.jdbc.it.url='jdbc:mysql://1
 ## CI 与发版
 
 - **CI**（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）：在 **Ubuntu、Windows、macOS** 三系统以 Temurin JDK 21 运行全量 `verify`，并在独立服务容器上真实执行 **PostgreSQL 16（DB03）** 与 **MySQL 8.4（DB04）** 集成测试，强制校验 `skipped == 0`（`ExternalJdbcDatabaseIT >= 8`、`ExternalJdbcSkillIT >= 3`，以及仅 MySQL 运行的 `ExternalMysqlSkillCollationIT >= 1`）。
-- **发版**（[`.github/workflows/publish.yml`](.github/workflows/publish.yml)）：推送 `v*` 标签（或手动触发 `dry_run` 预演）后，先通过真实 PostgreSQL 16 / MySQL 8.4 门禁，校验标签与 POM 版本一致，并对全部 **50 个** PGP `.asc` 签名执行真实 `gpg --batch --no-tty --verify` 与 SHA-256 校验和清单验证，再通过 `-Possrh` 自动发布至 Maven Central 并创建 GitHub Release。
+- **发版**（[`.github/workflows/publish.yml`](.github/workflows/publish.yml)）：推送 `v*` 标签（或手动触发 `dry_run` 预演）后，先通过真实 PostgreSQL 16 / MySQL 8.4 门禁，校验标签与 POM 版本一致，通过单次 `clean verify` + `maven-deploy-plugin:3.1.2:deploy`（`-Possrh`）暂存签名产物，对暂存目录内全部 **50 个** `.jar`/`.pom` 与 **50 个** `.asc` 签名（共 100 个文件）执行真实 `gpg --batch --no-tty --verify` 与确定性 SHA-256 清单校验，并严格基于该已校验暂存目录构建 `central-bundle.zip` 且逐项核对压缩包内 `.jar`/`.pom`/`.asc` 的 SHA-256；非 `dry_run` 时直接上传该已校验压缩包至 Sonatype Central Portal API 并轮询至 `PUBLISHED`，最后创建 GitHub Release。
 
 ## 参考应用与历史分支
 

@@ -236,52 +236,173 @@ jobs:
             exit 1
           fi
           echo "Release version ${pom_version} validated."
-      - name: Run full verification
+      - name: Verify, stage, sign, and bundle release artifacts
         shell: bash
         env:
           MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
-          ./mvnw --batch-mode --no-transfer-progress clean verify -Possrh
-          mapfile -d '' -t sig_files < <(find . -type f -regextype posix-extended -regex '.*/target/[^/]+\.asc' -print0 | LC_ALL=C sort -z)
-          if [[ "${#sig_files[@]}" -ne 50 ]]; then
-            echo "Expected 50 signed artifacts, found ${#sig_files[@]}" >&2
-            exit 1
-          fi
-          artifact_files=()
-          for sig in "${sig_files[@]}"; do
-            artifact="${sig%.asc}"
-            if [[ ! -f "${artifact}" ]]; then
-              echo "Orphaned PGP signature (missing artifact): ${sig}" >&2
-              exit 1
-            fi
-            gpg --batch --no-tty --verify "${sig}" "${artifact}"
-            artifact_files+=("${artifact}")
-          done
-          mapfile -d '' -t release_files < <(find . -type f -regextype posix-extended -regex '.*/target/[^/]+\.(jar|pom)' -print0 | LC_ALL=C sort -z)
-          if [[ "${#release_files[@]}" -ne "${#artifact_files[@]}" ]]; then
-            echo "Release artifact count mismatch: ${#release_files[@]} artifacts vs ${#artifact_files[@]} signatures" >&2
-            exit 1
-          fi
-          for artifact in "${release_files[@]}"; do
-            if [[ ! -f "${artifact}.asc" ]]; then
-              echo "Unsigned release artifact found: ${artifact}" >&2
-              exit 1
-            fi
-          done
-          echo "Verified ${#sig_files[@]} PGP signatures."
+          staging_dir="${RUNNER_TEMP:-/tmp}/central-staging"
+          bundle_zip="${RUNNER_TEMP:-/tmp}/central-bundle.zip"
           manifest="${RUNNER_TEMP:-/tmp}/release-artifacts.sha256"
-          LC_ALL=C sha256sum "${release_files[@]}" | tee "${manifest}"
-          echo "Recorded deterministic SHA-256 manifest (${#release_files[@]} artifacts) at ${manifest}."
-      - name: Publish signed artifacts to Maven Central
+          bundle_manifest="${RUNNER_TEMP:-/tmp}/release-bundle.sha256"
+          rm -rf "${staging_dir}" "${bundle_zip}" "${manifest}" "${bundle_manifest}"
+          mkdir -p "${staging_dir}"
+
+          # Single build & sign invocation: stage the exact verified artifacts without a second rebuild.
+          ./mvnw --batch-mode --no-transfer-progress clean verify \
+            org.apache.maven.plugins:maven-deploy-plugin:3.1.2:deploy \
+            -Possrh \
+            "-DaltDeploymentRepository=local-staging::file://${staging_dir}"
+
+          (
+            cd "${staging_dir}"
+            mapfile -d '' -t sig_files < <(find . -type f -name '*.asc' -print0 | LC_ALL=C sort -z)
+            if [[ "${#sig_files[@]}" -ne 50 ]]; then
+              echo "Expected 50 signed artifacts in staging dir, found ${#sig_files[@]}" >&2
+              exit 1
+            fi
+            artifact_files=()
+            for sig in "${sig_files[@]}"; do
+              artifact="${sig%.asc}"
+              if [[ ! -f "${artifact}" ]]; then
+                echo "Orphaned PGP signature (missing artifact): ${sig}" >&2
+                exit 1
+              fi
+              gpg --batch --no-tty --verify "${sig}" "${artifact}"
+              artifact_files+=("${artifact}")
+            done
+            mapfile -d '' -t release_files < <(find . -type f \( -name '*.jar' -o -name '*.pom' \) -print0 | LC_ALL=C sort -z)
+            if [[ "${#release_files[@]}" -ne "${#artifact_files[@]}" ]]; then
+              echo "Release artifact count mismatch: ${#release_files[@]} artifacts vs ${#artifact_files[@]} signatures" >&2
+              exit 1
+            fi
+            for artifact in "${release_files[@]}"; do
+              if [[ ! -f "${artifact}.asc" ]]; then
+                echo "Unsigned release artifact found: ${artifact}" >&2
+                exit 1
+              fi
+            done
+            echo "Verified ${#sig_files[@]} PGP signatures in ${staging_dir}."
+            mapfile -d '' -t manifest_files < <(find . -type f \( -name '*.jar' -o -name '*.pom' -o -name '*.asc' \) -print0 | LC_ALL=C sort -z)
+            normalized_files=("${manifest_files[@]#./}")
+            LC_ALL=C sha256sum "${normalized_files[@]}" | tee "${manifest}"
+            echo "Recorded deterministic SHA-256 manifest (${#normalized_files[@]} files: 50 artifacts + 50 signatures) at ${manifest}."
+          )
+
+          STAGING_DIR="${staging_dir}" BUNDLE_ZIP="${bundle_zip}" MANIFEST_PATH="${manifest}" python3 - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+          import zipfile
+
+          staging_dir = Path(os.environ["STAGING_DIR"])
+          bundle_zip = Path(os.environ["BUNDLE_ZIP"])
+          manifest_path = Path(os.environ["MANIFEST_PATH"])
+
+          expected = {}
+          for line in manifest_path.read_text(encoding="utf-8").splitlines():
+              digest, rel = line.split("  ", 1)
+              expected[rel] = digest
+
+          def write_checksums(artifact_path: Path, data: bytes) -> dict[str, bytes]:
+              out = {}
+              for ext, algo in (("md5", "md5"), ("sha1", "sha1"), ("sha256", "sha256"), ("sha512", "sha512")):
+                  sidecar = Path(f"{artifact_path}.{ext}")
+                  if sidecar.is_file():
+                      out[ext] = sidecar.read_bytes()
+                  else:
+                      out[ext] = hashlib.new(algo, data).hexdigest().encode("ascii")
+              return out
+
+          bundle_entries: dict[str, bytes] = {}
+          for path in sorted(p for p in staging_dir.rglob("*") if p.is_file()):
+              rel = path.relative_to(staging_dir).as_posix()
+              name = path.name
+              if name == "maven-metadata.xml" or name.startswith("maven-metadata.xml."):
+                  continue
+              if name.endswith((".jar", ".pom")):
+                  data = path.read_bytes()
+                  bundle_entries[rel] = data
+                  for ext, checksum_bytes in write_checksums(path, data).items():
+                      bundle_entries[f"{rel}.{ext}"] = checksum_bytes
+              elif name.endswith(".asc"):
+                  bundle_entries[rel] = path.read_bytes()
+
+          with zipfile.ZipFile(bundle_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for rel in sorted(bundle_entries):
+                  info = zipfile.ZipInfo(rel, date_time=(1980, 1, 1, 0, 0, 0))
+                  info.compress_type = zipfile.ZIP_DEFLATED
+                  info.external_attr = 0o644 << 16
+                  zf.writestr(info, bundle_entries[rel])
+
+          actual = {}
+          with zipfile.ZipFile(bundle_zip, "r") as zf:
+              for name in zf.namelist():
+                  if name.endswith((".jar", ".pom", ".asc")):
+                      actual[name] = hashlib.sha256(zf.read(name)).hexdigest()
+
+          if actual != expected:
+              missing = sorted(set(expected) - set(actual))
+              extra = sorted(set(actual) - set(expected))
+              mismatched = sorted(k for k in set(expected) & set(actual) if expected[k] != actual[k])
+              raise SystemExit(
+                  f"Bundle manifest mismatch: missing={missing}, extra={extra}, mismatched={mismatched}"
+              )
+          print(f"Verified {len(actual)} bundle entries match {manifest_path} byte-for-byte.")
+          PY
+
+          LC_ALL=C sha256sum "${bundle_zip}" | tee "${bundle_manifest}"
+      - name: Publish verified bundle to Maven Central Portal
         if: github.event_name == 'push' || inputs.dry_run != true
+        shell: bash
         env:
           MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
           MAVEN_CENTRAL_TOKEN: ${{ secrets.MAVEN_CENTRAL_TOKEN }}
-          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
-        run: >-
-          ./mvnw --batch-mode --no-transfer-progress deploy -Possrh
-          -DskipTests -Dcheckstyle.skip=true -Dspotbugs.skip=true
+        run: |
+          set -euo pipefail
+          if [[ -z "${MAVEN_CENTRAL_USERNAME}" || -z "${MAVEN_CENTRAL_TOKEN}" ]]; then
+            echo "MAVEN_CENTRAL_USERNAME and MAVEN_CENTRAL_TOKEN must be configured." >&2
+            exit 1
+          fi
+          bundle_zip="${RUNNER_TEMP:-/tmp}/central-bundle.zip"
+          bundle_manifest="${RUNNER_TEMP:-/tmp}/release-bundle.sha256"
+          LC_ALL=C sha256sum -c "${bundle_manifest}"
+
+          auth_token="$(printf '%s:%s' "${MAVEN_CENTRAL_USERNAME}" "${MAVEN_CENTRAL_TOKEN}" | base64 -w0)"
+          deployment_name="$(NAME="ja-${GITHUB_REF_NAME}" python3 -c 'import os, urllib.parse; print(urllib.parse.quote(os.environ["NAME"], safe=""))')"
+          deployment_id="$(curl --fail-with-body -sS -X POST \
+            -H "Authorization: Bearer ${auth_token}" \
+            -F "bundle=@${bundle_zip};type=application/octet-stream" \
+            "https://central.sonatype.com/api/v1/publisher/upload?publishingType=AUTOMATIC&name=${deployment_name}")"
+          if [[ -z "${deployment_id}" ]]; then
+            echo "Central Portal returned an empty deployment id." >&2
+            exit 1
+          fi
+          echo "Uploaded verified bundle as deployment ${deployment_id}."
+
+          for attempt in $(seq 1 120); do
+            status_json="$(curl --fail-with-body -sS -X POST \
+              -H "Authorization: Bearer ${auth_token}" \
+              "https://central.sonatype.com/api/v1/publisher/status?id=${deployment_id}")"
+            state="$(STATUS_JSON="${status_json}" python3 -c 'import json, os; print(json.loads(os.environ["STATUS_JSON"]).get("deploymentState", ""))')"
+            echo "Deployment ${deployment_id} state (poll ${attempt}/120): ${state}"
+            case "${state}" in
+              PUBLISHED)
+                echo "Deployment ${deployment_id} published to Maven Central."
+                exit 0
+                ;;
+              FAILED)
+                echo "Deployment ${deployment_id} failed: ${status_json}" >&2
+                exit 1
+                ;;
+              *)
+                sleep 15
+                ;;
+            esac
+          done
+          echo "Timed out waiting for deployment ${deployment_id} to reach PUBLISHED." >&2
+          exit 1
       - name: Create GitHub Release
         if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.dry_run != true)
         env:

@@ -236,6 +236,36 @@ class JdbcAgentSchemaV1Test {
         assertTrue(error.getMessage().contains("session_id"));
     }
 
+    /** Legacy ja_run tables with NOT NULL first_entry_id fail verify with a DROP NOT NULL hint. */
+    @Test
+    void verifyRejectsNotNullFirstEntryIdWithMigrationHint() throws SQLException {
+        JdbcDataSource fresh = JdbcTestSupport.dataSource("");
+        JdbcAgentSchema.install(fresh);
+        assertTrue(JdbcAgentSchema.verify(fresh));
+
+        JdbcDataSource legacy = JdbcTestSupport.dataSource("");
+        String legacyScript = JdbcAgentSchema.ddlScript(JdbcDialect.H2)
+                .replace("first_entry_id VARCHAR(128),", "first_entry_id VARCHAR(128) NOT NULL,");
+        assertTrue(legacyScript.contains("first_entry_id VARCHAR(128) NOT NULL,"));
+        execute(legacy, legacyScript);
+
+        SessionStorageException verifyError = assertThrows(
+                SessionStorageException.class, () -> JdbcAgentSchema.verify(legacy));
+        assertTrue(verifyError.getMessage().contains("first_entry_id"));
+        assertTrue(verifyError.getMessage().contains("DROP NOT NULL"));
+
+        SessionStorageException installError = assertThrows(
+                SessionStorageException.class, () -> JdbcAgentSchema.install(legacy));
+        assertTrue(installError.getMessage().contains("first_entry_id"));
+        assertTrue(installError.getMessage().contains("DROP NOT NULL"));
+
+        // install() must not auto-ALTER an existing operator table.
+        assertThrows(SessionStorageException.class, () -> JdbcAgentSchema.verify(legacy));
+
+        execute(legacy, "ALTER TABLE ja_run ALTER COLUMN first_entry_id DROP NOT NULL");
+        assertTrue(JdbcAgentSchema.verify(legacy));
+    }
+
     /** Missing foreign keys, missing unique indexes, and nullable required columns fail verify. */
     @ParameterizedTest
     @ValueSource(strings = {"", ";MODE=PostgreSQL"})

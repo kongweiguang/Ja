@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.github.kongweiguang.ja.agent.tool.ToolOutcomeUnknownException;
 import io.github.kongweiguang.ja.agent.workspace.WorkspaceException;
 import io.github.kongweiguang.ja.agent.workspace.WorkspacePolicy;
+import io.github.kongweiguang.ja.agent.workspace.file.DirectoryListing;
 import io.github.kongweiguang.ja.agent.workspace.file.FileContent;
 import io.github.kongweiguang.ja.agent.workspace.file.FileInfo;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
@@ -148,6 +149,11 @@ class DockerWorkspaceFilesTest {
                 WorkspacePolicy.builder().allowCommands(true).build(),
                 (argv, stdin, timeout, maxBytes, cancel) -> ok("F\t12\t1700000001\tpartial"));
         assertThrows(WorkspaceException.class, () -> missingNul.list("", CancellationToken.none()));
+
+        DockerWorkspaceFiles missingMeta = createFiles(
+                WorkspacePolicy.builder().allowCommands(true).build(),
+                (argv, stdin, timeout, maxBytes, cancel) -> ok("F\t12\t1700000001\ta.txt\0"));
+        assertThrows(WorkspaceException.class, () -> missingMeta.listWithMetadata("", CancellationToken.none()));
     }
 
     @Test
@@ -245,12 +251,16 @@ class DockerWorkspaceFilesTest {
     void listParsesNulDelimitedRecordsSortsDeterministicallyAndEnforcesLimit() {
         String raw = "F\t12\t1700000001\tz-file $(id).txt\0"
                 + "D\t99\t1700000002\ta-dir\0"
-                + "F\t3\t1700000003\tm-extra.txt\0";
+                + "F\t3\t1700000003\tm-extra.txt\0"
+                + "META\t3\t0\0";
         DockerWorkspaceFiles files = createFiles(
                 WorkspacePolicy.builder().allowCommands(true).maxListEntries(2).build(),
                 (argv, stdin, timeout, maxBytes, cancel) -> ok(raw));
 
-        List<FileInfo> entries = files.list("sub", CancellationToken.none());
+        DirectoryListing listing = files.listWithMetadata("sub", CancellationToken.none());
+        assertTrue(listing.truncated());
+        assertEquals(3, listing.scannedEntries());
+        List<FileInfo> entries = listing.entries();
         assertEquals(2, entries.size());
         assertEquals("sub/a-dir", entries.get(0).path());
         assertTrue(entries.get(0).directory());
@@ -259,6 +269,88 @@ class DockerWorkspaceFilesTest {
         assertEquals("sub/z-file $(id).txt", entries.get(1).path());
         assertFalse(entries.get(1).directory());
         assertEquals(12L, entries.get(1).sizeBytes());
+        assertEquals(entries, files.list("sub", CancellationToken.none()));
+    }
+
+    @Test
+    void listWithMetadataReportsScanTruncationListTruncationAndCompleteListing() {
+        // (a) maxScannedEntries hit sets truncated = true and exact scannedEntries
+        String scanCappedRaw = "F\t1\t1700000001\ta.txt\0"
+                + "F\t2\t1700000002\tb.txt\0"
+                + "META\t5\t1\0";
+        DockerWorkspaceFiles scanCapped = createFiles(
+                WorkspacePolicy.builder().allowCommands(true).maxListEntries(10).maxScannedEntries(5).build(),
+                (argv, stdin, timeout, maxBytes, cancel) -> ok(scanCappedRaw));
+        DirectoryListing scanTruncated = scanCapped.listWithMetadata("many", CancellationToken.none());
+        assertTrue(scanTruncated.truncated());
+        assertEquals(5, scanTruncated.scannedEntries());
+        assertEquals(2, scanTruncated.entries().size());
+        assertEquals(scanTruncated.entries(), scanCapped.list("many", CancellationToken.none()));
+
+        // (b) maxListEntries hit sets truncated = true (both via META trailer and local cap)
+        String listCappedMetaRaw = "F\t1\t1700000001\ta.txt\0"
+                + "F\t2\t1700000002\tb.txt\0"
+                + "META\t2\t1\0";
+        DockerWorkspaceFiles listCapped = createFiles(
+                WorkspacePolicy.builder().allowCommands(true).maxListEntries(2).maxScannedEntries(20).build(),
+                (argv, stdin, timeout, maxBytes, cancel) -> ok(listCappedMetaRaw));
+        DirectoryListing listTruncated = listCapped.listWithMetadata("many", CancellationToken.none());
+        assertTrue(listTruncated.truncated());
+        assertEquals(2, listTruncated.scannedEntries());
+        assertEquals(2, listTruncated.entries().size());
+
+        // (c) Normal directory within both bounds reports truncated = false and accurate scannedEntries
+        String completeRaw = "F\t4\t1700000001\tMETA\0"
+                + "D\t0\t1700000002\tsubdir\0"
+                + "META\t3\t0\0";
+        DockerWorkspaceFiles normal = createFiles(
+                WorkspacePolicy.builder().allowCommands(true).maxListEntries(10).maxScannedEntries(10).build(),
+                (argv, stdin, timeout, maxBytes, cancel) -> ok(completeRaw));
+        DirectoryListing complete = normal.listWithMetadata("", CancellationToken.none());
+        assertFalse(complete.truncated());
+        assertEquals(3, complete.scannedEntries());
+        assertEquals(2, complete.entries().size());
+        assertEquals("META", complete.entries().get(0).path());
+        assertEquals("subdir", complete.entries().get(1).path());
+
+        // Empty directory reports truncated = false and scannedEntries = 0
+        DockerWorkspaceFiles empty = createFiles(
+                WorkspacePolicy.builder().allowCommands(true).maxListEntries(10).maxScannedEntries(10).build(),
+                (argv, stdin, timeout, maxBytes, cancel) -> ok("META\t0\t0\0"));
+        DirectoryListing emptyListing = empty.listWithMetadata("empty", CancellationToken.none());
+        assertFalse(emptyListing.truncated());
+        assertEquals(0, emptyListing.scannedEntries());
+        assertTrue(emptyListing.entries().isEmpty());
+    }
+
+    @Test
+    void listScriptPassesBoundedListAndScanPositionalArgsWithoutGlobExpansion() {
+        AtomicReference<List<String>> capturedArgv = new AtomicReference<>();
+        DockerWorkspaceFiles files = createFiles(
+                WorkspacePolicy.builder().allowCommands(true).maxListEntries(17).maxScannedEntries(42).build(),
+                (argv, stdin, timeout, maxBytes, cancel) -> {
+                    capturedArgv.set(List.copyOf(argv));
+                    return ok("META\t0\t0\0");
+                });
+
+        DirectoryListing listing = files.listWithMetadata("sub/dir", CancellationToken.none());
+        assertFalse(listing.truncated());
+        assertEquals(0, listing.scannedEntries());
+
+        List<String> argv = capturedArgv.get();
+        int scriptIdx = argv.indexOf("-c") + 1;
+        String script = argv.get(scriptIdx);
+        assertEquals(DockerWorkspaceFiles.LIST_SCRIPT, script);
+        assertTrue(script.contains("max_list=\"$3\""));
+        assertTrue(script.contains("max_scan=\"$4\""));
+        assertTrue(script.contains("find \"$prefix/.\" ! -name . -prune"));
+        assertFalse(script.contains("for entry in \"$dir\"/*"));
+        assertTrue(script.contains("META\\t%s\\t%s\\0"));
+        assertEquals("--", argv.get(scriptIdx + 1));
+        assertEquals("/workspace/sub/dir", argv.get(scriptIdx + 2));
+        assertEquals("/workspace", argv.get(scriptIdx + 3));
+        assertEquals("17", argv.get(scriptIdx + 4));
+        assertEquals("42", argv.get(scriptIdx + 5));
     }
 
     @Test

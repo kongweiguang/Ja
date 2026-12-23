@@ -79,21 +79,47 @@ public final class ExecutionAdmissionController {
      *     EXECUTION_REJECTED} when {@link ExecutionAdmissionPolicy#acquireTimeout()} expires
      */
     public AdmissionPermit acquireRun(String tenantId, CancellationToken cancellation) {
+        return acquireRun(tenantId, cancellation, null);
+    }
+
+    /**
+     * Acquires both tenant-scoped and global run execution permits, bounding the combined wait
+     * across both semaphores by the tighter of {@link ExecutionAdmissionPolicy#acquireTimeout()} and
+     * {@code maxWait}.
+     *
+     * @param tenantId owning tenant partition identifier
+     * @param cancellation cooperative cancellation token, or {@code null} for never-cancelled
+     * @param maxWait optional caller-supplied wait cap; {@code null} uses the policy timeout
+     * @return idempotent permit releasing both quotas when closed
+     * @throws JaException with {@code CANCELLED} on cancellation or interruption, {@code
+     *     BUDGET_EXCEEDED} when a caller-supplied {@code maxWait} expires, or {@code
+     *     EXECUTION_REJECTED} when {@link ExecutionAdmissionPolicy#acquireTimeout()} expires
+     */
+    public AdmissionPermit acquireRun(
+            String tenantId, CancellationToken cancellation, Duration maxWait) {
         Objects.requireNonNull(tenantId, "tenantId");
         if (tenantId.isBlank()) {
             throw JaException.invalidArgument("tenantId cannot be blank");
         }
+        if (maxWait != null && (maxWait.isZero() || maxWait.isNegative())) {
+            recordAdmissionWaitQuietly(Duration.ZERO, false);
+            throw JaException.budgetExceeded(
+                    "Budget deadline exceeded while waiting for run admission permit");
+        }
         CancellationToken token = cancellation == null ? CancellationToken.none() : cancellation;
+        Duration policyTimeout = policy.acquireTimeout();
+        boolean callerBound = maxWait != null && maxWait.compareTo(policyTimeout) < 0;
+        Duration effectiveTimeout = callerBound ? maxWait : policyTimeout;
         long startNanos = System.nanoTime();
-        long deadlineNanos = computeDeadlineNanos();
+        long deadlineNanos = computeDeadlineNanos(effectiveTimeout);
         TenantSlot slot = retainTenantSlot(tenantId);
 
         boolean tenantAcquired = false;
         boolean admitted = false;
         try {
-            acquireSemaphore(slot.semaphore, token, deadlineNanos, "tenant run");
+            acquireSemaphore(slot.semaphore, token, deadlineNanos, "tenant run", callerBound);
             tenantAcquired = true;
-            acquireSemaphore(globalRuns, token, deadlineNanos, "global run");
+            acquireSemaphore(globalRuns, token, deadlineNanos, "global run", callerBound);
             admitted = true;
         } catch (RuntimeException failure) {
             releaseTenantSlot(tenantId, slot, tenantAcquired);
@@ -143,15 +169,15 @@ public final class ExecutionAdmissionController {
     public AdmissionPermit acquireTool(RunKey runKey, CancellationToken cancellation) {
         Objects.requireNonNull(runKey, "runKey");
         CancellationToken token = cancellation == null ? CancellationToken.none() : cancellation;
-        long deadlineNanos = computeDeadlineNanos();
+        long deadlineNanos = computeDeadlineNanos(policy.acquireTimeout());
         Semaphore runToolSemaphore =
                 runTools.computeIfAbsent(
                         runKey,
                         ignored -> new Semaphore(policy.maxConcurrentToolsPerRun(), true));
 
-        acquireSemaphore(runToolSemaphore, token, deadlineNanos, "per-run tool");
+        acquireSemaphore(runToolSemaphore, token, deadlineNanos, "per-run tool", false);
         try {
-            acquireSemaphore(globalTools, token, deadlineNanos, "global tool");
+            acquireSemaphore(globalTools, token, deadlineNanos, "global tool", false);
         } catch (RuntimeException failure) {
             runToolSemaphore.release();
             throw failure;
@@ -248,22 +274,33 @@ public final class ExecutionAdmissionController {
         }
     }
 
-    private long computeDeadlineNanos() {
-        long timeoutNanos = policy.acquireTimeout().toNanos();
-        return System.nanoTime() + timeoutNanos;
+    /** Computes a monotonic deadline while guarding extremely large durations from overflowing. */
+    private static long computeDeadlineNanos(Duration timeout) {
+        long timeoutNanos;
+        try {
+            timeoutNanos = timeout.toNanos();
+        } catch (ArithmeticException overflow) {
+            timeoutNanos = Long.MAX_VALUE / 2L;
+        }
+        return System.nanoTime() + Math.max(0L, timeoutNanos);
     }
 
     private static void acquireSemaphore(
             Semaphore semaphore,
             CancellationToken cancellation,
             long deadlineNanos,
-            String scope) {
+            String scope,
+            boolean budgetBound) {
         while (true) {
             if (cancellation.isCancelled()) {
                 throw JaException.cancelled(cancellationReason(cancellation, scope));
             }
             long remainingNanos = deadlineNanos - System.nanoTime();
             if (remainingNanos <= 0L) {
+                if (budgetBound) {
+                    throw JaException.budgetExceeded(
+                            "Budget deadline exceeded while waiting for " + scope + " admission permit");
+                }
                 throw JaException.executionRejected(
                         "Timed out waiting for " + scope + " admission permit");
             }

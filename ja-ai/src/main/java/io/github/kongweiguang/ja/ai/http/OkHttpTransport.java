@@ -10,6 +10,7 @@ import io.github.kongweiguang.ja.ai.spi.SseEvent;
 import io.github.kongweiguang.ja.ai.spi.SseEventListener;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -30,6 +31,7 @@ import okhttp3.ResponseBody;
 import okhttp3.sse.EventSource;
 import okhttp3.sse.EventSourceListener;
 import okhttp3.sse.EventSources;
+import okio.BufferedSink;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -228,7 +230,10 @@ public final class OkHttpTransport implements HttpTransport, AutoCloseable {
         }
     }
 
-    /** Builds an owned client with explicit timeouts, dispatcher bounds, and idle pool limits. */
+    /**
+     * Builds an owned client with explicit timeouts, dispatcher bounds, idle pool limits, and
+     * redirects disabled so provider credentials and request bodies are never forwarded silently.
+     */
     private static OkHttpClient buildClient(OkHttpTransportOptions options) {
         Dispatcher dispatcher = new Dispatcher();
         dispatcher.setMaxRequests(options.maxRequests());
@@ -243,6 +248,8 @@ public final class OkHttpTransport implements HttpTransport, AutoCloseable {
                 .connectTimeout(options.connectTimeout())
                 .readTimeout(options.readTimeout())
                 .writeTimeout(options.writeTimeout())
+                .followRedirects(false)
+                .followSslRedirects(false)
                 .retryOnConnectionFailure(false);
         if (options.callTimeout() != null) {
             builder.callTimeout(options.callTimeout());
@@ -250,7 +257,13 @@ public final class OkHttpTransport implements HttpTransport, AutoCloseable {
         return builder.build();
     }
 
-    /** Converts the neutral request to OkHttp without exposing that type across the SPI. */
+    /**
+     * Converts the neutral request to OkHttp without exposing that type across the SPI.
+     *
+     * <p>Non-GET/HEAD bodies are wrapped in {@link OneShotJsonRequestBody} so OkHttp 4.12.0's
+     * {@code RetryAndFollowUpInterceptor} cannot transparently replay provider POST requests on
+     * retryable HTTP responses such as {@code 503} with {@code Retry-After: 0}.
+     */
     private static Request toOkHttpRequest(HttpRequestSpec spec) {
         try {
             Request.Builder builder = new Request.Builder().url(spec.uri().toString());
@@ -260,12 +273,57 @@ public final class OkHttpTransport implements HttpTransport, AutoCloseable {
                 builder.method(method, null);
             } else {
                 String body = spec.body() == null ? "" : spec.body();
-                builder.method(method, RequestBody.create(body, JSON));
+                builder.method(method, new OneShotJsonRequestBody(body));
             }
             return builder.build();
         } catch (IllegalArgumentException error) {
             throw JaException.invalidArgument("Invalid HTTP request: "
                     + SensitiveDataSanitizer.sanitizeDiagnostic(error.getMessage(), 256));
+        }
+    }
+
+    /**
+     * Non-repeatable UTF-8 JSON request body that disables OkHttp's internal HTTP retry/replay path.
+     *
+     * <p>OkHttp 4.12.0's {@code RetryAndFollowUpInterceptor} retries {@code HTTP 503} responses
+     * carrying {@code Retry-After: 0} even when {@code retryOnConnectionFailure(false)} is set,
+     * unless {@link #isOneShot()} returns {@code true}. Pre-encoding UTF-8 bytes preserves the
+     * exact {@code Content-Length} header while guaranteeing at-most-once transmission.
+     */
+    private static final class OneShotJsonRequestBody extends RequestBody {
+        private final byte[] bytes;
+        private final AtomicBoolean written = new AtomicBoolean();
+
+        /** Pre-encodes the JSON payload once so length and wire bytes remain identical. */
+        private OneShotJsonRequestBody(String body) {
+            this.bytes = body.getBytes(StandardCharsets.UTF_8);
+        }
+
+        /** Returns the UTF-8 JSON media type expected by provider endpoints. */
+        @Override
+        public MediaType contentType() {
+            return JSON;
+        }
+
+        /** Returns the exact encoded UTF-8 byte length for {@code Content-Length}. */
+        @Override
+        public long contentLength() {
+            return bytes.length;
+        }
+
+        /** Marks this body one-shot so OkHttp never replays non-idempotent provider requests. */
+        @Override
+        public boolean isOneShot() {
+            return true;
+        }
+
+        /** Writes the encoded payload at most once, failing closed on any unexpected second attempt. */
+        @Override
+        public void writeTo(BufferedSink sink) throws IOException {
+            if (!written.compareAndSet(false, true)) {
+                throw new IOException("HTTP JSON request body can only be written once");
+            }
+            sink.write(bytes);
         }
     }
 

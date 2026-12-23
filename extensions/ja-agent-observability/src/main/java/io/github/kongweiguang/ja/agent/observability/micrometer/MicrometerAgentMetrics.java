@@ -103,7 +103,7 @@ public final class MicrometerAgentMetrics implements OperationalMetrics {
     public static final String LEASE_RENEW_FAILURES = "ja.agent.lease.renew.failures";
     /** Timer of run recovery scan passes. */
     public static final String RECOVERY_SCAN_DURATION = "ja.agent.recovery.scan.duration";
-    /** Gauge of recoverable runs awaiting execution after a scan pass. */
+    /** Gauge of recovery candidates skipped during the most recent scan. */
     public static final String RECOVERY_BACKLOG = "ja.agent.recovery.backlog";
     /** Timer of run admission wait duration tagged by bounded outcome. */
     public static final String ADMISSION_WAIT = "ja.agent.admission.wait";
@@ -145,7 +145,10 @@ public final class MicrometerAgentMetrics implements OperationalMetrics {
         if (metricsEnabled) {
             registerGauge(RUN_ACTIVE, activeRuns);
             registerGauge(RUN_WAITING, waitingRuns);
-            registerGauge(RECOVERY_BACKLOG, recoveryBacklog);
+            registerGauge(
+                    RECOVERY_BACKLOG,
+                    recoveryBacklog,
+                    "Recovery candidates skipped during the most recent scan");
             registerGauge(SSE_SUBSCRIPTIONS_ACTIVE, activeSseSubscriptions);
             registerGauge(MCP_SESSIONS_ACTIVE, activeMcpSessions);
             registerGauge(SANDBOX_CONTAINERS_ACTIVE, activeSandboxContainers);
@@ -166,10 +169,15 @@ public final class MicrometerAgentMetrics implements OperationalMetrics {
 
     /** Registers one untagged gauge supporting either direct updates or a bound live supplier. */
     private void registerGauge(String name, GaugeState state) {
+        registerGauge(name, state, name);
+    }
+
+    /** Registers one untagged gauge with an explicit human-readable description. */
+    private void registerGauge(String name, GaugeState state, String description) {
         try {
             Gauge.builder(name, state, GaugeState::doubleValue)
                     .strongReference(true)
-                    .description(name)
+                    .description(description)
                     .register(registry);
         } catch (Throwable failure) {
             LOGGER.debug("Failed to register Ja observability gauge {}", name, failure);
@@ -775,6 +783,17 @@ public final class MicrometerAgentMetrics implements OperationalMetrics {
     public void recordRecoveryScan(int scanned, int recovered, Duration duration) {
         long pending = Math.max(0L, (long) Math.max(0, scanned) - (long) Math.max(0, recovered));
         recoveryBacklog.setIfUnbound(pending);
+        recordRecoveryScan(duration);
+    }
+
+    /**
+     * Records one recovery-scan pass aligning the unbound backlog gauge with
+     * {@code RunRecoveryScanner.lastBacklogCount()} (skipped candidates only, excluding pre-claim
+     * rejections).
+     */
+    @Override
+    public void recordRecoveryScan(int scanned, int recovered, int skipped, Duration duration) {
+        recoveryBacklog.setIfUnbound(Math.max(0L, skipped));
         recordRecoveryScan(duration);
     }
 

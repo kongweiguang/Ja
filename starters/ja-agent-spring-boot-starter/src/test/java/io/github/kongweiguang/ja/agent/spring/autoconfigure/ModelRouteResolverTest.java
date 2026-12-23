@@ -2,8 +2,11 @@
 package io.github.kongweiguang.ja.agent.spring.autoconfigure;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties;
+import io.github.kongweiguang.ja.ai.error.JaErrorCode;
+import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.model.ModelApi;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import java.net.URI;
@@ -124,5 +127,68 @@ class ModelRouteResolverTest {
         explicitKey.setModelCredentialId("SUMMARY_ANTHROPIC_KEY");
         assertThat(ModelRouteResolver.resolveSummary(explicitKey, primary).credentialId())
                 .isEqualTo("SUMMARY_ANTHROPIC_KEY");
+    }
+
+    /**
+     * Rewrites the Gemini streaming path when a summary route overrides only {@code modelName} so
+     * Flash never targets Pro's expanded {@code :streamGenerateContent} endpoint.
+     */
+    @Test
+    void geminiSummaryNameOnlyOverrideRewritesStreamingEndpointModel() {
+        ModelRef primary = ModelRef.gemini("gemini-2.5-pro");
+        JaAgentProperties.CompactionProperties.SummaryProperties summary =
+                new JaAgentProperties.CompactionProperties.SummaryProperties();
+        summary.setModelName("gemini-2.5-flash");
+
+        ModelRef resolved = ModelRouteResolver.resolveSummary(summary, primary);
+
+        assertThat(resolved.model()).isEqualTo("gemini-2.5-flash");
+        assertThat(resolved.endpoint()).isEqualTo(URI.create(
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"));
+        assertThat(resolved.credentialId()).isEqualTo("GEMINI_API_KEY");
+    }
+
+    /**
+     * Preserves a custom Gemini proxy base URL on name-only summary overrides without falling back
+     * to the official {@code GEMINI_API_KEY} credential identifier.
+     */
+    @Test
+    void geminiProxySummaryNameOnlyOverridePreservesBaseUrlWithoutDefaultKey() {
+        JaAgentProperties.ModelProperties primaryProps = new JaAgentProperties.ModelProperties();
+        primaryProps.setProvider("google");
+        primaryProps.setName("gemini-2.5-pro");
+        primaryProps.setApi(ModelApi.GOOGLE_GEMINI);
+        primaryProps.setEndpoint(URI.create("https://gemini-proxy.internal/v1beta?api-version=2026"));
+        ModelRef primary = ModelRouteResolver.resolvePrimary(primaryProps);
+
+        JaAgentProperties.CompactionProperties.SummaryProperties summary =
+                new JaAgentProperties.CompactionProperties.SummaryProperties();
+        summary.setModelName("gemini-2.5-flash");
+
+        ModelRef resolved = ModelRouteResolver.resolveSummary(summary, primary);
+
+        assertThat(resolved.model()).isEqualTo("gemini-2.5-flash");
+        assertThat(resolved.endpoint()).isEqualTo(URI.create(
+                "https://gemini-proxy.internal/v1beta/models/gemini-2.5-flash:streamGenerateContent?api-version=2026&alt=sse"));
+        assertThat(resolved.credentialId()).isNull();
+    }
+
+    /**
+     * Fails fast when a summary route supplies an explicit Gemini model-specific endpoint that
+     * targets a different model than {@code modelName}.
+     */
+    @Test
+    void geminiSummaryConflictingExplicitEndpointFailsFast() {
+        ModelRef primary = ModelRef.gemini("gemini-2.5-pro");
+        JaAgentProperties.CompactionProperties.SummaryProperties summary =
+                new JaAgentProperties.CompactionProperties.SummaryProperties();
+        summary.setModelName("gemini-2.5-flash");
+        summary.setModelEndpoint(URI.create(
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"));
+
+        assertThatThrownBy(() -> ModelRouteResolver.resolveSummary(summary, primary))
+                .isInstanceOf(JaException.class)
+                .satisfies(error -> assertThat(((JaException) error).errorCode())
+                        .isEqualTo(JaErrorCode.INVALID_ARGUMENT));
     }
 }

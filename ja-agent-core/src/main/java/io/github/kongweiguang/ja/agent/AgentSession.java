@@ -301,7 +301,8 @@ public final class AgentSession implements AutoCloseable {
             CostEstimator costEstimator,
             Duration ttftTimeout,
             ToolOutputProjector toolOutputProjector,
-            ScheduledExecutorService compactionDeadlineScheduler) {
+            ScheduledExecutorService compactionDeadlineScheduler,
+            OperationalMetrics operationalMetrics) {
         /** Validates required collaborators and snapshots the middleware list defensively. */
         SessionDependencies {
             Objects.requireNonNull(sessionStore, "sessionStore");
@@ -356,6 +357,9 @@ public final class AgentSession implements AutoCloseable {
                 // Optional barrier omitted.
             } : endAdmission;
             costEstimator = costEstimator == null ? CostEstimator.none() : costEstimator;
+            operationalMetrics = operationalMetrics == null
+                    ? OperationalMetrics.noop()
+                    : operationalMetrics;
         }
     }
 
@@ -911,8 +915,6 @@ public final class AgentSession implements AutoCloseable {
                 deps.costEstimator(),
                 deps.clock(),
                 operationStartedAt);
-        Optional<Duration> remainingBudget =
-                Optional.ofNullable(remainingDuration(absoluteDeadline, operationStartedAt));
         if (callerOperationKey != null) {
             Optional<StoredOperation> existingOpOpt =
                     deps.runStore().findOperation(key, callerOperationKey);
@@ -931,7 +933,7 @@ public final class AgentSession implements AutoCloseable {
                                         + "' is bound to missing run '" + bound.runId() + "'",
                                 null));
                 return resolveReplayedManualCompaction(
-                        existingRun, callerOperationKey, remainingBudget, permit.cancellation());
+                        existingRun, callerOperationKey, absoluteDeadline, permit.cancellation());
             }
         }
         checkCompactionDeadline(absoluteDeadline, deps.clock().instant());
@@ -944,7 +946,14 @@ public final class AgentSession implements AutoCloseable {
                 throw JaException.executionRejected(
                         "Agent runtime is not accepting new compactions (draining or closing)");
             }
-            runPermit = deps.admissionController().acquireRun(key.tenantId(), permit.cancellation());
+            Duration remainingForAdmission =
+                    remainingDuration(absoluteDeadline, deps.clock().instant());
+            if (remainingForAdmission != null
+                    && (remainingForAdmission.isZero() || remainingForAdmission.isNegative())) {
+                throw JaException.budgetExceeded("Manual compaction exceeded budget deadline");
+            }
+            runPermit = deps.admissionController().acquireRun(
+                    key.tenantId(), permit.cancellation(), remainingForAdmission);
             if (!deps.acceptsNewWork().getAsBoolean()) {
                 throw JaException.executionRejected(
                         "Agent runtime is not accepting new compactions (draining or closing)");
@@ -1053,7 +1062,7 @@ public final class AgentSession implements AutoCloseable {
                 runPermit.close();
                 runPermit = null;
                 return resolveReplayedManualCompaction(
-                        started.run(), callerOperationKey, remainingBudget, permit.cancellation());
+                        started.run(), callerOperationKey, absoluteDeadline, permit.cancellation());
             }
             Instant nowAfterReserve = deps.clock().instant();
             if (started.run().fence() == null || started.run().fence().isExpiredAt(nowAfterReserve)) {
@@ -1096,7 +1105,7 @@ public final class AgentSession implements AutoCloseable {
                             deps.clock(),
                             () -> compactionCancel.cancel("Manual compaction lease lost"),
                             intent -> compactionCancel.cancel(normalizeAbortReason(intent.reason())),
-                            OperationalMetrics.noop())) {
+                            deps.operationalMetrics())) {
                 if (!lease.startEnsuringFreshLease()) {
                     throw JaException.runAdmissionOutcomeUnknown(
                             "Manual compaction lease could not be confirmed before summary invocation",
@@ -2556,12 +2565,13 @@ public final class AgentSession implements AutoCloseable {
 
     /**
      * Resolves a replayed manual compaction operation strictly from durable state with zero
-     * provider calls, waiting boundedly if the owning attempt is still in progress.
+     * provider calls, waiting boundedly against the remaining {@code absoluteDeadline} only when
+     * the owning attempt is still in progress.
      */
     private CompactionOutcome resolveReplayedManualCompaction(
             StoredRun initialStored,
             String callerOperationKey,
-            Optional<Duration> remainingBudget,
+            Instant absoluteDeadline,
             CancellationToken cancellation) {
         StoredRun stored = initialStored;
         boolean hasCompactionMeta = isManualCompactionMetadata(stored.terminalResultJson());
@@ -2582,11 +2592,17 @@ public final class AgentSession implements AutoCloseable {
             }
         }
         if (!stored.state().isTerminal()) {
-            Duration maxWait = remainingBudget
-                    .map(d -> d.compareTo(COMPACTION_REPLAY_WAIT_CAP) < 0
-                            ? d
-                            : COMPACTION_REPLAY_WAIT_CAP)
-                    .orElse(COMPACTION_REPLAY_WAIT_CAP);
+            // Recompute remaining budget immediately before waiting so earlier stages shrink the cap.
+            Duration remaining = remainingDuration(absoluteDeadline, deps.clock().instant());
+            if (remaining != null && (remaining.isZero() || remaining.isNegative())) {
+                throw JaException.runAdmissionOutcomeUnknown(
+                        "Manual compaction run '" + stored.runId()
+                                + "' is still " + stored.state() + "; reconcile before retrying",
+                        null);
+            }
+            Duration maxWait = remaining != null && remaining.compareTo(COMPACTION_REPLAY_WAIT_CAP) < 0
+                    ? remaining
+                    : COMPACTION_REPLAY_WAIT_CAP;
             long deadlineNanos = System.nanoTime() + Math.max(0L, safeToNanos(maxWait));
             while (!stored.state().isTerminal()) {
                 if (cancellation.isCancelled()) {

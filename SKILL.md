@@ -83,7 +83,7 @@ Group ID for all modules: `io.github.kongweiguang`.
 | JDBC Skills | `ja-agent-skills-jdbc` | Single-table `ja_skill` `JdbcSkillSource`, `JdbcSkillSchema` (`ja_schema_version`, `ddlScript(Dialect)`), and separate admin `JdbcSkillWriter` over JDK `DataSource` |
 | Workspace | `ja-agent-workspace` | Pure-JDK `Workspace` SPI, `LocalWorkspaceProvider` (`SANDBOXED`/`ROOTED`, `maxScannedEntries`, commands off by default), and `WorkspaceExtension(provider)` |
 | Docker Sandbox | `ja-agent-sandbox-docker` | Zero-heavy-dependency Docker CLI sandbox (`DockerWorkspaceProvider`, `DockerSecurityPolicy`, `network=none` default, `ja.namespace`/`ja.owner` labels, `OUTCOME_UNKNOWN` mapping) |
-| Observability | `ja-agent-observability` | `JaObservability.middleware(...)` for low-cardinality Micrometer metrics (including lease, recovery, admission, SSE, MCP, and sandbox gauges/timers), `Observation`, and `OtelExecutionTraceBridge` |
+| Observability | `ja-agent-observability` | `JaObservability.create(...)` returning `ObservabilityMiddleware` (wire both `.middleware(obs)` and `.operationalMetrics(obs.metrics())`) for low-cardinality Micrometer metrics (including lease, recovery, admission, SSE, MCP, and sandbox gauges/timers), `Observation`, and `OtelExecutionTraceBridge` |
 | Spring Boot Starter | `ja-agent-spring-boot-starter` | Spring Boot `3.5.14` auto-config (`AgentRuntime`, Memory/JSONL/JDBC `AgentStore`), `ModelRouteResolver`, `@JaTool` scan, `OtelExecutionTraceBridge`, `JaAgentHealthIndicator`, `AgentSseBridge` |
 | Solon Starter | `ja-agent-solon-starter` | Solon `4.1.1` SPI plugin auto-config, explicit `Props` binding (Memory/JSONL/JDBC, `temperature`, `http.*`, `sse.max-timeout`, tri-state `autoRecovery`), `ModelRouteResolver`, `@JaTool` scan, `OtelExecutionTraceBridge`, `solon-web-sse` `AgentSseBridge` |
 | Testkit | `ja-agent-testkit` | `test`-scope `ScriptedModelScenario`, `RecordingTool`, `ApprovalScenario`, `ManualClock`, `FaultInjectingStore`, `StoreContract` |
@@ -235,46 +235,65 @@ ToolGuardrail guardrail = (ctx, tool, args) -> {
 };
 ```
 
-### 4. HITL Approval Suspend & Resume (Non-blocking)
+### 4. HITL Approval Suspend & Resume (Bounded & Terminal-Aware)
 
 ```java
-import io.github.kongweiguang.ja.agent.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.run.AgentResult;
 import io.github.kongweiguang.ja.agent.run.AgentRun;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalAnswer;
+import io.github.kongweiguang.ja.agent.suspension.ApprovalRequest;
 import io.github.kongweiguang.ja.agent.suspension.ItemState;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionItem;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionState;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionSubmission;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 AgentRun<String> run = session.prompt("给订单 ORD-1024 退款 128 元");
-CompletableFuture<SuspensionBatch> suspended = new CompletableFuture<>();
-try (AutoCloseable sub = run.events().onEvent(sequenced -> {
-    if (sequenced.event() instanceof AgentEvent.SuspensionOpened opened) {
-        suspended.complete(opened.batch());
+CompletableFuture<AgentResult<String>> resultFuture = run.result().toCompletableFuture();
+Instant deadline = Instant.now().plus(Duration.ofMinutes(2));
+
+while (!resultFuture.isDone() && !run.state().isTerminal()) {
+    if (!Instant.now().isBefore(deadline)) {
+        run.abort("Timed out waiting for approval");
+        throw new TimeoutException("Run did not finish before deadline: " + run.runId());
     }
-})) {
-    SuspensionBatch batch = suspended.join();
-    long revision = batch.revision();
-    for (SuspensionItem item : batch.items()) {
-        if (item.state() == ItemState.PENDING) {
-            var submitted = session.submitSuspension(
-                    run.runId(),
-                    batch.batchId(),
-                    new SuspensionSubmission(
-                            item.itemId(),
-                            revision,
-                            "approve-" + item.itemId(),
-                            "operator-alice",
-                            new ApprovalAnswer(true, "Reviewed by finance")));
-            revision = submitted.batch().revision();
+    boolean handled = false;
+    Optional<SuspensionBatch> open = session.openSuspension(run.runId());
+    if (open.isPresent() && open.get().state() == SuspensionState.OPEN) {
+        SuspensionBatch batch = open.get();
+        long revision = batch.revision();
+        for (SuspensionItem item : batch.items()) {
+            if (item.state() == ItemState.PENDING && item.request() instanceof ApprovalRequest approval) {
+                var submitted = session.submitSuspension(
+                        run.runId(),
+                        batch.batchId(),
+                        new SuspensionSubmission(
+                                item.itemId(),
+                                revision,
+                                "approve-" + item.itemId(),
+                                "operator-alice",
+                                new ApprovalAnswer(true, "Approved " + approval.toolName())));
+                revision = submitted.batch().revision();
+                handled = true;
+            }
         }
     }
-    AgentResult<String> result = run.result().toCompletableFuture().join();
-    if (result.isSuccess() && result.finalMessage() != null) {
-        System.out.println(result.finalMessage().text());
+    if (!handled) {
+        Thread.sleep(50L);
     }
+}
+
+Duration remaining = Duration.between(Instant.now(), deadline);
+long timeoutMs = Math.max(1L, remaining.toMillis());
+AgentResult<String> result = resultFuture.get(timeoutMs, TimeUnit.MILLISECONDS);
+if (result.isSuccess() && result.finalMessage() != null) {
+    System.out.println(result.finalMessage().text());
 }
 ```
 
@@ -352,7 +371,7 @@ ja:
       max-items: 64
       max-bytes: 2097152
     budget:
-      cost-policy: track-if-available # auto-promoted to REQUIRE_PRICING when max-cost is set
+      cost-policy: track-if-available # auto-promoted to REQUIRE_PRICING when max-cost-amount and max-cost-currency are set
 ```
 
 ```java
@@ -438,6 +457,10 @@ public class RunController {
 
 ```java
 // JDBC AgentStore (ja_schema_version + 10 store tables; PG16 / MySQL 8.4 utf8mb4_0900_bin / H2)
+// Pre-1.0 ja_run.first_entry_id migration (for nullable entryless accounting runs):
+//   PostgreSQL/H2: ALTER TABLE ja_run ALTER COLUMN first_entry_id DROP NOT NULL
+//   MySQL:         ALTER TABLE ja_run MODIFY COLUMN first_entry_id VARCHAR(128) NULL
+// On startup AgentRuntime calls reconcileOpenChildWaits() (scanning listAllSessions/SUSPENDED runs even if autoRecovery=false).
 JdbcAgentSchema.install(dataSource);
 String agentDdl = JdbcAgentSchema.ddlScript(JdbcDialect.POSTGRESQL);
 JdbcAgentStore store = new JdbcAgentStore(dataSource);
@@ -474,8 +497,12 @@ WorkspaceExtension workspaceExt = new WorkspaceExtension(workspace);
 var docker = new DockerWorkspaceProvider(DockerSandboxOptions.builder("alpine:3.20").build());
 WorkspaceExtension dockerExt = new WorkspaceExtension(docker);
 
-// Micrometer Observability (low-cardinality tags + operational gauges/timers)
-AgentMiddleware metrics = JaObservability.middleware(meterRegistry);
+// Micrometer Observability (wire BOTH middleware and operationalMetrics for live runtime gauges)
+ObservabilityMiddleware observability = JaObservability.create(
+        meterRegistry, ObservationRegistry.NOOP, JaObservabilityOptions.defaults());
+// On AgentRuntime.Builder:
+//   .middleware(observability)
+//   .operationalMetrics(observability.metrics())
 ```
 
 ### 10. Deterministic Unit Testing

@@ -108,6 +108,7 @@ import io.github.kongweiguang.ja.ai.model.AttachmentLimits;
 import io.github.kongweiguang.ja.ai.model.ModelApi;
 import io.github.kongweiguang.ja.ai.model.ModelCapabilities;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
+import io.github.kongweiguang.ja.ai.model.ModelRouteSupport;
 import io.github.kongweiguang.ja.ai.model.PromptCachePolicy;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.model.ToolCall;
@@ -489,7 +490,8 @@ public final class AgentRuntime implements AutoCloseable {
                         executingClaimLease,
                         maxTurns,
                         steeringMode,
-                        followUpMode),
+                        followUpMode,
+                        pendingQueuePolicy),
                 ttftTimeout,
                 operationalMetrics);
         runDispatcher = new RunDispatcher(
@@ -518,6 +520,7 @@ public final class AgentRuntime implements AutoCloseable {
                 this::logRecoveryRejection,
                 operationalMetrics);
         operationalMetrics.bindActiveSseSubscriptions(eventDelivery::activeSubscriptionCount);
+        // Tracks recovery candidates skipped during the most recent scan.
         operationalMetrics.bindRecoveryBacklog(recoveryScanner::lastBacklogCount);
 
         OPEN_INSTANCES.add(instanceId);
@@ -2671,7 +2674,8 @@ public final class AgentRuntime implements AutoCloseable {
                 costEstimator,
                 ttftTimeout,
                 toolOutputProjector,
-                compactionDeadlineScheduler);
+                compactionDeadlineScheduler,
+                operationalMetrics);
     }
 
     /** Logs pre-claim recovery rejections with sanitized diagnostics. */
@@ -3546,12 +3550,18 @@ public final class AgentRuntime implements AutoCloseable {
                     resolvedCredentials);
         }
 
-        /** Derives a {@link ModelRef} from {@link RuntimeSettings} without embedding raw secrets. */
+        /**
+         * Derives a {@link ModelRef} from {@link RuntimeSettings} without embedding raw secrets.
+         *
+         * <p>Official vendor credential keys are inherited only when the resolved endpoint matches
+         * the canonical official HTTPS origin; custom endpoints without an explicit API key keep
+         * {@code credentialId = null}.
+         */
         private static ModelRef modelFromSettings(RuntimeSettings value) {
             String protocol = value.apiProtocol();
             String modelName = value.model();
             String baseUrl = value.baseUrl();
-            String credentialId = value.apiKey() != null ? SETTINGS_CREDENTIAL_ID : null;
+            String explicitApiKey = value.apiKey();
             return switch (protocol) {
                 case ModelApi.MOCK -> ModelRef.mock(modelName);
                 case ModelApi.ANTHROPIC_MESSAGES -> {
@@ -3559,36 +3569,45 @@ public final class AgentRuntime implements AutoCloseable {
                     if (baseUrl != null) {
                         ref = ref.withEndpoint(parseUri(baseUrl));
                     }
-                    yield withCredentialId(ref, credentialId);
+                    yield withCredentialId(ref, resolveSettingsCredentialId(ref, explicitApiKey));
                 }
                 case ModelApi.OPENAI_RESPONSES -> {
                     ModelRef ref = ModelRef.openAiResponses(modelName);
                     if (baseUrl != null) {
                         ref = ref.withEndpoint(parseUri(baseUrl));
                     }
-                    yield withCredentialId(ref, credentialId);
+                    yield withCredentialId(ref, resolveSettingsCredentialId(ref, explicitApiKey));
                 }
                 case ModelApi.GOOGLE_GEMINI -> {
-                    ModelRef ref = baseUrl == null
-                            ? ModelRef.gemini(modelName)
-                            : ModelRef.gemini(modelName, parseUri(baseUrl));
-                    yield withCredentialId(ref, credentialId);
+                    URI endpoint = ModelRouteSupport.resolveGeminiEndpoint(modelName, baseUrl);
+                    ModelRef ref = ModelRef.gemini(modelName).withEndpoint(endpoint);
+                    yield withCredentialId(ref, resolveSettingsCredentialId(ref, explicitApiKey));
                 }
-                case ModelApi.OPENAI_COMPLETIONS -> baseUrl == null
-                        ? withCredentialId(ModelRef.openAi(modelName), credentialId)
-                        : ModelRef.openAiCompatible(
-                                "openai-compatible",
-                                modelName,
-                                parseUri(baseUrl),
-                                credentialId == null ? "OPENAI_API_KEY" : credentialId);
+                case ModelApi.OPENAI_COMPLETIONS -> {
+                    ModelRef ref = baseUrl == null
+                            ? ModelRef.openAi(modelName)
+                            : ModelRef.openAiCompatible(
+                                    "openai-compatible",
+                                    modelName,
+                                    parseUri(baseUrl),
+                                    null);
+                    yield withCredentialId(ref, resolveSettingsCredentialId(ref, explicitApiKey));
+                }
                 default -> throw JaException.invalidArgument(
                         "Unsupported apiProtocol in RuntimeSettings: " + protocol);
             };
         }
 
-        /** Replaces a model reference's credential lookup key when settings supplied an API key. */
+        /** Uses the settings API key key-id when present, otherwise only official-origin defaults. */
+        private static String resolveSettingsCredentialId(ModelRef ref, String explicitApiKey) {
+            return explicitApiKey != null
+                    ? SETTINGS_CREDENTIAL_ID
+                    : ModelRouteSupport.defaultCredentialId(ref.api(), ref.endpoint());
+        }
+
+        /** Replaces a model reference's credential lookup key, clearing defaults when {@code null}. */
         private static ModelRef withCredentialId(ModelRef ref, String credentialId) {
-            if (credentialId == null) {
+            if (Objects.equals(ref.credentialId(), credentialId)) {
                 return ref;
             }
             return new ModelRef(
