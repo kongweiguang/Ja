@@ -62,38 +62,41 @@ public record ModelRef(
                 defaultCapabilities(api));
     }
 
-    /** Creates an OpenAI chat-completions reference using OPENAI_API_KEY. */
+    /** Creates an OpenAI chat-completions reference using the official origin's default key id. */
     public static ModelRef openAi(String model) {
+        URI endpoint = URI.create("https://api.openai.com/v1/chat/completions");
         return new ModelRef(
                 "openai",
                 model,
                 ModelApi.OPENAI_COMPLETIONS,
-                URI.create("https://api.openai.com/v1/chat/completions"),
-                "OPENAI_API_KEY",
+                endpoint,
+                ModelRouteSupport.defaultCredentialId(ModelApi.OPENAI_COMPLETIONS, endpoint),
                 CompatibilityProfile.standard(),
                 ModelCapabilities.openAiOfficialDefaults());
     }
 
-    /** Creates an OpenAI responses reference using OPENAI_API_KEY. */
+    /** Creates an OpenAI responses reference using the official origin's default key id. */
     public static ModelRef openAiResponses(String model) {
+        URI endpoint = URI.create("https://api.openai.com/v1/responses");
         return new ModelRef(
                 "openai",
                 model,
                 ModelApi.OPENAI_RESPONSES,
-                URI.create("https://api.openai.com/v1/responses"),
-                "OPENAI_API_KEY",
+                endpoint,
+                ModelRouteSupport.defaultCredentialId(ModelApi.OPENAI_RESPONSES, endpoint),
                 CompatibilityProfile.standard(),
                 ModelCapabilities.openAiOfficialDefaults());
     }
 
-    /** Creates an Anthropic messages reference using ANTHROPIC_API_KEY. */
+    /** Creates an Anthropic messages reference using the official origin's default key id. */
     public static ModelRef anthropic(String model) {
+        URI endpoint = URI.create("https://api.anthropic.com/v1/messages");
         return new ModelRef(
                 "anthropic",
                 model,
                 ModelApi.ANTHROPIC_MESSAGES,
-                URI.create("https://api.anthropic.com/v1/messages"),
-                "ANTHROPIC_API_KEY",
+                endpoint,
+                ModelRouteSupport.defaultCredentialId(ModelApi.ANTHROPIC_MESSAGES, endpoint),
                 CompatibilityProfile.standard(),
                 ModelCapabilities.anthropicOfficialDefaults());
     }
@@ -108,7 +111,10 @@ public record ModelRef(
      *
      * <p>Delegates to {@link ModelRouteSupport#resolveGeminiEndpoint(String, String)} so bare base
      * URLs expand once to {@code /models/{modelId}:streamGenerateContent?alt=sse} and conflicting
-     * explicit model-specific URLs fail fast instead of silently targeting another model.
+     * explicit model-specific URLs fail fast instead of silently targeting another model. The
+     * default {@code GEMINI_API_KEY} credential id is assigned only when the resolved endpoint
+     * matches Google's canonical HTTPS origin; custom origins receive {@code null} and must opt in
+     * explicitly via {@link #withCredentialId(String)}.
      */
     public static ModelRef gemini(String modelId, URI baseUrl) {
         Objects.requireNonNull(modelId, "modelId");
@@ -120,7 +126,7 @@ public record ModelRef(
                 normalizedModel,
                 ModelApi.GOOGLE_GEMINI,
                 endpoint,
-                ModelRouteSupport.GEMINI_CREDENTIAL_ID,
+                ModelRouteSupport.defaultCredentialId(ModelApi.GOOGLE_GEMINI, endpoint),
                 CompatibilityProfile.standard(),
                 ModelCapabilities.geminiOfficialDefaults());
     }
@@ -170,8 +176,30 @@ public record ModelRef(
                 provider, model, api, endpoint, credentialId, compatibility, capabilities);
     }
 
-    /** Returns a copy with a different complete endpoint while preserving capabilities. */
+    /**
+     * Returns a copy with a different complete endpoint while preserving capabilities.
+     *
+     * <p>Clears {@code credentialId} whenever the normalized origin or userinfo changes so
+     * credentials bound to one origin are never silently carried to another. Callers that
+     * intentionally authenticate against the new origin must chain {@link #withCredentialId(String)}
+     * explicitly.
+     */
     public ModelRef withEndpoint(URI endpoint) {
+        Objects.requireNonNull(endpoint, "endpoint");
+        boolean sameOrigin = ModelRouteSupport.sameOrigin(this.endpoint, endpoint)
+                && Objects.equals(this.endpoint.getUserInfo(), endpoint.getUserInfo());
+        String nextCredentialId = sameOrigin ? credentialId : null;
+        return new ModelRef(
+                provider, model, api, endpoint, nextCredentialId, compatibility, capabilities);
+    }
+
+    /**
+     * Returns a copy with an explicit credential lookup key (or {@code null} to clear it).
+     *
+     * <p>Callers routing an official protocol through a custom origin use this method to declare
+     * the intended credential explicitly rather than relying on vendor defaults.
+     */
+    public ModelRef withCredentialId(String credentialId) {
         return new ModelRef(
                 provider, model, api, endpoint, credentialId, compatibility, capabilities);
     }

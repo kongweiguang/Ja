@@ -187,4 +187,63 @@ class ModelRouteSupportTest {
                 URI.create("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"),
                 ModelRouteSupport.resolveGeminiEndpoint("gemini-2.5-flash", extracted));
     }
+
+    /**
+     * Verifies P1-W14-01: ModelRef factories assign default vendor credentials only on canonical
+     * official HTTPS origins, withEndpoint clears credentialId across origin or userinfo changes,
+     * and withCredentialId enables explicit opt-in on custom endpoints.
+     */
+    @Test
+    void modelRefFactoriesAndWithEndpointEnforceOriginScopedCredentials() {
+        URI customGeminiBase = URI.create("http://localhost:8080/v1beta");
+        URI officialGeminiBase = URI.create("https://generativelanguage.googleapis.com/v1beta");
+        URI customOrigin = URI.create("https://proxy.example.com/v1/chat/completions");
+
+        assertNull(ModelRef.gemini("gemini-2.5-pro", customGeminiBase).credentialId());
+        assertNull(ModelRef.gemini(
+                "gemini-2.5-pro",
+                URI.create("https://generativelanguage.googleapis.com:8443/v1beta")).credentialId());
+        assertNull(ModelRef.gemini(
+                "gemini-2.5-pro",
+                URI.create("https://user@generativelanguage.googleapis.com/v1beta")).credentialId());
+        assertEquals(
+                "GEMINI_API_KEY",
+                ModelRef.gemini("gemini-2.5-pro", officialGeminiBase).credentialId());
+        assertEquals("GEMINI_API_KEY", ModelRef.gemini("gemini-2.5-pro").credentialId());
+
+        ModelRef openAi = ModelRef.openAi("gpt-4.1");
+        ModelRef responses = ModelRef.openAiResponses("gpt-5");
+        ModelRef anthropic = ModelRef.anthropic("claude-sonnet-4");
+        ModelRef gemini = ModelRef.gemini("gemini-2.5-pro");
+        assertEquals("OPENAI_API_KEY", openAi.credentialId());
+        assertEquals("OPENAI_API_KEY", responses.credentialId());
+        assertEquals("ANTHROPIC_API_KEY", anthropic.credentialId());
+        assertEquals("GEMINI_API_KEY", gemini.credentialId());
+
+        assertNull(ModelRef.openAiCompatible("vendor", "model", "http://localhost:8080/v1", null).credentialId());
+        assertNull(ModelRef.openAiCompatible("vendor", "model", "https://api.openai.com/v1", null).credentialId());
+        assertEquals(
+                "CUSTOM_KEY",
+                ModelRef.openAiCompatible("vendor", "model", "http://localhost:8080/v1", "CUSTOM_KEY")
+                        .credentialId());
+
+        assertNull(openAi.withEndpoint(customOrigin).credentialId());
+        assertNull(responses.withEndpoint(URI.create("https://proxy.example.com/v1/responses")).credentialId());
+        assertNull(anthropic.withEndpoint(URI.create("https://proxy.example.com/v1/messages")).credentialId());
+        assertNull(gemini.withEndpoint(customGeminiBase).credentialId());
+        assertNull(openAi.withEndpoint(URI.create("http://api.openai.com/v1/chat/completions")).credentialId());
+        assertNull(openAi.withEndpoint(URI.create("https://user@api.openai.com/v1/chat/completions")).credentialId());
+
+        assertEquals(
+                "OPENAI_API_KEY",
+                openAi.withEndpoint(URI.create("https://api.openai.com:443/v1/chat/completions")).credentialId());
+        assertEquals(
+                "CUSTOM_KEY",
+                openAi.withEndpoint(customOrigin).withCredentialId("CUSTOM_KEY").credentialId());
+        assertEquals(
+                "CUSTOM_KEY",
+                gemini.withEndpoint(customGeminiBase).withCredentialId("CUSTOM_KEY").credentialId());
+        assertNull(openAi.withCredentialId(null).credentialId());
+        assertThrows(NullPointerException.class, () -> openAi.withEndpoint(null));
+    }
 }

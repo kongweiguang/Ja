@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import io.github.kongweiguang.ja.agent.tool.ToolOutcomeUnknownException;
 import io.github.kongweiguang.ja.agent.workspace.WorkspaceException;
@@ -16,14 +17,20 @@ import io.github.kongweiguang.ja.agent.workspace.file.FileContent;
 import io.github.kongweiguang.ja.agent.workspace.file.FileInfo;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Unit tests for {@link DockerWorkspaceFiles} confinement, injection defense, and CRUD mapping.
@@ -344,6 +351,11 @@ class DockerWorkspaceFilesTest {
         assertTrue(script.contains("max_list=\"$3\""));
         assertTrue(script.contains("max_scan=\"$4\""));
         assertTrue(script.contains("find \"$prefix/.\" ! -name . -prune"));
+        assertTrue(script.contains("-exec sh -c"));
+        assertTrue(script.contains("-o -quit"));
+        assertFalse(script.contains("{} +"));
+        assertTrue(script.contains("exec 3>&1"));
+        assertTrue(script.contains("exit 50"));
         assertFalse(script.contains("for entry in \"$dir\"/*"));
         assertTrue(script.contains("META\\t%s\\t%s\\0"));
         assertEquals("--", argv.get(scriptIdx + 1));
@@ -351,6 +363,289 @@ class DockerWorkspaceFilesTest {
         assertEquals("/workspace", argv.get(scriptIdx + 3));
         assertEquals("17", argv.get(scriptIdx + 4));
         assertEquals("42", argv.get(scriptIdx + 5));
+    }
+
+    @Test
+    void listMapsExitIoError50ToWorkspaceIoFailure() {
+        DockerWorkspaceFiles failed = createFiles(
+                WorkspacePolicy.builder().allowCommands(true).build(),
+                (argv, stdin, timeout, maxBytes, cancel) -> new DockerCliRunner.DockerCliResult(
+                        50,
+                        new byte[0],
+                        "find: '/workspace': Permission denied".getBytes(StandardCharsets.UTF_8),
+                        false,
+                        false,
+                        Duration.ofMillis(1L)));
+        WorkspaceException error = assertThrows(
+                WorkspaceException.class,
+                () -> failed.listWithMetadata("", CancellationToken.none()));
+        assertEquals(JaErrorCode.INTERNAL_ERROR, error.errorCode());
+        assertTrue(error.getMessage().contains("Permission denied"));
+    }
+
+    @Test
+    void listScriptStopsProducerEarlyOnMaxScan(@TempDir Path tempDir) throws Exception {
+        String sh = findPosixShell();
+        assumeTrue(sh != null, "POSIX sh is required to execute LIST_SCRIPT");
+
+        Path workDir = Files.createDirectories(tempDir.resolve("work"));
+        for (int i = 1; i <= 50; i++) {
+            Files.writeString(workDir.resolve(String.format("f%02d.txt", i)), "x", StandardCharsets.UTF_8);
+        }
+        Path fakeBin = Files.createDirectories(tempDir.resolve("bin"));
+        Path countFile = tempDir.resolve("readlink.count");
+        Files.writeString(countFile, "", StandardCharsets.UTF_8);
+        String realReadlink = resolveCommandPath(sh, "readlink");
+        String countPosix = toPosixPath(sh, countFile);
+        writeExecutable(fakeBin.resolve("readlink"), "#!/bin/sh\n"
+                + "echo 1 >> '" + countPosix + "'\n"
+                + "exec '" + realReadlink + "' \"$@\"\n");
+
+        String rootPosix = toPosixPath(sh, workDir);
+        DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20")
+                .workspaceDir(rootPosix)
+                .policy(WorkspacePolicy.builder()
+                        .allowCommands(true)
+                        .maxListEntries(10)
+                        .maxScannedEntries(5)
+                        .build())
+                .build();
+        DockerWorkspaceFiles files = new DockerWorkspaceFiles(
+                "cid-test", options, posixShellRunner(sh, fakeBin));
+
+        DirectoryListing listing = files.listWithMetadata("", CancellationToken.none());
+        assertTrue(listing.truncated());
+        assertEquals(5, listing.scannedEntries());
+        assertEquals(5, listing.entries().size());
+        long invocations = Files.readAllLines(countFile, StandardCharsets.UTF_8).size();
+        // 1 call for real_dir + 5 scanned + at most 1 lookahead + 1 EPIPE probe (never all 50).
+        assertTrue(invocations <= 8, "Expected early producer stop, but readlink ran " + invocations + " times");
+    }
+
+    @Test
+    void listScriptStopsProducerEarlyOnMaxList(@TempDir Path tempDir) throws Exception {
+        String sh = findPosixShell();
+        assumeTrue(sh != null, "POSIX sh is required to execute LIST_SCRIPT");
+
+        Path workDir = Files.createDirectories(tempDir.resolve("work"));
+        for (int i = 1; i <= 50; i++) {
+            Files.writeString(workDir.resolve(String.format("f%02d.txt", i)), "x", StandardCharsets.UTF_8);
+        }
+        Path fakeBin = Files.createDirectories(tempDir.resolve("bin"));
+        Path countFile = tempDir.resolve("readlink.count");
+        Files.writeString(countFile, "", StandardCharsets.UTF_8);
+        String realReadlink = resolveCommandPath(sh, "readlink");
+        String countPosix = toPosixPath(sh, countFile);
+        writeExecutable(fakeBin.resolve("readlink"), "#!/bin/sh\n"
+                + "echo 1 >> '" + countPosix + "'\n"
+                + "exec '" + realReadlink + "' \"$@\"\n");
+
+        String rootPosix = toPosixPath(sh, workDir);
+        DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20")
+                .workspaceDir(rootPosix)
+                .policy(WorkspacePolicy.builder()
+                        .allowCommands(true)
+                        .maxListEntries(4)
+                        .maxScannedEntries(50)
+                        .build())
+                .build();
+        DockerWorkspaceFiles files = new DockerWorkspaceFiles(
+                "cid-test", options, posixShellRunner(sh, fakeBin));
+
+        DirectoryListing listing = files.listWithMetadata("", CancellationToken.none());
+        assertTrue(listing.truncated());
+        assertEquals(4, listing.scannedEntries());
+        assertEquals(4, listing.entries().size());
+        long invocations = Files.readAllLines(countFile, StandardCharsets.UTF_8).size();
+        assertTrue(invocations <= 7, "Expected early producer stop, but readlink ran " + invocations + " times");
+    }
+
+    @Test
+    void listScriptHandlesExactBoundaryAndSpecialFilenames(@TempDir Path tempDir) throws Exception {
+        String sh = findPosixShell();
+        assumeTrue(sh != null, "POSIX sh is required to execute LIST_SCRIPT");
+
+        Path workDir = Files.createDirectories(tempDir.resolve("work"));
+        List<String> candidates = new ArrayList<>(List.of(
+                ".hidden",
+                "..two",
+                "META",
+                "with space.txt",
+                "-dash",
+                "quote's.txt",
+                "$(id).txt"));
+        List<String> created = new ArrayList<>();
+        for (String name : candidates) {
+            Files.writeString(workDir.resolve(name), "ok", StandardCharsets.UTF_8);
+            created.add(name);
+        }
+        try {
+            Path tabFile = workDir.resolve("with\ttab.txt");
+            Files.writeString(tabFile, "ok", StandardCharsets.UTF_8);
+            created.add("with\ttab.txt");
+        } catch (Exception ignored) {
+            // Windows NTFS forbids control characters such as TAB in filenames; covered by round-trip test.
+        }
+        created.sort(String::compareTo);
+
+        String rootPosix = toPosixPath(sh, workDir);
+        DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20")
+                .workspaceDir(rootPosix)
+                .policy(WorkspacePolicy.builder()
+                        .allowCommands(true)
+                        .maxListEntries(created.size())
+                        .maxScannedEntries(created.size())
+                        .build())
+                .build();
+        DockerWorkspaceFiles files = new DockerWorkspaceFiles(
+                "cid-test", options, posixShellRunner(sh, null));
+
+        DirectoryListing listing = files.listWithMetadata("", CancellationToken.none());
+        assertFalse(listing.truncated());
+        assertEquals(created.size(), listing.scannedEntries());
+        assertEquals(created, listing.entries().stream().map(FileInfo::path).toList());
+        for (FileInfo entry : listing.entries()) {
+            assertFalse(entry.directory());
+            assertEquals(2L, entry.sizeBytes());
+        }
+    }
+
+    @Test
+    void listScriptPropagatesProducerEnumerationError(@TempDir Path tempDir) throws Exception {
+        String sh = findPosixShell();
+        assumeTrue(sh != null, "POSIX sh is required to execute LIST_SCRIPT");
+
+        Path workDir = Files.createDirectories(tempDir.resolve("work"));
+        Path fakeBin = Files.createDirectories(tempDir.resolve("bin"));
+        writeExecutable(fakeBin.resolve("find"), "#!/bin/sh\n"
+                + "echo \"find: '$1': Permission denied\" >&2\n"
+                + "exit 1\n");
+
+        String rootPosix = toPosixPath(sh, workDir);
+        DockerCliRunner runner = posixShellRunner(sh, fakeBin);
+        DockerCliRunner.DockerCliResult raw = runner.run(
+                List.of("docker", "exec", "cid-test", "sh", "-c", DockerWorkspaceFiles.LIST_SCRIPT,
+                        "--", rootPosix, rootPosix, "10", "10"),
+                new byte[0], Duration.ofSeconds(10L), 65536, CancellationToken.none());
+        assertEquals(50, raw.exitCode());
+        assertTrue(raw.stderrUtf8().contains("Permission denied"));
+        assertFalse(raw.stdoutUtf8().contains("META\t"));
+
+        DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20")
+                .workspaceDir(rootPosix)
+                .policy(WorkspacePolicy.builder().allowCommands(true).maxListEntries(10).maxScannedEntries(10).build())
+                .build();
+        DockerWorkspaceFiles files = new DockerWorkspaceFiles("cid-test", options, runner);
+        WorkspaceException error = assertThrows(
+                WorkspaceException.class,
+                () -> files.listWithMetadata("", CancellationToken.none()));
+        assertEquals(JaErrorCode.INTERNAL_ERROR, error.errorCode());
+        assertTrue(error.getMessage().contains("Permission denied"));
+    }
+
+    @Test
+    void listScriptPropagatesPartialProducerFailureWithoutMeta(@TempDir Path tempDir) throws Exception {
+        String sh = findPosixShell();
+        assumeTrue(sh != null, "POSIX sh is required to execute LIST_SCRIPT");
+
+        Path workDir = Files.createDirectories(tempDir.resolve("work"));
+        Path fakeBin = Files.createDirectories(tempDir.resolve("bin"));
+        writeExecutable(fakeBin.resolve("find"), "#!/bin/sh\n"
+                + "printf 'F\\t2\\t1700000001\\ta.txt\\n'\n"
+                + "printf 'F\\t2\\t1700000002\\tb.txt\\n'\n"
+                + "echo 'find: I/O error' >&2\n"
+                + "exit 1\n");
+
+        String rootPosix = toPosixPath(sh, workDir);
+        DockerCliRunner runner = posixShellRunner(sh, fakeBin);
+        DockerCliRunner.DockerCliResult raw = runner.run(
+                List.of("docker", "exec", "cid-test", "sh", "-c", DockerWorkspaceFiles.LIST_SCRIPT,
+                        "--", rootPosix, rootPosix, "10", "10"),
+                new byte[0], Duration.ofSeconds(10L), 65536, CancellationToken.none());
+        assertEquals(50, raw.exitCode());
+        assertTrue(raw.stderrUtf8().contains("I/O error"));
+        assertFalse(raw.stdoutUtf8().contains("META\t"));
+    }
+
+    @Test
+    void listScriptEscapesAndUnescapesBackslashesAndNewlinesLosslessly() throws Exception {
+        String sh = findPosixShell();
+        assumeTrue(sh != null, "POSIX sh is required to execute LIST_SCRIPT");
+
+        String script = DockerWorkspaceFiles.LIST_SCRIPT;
+        int encStart = script.indexOf("      nl=\"\n");
+        int encEnd = script.indexOf("      printf \"%s\\t%s\\t%s\\t%s\\n\"", encStart);
+        int decStart = script.indexOf("      case \"$enc\" in\n");
+        int decEnd = script.indexOf("      printf '%s\\t%s\\t%s\\t%s\\0'", decStart);
+        assertTrue(encStart >= 0 && encEnd > encStart);
+        assertTrue(decStart >= 0 && decEnd > decStart);
+
+        // Execute the exact encoder + decoder snippets from LIST_SCRIPT (skipping re-declaring bs='\\'
+        // so roundTrip uses the same single-backslash bs='\' that LIST_SCRIPT passes to inner sh).
+        String encSnippet = script.substring(encStart, encEnd);
+        String decSnippet = script.substring(decStart, decEnd);
+        String roundTrip = "set -eu\n"
+                + "nl='\n'\n"
+                + "bs='\\'\n"
+                + "name=$(cat; printf x)\n"
+                + "name=${name%x}\n"
+                + encSnippet
+                + "enc=\"$name\"\n"
+                + decSnippet
+                + "printf '%s' \"$name\"\n";
+
+        List<String> samples = List.of(
+                "a\\b",
+                "a\\\\b",
+                "a\nb",
+                "a\\nb",
+                "a\\\nb",
+                "trailing\n",
+                "trailing\\",
+                "with\ttab",
+                "a\n\nb",
+                "\\\n\\");
+        for (String sample : samples) {
+            DockerCliRunner.DockerCliResult res = execScript(
+                    sh, roundTrip, List.of(), sample.getBytes(StandardCharsets.UTF_8), 4096, null);
+            assertEquals(0, res.exitCode(), () -> "Round-trip failed for " + sample + ": " + res.stderrUtf8());
+            assertEquals(sample, res.stdoutUtf8(), () -> "Round-trip mismatch for " + sample
+                    + " (stderr=" + res.stderrUtf8() + ")");
+        }
+    }
+
+    @Test
+    void listScriptRejectsTruncatedNonPipeProducerFailureAndHandlesEmptyDir(@TempDir Path tempDir)
+            throws Exception {
+        String sh = findPosixShell();
+        assumeTrue(sh != null, "POSIX sh is required to execute LIST_SCRIPT");
+
+        Path emptyDir = Files.createDirectories(tempDir.resolve("empty"));
+        String emptyPosix = toPosixPath(sh, emptyDir);
+        DockerSandboxOptions emptyOpts = DockerSandboxOptions.builder("alpine:3.20")
+                .workspaceDir(emptyPosix)
+                .policy(WorkspacePolicy.builder().allowCommands(true).maxListEntries(10).maxScannedEntries(10).build())
+                .build();
+        DockerWorkspaceFiles emptyFiles = new DockerWorkspaceFiles(
+                "cid-test", emptyOpts, posixShellRunner(sh, null));
+        DirectoryListing emptyListing = emptyFiles.listWithMetadata("", CancellationToken.none());
+        assertFalse(emptyListing.truncated());
+        assertEquals(0, emptyListing.scannedEntries());
+        assertTrue(emptyListing.entries().isEmpty());
+
+        Path fakeBin = Files.createDirectories(tempDir.resolve("bin"));
+        writeExecutable(fakeBin.resolve("find"), "#!/bin/sh\n"
+                + "for i in 1 2 3 4 5 6; do printf 'F\\t2\\t1700000001\\tf%s.txt\\n' \"$i\"; done\n"
+                + "echo 'find: I/O error' >&2\n"
+                + "exit 1\n");
+        DockerCliRunner runner = posixShellRunner(sh, fakeBin);
+        DockerCliRunner.DockerCliResult raw = runner.run(
+                List.of("docker", "exec", "cid-test", "sh", "-c", DockerWorkspaceFiles.LIST_SCRIPT,
+                        "--", emptyPosix, emptyPosix, "10", "5"),
+                new byte[0], Duration.ofSeconds(10L), 65536, CancellationToken.none());
+        assertEquals(50, raw.exitCode());
+        assertTrue(raw.stderrUtf8().contains("I/O error"));
+        assertFalse(raw.stdoutUtf8().contains("META\t"));
     }
 
     @Test
@@ -425,5 +720,154 @@ class DockerWorkspaceFilesTest {
     private static DockerCliRunner.DockerCliResult exit(int code) {
         return new DockerCliRunner.DockerCliResult(
                 code, new byte[0], new byte[0], false, false, Duration.ofMillis(1L));
+    }
+
+    private static String findPosixShell() {
+        Path gitSh = Path.of("C:\\Program Files\\Git\\bin\\sh.exe");
+        if (Files.isRegularFile(gitSh)) {
+            return gitSh.toString();
+        }
+        try {
+            DockerCliRunner.DockerCliResult check = execProcess(List.of("sh", "-c", "echo ok"), 64);
+            if (check.exitCode() == 0 && "ok".equals(check.stdoutUtf8().trim())) {
+                return "sh";
+            }
+        } catch (IOException | InterruptedException ignored) {
+            // Unavailable on this host.
+        }
+        return null;
+    }
+
+    private static String toPosixPath(String sh, Path path) throws IOException, InterruptedException {
+        String normalized = path.toAbsolutePath().toString().replace('\\', '/');
+        String helper = "if command -v cygpath >/dev/null 2>&1; then p=$(cygpath -u \"$1\"); else p=\"$1\"; fi\n"
+                + "readlink -f -- \"$p\" 2>/dev/null || printf '%s\\n' \"$p\"\n";
+        DockerCliRunner.DockerCliResult res = execScript(
+                sh, helper, List.of(normalized), new byte[0], 4096, null);
+        assertEquals(0, res.exitCode(), () -> "Failed converting path: " + res.stderrUtf8());
+        return res.stdoutUtf8().trim();
+    }
+
+    private static String resolveCommandPath(String sh, String command) throws IOException, InterruptedException {
+        DockerCliRunner.DockerCliResult res = execProcess(
+                List.of(sh, "-c", "command -v " + command), 4096);
+        assertEquals(0, res.exitCode(), () -> "Command unavailable: " + command);
+        return res.stdoutUtf8().trim();
+    }
+
+    private static void writeExecutable(Path target, String content) throws IOException {
+        Files.writeString(target, content, StandardCharsets.UTF_8);
+        if (!target.toFile().setExecutable(true, false)) {
+            throw new IOException("Failed to mark test helper script executable: " + target);
+        }
+    }
+
+    private static DockerCliRunner posixShellRunner(String sh, Path fakeBin) {
+        return (argv, stdin, timeout, maxBytes, cancel) -> {
+            int scriptIdx = argv.indexOf("-c") + 1;
+            String script = argv.get(scriptIdx);
+            List<String> scriptArgs = argv.subList(scriptIdx + 2, argv.size());
+            try {
+                return execScript(sh, script, scriptArgs, stdin, maxBytes, fakeBin);
+            } catch (IOException | InterruptedException error) {
+                throw new RuntimeException(error);
+            }
+        };
+    }
+
+    /**
+     * Executes {@code script} verbatim from a temporary {@code .sh} file so Windows JDK
+     * {@link ProcessBuilder} never corrupts embedded quotes, backslashes, or newlines inside argv.
+     */
+    private static DockerCliRunner.DockerCliResult execScript(
+            String sh,
+            String script,
+            List<String> args,
+            byte[] stdin,
+            int maxBytes,
+            Path fakeBin) throws IOException, InterruptedException {
+        Path scriptFile = Files.createTempFile("ja-list-script-", ".sh");
+        try {
+            Files.writeString(scriptFile, script, StandardCharsets.UTF_8);
+            List<String> cmd = new ArrayList<>();
+            cmd.add(sh);
+            cmd.add(scriptFile.toAbsolutePath().toString());
+            cmd.addAll(args);
+            return execProcess(cmd, stdin, maxBytes, fakeBin);
+        } finally {
+            Files.deleteIfExists(scriptFile);
+        }
+    }
+
+    private static DockerCliRunner.DockerCliResult execProcess(List<String> command, int maxBytes)
+            throws IOException, InterruptedException {
+        return execProcess(command, new byte[0], maxBytes, null);
+    }
+
+    private static DockerCliRunner.DockerCliResult execProcess(
+            List<String> command, byte[] stdin, int maxBytes, Path fakeBin)
+            throws IOException, InterruptedException {
+        long start = System.nanoTime();
+        ProcessBuilder pb = new ProcessBuilder(command);
+        java.util.Map<String, String> env = pb.environment();
+        env.put("MSYS_NO_PATHCONV", "1");
+        env.put("MSYS2_ARG_CONV_EXCL", "*");
+        if (fakeBin != null) {
+            String prefix = fakeBin.toAbsolutePath().toString();
+            Path gitUsrBin = Path.of("C:\\Program Files\\Git\\usr\\bin");
+            String existing = env.getOrDefault("PATH", env.getOrDefault("Path", ""));
+            StringBuilder pathBuilder = new StringBuilder(prefix);
+            if (Files.isDirectory(gitUsrBin)) {
+                pathBuilder.append(java.io.File.pathSeparator).append(gitUsrBin);
+            }
+            if (!existing.isEmpty()) {
+                pathBuilder.append(java.io.File.pathSeparator).append(existing);
+            }
+            String updated = pathBuilder.toString();
+            env.put("PATH", updated);
+            env.put("Path", updated);
+        }
+        Process process = pb.start();
+        if (stdin != null && stdin.length > 0) {
+            process.getOutputStream().write(stdin);
+        }
+        process.getOutputStream().close();
+        ByteArrayOutputStream stdout = new ByteArrayOutputStream();
+        ByteArrayOutputStream stderr = new ByteArrayOutputStream();
+        Thread errReader = new Thread(() -> {
+            try {
+                process.getErrorStream().transferTo(stderr);
+            } catch (IOException ignored) {
+                // Stream closed.
+            }
+        });
+        errReader.setDaemon(true);
+        errReader.start();
+        byte[] buf = new byte[4096];
+        boolean truncated = false;
+        int read;
+        while ((read = process.getInputStream().read(buf)) >= 0) {
+            int remaining = maxBytes - stdout.size();
+            if (remaining <= 0) {
+                truncated = true;
+            } else if (read > remaining) {
+                stdout.write(buf, 0, remaining);
+                truncated = true;
+            } else {
+                stdout.write(buf, 0, read);
+            }
+        }
+        boolean finished = process.waitFor(30L, TimeUnit.SECONDS);
+        if (!finished) {
+            process.destroyForcibly();
+            errReader.join(1000L);
+            return new DockerCliRunner.DockerCliResult(
+                    -1, stdout.toByteArray(), stderr.toByteArray(), true, truncated,
+                    Duration.ofNanos(System.nanoTime() - start));
+        }
+        errReader.join(5000L);
+        return new DockerCliRunner.DockerCliResult(
+                process.exitValue(), stdout.toByteArray(), stderr.toByteArray(), false, truncated,
+                Duration.ofNanos(System.nanoTime() - start));
     }
 }

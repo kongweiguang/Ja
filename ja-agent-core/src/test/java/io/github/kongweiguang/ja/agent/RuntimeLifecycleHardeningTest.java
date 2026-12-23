@@ -6117,6 +6117,88 @@ class RuntimeLifecycleHardeningTest {
         };
     }
 
+    @Test
+    void outputCorrectionRequestedPersistsDurableJournalEventAndLiveCursor() throws Exception {
+        OutputContract<SummaryDto> contract = new OutputContract<>(
+                "order_summary",
+                SummaryDto.class,
+                JsonObject.builder()
+                        .put("type", "object")
+                        .put("properties", JsonObject.builder()
+                                .put("answer", JsonObject.builder().put("type", "string").build())
+                                .build())
+                        .put("required", io.github.kongweiguang.ja.ai.json.JsonArray.of(
+                                new io.github.kongweiguang.ja.ai.json.JsonString("answer")))
+                        .put("additionalProperties", false)
+                        .build(),
+                OutputStrategyMode.TOOL_FALLBACK,
+                2);
+        ModelRef model = ModelRef.mock("mock-correction-journal");
+        ScriptedMockProvider provider = new ScriptedMockProvider()
+                .enqueueToolCall(
+                        "call-bad",
+                        ToolFallbackStrategy.STRUCTURED_OUTPUT_TOOL,
+                        JsonObject.builder().build())
+                .enqueueToolCall(
+                        "call-ok",
+                        ToolFallbackStrategy.STRUCTURED_OUTPUT_TOOL,
+                        JsonObject.builder().put("answer", "fixed").build());
+        ProviderRegistry registry = new ProviderRegistry().register(provider);
+        List<LiveRunEvent> liveEvents = java.util.Collections.synchronizedList(new ArrayList<>());
+        LiveEventChannel recordingChannel = new LiveEventChannel() {
+            @Override
+            public void publish(RunKey key, LiveRunEvent event) {
+                liveEvents.add(event);
+            }
+
+            @Override
+            public AutoCloseable subscribe(RunKey key, EventSubscriber<LiveRunEvent> subscriber) {
+                return () -> {};
+            }
+        };
+        InMemoryAgentStore store = new InMemoryAgentStore();
+
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .model(model)
+                .store(store)
+                .outputContract(contract)
+                .providerRegistry(registry)
+                .liveEventChannel(recordingChannel)
+                .autoRecovery(false)
+                .build()) {
+            AgentSession session = runtime.openSession();
+            AgentRun<SummaryDto> run = session.start(new RunRequest<>(
+                    UserMessage.text("summarize"),
+                    "op-corr-journal",
+                    null,
+                    RunOptions.empty(),
+                    contract));
+            AgentResult<SummaryDto> result =
+                    run.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertEquals(RunState.COMPLETED, result.state());
+            assertEquals("fixed", result.value().answer());
+
+            List<JournalEvent> journalCorrections = store.readAfter(run.runKey(), 0L, 200).stream()
+                    .filter(event -> "output.correction_requested".equals(event.eventType()))
+                    .toList();
+            assertEquals(1, journalCorrections.size());
+            JournalEvent persisted = journalCorrections.get(0);
+            assertEquals(1, persisted.payload().getInt("attempt"));
+            assertEquals(2, persisted.payload().getInt("maxAttempts"));
+            assertEquals(0, persisted.payload().getInt("turnIndex"));
+            assertEquals("order_summary", persisted.payload().getString("contractId"));
+
+            List<LiveRunEvent> liveCorrections = liveEvents.stream()
+                    .filter(live -> live.event() instanceof AgentEvent.OutputCorrectionRequested)
+                    .toList();
+            assertEquals(1, liveCorrections.size());
+            AgentEvent.OutputCorrectionRequested liveEvent =
+                    (AgentEvent.OutputCorrectionRequested) liveCorrections.get(0).event();
+            assertEquals(1, liveEvent.attempt());
+            assertEquals(persisted.cursor(), liveCorrections.get(0).journalCursor());
+        }
+    }
+
     private static Clock mutableClock(AtomicReference<Instant> nowRef) {
         return new Clock() {
             @Override

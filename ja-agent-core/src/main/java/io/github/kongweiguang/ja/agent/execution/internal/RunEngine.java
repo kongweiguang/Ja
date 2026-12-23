@@ -1444,12 +1444,16 @@ public final class RunEngine {
         }
 
         OutputProgress nextOutputProgress = segment.checkpoint.output();
+        AgentEvent.OutputCorrectionRequested correctionEvent = null;
+        JournalEventDraft correctionDraft = null;
         boolean awaitingCorrection = false;
         if (contract != null && assistant != null && !segment.returnDirectRequested) {
             OutputCheckOutcome check = evaluateStructuredOutput(segment, assistant, contract);
             if (check.correctionMessage() != null) {
                 steeringAdditions.add(check.correctionMessage());
                 nextOutputProgress = check.updatedProgress();
+                correctionEvent = check.correctionEvent();
+                correctionDraft = check.correctionDraft();
                 awaitingCorrection = true;
             }
         }
@@ -1471,12 +1475,22 @@ public final class RunEngine {
                 && !middlewareStop;
         if (innerToolContinuation || awaitingCorrection || (middlewareContinue && !middlewareStop)) {
             PendingQueues nextQueues = new PendingQueues(mergedSteering, currentQueues.followUp());
-            advanceToNextTurn(segment, turnIndex + 1, nextOutputProgress, nextQueues, accounting);
+            List<JournalEventDraft> turnDrafts = correctionDraft != null
+                    ? List.of(correctionDraft)
+                    : List.of();
+            CommitResult committed = advanceToNextTurn(
+                    segment, turnIndex + 1, nextOutputProgress, nextQueues, accounting, turnDrafts);
+            if (correctionEvent != null) {
+                segment.handle.emit(
+                        correctionEvent,
+                        cursorForEvent(committed, AgentEvent.eventType(correctionEvent)));
+            }
             return;
         }
         if (!mergedSteering.isEmpty()) {
             PendingQueues nextQueues = new PendingQueues(mergedSteering, currentQueues.followUp());
-            advanceToNextTurn(segment, turnIndex + 1, nextOutputProgress, nextQueues, accounting);
+            advanceToNextTurn(
+                    segment, turnIndex + 1, nextOutputProgress, nextQueues, accounting, List.of());
             return;
         }
 
@@ -1486,7 +1500,8 @@ public final class RunEngine {
                 deps.pendingQueuePolicy(), mergedFollowUp, "Merged follow-up queue");
         if (!mergedFollowUp.isEmpty()) {
             PendingQueues nextQueues = new PendingQueues(List.of(), mergedFollowUp);
-            advanceToNextTurn(segment, turnIndex + 1, nextOutputProgress, nextQueues, accounting);
+            advanceToNextTurn(
+                    segment, turnIndex + 1, nextOutputProgress, nextQueues, accounting, List.of());
             return;
         }
 
@@ -2716,14 +2731,14 @@ public final class RunEngine {
                 .selectStrategy(effectiveContract, caps, hasBusinessTools);
         OutputCandidate candidate = strategy.extract(assistant, effectiveContract);
         if (candidate instanceof OutputCandidate.BusinessTools) {
-            return new OutputCheckOutcome(null, segment.checkpoint.output());
+            return new OutputCheckOutcome(null, segment.checkpoint.output(), null, null);
         }
         ValidationOutcome<?> outcome = outputValidator.validate(contract, candidate);
         if (outcome instanceof ValidationOutcome.Valid<?> valid) {
             segment.validatedStructuredValue = valid.value();
             segment.validatedStructuredJson = valid.jsonObject();
             segment.pendingOutputViolations = List.of();
-            return new OutputCheckOutcome(null, segment.checkpoint.output());
+            return new OutputCheckOutcome(null, segment.checkpoint.output(), null, null);
         }
         List<OutputViolation> violations = ((ValidationOutcome.Invalid<?>) outcome).violations();
         int used = segment.checkpoint.output().correctionAttempts();
@@ -2731,16 +2746,29 @@ public final class RunEngine {
             int nextAttempt = used + 1;
             String prompt = deps.structuredOutputCoordinator().formatCorrectionPrompt(violations);
             segment.pendingOutputViolations = violations;
-            segment.handle.emit(new AgentEvent.OutputCorrectionRequested(
+            // Build both the live event and durable journal draft so correction counts survive
+            // terminal checkpoint deletion and live emit only fires after AdvancePhase commits.
+            AgentEvent.OutputCorrectionRequested event = new AgentEvent.OutputCorrectionRequested(
                     segment.runKey,
                     segment.checkpoint.turnIndex(),
                     nextAttempt,
                     contract.maxCorrectionAttempts(),
                     contract.id(),
-                    "Output failed contract validation; requesting correction"));
+                    "Output failed contract validation; requesting correction");
+            JsonObject.Builder payload = JsonObject.builder()
+                    .put("turnIndex", event.turnIndex())
+                    .put("attempt", event.attempt())
+                    .put("maxAttempts", event.maxAttempts())
+                    .put("reason", event.reason());
+            if (event.contractId() != null) {
+                payload.put("contractId", event.contractId());
+            }
+            JournalEventDraft correctionDraft = milestoneDraft(
+                    AgentEvent.eventType(event), null, payload.build());
             OutputProgress updatedProgress = new OutputProgress(
                     contract.id(), contract.fingerprint(), nextAttempt);
-            return new OutputCheckOutcome(UserMessage.text(prompt), updatedProgress);
+            return new OutputCheckOutcome(
+                    UserMessage.text(prompt), updatedProgress, event, correctionDraft);
         }
         throw JaException.outputValidationFailed(
                 "Structured output validation failed after " + used + " correction attempt(s)");
@@ -2751,12 +2779,13 @@ public final class RunEngine {
      * all turn-scoped artifacts (including validated structured output) so stale values can never
      * survive middleware continuation, steering, or follow-up turns.
      */
-    private void advanceToNextTurn(
+    private CommitResult advanceToNextTurn(
             SegmentState segment,
             int nextTurnIndex,
             OutputProgress outputProgress,
             PendingQueues nextQueues,
-            RunAccounting accounting) {
+            RunAccounting accounting,
+            List<JournalEventDraft> events) {
         RunCheckpoint nextCheckpoint = new RunCheckpoint(
                 segment.runKey,
                 segment.run.revision() + 1L,
@@ -2770,7 +2799,7 @@ public final class RunEngine {
                 accounting,
                 outputProgress,
                 nextQueues);
-        segment.commit(new RunCommit.AdvancePhase(
+        CommitResult committed = segment.commit(new RunCommit.AdvancePhase(
                 segment.runKey,
                 segment.run.revision(),
                 segment.session.tipEntryId(),
@@ -2778,7 +2807,7 @@ public final class RunEngine {
                 ExecutionPhase.PREPARE_TURN,
                 segment.run.state(),
                 nextCheckpoint,
-                List.of()));
+                events));
         segment.cachedContributions = null;
         segment.currentPlannedRequest = null;
         segment.turnCatalogSnapshot = null;
@@ -2788,6 +2817,7 @@ public final class RunEngine {
         segment.returnDirectRequested = false;
         segment.validatedStructuredValue = null;
         segment.validatedStructuredJson = null;
+        return committed;
     }
 
     /** Advances checkpoint phase without modifying conversation entries. */
@@ -3824,7 +3854,11 @@ public final class RunEngine {
     }
 
     /** Outcome of evaluating a turn's structured-output contract. */
-    private record OutputCheckOutcome(UserMessage correctionMessage, OutputProgress updatedProgress) {
+    private record OutputCheckOutcome(
+            UserMessage correctionMessage,
+            OutputProgress updatedProgress,
+            AgentEvent.OutputCorrectionRequested correctionEvent,
+            JournalEventDraft correctionDraft) {
     }
 
     /**

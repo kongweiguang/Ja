@@ -111,7 +111,8 @@ class GoogleGeminiProviderTest {
                         + "\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":20,"
                         + "\"cachedContentTokenCount\":40,\"thoughtsTokenCount\":15,\"totalTokenCount\":135}}"));
 
-        ModelRef model = ModelRef.gemini("gemini-2.5-pro", baseUri());
+        ModelRef model = ModelRef.gemini("gemini-2.5-pro", baseUri())
+                .withCredentialId("GEMINI_API_KEY");
         CompletionRequest req = CompletionRequest.builder()
                 .model(model)
                 .systemPrompt("Stable instructions")
@@ -172,7 +173,8 @@ class GoogleGeminiProviderTest {
                 + "]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":12,"
                 + "\"candidatesTokenCount\":8,\"totalTokenCount\":20}}"));
 
-        ModelRef model = ModelRef.gemini("gemini-2.5-flash", baseUri());
+        ModelRef model = ModelRef.gemini("gemini-2.5-flash", baseUri())
+                .withCredentialId("GEMINI_API_KEY");
         ToolDefinition weatherTool = new ToolDefinition(
                 "get_weather",
                 "Gets weather",
@@ -280,7 +282,8 @@ class GoogleGeminiProviderTest {
                         .build())
                 .build();
 
-        ModelRef model = ModelRef.gemini("gemini-2.5-flash", baseUri());
+        ModelRef model = ModelRef.gemini("gemini-2.5-flash", baseUri())
+                .withCredentialId("GEMINI_API_KEY");
         CompletionRequest req = CompletionRequest.builder()
                 .model(model)
                 .responseFormat(new ResponseFormat("status_check", schema, true))
@@ -311,7 +314,8 @@ class GoogleGeminiProviderTest {
         enqueueSse(sse("{\"candidates\":[{\"content\":{\"role\":\"model\","
                 + "\"parts\":[{\"text\":\"Partial\"}]},\"finishReason\":\"MAX_TOKENS\"}]}"));
 
-        ModelRef model = ModelRef.gemini("gemini-2.5-flash", baseUri());
+        ModelRef model = ModelRef.gemini("gemini-2.5-flash", baseUri())
+                .withCredentialId("GEMINI_API_KEY");
         EventStream<AssistantMessageEvent, AssistantMessage> stream =
                 provider.stream(CompletionRequest.of(model, "Write essay"), CancellationToken.none());
         Collector collector = new Collector().attach(stream);
@@ -330,7 +334,8 @@ class GoogleGeminiProviderTest {
         enqueueSse(sse("{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[]},"
                 + "\"finishReason\":\"" + reason + "\"}]}"));
 
-        ModelRef model = ModelRef.gemini("gemini-2.5-flash", baseUri());
+        ModelRef model = ModelRef.gemini("gemini-2.5-flash", baseUri())
+                .withCredentialId("GEMINI_API_KEY");
         EventStream<AssistantMessageEvent, AssistantMessage> stream =
                 provider.stream(CompletionRequest.of(model, "Hi"), CancellationToken.none());
         Collector collector = new Collector().attach(stream);
@@ -360,7 +365,8 @@ class GoogleGeminiProviderTest {
                         + "\"message\":\"The input token count exceeds the maximum number of tokens allowed 1048576.\","
                         + "\"status\":\"INVALID_ARGUMENT\"}}"));
 
-        ModelRef model = ModelRef.gemini("gemini-2.5-flash", baseUri());
+        ModelRef model = ModelRef.gemini("gemini-2.5-flash", baseUri())
+                .withCredentialId("GEMINI_API_KEY");
         EventStream<AssistantMessageEvent, AssistantMessage> stream =
                 provider.stream(CompletionRequest.of(model, "Huge prompt"), CancellationToken.none());
         Collector collector = new Collector().attach(stream);
@@ -387,7 +393,8 @@ class GoogleGeminiProviderTest {
              Collector collector = new Collector()) {
             ModelRef model = ModelRef.gemini(
                     "gemini-2.5-flash",
-                    openServer.uri("/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"));
+                    openServer.uri("/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"))
+                    .withCredentialId("GEMINI_API_KEY");
             EventStream<AssistantMessageEvent, AssistantMessage> stream =
                     provider.stream(CompletionRequest.of(model, "Stream"), cancellation);
             CountDownLatch delta = new CountDownLatch(1);
@@ -429,7 +436,8 @@ class GoogleGeminiProviderTest {
                 + "{\"name\":\"delete_file\",\"args\":{\"path\":\"/tmp/a\"}}}"
                 + "]}}]}"));
 
-        ModelRef model = ModelRef.gemini("gemini-2.5-flash", baseUri());
+        ModelRef model = ModelRef.gemini("gemini-2.5-flash", baseUri())
+                .withCredentialId("GEMINI_API_KEY");
         EventStream<AssistantMessageEvent, AssistantMessage> stream =
                 provider.stream(CompletionRequest.of(model, "Delete"), CancellationToken.none());
         Collector collector = new Collector().attach(stream);
@@ -459,7 +467,8 @@ class GoogleGeminiProviderTest {
         enqueueSse(sse("{\"candidates\":[{\"content\":{\"role\":\"model\","
                 + "\"parts\":[{\"text\":\"Partial\"}]},\"finishReason\":\"FINISH_REASON_UNSPECIFIED\"}]}"));
 
-        ModelRef model = ModelRef.gemini("gemini-2.5-flash", baseUri());
+        ModelRef model = ModelRef.gemini("gemini-2.5-flash", baseUri())
+                .withCredentialId("GEMINI_API_KEY");
         EventStream<AssistantMessageEvent, AssistantMessage> stream =
                 provider.stream(CompletionRequest.of(model, "Hi"), CancellationToken.none());
         Collector collector = new Collector().attach(stream);
@@ -484,7 +493,8 @@ class GoogleGeminiProviderTest {
                 + "{\"functionCall\":{\"id\":\"fc-2\",\"name\":\"ping\",\"args\":{}}}"
                 + "]},\"finishReason\":\"STOP\"}]}"));
 
-        ModelRef model = ModelRef.gemini("gemini-2.5-pro", baseUri());
+        ModelRef model = ModelRef.gemini("gemini-2.5-pro", baseUri())
+                .withCredentialId("GEMINI_API_KEY");
         EventStream<AssistantMessageEvent, AssistantMessage> firstStream =
                 provider.stream(CompletionRequest.of(model, "Lookup 42"), CancellationToken.none());
         Collector firstCollector = new Collector().attach(firstStream);

@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.ai.model;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -293,6 +294,7 @@ class ModelCapabilitiesTest {
         ModelRef geminiCustom = ModelRef.gemini(
                 "models/gemini-2.5-flash", URI.create("http://localhost:8080/v1beta/"));
         assertEquals("gemini-2.5-flash", geminiCustom.model());
+        assertNull(geminiCustom.credentialId());
         assertEquals(
                 URI.create("http://localhost:8080/v1beta/models/"
                         + "gemini-2.5-flash:streamGenerateContent?alt=sse"),
@@ -300,6 +302,7 @@ class ModelCapabilitiesTest {
         ModelRef geminiExplicit = ModelRef.gemini(
                 "gemini-2.5-flash",
                 URI.create("http://localhost:8080/custom/models/gemini-2.5-flash:streamGenerateContent?alt=sse"));
+        assertNull(geminiExplicit.credentialId());
         assertEquals(
                 URI.create("http://localhost:8080/custom/models/gemini-2.5-flash:streamGenerateContent?alt=sse"),
                 geminiExplicit.endpoint());
@@ -376,6 +379,7 @@ class ModelCapabilitiesTest {
 
         ModelRef base = ModelRef.openAi("gpt-test");
         ModelRef moved = base.withEndpoint(URI.create("http://localhost/custom"));
+        assertNull(moved.credentialId());
         assertEquals(base.capabilities(), moved.capabilities());
         assertSame(base.capabilities(), moved.capabilities());
         ModelRef compatible = moved.withCompatibility(CompatibilityProfile.deepSeek());

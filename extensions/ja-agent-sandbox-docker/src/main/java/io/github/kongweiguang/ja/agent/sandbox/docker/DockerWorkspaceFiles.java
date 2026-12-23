@@ -41,6 +41,7 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
     private static final int EXIT_TOO_LARGE = 47;
     private static final int EXIT_NOT_EMPTY = 48;
     private static final int EXIT_BYTE_MISMATCH = 49;
+    private static final int EXIT_IO_ERROR = 50;
 
     /** Fixed POSIX script: unconditionally verifies confinement and prints {@code kind\tsize\tmtime}. */
     static final String STAT_SCRIPT =
@@ -55,15 +56,17 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
                     + "printf '%s\\t%s\\t%s\\n' \"$kind\" \"$size\" \"$mtime\"\n";
 
     /**
-     * Fixed POSIX script: enumerates direct children via {@code find} without shell glob
-     * expansion, stops early once {@code max_scan} ({@code $4}) or {@code max_list} ({@code $3})
-     * would be exceeded, emits NUL-delimited {@code kind\tsize\tmtime\tname} records, and appends
-     * a {@code META\t<scanned>\t<truncated>} trailer.
+     * Fixed POSIX script: enumerates direct children synchronously via {@code find -exec ... \;}
+     * (never unbounded {@code {} +} batching or shell glob expansion), stops {@code find}
+     * immediately via {@code -o -quit} once {@code max_scan} ({@code $4}) or {@code max_list}
+     * ({@code $3}) would be exceeded, and propagates producer exit errors through a dedicated
+     * status fd without temporary files (supporting read-only root filesystems).
      *
-     * <p>Backslashes and newlines in filenames are escaped only across the internal producer pipe
-     * using POSIX parameter expansion so both Alpine BusyBox {@code ash} and Debian {@code dash}
-     * handle arbitrary filenames without {@code read -d ''} or temporary files (supporting
-     * read-only root filesystems).
+     * <p>Per-entry {@code readlink -f}, confinement, and metadata checks execute synchronously
+     * inside {@code -exec sh -c} so {@code find} blocks before reading the next directory entry
+     * instead of racing ahead into the OS pipe buffer. Backslashes and newlines in filenames are
+     * escaped across the internal pipe using POSIX parameter expansion so both Alpine BusyBox
+     * {@code ash} and Debian {@code dash} handle arbitrary filenames without {@code read -d ''}.
      */
     static final String LIST_SCRIPT =
             "set -eu\n"
@@ -76,74 +79,123 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
                     + "real_dir=$(readlink -f -- \"$dir\" 2>/dev/null) || exit 45\n"
                     + "case \"$real_dir\" in \"$root\"|\"$root\"/*) ;; *) exit 45 ;; esac\n"
                     + "nl='\n'\n"
+                    + "bs='\\'\n"
                     + "prefix=\"${real_dir%/}\"\n"
-                    + "find \"$prefix/.\" ! -name . -prune -exec sh -c '\n"
-                    + "  nl=\"\n\"\n"
-                    + "  for entry do\n"
-                    + "    case \"$entry\" in\n"
-                    + "      *\\\\*|*\"$nl\"*)\n"
-                    + "        rest=\"$entry\"; out=\"\"\n"
-                    + "        while :; do\n"
-                    + "          case \"$rest\" in\n"
-                    + "            *\\\\*) head=${rest%%\\\\*}; out=\"${out}${head}\\\\\"; rest=${rest#*\\\\} ;;\n"
-                    + "            *) out=\"${out}${rest}\"; break ;;\n"
-                    + "          esac\n"
-                    + "        done\n"
-                    + "        rest=\"$out\"; out=\"\"\n"
-                    + "        while :; do\n"
-                    + "          case \"$rest\" in\n"
-                    + "            *\"$nl\"*) head=${rest%%\"$nl\"*}; out=\"${out}${head}\\\\n\"; rest=${rest#*\"$nl\"} ;;\n"
-                    + "            *) out=\"${out}${rest}\"; break ;;\n"
-                    + "          esac\n"
-                    + "        done\n"
-                    + "        printf \"%s\\n\" \"$out\"\n"
-                    + "        ;;\n"
-                    + "      *)\n"
-                    + "        printf \"%s\\n\" \"$entry\"\n"
-                    + "        ;;\n"
-                    + "    esac\n"
-                    + "  done\n"
-                    + "' _ {} + | {\n"
-                    + "  scanned=0\n"
-                    + "  accepted=0\n"
-                    + "  truncated=0\n"
-                    + "  while IFS= read -r enc; do\n"
-                    + "    if [ \"$scanned\" -ge \"$max_scan\" ] || [ \"$accepted\" -ge \"$max_list\" ]; then\n"
-                    + "      truncated=1\n"
-                    + "      break\n"
-                    + "    fi\n"
-                    + "    scanned=$((scanned + 1))\n"
-                    + "    case \"$enc\" in\n"
-                    + "      *\\\\*)\n"
-                    + "        rest=\"$enc\"; entry=\"\"\n"
-                    + "        while :; do\n"
-                    + "          case \"$rest\" in\n"
-                    + "            *\\\\*)\n"
-                    + "              head=${rest%%\\\\*}\n"
-                    + "              tail=${rest#*\\\\}\n"
-                    + "              case \"$tail\" in\n"
-                    + "                n*) entry=\"${entry}${head}${nl}\"; rest=${tail#n} ;;\n"
-                    + "                \\\\*) entry=\"${entry}${head}\\\\\"; rest=${tail#\\\\} ;;\n"
-                    + "                *) entry=\"${entry}${head}\\\\${tail}\"; break ;;\n"
-                    + "              esac\n"
-                    + "              ;;\n"
-                    + "            *) entry=\"${entry}${rest}\"; break ;;\n"
-                    + "          esac\n"
-                    + "        done\n"
-                    + "        ;;\n"
-                    + "      *) entry=\"$enc\" ;;\n"
-                    + "    esac\n"
-                    + "    real_entry=$(readlink -f -- \"$entry\" 2>/dev/null) || continue\n"
-                    + "    case \"$real_entry\" in \"$root\"|\"$root\"/*) ;; *) continue ;; esac\n"
-                    + "    if [ ! -e \"$entry\" ]; then continue; fi\n"
-                    + "    name=${entry##*/}\n"
-                    + "    if [ -d \"$entry\" ]; then kind=D; size=0; else kind=F; size=$(wc -c < \"$entry\" | tr -d ' '); fi\n"
-                    + "    mtime=$(stat -c %Y -- \"$entry\" 2>/dev/null || date -r \"$entry\" +%s 2>/dev/null || echo 0)\n"
-                    + "    printf '%s\\t%s\\t%s\\t%s\\0' \"$kind\" \"$size\" \"$mtime\" \"$name\"\n"
-                    + "    accepted=$((accepted + 1))\n"
-                    + "  done\n"
-                    + "  printf 'META\\t%s\\t%s\\0' \"$scanned\" \"$truncated\"\n"
-                    + "}\n";
+                    + "exec 3>&1\n"
+                    + "status=$(\n"
+                    + "  exec 4>&1\n"
+                    + "  {\n"
+                    + "    rc=0\n"
+                    + "    find \"$prefix/.\" ! -name . -prune \\( -exec sh -c '\n"
+                    + "      trap \"\" PIPE\n"
+                    + "      root=\"$1\"\n"
+                    + "      entry=\"$2\"\n"
+                    + "      real_entry=$(readlink -f -- \"$entry\" 2>/dev/null) || { printf \"S\\n\" 2>/dev/null || exit 1; exit 0; }\n"
+                    + "      case \"$real_entry\" in \"$root\"|\"$root\"/*) ;; *) printf \"S\\n\" 2>/dev/null || exit 1; exit 0 ;; esac\n"
+                    + "      if [ ! -e \"$entry\" ]; then printf \"S\\n\" 2>/dev/null || exit 1; exit 0; fi\n"
+                    + "      name=${entry##*/}\n"
+                    + "      if [ -d \"$entry\" ]; then\n"
+                    + "        kind=D; size=0\n"
+                    + "      else\n"
+                    + "        kind=F; size=$(stat -c %s -- \"$real_entry\" 2>/dev/null || wc -c < \"$real_entry\" 2>/dev/null | tr -d \" \" || echo 0)\n"
+                    + "      fi\n"
+                    + "      mtime=$(stat -c %Y -- \"$entry\" 2>/dev/null || date -r \"$entry\" +%s 2>/dev/null || echo 0)\n"
+                    + "      nl=\"\n\"\n"
+                    + "      bs=\"\\\\\"\n"
+                    + "      case \"$name\" in\n"
+                    + "        *\"$bs\"*|*\"$nl\"*)\n"
+                    + "          rest=\"$name\"; out=\"\"\n"
+                    + "          while :; do\n"
+                    + "            case \"$rest\" in\n"
+                    + "              *\"$bs\"*) head=${rest%%\"$bs\"*}; out=\"${out}${head}${bs}${bs}\"; rest=${rest#*\"$bs\"} ;;\n"
+                    + "              *) out=\"${out}${rest}\"; break ;;\n"
+                    + "            esac\n"
+                    + "          done\n"
+                    + "          rest=\"$out\"; out=\"\"\n"
+                    + "          while :; do\n"
+                    + "            case \"$rest\" in\n"
+                    + "              *\"$nl\"*) head=${rest%%\"$nl\"*}; out=\"${out}${head}${bs}n\"; rest=${rest#*\"$nl\"} ;;\n"
+                    + "              *) out=\"${out}${rest}\"; break ;;\n"
+                    + "            esac\n"
+                    + "          done\n"
+                    + "          name=\"$out\"\n"
+                    + "          ;;\n"
+                    + "      esac\n"
+                    + "      printf \"%s\\t%s\\t%s\\t%s\\n\" \"$kind\" \"$size\" \"$mtime\" \"$name\" 2>/dev/null || exit 1\n"
+                    + "    ' _ \"$root\" {} \\; -o -quit \\) 3>&- || rc=$?\n"
+                    + "    printf 'P:%s\\n' \"$rc\" >&4\n"
+                    + "  } | {\n"
+                    + "    scanned=0\n"
+                    + "    accepted=0\n"
+                    + "    truncated=0\n"
+                    + "    tab=$(printf '\\t')\n"
+                    + "    while IFS= read -r rec; do\n"
+                    + "      if [ \"$scanned\" -ge \"$max_scan\" ] || [ \"$accepted\" -ge \"$max_list\" ]; then\n"
+                    + "        truncated=1\n"
+                    + "        break\n"
+                    + "      fi\n"
+                    + "      scanned=$((scanned + 1))\n"
+                    + "      case \"$rec\" in\n"
+                    + "        S) continue ;;\n"
+                    + "        D\"$tab\"*|F\"$tab\"*)\n"
+                    + "          kind=${rec%%\"$tab\"*}\n"
+                    + "          rest=${rec#*\"$tab\"}\n"
+                    + "          size=${rest%%\"$tab\"*}\n"
+                    + "          rest=${rest#*\"$tab\"}\n"
+                    + "          mtime=${rest%%\"$tab\"*}\n"
+                    + "          enc=${rest#*\"$tab\"}\n"
+                    + "          ;;\n"
+                    + "        *) exit 50 ;;\n"
+                    + "      esac\n"
+                    + "      case \"$enc\" in\n"
+                    + "        *\"$bs\"*)\n"
+                    + "          rest=\"$enc\"; name=\"\"\n"
+                    + "          while :; do\n"
+                    + "            case \"$rest\" in\n"
+                    + "              *\"$bs\"*)\n"
+                    + "                head=${rest%%\"$bs\"*}\n"
+                    + "                tail=${rest#*\"$bs\"}\n"
+                    + "                case \"$tail\" in\n"
+                    + "                  n*) name=\"${name}${head}${nl}\"; rest=${tail#n} ;;\n"
+                    + "                  \"$bs\"*) name=\"${name}${head}${bs}\"; rest=${tail#\"$bs\"} ;;\n"
+                    + "                  *) name=\"${name}${head}${bs}${tail}\"; break ;;\n"
+                    + "                esac\n"
+                    + "                ;;\n"
+                    + "              *) name=\"${name}${rest}\"; break ;;\n"
+                    + "            esac\n"
+                    + "          done\n"
+                    + "          ;;\n"
+                    + "        *) name=\"$enc\" ;;\n"
+                    + "      esac\n"
+                    + "      printf '%s\\t%s\\t%s\\t%s\\0' \"$kind\" \"$size\" \"$mtime\" \"$name\" >&3\n"
+                    + "      accepted=$((accepted + 1))\n"
+                    + "    done\n"
+                    + "    exec <&-\n"
+                    + "    printf 'C:%s:%s\\n' \"$scanned\" \"$truncated\" >&4\n"
+                    + "  }\n"
+                    + ") || exit 50\n"
+                    + "exec 3>&-\n"
+                    + "producer_rc=''\n"
+                    + "consumer_seen=0\n"
+                    + "scanned=0\n"
+                    + "truncated=0\n"
+                    + "while IFS= read -r line; do\n"
+                    + "  case \"$line\" in\n"
+                    + "    P:*) producer_rc=${line#P:} ;;\n"
+                    + "    C:*)\n"
+                    + "      rest=${line#C:}\n"
+                    + "      scanned=${rest%%:*}\n"
+                    + "      truncated=${rest#*:}\n"
+                    + "      consumer_seen=1\n"
+                    + "      ;;\n"
+                    + "  esac\n"
+                    + "done <<EOF\n"
+                    + "$status\n"
+                    + "EOF\n"
+                    + "if [ \"$consumer_seen\" -ne 1 ] || [ -z \"$producer_rc\" ]; then exit 50; fi\n"
+                    + "if [ \"$truncated\" -eq 0 ] && [ \"$producer_rc\" -ne 0 ]; then exit 50; fi\n"
+                    + "if [ \"$truncated\" -eq 1 ] && [ \"$producer_rc\" -ne 0 ] && [ \"$producer_rc\" -ne 141 ]; then exit 50; fi\n"
+                    + "printf 'META\\t%s\\t%s\\0' \"$scanned\" \"$truncated\"\n";
 
     /** Fixed POSIX script: verifies confinement and byte budget before streaming raw bytes. */
     static final String READ_SCRIPT =
@@ -569,6 +621,12 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
                 return WorkspaceException.ioFailure(
                         "Docker workspace write byte count mismatch for '" + target
                                 + "'; target file was not overwritten",
+                        null);
+            }
+            case EXIT_IO_ERROR -> {
+                return WorkspaceException.ioFailure(
+                        "Docker workspace " + operation + " failed for '" + target
+                                + "': " + summarizeError(result.stderrUtf8()),
                         null);
             }
             default -> {
