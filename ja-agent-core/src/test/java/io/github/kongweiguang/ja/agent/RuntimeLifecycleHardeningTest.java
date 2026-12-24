@@ -5972,7 +5972,14 @@ class RuntimeLifecycleHardeningTest {
         // Custom origins without an explicit API key must never inherit vendor env credentials.
         assertSettingsCredential(ModelApi.OPENAI_COMPLETIONS, "https://proxy.example.com/v1", null, null);
         assertSettingsCredential(ModelApi.OPENAI_COMPLETIONS, "http://api.openai.com/v1", null, null);
-        assertSettingsCredential(ModelApi.OPENAI_COMPLETIONS, "https://user@api.openai.com/v1", null, null);
+        JaException userInfoRejected = assertThrows(
+                JaException.class,
+                () -> resolveModelFromSettings(
+                        ModelApi.OPENAI_COMPLETIONS,
+                        "test-model",
+                        "https://user@api.openai.com/v1",
+                        null));
+        assertEquals(JaErrorCode.INVALID_ARGUMENT, userInfoRejected.errorCode());
         assertSettingsCredential(
                 ModelApi.OPENAI_COMPLETIONS,
                 "https://api.openai.com/v1",

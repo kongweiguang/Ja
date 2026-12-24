@@ -9,12 +9,13 @@ import java.util.Objects;
  * Model routing and endpoint reference; credentials are referenced by id and never stored here.
  *
  * <p>Capabilities travel with the reference so model-specific schema and multimodal support is
- * explicit at every call site. The six-argument constructor derives origin-aware compatibility,
- * credential, and capability defaults from the protocol and endpoint. All four built-in wire
- * protocols expose the same five symmetric factory overloads: a one-argument official-origin
- * factory, two-argument factories from a string or URI base, and three-argument factories with an
- * explicit credential id. Callers omitting {@code baseUrl} should use the one-argument overload
- * because Java cannot disambiguate an untyped {@code null} between the string and URI overloads.
+ * explicit at every call site. The six-argument constructor derives only origin-aware capability
+ * defaults from the protocol and endpoint; compatibility and credential are always supplied by
+ * the caller. All four built-in wire protocols expose the same five symmetric factory overloads:
+ * a one-argument official-origin factory, two-argument factories from a string or URI base, and
+ * three-argument factories with an explicit credential id. Callers omitting {@code baseUrl} should
+ * use the one-argument overload because Java cannot disambiguate an untyped {@code null} between
+ * the string and URI overloads.
  *
  * @author kongweiguang
  * @param provider provider identifier
@@ -33,6 +34,9 @@ public record ModelRef(
         String credentialId,
         CompatibilityProfile compatibility,
         ModelCapabilities capabilities) {
+    /** Marker credential id declaring a provider route that intentionally sends no credential. */
+    public static final String ANONYMOUS_CREDENTIAL_ID = "ja:anonymous";
+
     /** Validates required routing data without accepting plaintext credentials. */
     public ModelRef {
         Objects.requireNonNull(provider, "provider");
@@ -41,6 +45,18 @@ public record ModelRef(
         Objects.requireNonNull(endpoint, "endpoint");
         Objects.requireNonNull(compatibility, "compatibility");
         Objects.requireNonNull(capabilities, "capabilities");
+        if (provider.isBlank()) {
+            throw JaException.invalidArgument("provider must not be blank");
+        }
+        if (model.isBlank()) {
+            throw JaException.invalidArgument("model must not be blank");
+        }
+        if (api.isBlank()) {
+            throw JaException.invalidArgument("api must not be blank");
+        }
+        if (credentialId != null && credentialId.isBlank()) {
+            throw JaException.invalidArgument("credentialId must not be blank");
+        }
     }
 
     /**
@@ -87,7 +103,7 @@ public record ModelRef(
      * @return reference with origin-aware credential, compatibility, and capabilities
      */
     public static ModelRef openAi(String model, String baseUrl) {
-        Objects.requireNonNull(baseUrl, "baseUrl");
+        requireNonBlankBaseUrl(baseUrl);
         return withResolvedEndpoint(ModelApi.OPENAI_COMPLETIONS, model, baseUrl, false, null);
     }
 
@@ -115,7 +131,7 @@ public record ModelRef(
      * @return reference honoring the supplied credential id
      */
     public static ModelRef openAi(String model, String baseUrl, String credentialId) {
-        Objects.requireNonNull(baseUrl, "baseUrl");
+        requireNonBlankBaseUrl(baseUrl);
         return withResolvedEndpoint(ModelApi.OPENAI_COMPLETIONS, model, baseUrl, true, credentialId);
     }
 
@@ -153,7 +169,7 @@ public record ModelRef(
      * @return reference with origin-aware credential, compatibility, and capabilities
      */
     public static ModelRef openAiResponses(String model, String baseUrl) {
-        Objects.requireNonNull(baseUrl, "baseUrl");
+        requireNonBlankBaseUrl(baseUrl);
         return withResolvedEndpoint(ModelApi.OPENAI_RESPONSES, model, baseUrl, false, null);
     }
 
@@ -181,7 +197,7 @@ public record ModelRef(
      * @return reference honoring the supplied credential id
      */
     public static ModelRef openAiResponses(String model, String baseUrl, String credentialId) {
-        Objects.requireNonNull(baseUrl, "baseUrl");
+        requireNonBlankBaseUrl(baseUrl);
         return withResolvedEndpoint(ModelApi.OPENAI_RESPONSES, model, baseUrl, true, credentialId);
     }
 
@@ -219,7 +235,7 @@ public record ModelRef(
      * @return reference with origin-aware credential, compatibility, and capabilities
      */
     public static ModelRef anthropic(String model, String baseUrl) {
-        Objects.requireNonNull(baseUrl, "baseUrl");
+        requireNonBlankBaseUrl(baseUrl);
         return withResolvedEndpoint(ModelApi.ANTHROPIC_MESSAGES, model, baseUrl, false, null);
     }
 
@@ -247,7 +263,7 @@ public record ModelRef(
      * @return reference honoring the supplied credential id
      */
     public static ModelRef anthropic(String model, String baseUrl, String credentialId) {
-        Objects.requireNonNull(baseUrl, "baseUrl");
+        requireNonBlankBaseUrl(baseUrl);
         return withResolvedEndpoint(ModelApi.ANTHROPIC_MESSAGES, model, baseUrl, true, credentialId);
     }
 
@@ -286,7 +302,7 @@ public record ModelRef(
      * @return reference with origin-aware credential, compatibility, and capabilities
      */
     public static ModelRef gemini(String model, String baseUrl) {
-        Objects.requireNonNull(baseUrl, "baseUrl");
+        requireNonBlankBaseUrl(baseUrl);
         return geminiRoute(model, baseUrl, false, null);
     }
 
@@ -316,7 +332,7 @@ public record ModelRef(
      * @return reference honoring the supplied credential id
      */
     public static ModelRef gemini(String model, String baseUrl, String credentialId) {
-        Objects.requireNonNull(baseUrl, "baseUrl");
+        requireNonBlankBaseUrl(baseUrl);
         return geminiRoute(model, baseUrl, true, credentialId);
     }
 
@@ -332,6 +348,14 @@ public record ModelRef(
     public static ModelRef gemini(String model, URI baseUrl, String credentialId) {
         Objects.requireNonNull(baseUrl, "baseUrl");
         return gemini(model, baseUrl.toString(), credentialId);
+    }
+
+    /** Validates a caller-supplied base URL string so blank env values cannot select defaults. */
+    private static void requireNonBlankBaseUrl(String baseUrl) {
+        Objects.requireNonNull(baseUrl, "baseUrl");
+        if (baseUrl.isBlank()) {
+            throw JaException.invalidArgument("baseUrl must not be blank");
+        }
     }
 
     /** Resolves a Gemini route after normalizing the requested model identifier. */
@@ -383,6 +407,17 @@ public record ModelRef(
                         ModelApi.MOCK, URI.create("http://localhost/mock")));
     }
 
+    /** Returns a copy explicitly declaring that this route sends no credential. */
+    public ModelRef withoutCredential() {
+        return new ModelRef(
+                provider, model, api, endpoint, ANONYMOUS_CREDENTIAL_ID, compatibility, capabilities);
+    }
+
+    /** Returns whether this route intentionally uses keyless or anonymous authentication. */
+    public boolean isAnonymous() {
+        return ANONYMOUS_CREDENTIAL_ID.equals(credentialId);
+    }
+
     /** Returns a copy with different declared capabilities. */
     public ModelRef withCapabilities(ModelCapabilities capabilities) {
         return new ModelRef(
@@ -410,20 +445,23 @@ public record ModelRef(
     /**
      * Returns a copy with a different complete endpoint.
      *
-     * <p>When the normalized origin or embedded userinfo changes, clears {@code credentialId} and
-     * recomputes compatibility and capabilities for the new origin. When origin and userinfo stay
-     * the same, preserves credential, compatibility, and capabilities unchanged so callers keep
-     * explicit route overrides across same-origin endpoint updates.
+     * <p>Embedded userinfo is rejected because credentials belong in resolved credential ids, not
+     * endpoint URIs. When the trust origin changes, clears {@code credentialId} and recomputes
+     * compatibility and capabilities for the new origin. When the normalized origin and userinfo
+     * stay the same, preserves credential, compatibility, and capabilities unchanged so callers
+     * keep explicit route overrides across same-origin endpoint updates.
      *
-     * @param endpoint non-null complete endpoint
+     * @param endpoint non-null complete endpoint without embedded userinfo
      * @return copy with origin-recomputed routing defaults when the origin changed
      * @throws NullPointerException when {@code endpoint} is {@code null}
+     * @throws JaException when {@code endpoint} embeds userinfo
      */
     public ModelRef withEndpoint(URI endpoint) {
         Objects.requireNonNull(endpoint, "endpoint");
-        boolean sameOriginAndUserInfo = ModelRouteSupport.sameOrigin(this.endpoint, endpoint)
-                && Objects.equals(this.endpoint.getUserInfo(), endpoint.getUserInfo());
-        if (sameOriginAndUserInfo) {
+        if (endpoint.getRawUserInfo() != null) {
+            throw JaException.invalidArgument("Model endpoint must not contain embedded userinfo");
+        }
+        if (ModelRouteSupport.sameTrustOrigin(this.endpoint, endpoint)) {
             return new ModelRef(
                     provider, model, api, endpoint, credentialId, compatibility, capabilities);
         }
@@ -442,8 +480,13 @@ public record ModelRef(
      *
      * <p>Callers routing an official protocol through a custom origin use this method to declare
      * the intended credential explicitly rather than relying on vendor defaults.
+     *
+     * @throws JaException when {@code credentialId} is non-null and blank
      */
     public ModelRef withCredentialId(String credentialId) {
+        if (credentialId != null && credentialId.isBlank()) {
+            throw JaException.invalidArgument("credentialId must not be blank");
+        }
         return new ModelRef(
                 provider, model, api, endpoint, credentialId, compatibility, capabilities);
     }
@@ -452,5 +495,18 @@ public record ModelRef(
     public ModelRef withCompatibility(CompatibilityProfile compatibility) {
         return new ModelRef(
                 provider, model, api, endpoint, credentialId, compatibility, capabilities);
+    }
+
+    /** Renders the route with endpoint userinfo and query secrets redacted. */
+    @Override
+    public String toString() {
+        return "ModelRef[provider=" + provider
+                + ", model=" + model
+                + ", api=" + api
+                + ", endpoint=" + ModelRouteSupport.redactEndpoint(endpoint)
+                + ", credentialId=" + credentialId
+                + ", compatibility=" + compatibility
+                + ", capabilities=" + capabilities
+                + "]";
     }
 }

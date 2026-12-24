@@ -2,7 +2,9 @@
 package io.github.kongweiguang.ja.ai.model;
 
 import io.github.kongweiguang.ja.ai.error.JaException;
+import java.io.ByteArrayOutputStream;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -15,9 +17,10 @@ import java.util.regex.Pattern;
  * deterministic endpoint expansion across the built-in wire protocols.
  *
  * <p>Centralizing origin checks ensures default vendor credential identifiers are never assigned
- * to custom or official-compatible proxy origins. Centralizing endpoint resolution expands bare
- * bases, versioned bases, templates, and complete endpoints exactly once, preserving raw query
- * parameters while failing fast on conflicting protocol suffixes or Gemini model URLs.
+ * to custom or official-compatible proxy origins. Centralizing endpoint resolution parses each
+ * endpoint URI once, inspects only raw URI components, and expands bare bases, versioned bases,
+ * templates, and complete endpoints exactly once while failing fast on conflicting protocol
+ * suffixes, embedded userinfo, invalid ports, or invalid Gemini model URLs.
  *
  * @author kongweiguang
  */
@@ -46,13 +49,17 @@ public final class ModelRouteSupport {
     private static final List<String> TERMINAL_SUFFIXES = List.of(
             OPENAI_COMPLETIONS_SUFFIX, OPENAI_RESPONSES_SUFFIX, ANTHROPIC_MESSAGES_SUFFIX);
     private static final String STREAM_GENERATE_ACTION = ":streamGenerateContent";
+    private static final String GENERATE_CONTENT_ACTION = ":generateContent";
     private static final String MODEL_PLACEHOLDER = "{model}";
     private static final String MODEL_ID_PLACEHOLDER = "{modelId}";
     private static final String MOCK_ENDPOINT = "http://localhost/mock";
+    private static final String REDACTED_ENDPOINT = "<invalid-endpoint>";
     private static final Pattern GEMINI_MODEL_ACTION =
-            Pattern.compile("/models/([^/?#:]+):streamGenerateContent");
+            Pattern.compile("/models/([^/?#:]+):streamGenerateContent$");
+    private static final Pattern GEMINI_PLACEHOLDER_PATH = Pattern.compile(
+            "/models/(?:\\{model}|\\{modelId\\}):streamGenerateContent$");
     private static final Pattern VERSION_SEGMENT =
-            Pattern.compile("v\\d+(?:(?:alpha|beta)\\d*)?");
+            Pattern.compile("v\\d+(?:(?:alpha|beta)\\d*)?", Pattern.CASE_INSENSITIVE);
     private static final Pattern ENCODED_PATH_BREAKER =
             Pattern.compile("%2f|%5c", Pattern.CASE_INSENSITIVE);
 
@@ -115,11 +122,11 @@ public final class ModelRouteSupport {
      * without embedded userinfo; otherwise returns {@code null}.
      */
     public static String defaultCredentialId(String api, URI endpoint) {
-        if (api == null) {
+        if (api == null || endpoint == null || endpoint.getRawUserInfo() != null) {
             return null;
         }
         String origin = normalizedOrigin(endpoint);
-        if (origin == null || endpoint.getUserInfo() != null) {
+        if (origin == null) {
             return null;
         }
         return switch (api) {
@@ -218,6 +225,72 @@ public final class ModelRouteSupport {
     }
 
     /**
+     * Compares two endpoints by normalized origin and raw userinfo so embedded credentials are
+     * never treated as the same trust origin as an unauthenticated authority.
+     */
+    public static boolean sameTrustOrigin(URI left, URI right) {
+        if (left == null || right == null || !sameOrigin(left, right)) {
+            return false;
+        }
+        return Objects.equals(left.getRawUserInfo(), right.getRawUserInfo());
+    }
+
+    /**
+     * Redacts embedded userinfo and non-harmless query content from a URI for logs and errors,
+     * keeping only the harmless {@code alt=sse} query intact.
+     */
+    public static String redactEndpoint(URI uri) {
+        if (uri == null) {
+            return REDACTED_ENDPOINT;
+        }
+        try {
+            StringBuilder result = new StringBuilder();
+            String scheme = uri.getScheme();
+            String authority = uri.getRawAuthority();
+            if (scheme != null && authority != null) {
+                result.append(scheme).append("://");
+                int userInfoSeparator = authority.lastIndexOf('@');
+                if (userInfoSeparator >= 0) {
+                    authority = authority.substring(userInfoSeparator + 1);
+                }
+                result.append(authority);
+                String rawPath = uri.getRawPath();
+                if (rawPath != null) {
+                    result.append(rawPath);
+                }
+            } else {
+                String rawPath = uri.getRawPath();
+                if (rawPath != null) {
+                    result.append(rawPath);
+                }
+            }
+            String rawQuery = uri.getRawQuery();
+            if (rawQuery != null && !rawQuery.isEmpty()) {
+                result.append('?');
+                result.append(isHarmlessAltSseQuery(rawQuery) ? rawQuery : "<redacted>");
+            }
+            return result.toString();
+        } catch (RuntimeException error) {
+            return REDACTED_ENDPOINT;
+        }
+    }
+
+    /**
+     * Parses and redacts a raw endpoint string for safe diagnostics; malformed input returns a
+     * fixed placeholder instead of echoing possible secret fragments.
+     */
+    public static String redactEndpoint(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return REDACTED_ENDPOINT;
+        }
+        try {
+            return redactEndpoint(URI.create(raw.strip()));
+        } catch (IllegalArgumentException error) {
+            return REDACTED_ENDPOINT;
+        }
+    }
+
+    /**
      * Normalizes a Gemini model identifier by trimming whitespace and stripping a single leading
      * {@code models/} prefix, rejecting blank, path-breaking, or encoded-separator values.
      */
@@ -236,7 +309,8 @@ public final class ModelRouteSupport {
         }
         for (int index = 0; index < normalized.length(); index++) {
             char ch = normalized.charAt(index);
-            if (ch == '/' || ch == '\\' || ch == '?' || ch == '#' || Character.isWhitespace(ch)) {
+            if (ch == '/' || ch == '\\' || ch == ':' || ch == '?' || ch == '#'
+                    || Character.isWhitespace(ch)) {
                 throw JaException.invalidArgument(
                         "Invalid character in Gemini model name: " + normalized);
             }
@@ -257,6 +331,58 @@ public final class ModelRouteSupport {
     }
 
     /**
+     * Retargets an already resolved Gemini streaming endpoint to another model without re-expanding
+     * its path. Concrete {@code /models/<model>:streamGenerateContent} paths keep their prefix and
+     * query normalization; opaque custom action paths cannot be retargeted safely.
+     */
+    public static URI retargetGeminiEndpoint(URI primaryEndpoint, String targetModel) {
+        Objects.requireNonNull(primaryEndpoint, "primaryEndpoint");
+        String normalizedTarget = normalizeGeminiModelName(targetModel);
+        if (primaryEndpoint.getScheme() == null || primaryEndpoint.getRawAuthority() == null
+                || primaryEndpoint.getRawUserInfo() != null) {
+            throw JaException.invalidArgument(
+                    "Gemini endpoint must be an absolute http(s) URI without userinfo: "
+                            + redactEndpoint(primaryEndpoint));
+        }
+        String rawPath = primaryEndpoint.getRawPath();
+        if (rawPath == null) {
+            rawPath = "";
+        }
+        Matcher matcher = GEMINI_MODEL_ACTION.matcher(rawPath);
+        if (!matcher.find()) {
+            throw JaException.invalidArgument(
+                    "Cannot retarget opaque Gemini endpoint to another model; configure an explicit baseUrl");
+        }
+        String existingModel = matcher.group(1);
+        String normalizedQuery = normalizeGeminiQuery(primaryEndpoint.getRawQuery());
+        String rawQuery = primaryEndpoint.getRawQuery();
+        if (existingModel.equals(normalizedTarget)
+                && Objects.equals(rawQuery, normalizedQuery)) {
+            return primaryEndpoint;
+        }
+        String targetPath = existingModel.equals(normalizedTarget)
+                ? rawPath
+                : rawPath.substring(0, matcher.start(1))
+                        + normalizedTarget
+                        + rawPath.substring(matcher.end(1));
+        return buildEndpointUri(primaryEndpoint, targetPath, normalizedQuery);
+    }
+
+    /**
+     * Ensures a resolved Gemini endpoint carries the normalized {@code alt=sse} query without
+     * touching its path or re-expanding any model action.
+     */
+    public static URI ensureGeminiStreamQuery(URI endpoint) {
+        Objects.requireNonNull(endpoint, "endpoint");
+        String rawQuery = endpoint.getRawQuery();
+        String normalizedQuery = normalizeGeminiQuery(rawQuery);
+        if (Objects.equals(rawQuery, normalizedQuery)) {
+            return endpoint;
+        }
+        return buildEndpointUri(endpoint, endpoint.getRawPath(), normalizedQuery);
+    }
+
+    /**
      * Extracts the base URL from an expanded Gemini {@code /models/<model>:streamGenerateContent}
      * endpoint (dropping {@code alt=sse} and any fragment) so derived model references such as
      * compaction summary routes never inherit another model's concrete action path.
@@ -272,9 +398,11 @@ public final class ModelRouteSupport {
         int queryIndex = withoutFragment.indexOf('?');
         String basePart = queryIndex < 0 ? withoutFragment : withoutFragment.substring(0, queryIndex);
         String query = queryIndex < 0 ? null : withoutFragment.substring(queryIndex + 1);
-        Matcher matcher = GEMINI_MODEL_ACTION.matcher(basePart);
+        String normalizedBasePart = normalizeRawPath(basePart);
+        Matcher matcher = GEMINI_MODEL_ACTION.matcher(normalizedBasePart);
         if (matcher.find()) {
-            String prefix = stripTrailingSlashes(basePart.substring(0, matcher.start()));
+            String prefix = stripTrailingSlashes(
+                    normalizedBasePart.substring(0, matcher.start()));
             String remainingQuery = removeAltSse(query);
             return remainingQuery == null ? prefix : prefix + "?" + remainingQuery;
         }
@@ -287,9 +415,7 @@ public final class ModelRouteSupport {
         if (baseOrEndpoint == null || baseOrEndpoint.isBlank()) {
             return URI.create(MOCK_ENDPOINT);
         }
-        String raw = baseOrEndpoint.strip();
-        validateHttpUri(raw);
-        return parseUri(raw);
+        return parseHttpUri(baseOrEndpoint.strip());
     }
 
     /** Resolves a non-Gemini HTTP protocol endpoint with idempotent path and raw query handling. */
@@ -306,28 +432,24 @@ public final class ModelRouteSupport {
         String raw = baseOrEndpoint == null || baseOrEndpoint.isBlank()
                 ? defaultBase
                 : baseOrEndpoint.strip();
-        String withoutFragment = stripFragment(raw);
-        int queryIndex = withoutFragment.indexOf('?');
-        String basePart = queryIndex < 0 ? withoutFragment : withoutFragment.substring(0, queryIndex);
-        String query = queryIndex < 0 ? null : withoutFragment.substring(queryIndex + 1);
-
-        validateHttpUri(withoutFragment);
-        String pathPart = stripTrailingSlashes(basePart);
-        String lowerPath = pathPart.toLowerCase(Locale.ROOT);
-        if (lowerPath.endsWith(suffix)) {
-            return reattachQuery(pathPart, query);
-        }
+        URI uri = parseHttpUri(raw);
+        String path = normalizeRawPath(uri.getRawPath());
+        String lowerPath = path.toLowerCase(Locale.ROOT);
         if (endsWithOtherTerminalSuffix(lowerPath, suffix)
-                || pathPart.contains(STREAM_GENERATE_ACTION)) {
+                || lowerPath.contains(":streamgeneratecontent")
+                || lowerPath.contains(":generatecontent")) {
             throw JaException.invalidArgument(
-                    "Endpoint path conflicts with protocol " + api + ": " + basePart);
+                    "Endpoint path conflicts with protocol " + api + ": " + redactEndpoint(uri));
         }
-        if (endsWithVersionSegment(pathPart)) {
-            pathPart = pathPart + suffix;
+        String resolvedPath;
+        if (lowerPath.endsWith(suffix)) {
+            resolvedPath = path.substring(0, path.length() - suffix.length()) + suffix;
+        } else if (endsWithVersionSegment(path)) {
+            resolvedPath = path + suffix;
         } else {
-            pathPart = pathPart + "/v1" + suffix;
+            resolvedPath = path + "/v1" + suffix;
         }
-        return reattachQuery(pathPart, query);
+        return buildEndpointUri(uri, resolvedPath, uri.getRawQuery());
     }
 
     /** Resolves a Gemini endpoint through explicit model actions, templates, or base expansion. */
@@ -336,65 +458,117 @@ public final class ModelRouteSupport {
         String raw = baseOrEndpoint == null || baseOrEndpoint.isBlank()
                 ? DEFAULT_GEMINI_BASE_URL.toString()
                 : baseOrEndpoint.strip();
-        String withoutFragment = stripFragment(raw);
-        int queryIndex = withoutFragment.indexOf('?');
-        String basePart = queryIndex < 0 ? withoutFragment : withoutFragment.substring(0, queryIndex);
-        String query = queryIndex < 0 ? null : withoutFragment.substring(queryIndex + 1);
-
-        validateHttpUri(withoutFragment
-                .replace(MODEL_PLACEHOLDER, "model")
-                .replace(MODEL_ID_PLACEHOLDER, "model"));
-        String pathPart = stripTrailingSlashes(basePart);
-        String rawPath = rawPath(pathPart);
+        boolean hasTemplatePlaceholder = raw.contains(MODEL_PLACEHOLDER)
+                || raw.contains(MODEL_ID_PLACEHOLDER);
+        if (hasTemplatePlaceholder) {
+            validateGeminiPlaceholderPath(raw);
+        }
+        String sanitized = stripFragment(raw)
+                .replace(MODEL_PLACEHOLDER, normalizedModel)
+                .replace(MODEL_ID_PLACEHOLDER, normalizedModel);
+        URI uri = parseHttpUri(sanitized);
+        String rawPath = normalizeRawPath(uri.getRawPath());
+        String lowerPath = rawPath.toLowerCase(Locale.ROOT);
         if (ENCODED_PATH_BREAKER.matcher(rawPath).find()) {
             throw JaException.invalidArgument(
-                    "Gemini endpoint path must not contain encoded path separators: " + basePart);
+                    "Gemini endpoint path must not contain encoded path separators: "
+                            + redactEndpoint(uri));
         }
-        String lowerPath = rawPath.toLowerCase(Locale.ROOT);
         for (String terminal : TERMINAL_SUFFIXES) {
             if (lowerPath.endsWith(terminal)) {
                 throw JaException.invalidArgument(
                         "Gemini endpoint path conflicts with protocol suffix "
-                                + terminal + ": " + basePart);
+                                + terminal + ": " + redactEndpoint(uri));
             }
         }
-
-        String resolvedPathPart;
-        Matcher matcher = GEMINI_MODEL_ACTION.matcher(pathPart);
+        if (lowerPath.contains(":generatecontent")
+                || (lowerPath.contains(":streamgeneratecontent")
+                        && !rawPath.endsWith(STREAM_GENERATE_ACTION))) {
+            throw JaException.invalidArgument(
+                    "Gemini endpoint path has an invalid streaming action: " + redactEndpoint(uri));
+        }
+        int streamActionIndex = rawPath.indexOf(STREAM_GENERATE_ACTION);
+        if (streamActionIndex >= 0
+                && streamActionIndex != rawPath.length() - STREAM_GENERATE_ACTION.length()) {
+            throw JaException.invalidArgument(
+                    "Gemini endpoint path must end with :streamGenerateContent: "
+                            + redactEndpoint(uri));
+        }
+        String resolvedPath;
+        Matcher matcher = GEMINI_MODEL_ACTION.matcher(rawPath);
         if (matcher.find()) {
             String segment = matcher.group(1);
-            int segmentStart = matcher.start(1);
-            int segmentEnd = matcher.end(1);
-            if (matcher.find()) {
-                throw JaException.invalidArgument(
-                        "Gemini endpoint must contain at most one /models/{model}:streamGenerateContent segment");
-            }
-            if (isModelPlaceholder(segment)) {
-                resolvedPathPart = pathPart.substring(0, segmentStart)
-                        + normalizedModel
-                        + pathPart.substring(segmentEnd);
-            } else if (segment.equals(normalizedModel)) {
-                resolvedPathPart = pathPart;
-            } else {
+            if (!hasTemplatePlaceholder && !segment.equals(normalizedModel)) {
                 throw JaException.invalidArgument(
                         "Gemini endpoint model '" + segment
                                 + "' conflicts with requested model '" + normalizedModel + "'");
             }
-        } else if (pathPart.contains(MODEL_PLACEHOLDER) || pathPart.contains(MODEL_ID_PLACEHOLDER)) {
-            resolvedPathPart = pathPart
-                    .replace(MODEL_PLACEHOLDER, normalizedModel)
-                    .replace(MODEL_ID_PLACEHOLDER, normalizedModel);
-            if (!resolvedPathPart.contains(STREAM_GENERATE_ACTION)) {
-                resolvedPathPart = appendGeminiAction(resolvedPathPart, normalizedModel);
-            }
-        } else if (pathPart.contains(STREAM_GENERATE_ACTION)) {
-            resolvedPathPart = pathPart;
+            resolvedPath = rawPath;
+        } else if (hasTemplatePlaceholder) {
+            throw JaException.invalidArgument(
+                    "Gemini model template must end with /models/{model}:streamGenerateContent");
+        } else if (rawPath.endsWith(STREAM_GENERATE_ACTION)) {
+            resolvedPath = rawPath;
         } else {
-            resolvedPathPart = appendGeminiAction(pathPart, normalizedModel);
+            resolvedPath = appendGeminiAction(rawPath, normalizedModel);
         }
+        String finalQuery = normalizeGeminiQuery(uri.getRawQuery());
+        return buildEndpointUri(uri, resolvedPath, finalQuery);
+    }
 
-        String finalQuery = normalizeGeminiQuery(query);
-        return parseUri(resolvedPathPart + "?" + finalQuery);
+    /**
+     * Validates that Gemini placeholders appear only in the raw path and that the template path
+     * ends with a complete {@code /models/{model}:streamGenerateContent} action.
+     */
+    private static void validateGeminiPlaceholderPath(String raw) {
+        int schemeSeparator = raw.indexOf("://");
+        String pathPart = "";
+        if (schemeSeparator >= 0) {
+            int authorityStart = schemeSeparator + 3;
+            int pathStart = raw.length();
+            for (int index = authorityStart; index < raw.length(); index++) {
+                char ch = raw.charAt(index);
+                if (ch == '/' || ch == '?' || ch == '#') {
+                    pathStart = index;
+                    break;
+                }
+            }
+            if (pathStart < raw.length()) {
+                int pathEnd = raw.length();
+                for (int index = pathStart; index < raw.length(); index++) {
+                    char ch = raw.charAt(index);
+                    if (ch == '?' || ch == '#') {
+                        pathEnd = index;
+                        break;
+                    }
+                }
+                pathPart = raw.substring(pathStart, pathEnd);
+            }
+        }
+        int rawPlaceholders = countOccurrences(raw, MODEL_PLACEHOLDER)
+                + countOccurrences(raw, MODEL_ID_PLACEHOLDER);
+        int pathPlaceholders = countOccurrences(pathPart, MODEL_PLACEHOLDER)
+                + countOccurrences(pathPart, MODEL_ID_PLACEHOLDER);
+        if (rawPlaceholders != pathPlaceholders) {
+            throw JaException.invalidArgument(
+                    "Gemini model placeholders are only allowed in the endpoint path");
+        }
+        String normalizedPath = normalizeRawPath(pathPart);
+        if (!GEMINI_PLACEHOLDER_PATH.matcher(normalizedPath).find()) {
+            throw JaException.invalidArgument(
+                    "Gemini model template must end with /models/{model}:streamGenerateContent");
+        }
+    }
+
+    /** Counts literal occurrences of {@code needle} in {@code text}. */
+    private static int countOccurrences(String text, String needle) {
+        int count = 0;
+        int index = 0;
+        while ((index = text.indexOf(needle, index)) >= 0) {
+            count++;
+            index += needle.length();
+        }
+        return count;
     }
 
     /** Appends a Gemini streaming action relative to a versioned segment or canonical v1beta base. */
@@ -403,11 +577,6 @@ public final class ModelRouteSupport {
             return path + "/models/" + normalizedModel + STREAM_GENERATE_ACTION;
         }
         return path + "/v1beta/models/" + normalizedModel + STREAM_GENERATE_ACTION;
-    }
-
-    /** Returns whether a matched path segment is a supported model template placeholder. */
-    private static boolean isModelPlaceholder(String segment) {
-        return MODEL_PLACEHOLDER.equals(segment) || MODEL_ID_PLACEHOLDER.equals(segment);
     }
 
     /** Removes any RFC 3986 fragment component before path/query manipulation. */
@@ -427,19 +596,20 @@ public final class ModelRouteSupport {
         return result;
     }
 
-    /** Extracts the raw path portion from a validated hierarchical HTTP(S) URI string. */
-    private static String rawPath(String uriText) {
-        int schemeEnd = uriText.indexOf("://");
-        if (schemeEnd < 0) {
+    /** Normalizes a raw path by dropping null and trailing slashes. */
+    private static String normalizeRawPath(String rawPath) {
+        if (rawPath == null) {
             return "";
         }
-        int pathStart = uriText.indexOf('/', schemeEnd + 3);
-        return pathStart < 0 ? "" : uriText.substring(pathStart);
+        String result = rawPath;
+        while (!result.isEmpty() && result.endsWith("/")) {
+            result = result.substring(0, result.length() - 1);
+        }
+        return result;
     }
 
-    /** Returns whether the final raw path segment matches a version marker such as v1beta. */
-    private static boolean endsWithVersionSegment(String pathPart) {
-        String path = rawPath(pathPart);
+    /** Returns whether the final path segment matches a version marker such as v1beta. */
+    private static boolean endsWithVersionSegment(String path) {
         int lastSlash = path.lastIndexOf('/');
         String segment = lastSlash < 0 ? path : path.substring(lastSlash + 1);
         return VERSION_SEGMENT.matcher(segment).matches();
@@ -455,16 +625,26 @@ public final class ModelRouteSupport {
         return false;
     }
 
-    /** Reattaches a raw query string verbatim when present. */
-    private static URI reattachQuery(String pathPart, String query) {
-        String value = query == null || query.isEmpty() ? pathPart : pathPart + "?" + query;
-        return parseUri(value);
+    /** Rebuilds an endpoint from its original scheme and authority plus normalized path/query. */
+    private static URI buildEndpointUri(URI original, String rawPath, String rawQuery) {
+        StringBuilder value = new StringBuilder();
+        value.append(original.getScheme()).append("://").append(original.getRawAuthority());
+        if (rawPath != null && !rawPath.isEmpty()) {
+            if (rawPath.charAt(0) != '/') {
+                value.append('/');
+            }
+            value.append(rawPath);
+        }
+        if (rawQuery != null && !rawQuery.isEmpty()) {
+            value.append('?').append(rawQuery);
+        }
+        return parseUri(value.toString());
     }
 
     /**
      * Normalizes Gemini's query string: rejects conflicting {@code alt} values, collapses duplicate
      * {@code alt=sse} entries into one, preserves all other raw parameters in order, and appends
-     * {@code alt=sse} when absent.
+     * {@code alt=sse} when absent. Parameter names and values are percent-decoded exactly once.
      */
     private static String normalizeGeminiQuery(String query) {
         List<String> params = new ArrayList<>();
@@ -475,12 +655,14 @@ public final class ModelRouteSupport {
                     continue;
                 }
                 int equalsIndex = param.indexOf('=');
-                String name = equalsIndex < 0 ? param : param.substring(0, equalsIndex);
-                String value = equalsIndex < 0 ? null : param.substring(equalsIndex + 1);
+                String rawName = equalsIndex < 0 ? param : param.substring(0, equalsIndex);
+                String rawValue = equalsIndex < 0 ? null : param.substring(equalsIndex + 1);
+                String name = percentDecodeOnce(rawName);
                 if ("alt".equalsIgnoreCase(name)) {
+                    String value = rawValue == null ? null : percentDecodeOnce(rawValue);
                     if (!"sse".equalsIgnoreCase(value)) {
                         throw JaException.invalidArgument(
-                                "Gemini endpoint alt parameter must be sse: " + param);
+                                "Gemini endpoint alt parameter must be sse");
                     }
                     if (!altSeen) {
                         params.add("alt=sse");
@@ -497,33 +679,174 @@ public final class ModelRouteSupport {
         return String.join("&", params);
     }
 
-    /** Drops {@code alt=sse} and empty segments when converting an action URL back to a base URL. */
+    /** Drops percent-encoded {@code alt=sse} pairs when converting an action URL back to a base. */
     private static String removeAltSse(String query) {
         if (query == null || query.isBlank()) {
             return null;
         }
         List<String> kept = new ArrayList<>();
         for (String param : query.split("&")) {
-            if (!param.isEmpty() && !"alt=sse".equalsIgnoreCase(param)) {
-                kept.add(param);
+            if (param.isEmpty()) {
+                continue;
             }
+            int equalsIndex = param.indexOf('=');
+            String rawName = equalsIndex < 0 ? param : param.substring(0, equalsIndex);
+            String rawValue = equalsIndex < 0 ? null : param.substring(equalsIndex + 1);
+            String name = percentDecodeOnce(rawName);
+            String value = rawValue == null ? null : percentDecodeOnce(rawValue);
+            if ("alt".equalsIgnoreCase(name) && "sse".equalsIgnoreCase(value)) {
+                continue;
+            }
+            kept.add(param);
         }
         return kept.isEmpty() ? null : String.join("&", kept);
     }
 
-    /** Validates that a URI is absolute HTTP(S) with a non-null host, allowing embedded userinfo. */
-    private static void validateHttpUri(String value) {
+    /** Returns whether every query pair decodes to {@code alt=sse} at least once. */
+    private static boolean isHarmlessAltSseQuery(String rawQuery) {
+        boolean sawAltSse = false;
+        for (String param : rawQuery.split("&", -1)) {
+            if (param.isEmpty()) {
+                continue;
+            }
+            int equalsIndex = param.indexOf('=');
+            String rawName = equalsIndex < 0 ? param : param.substring(0, equalsIndex);
+            String rawValue = equalsIndex < 0 ? null : param.substring(equalsIndex + 1);
+            String name = percentDecodeOnce(rawName);
+            String value = rawValue == null ? null : percentDecodeOnce(rawValue);
+            if (!"alt".equalsIgnoreCase(name) || !"sse".equalsIgnoreCase(value)) {
+                return false;
+            }
+            sawAltSse = true;
+        }
+        return sawAltSse;
+    }
+
+    /** Decodes percent-encoded UTF-8 octets exactly once, leaving malformed escapes literal. */
+    private static String percentDecodeOnce(String value) {
+        if (value.indexOf('%') < 0) {
+            return value;
+        }
+        StringBuilder result = new StringBuilder(value.length());
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        for (int index = 0; index < value.length(); index++) {
+            char current = value.charAt(index);
+            if (current == '%' && index + 2 < value.length()) {
+                int high = hexDigit(value.charAt(index + 1));
+                int low = hexDigit(value.charAt(index + 2));
+                if (high >= 0 && low >= 0) {
+                    bytes.write((high << 4) | low);
+                    index += 2;
+                    continue;
+                }
+            }
+            if (bytes.size() > 0) {
+                result.append(bytes.toString(StandardCharsets.UTF_8));
+                bytes.reset();
+            }
+            result.append(current);
+        }
+        if (bytes.size() > 0) {
+            result.append(bytes.toString(StandardCharsets.UTF_8));
+        }
+        return result.toString();
+    }
+
+    /** Returns the hexadecimal digit value, or {@code -1} for non-hex characters. */
+    private static int hexDigit(char ch) {
+        if (ch >= '0' && ch <= '9') {
+            return ch - '0';
+        }
+        if (ch >= 'a' && ch <= 'f') {
+            return ch - 'a' + 10;
+        }
+        if (ch >= 'A' && ch <= 'F') {
+            return ch - 'A' + 10;
+        }
+        return -1;
+    }
+
+    /**
+     * Parses an absolute HTTP(S) URI once, rejecting embedded userinfo and out-of-range explicit
+     * ports without echoing secret components in diagnostics.
+     */
+    private static URI parseHttpUri(String raw) {
         URI uri;
         try {
-            uri = URI.create(value);
+            uri = URI.create(raw);
         } catch (IllegalArgumentException error) {
-            throw JaException.invalidArgument("Invalid model endpoint: " + value);
+            throw JaException.invalidArgument(
+                    "Invalid model endpoint: " + redactEndpoint(raw));
+        }
+        if (uri.getRawUserInfo() != null) {
+            throw JaException.invalidArgument("Model endpoint must not contain embedded userinfo");
         }
         String scheme = uri.getScheme();
         if (scheme == null || uri.getHost() == null
                 || !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))) {
             throw JaException.invalidArgument(
-                    "Model endpoint must be an absolute http(s) URI: " + value);
+                    "Model endpoint must be an absolute http(s) URI: " + redactEndpoint(uri));
+        }
+        validateExplicitPort(uri);
+        return uri;
+    }
+
+    /** Validates any explicitly declared port against the TCP port range {@code 1..65535}. */
+    private static void validateExplicitPort(URI uri) {
+        String authority = uri.getRawAuthority();
+        if (authority == null || authority.isEmpty()) {
+            throw JaException.invalidArgument(
+                    "Model endpoint must include a host: " + redactEndpoint(uri));
+        }
+        String hostAndPort = authority;
+        int userInfoSeparator = hostAndPort.lastIndexOf('@');
+        if (userInfoSeparator >= 0) {
+            hostAndPort = hostAndPort.substring(userInfoSeparator + 1);
+        }
+        String portText = null;
+        if (hostAndPort.startsWith("[")) {
+            int closingBracket = hostAndPort.indexOf(']');
+            if (closingBracket < 0) {
+                throw JaException.invalidArgument(
+                        "Model endpoint host is malformed: " + redactEndpoint(uri));
+            }
+            if (closingBracket + 1 < hostAndPort.length()) {
+                if (hostAndPort.charAt(closingBracket + 1) != ':') {
+                    throw JaException.invalidArgument(
+                            "Model endpoint port is malformed: " + redactEndpoint(uri));
+                }
+                portText = hostAndPort.substring(closingBracket + 2);
+            }
+        } else {
+            int firstColon = hostAndPort.indexOf(':');
+            if (firstColon >= 0) {
+                if (hostAndPort.indexOf(':', firstColon + 1) >= 0) {
+                    throw JaException.invalidArgument(
+                            "Model endpoint host is malformed: " + redactEndpoint(uri));
+                }
+                portText = hostAndPort.substring(firstColon + 1);
+            }
+        }
+        if (portText != null) {
+            if (portText.isEmpty()) {
+                throw JaException.invalidArgument(
+                        "Model endpoint port must be between 1 and 65535");
+            }
+            long parsedPort;
+            try {
+                parsedPort = Long.parseLong(portText);
+            } catch (NumberFormatException error) {
+                throw JaException.invalidArgument(
+                        "Model endpoint port must be between 1 and 65535");
+            }
+            if (parsedPort <= 0 || parsedPort > 65_535L) {
+                throw JaException.invalidArgument(
+                        "Model endpoint port must be between 1 and 65535");
+            }
+        }
+        int uriPort = uri.getPort();
+        if (uriPort != -1 && (uriPort <= 0 || uriPort > 65_535)) {
+            throw JaException.invalidArgument("Model endpoint port must be between 1 and 65535");
         }
     }
 
@@ -532,7 +855,8 @@ public final class ModelRouteSupport {
         try {
             return URI.create(value);
         } catch (IllegalArgumentException error) {
-            throw JaException.invalidArgument("Invalid model endpoint: " + value);
+            throw JaException.invalidArgument(
+                    "Invalid model endpoint: " + redactEndpoint(value));
         }
     }
 }

@@ -18,6 +18,7 @@ import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
 import io.github.kongweiguang.ja.ai.http.OkHttpTransportOptions;
 import io.github.kongweiguang.ja.ai.model.AttachmentLimits;
+import io.github.kongweiguang.ja.ai.model.ModelRouteSupport;
 import io.github.kongweiguang.ja.ai.model.PromptCachePolicy;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
 import java.math.BigDecimal;
@@ -82,7 +83,33 @@ public class JaAgentProperties {
         if (rootProps == null) {
             return new JaAgentProperties();
         }
+        rejectObsoleteRoutingProperty(
+                rootProps,
+                "ja.agent.model.endpoint",
+                "ja.agent.model.base-url");
+        rejectObsoleteRoutingProperty(
+                rootProps,
+                "ja.agent.compaction.summary.model-endpoint",
+                "ja.agent.compaction.summary.model-base-url");
+        rejectObsoleteRoutingProperty(
+                rootProps,
+                "ja.agent.compaction.summary.modelEndpoint",
+                "ja.agent.compaction.summary.model-base-url");
         return bindPrefix(rootProps.getProp("ja.agent"));
+    }
+
+    /** Fails fast with migration guidance when a removed routing property is configured. */
+    private static void rejectObsoleteRoutingProperty(
+            Props props, String key, String replacement) {
+        if (!props.containsKey(key)) {
+            return;
+        }
+        String value = props.getProperty(key);
+        if (value != null && !value.isBlank()) {
+            throw new IllegalArgumentException(
+                    "Property '" + key + "' was removed in Ja 1.0; use '"
+                            + replacement + "' instead");
+        }
     }
 
     /**
@@ -1113,7 +1140,9 @@ public class JaAgentProperties {
             return "ModelProperties(provider=" + provider
                     + ", name=" + name
                     + ", api=" + api
-                    + ", baseUrl=" + baseUrl
+                    + ", baseUrl=" + (baseUrl == null
+                            ? null
+                            : ModelRouteSupport.redactEndpoint(baseUrl))
                     + ", credentialId=" + credentialId
                     + ", apiKey=" + (apiKey == null || apiKey.isBlank() ? "<empty>" : "<redacted>")
                     + ", thinkingLevel=" + thinkingLevel

@@ -718,9 +718,15 @@ class ModelRouteSupportTest {
         assertNull(ModelRef.gemini(
                 "gemini-2.5-pro",
                 URI.create("https://generativelanguage.googleapis.com:8443/v1beta")).credentialId());
-        assertNull(ModelRef.gemini(
-                "gemini-2.5-pro",
-                URI.create("https://user@generativelanguage.googleapis.com/v1beta")).credentialId());
+        JaException userInfoGemini = assertThrows(
+                JaException.class,
+                () -> ModelRef.gemini(
+                        "gemini-2.5-pro",
+                        URI.create("https://user@generativelanguage.googleapis.com/v1beta")));
+        assertEquals(JaErrorCode.INVALID_ARGUMENT, userInfoGemini.errorCode());
+        assertNull(ModelRouteSupport.defaultCredentialId(
+                ModelApi.GOOGLE_GEMINI,
+                URI.create("https://user@generativelanguage.googleapis.com/v1beta")));
         assertEquals(
                 "GEMINI_API_KEY",
                 ModelRef.gemini("gemini-2.5-pro", officialGeminiBase).credentialId());
@@ -814,7 +820,11 @@ class ModelRouteSupportTest {
         assertNull(anthropic.withEndpoint(URI.create("https://proxy.example.com/v1/messages")).credentialId());
         assertNull(gemini.withEndpoint(customGeminiBase).credentialId());
         assertNull(openAi.withEndpoint(URI.create("http://api.openai.com/v1/chat/completions")).credentialId());
-        assertNull(openAi.withEndpoint(URI.create("https://user@api.openai.com/v1/chat/completions")).credentialId());
+        JaException userInfoEndpoint = assertThrows(
+                JaException.class,
+                () -> openAi.withEndpoint(
+                        URI.create("https://user@api.openai.com/v1/chat/completions")));
+        assertEquals(JaErrorCode.INVALID_ARGUMENT, userInfoEndpoint.errorCode());
     }
 
     /** Verifies withProvider changes only provider while validating blank and null inputs. */
@@ -863,11 +873,13 @@ class ModelRouteSupportTest {
         assertEquals(CompatibilityProfile.conservative(), downgraded.compatibility());
         assertEquals(ModelCapabilities.conservative(), downgraded.capabilities());
 
-        ModelRef userInfoChanged = officialOpenAi.withEndpoint(
-                URI.create("https://user@api.openai.com/v1/chat/completions"));
-        assertNull(userInfoChanged.credentialId());
-        assertEquals(CompatibilityProfile.conservative(), userInfoChanged.compatibility());
-        assertEquals(ModelCapabilities.conservative(), userInfoChanged.capabilities());
+        JaException userInfoRejected = assertThrows(
+                JaException.class,
+                () -> officialOpenAi.withEndpoint(
+                        URI.create("https://user@api.openai.com/v1/chat/completions")));
+        assertEquals(JaErrorCode.INVALID_ARGUMENT, userInfoRejected.errorCode());
+        assertFalse(userInfoRejected.getMessage().contains("user@api.openai.com"));
+        assertFalse(userInfoRejected.getMessage().contains("@"));
 
         ModelRef sameOfficialOrigin = officialOpenAi.withEndpoint(
                 URI.create("https://api.openai.com:443/v1/chat/completions"));
@@ -898,14 +910,11 @@ class ModelRouteSupportTest {
         assertEquals(customProfile, sameCustomOrigin.compatibility());
         assertSame(customCapabilities, sameCustomOrigin.capabilities());
 
-        ModelRef sameUserInfo = userInfoChanged
-                .withCredentialId("CUSTOM_KEY")
-                .withCompatibility(customProfile)
-                .withCapabilities(customCapabilities)
-                .withEndpoint(URI.create("https://user@api.openai.com:443/v1/chat/completions?y=2"));
-        assertEquals("CUSTOM_KEY", sameUserInfo.credentialId());
-        assertEquals(customProfile, sameUserInfo.compatibility());
-        assertSame(customCapabilities, sameUserInfo.capabilities());
+        JaException sameOriginUserInfoRejected = assertThrows(
+                JaException.class,
+                () -> customized.withEndpoint(
+                        URI.create("https://user@proxy.example.com:443/v1/chat/completions?y=2")));
+        assertEquals(JaErrorCode.INVALID_ARGUMENT, sameOriginUserInfoRejected.errorCode());
 
         ModelRef originChangedAgain = sameCustomOrigin.withEndpoint(
                 URI.create("https://other.example.com/v1/chat/completions"));
@@ -914,6 +923,338 @@ class ModelRouteSupportTest {
         assertEquals(ModelCapabilities.conservative(), originChangedAgain.capabilities());
 
         assertThrows(NullPointerException.class, () -> officialOpenAi.withEndpoint(null));
+    }
+
+    /** Verifies component-aware paths never treat hosts or paths with shared suffixes as complete. */
+    @Test
+    void resolvesComponentAwareEndpointsAndValidatesPortsAndCase() {
+        assertEquals(
+                URI.create("https://responses/v1/responses"),
+                ModelRouteSupport.resolveEndpoint(
+                        ModelApi.OPENAI_RESPONSES, "gpt-5", "https://responses"));
+        assertEquals(
+                URI.create("https://messages/v1/chat/completions"),
+                ModelRouteSupport.resolveEndpoint(
+                        ModelApi.OPENAI_COMPLETIONS, "gpt-4.1", "https://messages"));
+        assertEquals(
+                URI.create("https://gw.example.com/V1/chat/completions"),
+                ModelRouteSupport.resolveEndpoint(
+                        ModelApi.OPENAI_COMPLETIONS, "gpt-4.1", "https://gw.example.com/V1"));
+        assertEquals(
+                URI.create("https://gw.example.com/v1/responses"),
+                ModelRouteSupport.resolveEndpoint(
+                        ModelApi.OPENAI_RESPONSES, "gpt-5", "https://gw.example.com/v1/RESPONSES"));
+        assertEquals(
+                URI.create("https://gw.example.com/V1/messages"),
+                ModelRouteSupport.resolveEndpoint(
+                        ModelApi.ANTHROPIC_MESSAGES, "claude", "https://gw.example.com/V1"));
+        assertEquals(
+                URI.create("https://gw.example.com/V1/models/gemini-2.5-flash:streamGenerateContent?alt=sse"),
+                ModelRouteSupport.resolveEndpoint(
+                        ModelApi.GOOGLE_GEMINI, "gemini-2.5-flash", "https://gw.example.com/V1"));
+
+        for (String api : new String[] {
+                ModelApi.OPENAI_COMPLETIONS,
+                ModelApi.OPENAI_RESPONSES,
+                ModelApi.ANTHROPIC_MESSAGES,
+                ModelApi.GOOGLE_GEMINI,
+                ModelApi.MOCK}) {
+            String model = ModelApi.GOOGLE_GEMINI.equals(api) ? "gemini-2.5-flash" : "model";
+            JaException zeroPort = assertThrows(
+                    JaException.class,
+                    () -> ModelRouteSupport.resolveEndpoint(
+                            api, model, "https://proxy.example.com:0/v1"));
+            assertEquals(JaErrorCode.INVALID_ARGUMENT, zeroPort.errorCode());
+            JaException highPort = assertThrows(
+                    JaException.class,
+                    () -> ModelRouteSupport.resolveEndpoint(
+                            api, model, "https://proxy.example.com:65536/v1"));
+            assertEquals(JaErrorCode.INVALID_ARGUMENT, highPort.errorCode());
+            JaException negativePort = assertThrows(
+                    JaException.class,
+                    () -> ModelRouteSupport.resolveEndpoint(
+                            api, model, "https://proxy.example.com:00000/v1"));
+            assertEquals(JaErrorCode.INVALID_ARGUMENT, negativePort.errorCode());
+            JaException userInfo = assertThrows(
+                    JaException.class,
+                    () -> ModelRouteSupport.resolveEndpoint(
+                            api, model, "https://user:secret-pass@proxy.example.com/v1"));
+            assertEquals(JaErrorCode.INVALID_ARGUMENT, userInfo.errorCode());
+            assertEquals(
+                    "Model endpoint must not contain embedded userinfo", userInfo.getMessage());
+        }
+        assertThrows(
+                JaException.class,
+                () -> ModelRouteSupport.resolveEndpoint(
+                        ModelApi.OPENAI_COMPLETIONS,
+                        "gpt-4.1",
+                        "https://gw.example.com/v1/models/gpt:generateContent"));
+        assertThrows(
+                JaException.class,
+                () -> ModelRouteSupport.resolveEndpoint(
+                        ModelApi.ANTHROPIC_MESSAGES,
+                        "claude",
+                        "https://gw.example.com/v1/models/claude:generateContent"));
+    }
+
+    /** Verifies strict Gemini grammar, placeholder placement, and single percent-decoding. */
+    @Test
+    void enforcesStrictGeminiGrammarAndQueryDecoding() {
+        assertThrows(JaException.class, () -> ModelRouteSupport.normalizeGeminiModelName("gemini:2"));
+        assertThrows(
+                JaException.class,
+                () -> ModelRouteSupport.resolveEndpoint(
+                        ModelApi.GOOGLE_GEMINI,
+                        "gemini-2.5-flash",
+                        "https://proxy.example.com/v1beta/models/{model}"));
+        assertThrows(
+                JaException.class,
+                () -> ModelRouteSupport.resolveEndpoint(
+                        ModelApi.GOOGLE_GEMINI,
+                        "gemini-2.5-flash",
+                        "https://proxy.example.com/v1beta/models/gemini-2.5-flash:generateContent"));
+        assertThrows(
+                JaException.class,
+                () -> ModelRouteSupport.resolveEndpoint(
+                        ModelApi.GOOGLE_GEMINI,
+                        "gemini-2.5-flash",
+                        "https://proxy.example.com/v1beta/models/gemini-2.5-flash:streamGenerateContent/extra"));
+        assertThrows(
+                JaException.class,
+                () -> ModelRouteSupport.resolveEndpoint(
+                        ModelApi.GOOGLE_GEMINI,
+                        "gemini-2.5-flash",
+                        "https://proxy.example.com/v1beta/models/gemini-2.5-flash:streamGenerateContentXYZ"));
+        assertThrows(
+                JaException.class,
+                () -> ModelRouteSupport.resolveEndpoint(
+                        ModelApi.GOOGLE_GEMINI,
+                        "gemini-2.5-flash",
+                        "https://proxy.example.com/proxy:streamGenerateContent/extra"));
+        assertThrows(
+                JaException.class,
+                () -> ModelRouteSupport.resolveEndpoint(
+                        ModelApi.GOOGLE_GEMINI,
+                        "gemini-2.5-flash",
+                        "https://proxy.example.com/proxy:streamGenerateContentXYZ"));
+        assertThrows(
+                JaException.class,
+                () -> ModelRouteSupport.resolveEndpoint(
+                        ModelApi.GOOGLE_GEMINI,
+                        "gemini-2.5-flash",
+                        "https://{model}.example.com/v1beta/models/{model}:streamGenerateContent"));
+        assertThrows(
+                JaException.class,
+                () -> ModelRouteSupport.resolveEndpoint(
+                        ModelApi.GOOGLE_GEMINI,
+                        "gemini-2.5-flash",
+                        "https://proxy.example.com/v1beta?x={model}"));
+        assertThrows(
+                JaException.class,
+                () -> ModelRouteSupport.resolveEndpoint(
+                        ModelApi.GOOGLE_GEMINI,
+                        "gemini-2.5-flash",
+                        "https://proxy.example.com/v1beta/models/{model}:streamGenerateContent?x={model}"));
+        assertThrows(
+                JaException.class,
+                () -> ModelRouteSupport.resolveEndpoint(
+                        ModelApi.GOOGLE_GEMINI,
+                        "gemini-2.5-flash",
+                        "https://proxy.example.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?%61lt=json"));
+
+        assertEquals(
+                URI.create("https://proxy.example.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"),
+                ModelRouteSupport.resolveEndpoint(
+                        ModelApi.GOOGLE_GEMINI,
+                        "gemini-2.5-flash",
+                        "https://proxy.example.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?%61lt=%73se"));
+        assertEquals(
+                URI.create("https://proxy.example.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?foo=a%2Fb&alt=sse"),
+                ModelRouteSupport.resolveEndpoint(
+                        ModelApi.GOOGLE_GEMINI,
+                        "gemini-2.5-flash",
+                        "https://proxy.example.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?foo=a%2Fb&%61lt=%73se&alt=sse"));
+    }
+
+    /** Verifies retargeting replaces only the model segment and never inserts a spurious version. */
+    @Test
+    void retargetsGeminiEndpointsWithoutReexpansion() {
+        URI custom = URI.create(
+                "http://localhost:8080/custom/models/pro:streamGenerateContent?alt=sse");
+        assertEquals(
+                URI.create("http://localhost:8080/custom/models/flash:streamGenerateContent?alt=sse"),
+                ModelRouteSupport.retargetGeminiEndpoint(custom, "flash"));
+        assertSame(custom, ModelRouteSupport.retargetGeminiEndpoint(custom, "pro"));
+
+        URI customWithExtraQuery = URI.create(
+                "http://localhost:8080/custom/models/pro:streamGenerateContent?foo=a%2Fb&alt=sse");
+        assertEquals(
+                URI.create("http://localhost:8080/custom/models/flash:streamGenerateContent?foo=a%2Fb&alt=sse"),
+                ModelRouteSupport.retargetGeminiEndpoint(customWithExtraQuery, "models/flash"));
+
+        URI missingQuery = URI.create(
+                "https://proxy.example.com/v1beta/models/pro:streamGenerateContent");
+        assertEquals(
+                URI.create("https://proxy.example.com/v1beta/models/flash:streamGenerateContent?alt=sse"),
+                ModelRouteSupport.retargetGeminiEndpoint(missingQuery, "flash"));
+
+        JaException opaque = assertThrows(
+                JaException.class,
+                () -> ModelRouteSupport.retargetGeminiEndpoint(
+                        URI.create("http://localhost:8080/proxy:streamGenerateContent?alt=sse"),
+                        "flash"));
+        assertEquals(JaErrorCode.INVALID_ARGUMENT, opaque.errorCode());
+        assertTrue(opaque.getMessage().contains("Cannot retarget opaque Gemini endpoint"));
+    }
+
+    /** Verifies trust-origin comparison includes raw userinfo and null safety. */
+    @Test
+    void comparesSameTrustOriginIncludingUserinfo() {
+        assertTrue(ModelRouteSupport.sameTrustOrigin(
+                URI.create("https://api.openai.com/v1/chat/completions"),
+                URI.create("https://api.openai.com:443/v1/responses")));
+        assertTrue(ModelRouteSupport.sameTrustOrigin(
+                URI.create("https://user@api.openai.com/v1"),
+                URI.create("https://user@api.openai.com:443/v1/other")));
+        assertFalse(ModelRouteSupport.sameTrustOrigin(
+                URI.create("https://user@api.openai.com/v1"),
+                URI.create("https://other@api.openai.com/v1")));
+        assertFalse(ModelRouteSupport.sameTrustOrigin(
+                URI.create("https://user@api.openai.com/v1"),
+                URI.create("https://api.openai.com/v1")));
+        assertFalse(ModelRouteSupport.sameTrustOrigin(null, URI.create("https://api.openai.com/v1")));
+        assertFalse(ModelRouteSupport.sameTrustOrigin(URI.create("https://api.openai.com/v1"), null));
+    }
+
+    /** Verifies endpoint redaction hides userinfo and query secrets while keeping harmless alt=sse. */
+    @Test
+    void redactsEndpointSecrets() {
+        String raw = "https://user:secret-pass@proxy.example.com/v1?key=secret-value";
+        String redacted = ModelRouteSupport.redactEndpoint(raw);
+        assertEquals("https://proxy.example.com/v1?<redacted>", redacted);
+        assertFalse(redacted.contains("user"));
+        assertFalse(redacted.contains("secret-pass"));
+        assertFalse(redacted.contains("secret-value"));
+        assertEquals(
+                "https://proxy.example.com/v1?<redacted>",
+                ModelRouteSupport.redactEndpoint(
+                        URI.create("https://user@proxy.example.com/v1?token=abc")));
+        assertEquals(
+                "https://proxy.example.com/v1?alt=sse",
+                ModelRouteSupport.redactEndpoint(
+                        URI.create("https://proxy.example.com/v1?alt=sse")));
+        assertEquals(
+                "https://proxy.example.com/v1?<redacted>",
+                ModelRouteSupport.redactEndpoint(
+                        URI.create("https://proxy.example.com/v1?foo=1&alt=sse")));
+        assertEquals("<invalid-endpoint>", ModelRouteSupport.redactEndpoint((String) null));
+        assertEquals("<invalid-endpoint>", ModelRouteSupport.redactEndpoint("https://bad host/secret"));
+
+        ModelRef secretQuery = ModelRef.openAi(
+                "gpt-4.1", "https://proxy.example.com/v1?token=supersecret");
+        assertFalse(secretQuery.toString().contains("supersecret"));
+        assertTrue(secretQuery.toString().contains("?<redacted>"));
+        ModelRef userInfoEndpoint = new ModelRef(
+                "custom",
+                "model",
+                ModelApi.OPENAI_COMPLETIONS,
+                URI.create("https://user:secret-pass@proxy.example.com/v1/chat/completions?key=secret"),
+                "CUSTOM_KEY",
+                CompatibilityProfile.conservative(),
+                ModelCapabilities.conservative());
+        assertFalse(userInfoEndpoint.toString().contains("secret-pass"));
+        assertFalse(userInfoEndpoint.toString().contains("key=secret"));
+    }
+
+    /** Verifies blank base URLs, blank credentials, and blank routing fields fail fast. */
+    @Test
+    void rejectsBlankBaseUrlsCredentialsAndRoutingFields() {
+        String[] blankValues = {"", "   "};
+        for (String blank : blankValues) {
+            assertBlankBaseUrl(() -> ModelRef.openAi("model", blank));
+            assertBlankBaseUrl(() -> ModelRef.openAi("model", blank, "KEY"));
+            assertBlankBaseUrl(() -> ModelRef.openAiResponses("model", blank));
+            assertBlankBaseUrl(() -> ModelRef.openAiResponses("model", blank, "KEY"));
+            assertBlankBaseUrl(() -> ModelRef.anthropic("model", blank));
+            assertBlankBaseUrl(() -> ModelRef.anthropic("model", blank, "KEY"));
+            assertBlankBaseUrl(() -> ModelRef.gemini("gemini-2.5-flash", blank));
+            assertBlankBaseUrl(() -> ModelRef.gemini("gemini-2.5-flash", blank, "KEY"));
+        }
+        assertThrows(JaException.class, () -> ModelRef.openAi("model", URI.create("")));
+        JaException blankCredential = assertThrows(
+                JaException.class, () -> ModelRef.openAi("model").withCredentialId("   "));
+        assertEquals(JaErrorCode.INVALID_ARGUMENT, blankCredential.errorCode());
+        assertThrows(
+                JaException.class, () -> ModelRef.openAi("model").withCredentialId(""));
+        assertNull(ModelRef.openAi("model").withCredentialId(null).credentialId());
+
+        URI mockEndpoint = URI.create("http://localhost/mock");
+        assertEquals(
+                JaErrorCode.INVALID_ARGUMENT,
+                assertThrows(JaException.class, () -> new ModelRef(
+                        "   ",
+                        "model",
+                        ModelApi.MOCK,
+                        mockEndpoint,
+                        null,
+                        CompatibilityProfile.standard(),
+                        ModelCapabilities.conservative())).errorCode());
+        assertEquals(
+                JaErrorCode.INVALID_ARGUMENT,
+                assertThrows(JaException.class, () -> new ModelRef(
+                        "mock",
+                        "   ",
+                        ModelApi.MOCK,
+                        mockEndpoint,
+                        null,
+                        CompatibilityProfile.standard(),
+                        ModelCapabilities.conservative())).errorCode());
+        assertEquals(
+                JaErrorCode.INVALID_ARGUMENT,
+                assertThrows(JaException.class, () -> new ModelRef(
+                        "mock",
+                        "model",
+                        "   ",
+                        mockEndpoint,
+                        null,
+                        CompatibilityProfile.standard(),
+                        ModelCapabilities.conservative())).errorCode());
+        assertEquals(
+                JaErrorCode.INVALID_ARGUMENT,
+                assertThrows(JaException.class, () -> new ModelRef(
+                        "mock",
+                        "model",
+                        ModelApi.MOCK,
+                        mockEndpoint,
+                        "   ",
+                        CompatibilityProfile.standard(),
+                        ModelCapabilities.conservative())).errorCode());
+    }
+
+    /** Verifies explicit anonymous credentials are distinguishable from missing credentials. */
+    @Test
+    void anonymousCredentialIsExplicitAndPreservesRouteDefaults() {
+        ModelRef keyless = ModelRef.openAi("qwen3", "http://localhost:8080/v1");
+        assertNull(keyless.credentialId());
+        assertFalse(keyless.isAnonymous());
+
+        ModelRef anonymous = keyless.withoutCredential();
+        assertEquals(ModelRef.ANONYMOUS_CREDENTIAL_ID, anonymous.credentialId());
+        assertEquals("ja:anonymous", anonymous.credentialId());
+        assertTrue(anonymous.isAnonymous());
+        assertEquals(keyless.provider(), anonymous.provider());
+        assertEquals(keyless.model(), anonymous.model());
+        assertEquals(keyless.api(), anonymous.api());
+        assertEquals(keyless.endpoint(), anonymous.endpoint());
+        assertEquals(keyless.compatibility(), anonymous.compatibility());
+        assertEquals(keyless.capabilities(), anonymous.capabilities());
+    }
+
+    /** Asserts that a factory rejects a blank base URL with the stable invalid-argument message. */
+    private static void assertBlankBaseUrl(org.junit.jupiter.api.function.Executable executable) {
+        JaException failure = assertThrows(JaException.class, executable);
+        assertEquals(JaErrorCode.INVALID_ARGUMENT, failure.errorCode());
+        assertEquals("baseUrl must not be blank", failure.getMessage());
     }
 
     /** Resolves through the shared API and confirms the result is idempotent when fed back as input. */

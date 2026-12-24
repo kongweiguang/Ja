@@ -59,6 +59,10 @@ import java.util.function.IntSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.core.env.ConfigurableEnvironment;
+import org.springframework.core.env.EnumerablePropertySource;
+import org.springframework.core.env.Environment;
+import org.springframework.core.env.PropertySource;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -88,6 +92,10 @@ public class JaAgentAutoConfiguration {
             "io.github.kongweiguang.ja.agent.mcp.McpExtension";
     private static final String DOCKER_WORKSPACE_PROVIDER_CLASS =
             "io.github.kongweiguang.ja.agent.sandbox.docker.DockerWorkspaceProvider";
+    private static final List<String> OBSOLETE_ROUTING_PROPERTIES = List.of(
+            "ja.agent.model.endpoint",
+            "ja.agent.compaction.summary.model-endpoint",
+            "ja.agent.compaction.summary.modelEndpoint");
 
     /**
      * Creates the tool post-processor early enough to observe every application bean.
@@ -208,7 +216,9 @@ public class JaAgentAutoConfiguration {
             ObjectProvider<Clock> clock,
             ObjectProvider<AgentRuntimeCustomizer> customizers,
             JaToolBeanScanner toolScanner,
-            ConfigurableApplicationContext applicationContext) {
+            ConfigurableApplicationContext applicationContext,
+            Environment environment) {
+        rejectObsoleteRoutingProperties(environment);
         toolScanner.scan(applicationContext);
         RuntimeSettings settings = properties.toRuntimeSettings();
         ModelRef primaryModel = ModelRouteResolver.resolvePrimary(properties.getModel());
@@ -342,6 +352,51 @@ public class JaAgentAutoConfiguration {
                 ThinkingLevel.OFF,
                 SummaryGenerator.deterministic(),
                 policy.maxSummaryCalls());
+    }
+
+    /** Fails fast with migration guidance when a removed routing property is configured. */
+    private static void rejectObsoleteRoutingProperties(Environment environment) {
+        for (String key : OBSOLETE_ROUTING_PROPERTIES) {
+            String value = exactRoutingValue(environment, key);
+            if (value != null && !value.isBlank()) {
+                throw obsoleteRoutingProperty(key);
+            }
+        }
+        for (String key : OBSOLETE_ROUTING_PROPERTIES) {
+            String value = environment.getProperty(key);
+            if (value != null && !value.isBlank()) {
+                throw obsoleteRoutingProperty(key);
+            }
+        }
+    }
+
+    /** Reads an exact stored key so camelCase reports its own spelling before relaxed lookup. */
+    private static String exactRoutingValue(Environment environment, String key) {
+        if (environment instanceof ConfigurableEnvironment configurable) {
+            for (PropertySource<?> source : configurable.getPropertySources()) {
+                if (source instanceof EnumerablePropertySource<?> enumerable) {
+                    for (String name : enumerable.getPropertyNames()) {
+                        if (key.equals(name)) {
+                            Object value = enumerable.getProperty(key);
+                            if (value != null) {
+                                return value.toString();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /** Creates the migration error naming the obsolete key and its replacement. */
+    private static IllegalArgumentException obsoleteRoutingProperty(String key) {
+        String replacement = key.startsWith("ja.agent.compaction.summary.")
+                ? "ja.agent.compaction.summary.model-base-url"
+                : "ja.agent.model.base-url";
+        return new IllegalArgumentException(
+                "Property '" + key + "' was removed in Ja 1.0; use '"
+                        + replacement + "' instead");
     }
 
     /** Returns whether an optional configuration override carries non-whitespace text. */

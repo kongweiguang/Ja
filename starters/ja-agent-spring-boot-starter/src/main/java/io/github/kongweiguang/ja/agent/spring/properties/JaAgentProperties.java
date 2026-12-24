@@ -19,6 +19,7 @@ import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
 import io.github.kongweiguang.ja.ai.http.OkHttpTransportOptions;
 import io.github.kongweiguang.ja.ai.model.AttachmentLimits;
 import io.github.kongweiguang.ja.ai.model.ModelApi;
+import io.github.kongweiguang.ja.ai.model.ModelRouteSupport;
 import io.github.kongweiguang.ja.ai.model.PromptCachePolicy;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
 import java.math.BigDecimal;
@@ -475,7 +476,9 @@ public class JaAgentProperties {
             return "ModelProperties(provider=" + provider
                     + ", name=" + name
                     + ", api=" + api
-                    + ", baseUrl=" + baseUrl
+                    + ", baseUrl=" + (baseUrl == null
+                            ? null
+                            : ModelRouteSupport.redactEndpoint(baseUrl))
                     + ", credentialId=" + credentialId
                     + ", apiKey=" + (apiKey == null || apiKey.isBlank() ? "<empty>" : "<redacted>")
                     + ", thinkingLevel=" + thinkingLevel

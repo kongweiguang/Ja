@@ -173,7 +173,9 @@ public final class OpenAiCompletionsProvider extends AbstractStreamingProvider {
         ProviderRequestSupport.applyExtraBody(body, compatibility, codec());
 
         Map<String, String> headers = new LinkedHashMap<>();
-        headers.put("Authorization", "Bearer " + credential);
+        if (credential != null && !credential.isBlank()) {
+            headers.put("Authorization", "Bearer " + credential);
+        }
         headers.put("Content-Type", "application/json");
         headers.put("Accept", "text/event-stream");
         headers.putAll(ProviderRequestSupport.headers(request, compatibility));

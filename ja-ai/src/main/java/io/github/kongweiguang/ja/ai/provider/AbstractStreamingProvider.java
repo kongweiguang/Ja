@@ -226,9 +226,13 @@ public abstract class AbstractStreamingProvider implements ModelProvider {
 
     /** Resolves a secret without logging its value or retaining it in the model reference. */
     private String resolveCredential(CompletionRequest request) {
+        if (request.model().isAnonymous()) {
+            return null;
+        }
         String credentialId = request.model().credentialId();
         if (credentialId == null || credentialId.isBlank()) {
-            throw JaException.unauthorized("No credential id configured for model provider");
+            throw JaException.unauthorized(
+                    "No credential id configured for model provider (configure credentialId or call withoutCredential() for keyless endpoints)");
         }
         Optional<String> credential = credentialResolver.resolve(credentialId);
         if (credential == null || credential.isEmpty() || credential.get().isBlank()) {

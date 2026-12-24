@@ -212,14 +212,15 @@ public final class GoogleGeminiProvider extends AbstractStreamingProvider {
         applyExtraBody(body, compatibility);
 
         Map<String, String> headers = new LinkedHashMap<>();
-        headers.put(API_KEY_HEADER, credential);
+        if (credential != null && !credential.isBlank()) {
+            headers.put(API_KEY_HEADER, credential);
+        }
         headers.put("Content-Type", "application/json");
         headers.put("Accept", "text/event-stream");
         headers.putAll(compatibility.extraHeaders());
         headers.putAll(request.headers());
 
-        URI endpoint = ModelRouteSupport.resolveEndpoint(
-                ModelApi.GOOGLE_GEMINI, request.model().model(), request.model().endpoint().toString());
+        URI endpoint = ModelRouteSupport.ensureGeminiStreamQuery(request.model().endpoint());
         return HttpRequestSpec.post(endpoint, headers, codec().toJson(body.build()));
     }
 

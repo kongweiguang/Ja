@@ -10,6 +10,7 @@ import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.http.OkHttpTransportOptions;
 import io.github.kongweiguang.ja.ai.model.ModelApi;
+import io.github.kongweiguang.ja.ai.model.ModelRouteSupport;
 import io.github.kongweiguang.ja.ai.model.PromptCachePolicy;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
 import java.time.Duration;
@@ -252,7 +253,9 @@ public record RuntimeSettings(
     public String toString() {
         return "RuntimeSettings["
                 + "model=" + model
-                + ", baseUrl=" + baseUrl
+                + ", baseUrl=" + (baseUrl == null
+                        ? null
+                        : ModelRouteSupport.redactEndpoint(baseUrl))
                 + ", apiKey=" + (apiKey == null ? "null" : "***")
                 + ", apiProtocol=" + apiProtocol
                 + ", thinkingLevel=" + thinkingLevel

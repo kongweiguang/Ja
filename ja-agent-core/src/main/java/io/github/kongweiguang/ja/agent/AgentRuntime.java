@@ -92,6 +92,7 @@ import io.github.kongweiguang.ja.agent.trace.ExecutionTraceBridge;
 import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
 import io.github.kongweiguang.ja.agent.tool.internal.NetworkntJsonSchemaValidator;
 import io.github.kongweiguang.ja.agent.store.local.InMemoryAgentStore;
+import io.github.kongweiguang.ja.agent.delivery.ModelRouteResolver;
 import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
 import io.github.kongweiguang.ja.ai.http.OkHttpTransportOptions;
 import io.github.kongweiguang.ja.ai.media.AttachmentPolicy;
@@ -105,11 +106,9 @@ import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.json.JsonString;
 import io.github.kongweiguang.ja.ai.json.JsonValue;
 import io.github.kongweiguang.ja.ai.model.AttachmentLimits;
-import io.github.kongweiguang.ja.ai.model.CompatibilityProfile;
 import io.github.kongweiguang.ja.ai.model.ModelApi;
 import io.github.kongweiguang.ja.ai.model.ModelCapabilities;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
-import io.github.kongweiguang.ja.ai.model.ModelRouteSupport;
 import io.github.kongweiguang.ja.ai.model.PromptCachePolicy;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.model.ToolCall;
@@ -123,7 +122,6 @@ import io.github.kongweiguang.ja.ai.spi.ProviderRegistry;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.CancellationTokenSource;
 import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
-import java.net.URI;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -3192,6 +3190,7 @@ public final class AgentRuntime implements AutoCloseable {
                     "Register a matching ModelProvider in providerRegistry"));
         }
         if (!ModelApi.MOCK.equals(modelRef.api())
+                && !modelRef.isAnonymous()
                 && modelRef.credentialId() != null
                 && !modelRef.credentialId().isBlank()) {
             Optional<String> secret = credentialResolver.resolve(modelRef.credentialId());
@@ -4008,48 +4007,22 @@ public final class AgentRuntime implements AutoCloseable {
         }
 
         /**
-         * Derives a {@link ModelRef} from {@link RuntimeSettings} through the protocol-first routing
-         * contract without embedding raw secrets.
+         * Derives a {@link ModelRef} from {@link RuntimeSettings} through the shared protocol-first
+         * route resolver without embedding raw secrets.
          *
          * <p>Official vendor credential keys are inherited only when the resolved endpoint matches
-         * the canonical official HTTPS origin; custom endpoints without an explicit API key keep
-         * {@code credentialId = null}.
+         * the canonical official HTTPS origin; an inline settings key binds to the private settings
+         * credential id so the runtime's own credential resolver can supply it locally.
          */
         private static ModelRef modelFromSettings(RuntimeSettings value) {
-            String protocol = value.apiProtocol();
-            String modelName = value.model();
-            String baseUrl = value.baseUrl();
             String explicitApiKey = value.apiKey();
-            if (ModelApi.MOCK.equals(protocol)) {
-                return ModelRef.mock(modelName);
-            }
-            if (ModelApi.OPENAI_COMPLETIONS.equals(protocol)
-                    || ModelApi.OPENAI_RESPONSES.equals(protocol)
-                    || ModelApi.ANTHROPIC_MESSAGES.equals(protocol)
-                    || ModelApi.GOOGLE_GEMINI.equals(protocol)) {
-                URI endpoint = ModelRouteSupport.resolveEndpoint(protocol, modelName, baseUrl);
-                String resolvedModelName = ModelApi.GOOGLE_GEMINI.equals(protocol)
-                        ? ModelRouteSupport.normalizeGeminiModelName(modelName)
-                        : modelName;
-                String provider = ModelRouteSupport.defaultProvider(protocol);
-                String credentialId = explicitApiKey != null
-                        ? SETTINGS_CREDENTIAL_ID
-                        : ModelRouteSupport.defaultCredentialId(protocol, endpoint);
-                CompatibilityProfile compatibility =
-                        ModelRouteSupport.defaultCompatibility(protocol, endpoint);
-                ModelCapabilities capabilities =
-                        ModelRouteSupport.defaultCapabilities(protocol, endpoint);
-                return new ModelRef(
-                        provider,
-                        resolvedModelName,
-                        protocol,
-                        endpoint,
-                        credentialId,
-                        compatibility,
-                        capabilities);
-            }
-            throw JaException.invalidArgument(
-                    "Unsupported apiProtocol in RuntimeSettings: " + protocol);
+            return ModelRouteResolver.resolvePrimary(new ModelRouteResolver.PrimaryRouteSpec(
+                    value.apiProtocol(),
+                    null,
+                    value.model(),
+                    value.baseUrl(),
+                    explicitApiKey == null ? null : SETTINGS_CREDENTIAL_ID,
+                    explicitApiKey));
         }
 
         /** Rejects user tools colliding with the synthetic structured-output protocol tool. */
