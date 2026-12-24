@@ -3,17 +3,18 @@
 # Ja
 
 <p align="left">
-  <strong>English</strong> | <a href="README_zh.md">简体中文</a> · <a href="https://kongweiguang.github.io/ja-docs/en/">📖 Docs</a> · <a href="https://kongweiguang.github.io/ja-docs/en/guide/cookbook/">Cookbook</a> · <a href="https://kongweiguang.github.io/ja-docs/en/reference/error-codes/">Error Codes</a>
+  <strong>English</strong> | <a href="README_zh.md">简体中文</a> · <a href="https://github.com/open-ja">OpenJa</a> · <a href="https://open-ja.github.io/ja-docs/en/">📖 Docs</a> · <a href="https://open-ja.github.io/ja-docs/en/guide/cookbook/">Cookbook</a> · <a href="https://open-ja.github.io/ja-docs/en/reference/error-codes/">Error Codes</a>
 </p>
 
-[![CI](https://github.com/kongweiguang/Ja/actions/workflows/ci.yml/badge.svg)](https://github.com/kongweiguang/Ja/actions/workflows/ci.yml)
+[![OpenJa](https://img.shields.io/badge/Community-OpenJa-06D6E8.svg)](https://github.com/open-ja)
+[![CI](https://github.com/open-ja/ja/actions/workflows/ci.yml/badge.svg)](https://github.com/open-ja/ja/actions/workflows/ci.yml)
 [![Maven Central](https://img.shields.io/maven-central/v/io.github.kongweiguang/ja-agent-core.svg?label=Maven%20Central)](https://central.sonatype.com/artifact/io.github.kongweiguang/ja-agent-core)
-[![Docs](https://img.shields.io/badge/Docs-Starlight-111827.svg)](https://kongweiguang.github.io/ja-docs/en/)
+[![Docs](https://img.shields.io/badge/Docs-Starlight-111827.svg)](https://open-ja.github.io/ja-docs/en/)
 [![Agent Skill](https://img.shields.io/badge/Skill-npx%20skills%20add-10b981.svg)](#ai-coding-skill-skillsja-agent--skillmd)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![JDK](https://img.shields.io/badge/JDK-21%2B-blue.svg)](#requirements)
 [![Modules](https://img.shields.io/badge/Modules-12-blue.svg)](#modules)
-[![Release](https://img.shields.io/github/v/release/kongweiguang/Ja)](https://github.com/kongweiguang/Ja/releases/latest)
+[![Release](https://img.shields.io/github/v/release/open-ja/ja)](https://github.com/open-ja/ja/releases/latest)
 
 **A minimal, pure Java 21 backend AI Agent framework inspired by Pi's dual-loop runtime.**
 
@@ -732,7 +733,7 @@ Install the official progressive-disclosure Ja `1.0.0` coding skill (verified co
 
 ```bash
 # Recommended: modular progressive-disclosure skill (skills/ja-agent/)
-npx skills add kongweiguang/Ja
+npx skills add open-ja/ja
 ```
 
 For single-file usage, copy [`SKILL.md`](SKILL.md) into `.agents/skills/ja-agent/SKILL.md` (or `.claude/skills/ja-agent/SKILL.md`).
@@ -821,9 +822,10 @@ For MySQL 8.4, set `-Dja.jdbc.it.dialect=MYSQL` and
 
 ## Documentation & Reference Application
 
-- **Official documentation**: [https://kongweiguang.github.io/ja-docs/en/](https://kongweiguang.github.io/ja-docs/en/) (source: [`kongweiguang/ja-docs`](https://github.com/kongweiguang/ja-docs)) — includes [Cookbook](https://kongweiguang.github.io/ja-docs/en/guide/cookbook/) and [Error Codes](https://kongweiguang.github.io/ja-docs/en/reference/error-codes/).
-- **Reference application**: `ja-agent-demo` is maintained as an **independent reference application** (Spring Boot 3.5 + React 19 + SSE) consuming the published Ja libraries — keeping this repository strictly library-only.
-- **Legacy codebase**: The previous desktop/CLI implementation is preserved on the [`old`](https://github.com/kongweiguang/Ja/tree/old) branch.
+- **Official documentation**: [https://open-ja.github.io/ja-docs/en/](https://open-ja.github.io/ja-docs/en/) (source: [`open-ja/ja-docs`](https://github.com/open-ja/ja-docs)) — includes [Cookbook](https://open-ja.github.io/ja-docs/en/guide/cookbook/) and [Error Codes](https://open-ja.github.io/ja-docs/en/reference/error-codes/).
+- **Reference application**: [`open-ja/ja-agent-demo`](https://github.com/open-ja/ja-agent-demo) is maintained as an **independent reference application** (Spring Boot 3.5 + React 19 + SSE) consuming the published Ja libraries — keeping this repository strictly library-only.
+- **OpenJa ecosystem**: Part of **[OpenJa（「驾」）](https://github.com/open-ja)** alongside [`livekit-agents-java`](https://github.com/open-ja/livekit-agents-java) (realtime voice runtime), [`livekit-java`](https://github.com/open-ja/livekit-java) (Rust-FFI LiveKit SDK), and [`llm-protocol-bridge`](https://github.com/open-ja/llm-protocol-bridge) (multi-protocol LLM gateway).
+- **Legacy codebase**: The previous desktop/CLI implementation is preserved on the [`old`](https://github.com/open-ja/ja/tree/old) branch.
 
 ## License
 
