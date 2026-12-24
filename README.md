@@ -855,7 +855,7 @@ For MySQL 8.4, set `-Dja.jdbc.it.dialect=MYSQL` and
 
 - **Official documentation**: [https://open-ja.github.io/ja-docs/en/](https://open-ja.github.io/ja-docs/en/) (source: [`open-ja/ja-docs`](https://github.com/open-ja/ja-docs)) — includes [Cookbook](https://open-ja.github.io/ja-docs/en/guide/cookbook/) and [Error Codes](https://open-ja.github.io/ja-docs/en/reference/error-codes/).
 - **Reference application**: [`open-ja/ja-agent-demo`](https://github.com/open-ja/ja-agent-demo) is maintained as an **independent reference application** (Spring Boot 3.5 + React 19 + SSE) consuming the published Ja libraries — keeping this repository strictly library-only.
-- **OpenJa ecosystem**: Part of **[OpenJa（「驾」）](https://github.com/open-ja)** alongside [`livekit-agents-java`](https://github.com/open-ja/livekit-agents-java) (realtime voice runtime), [`livekit-java`](https://github.com/open-ja/livekit-java) (Rust-FFI LiveKit SDK), and [`llm-protocol-bridge`](https://github.com/open-ja/llm-protocol-bridge) (multi-protocol LLM gateway).
+- **OpenJa ecosystem**: Core runtime of **[OpenJa（「驾」· Master Enterprise Java Agents)](https://github.com/open-ja)** — the enterprise Java 21 AI Agent full-stack suite, alongside [`livekit-agents-java`](https://github.com/open-ja/livekit-agents-java) (realtime voice runtime), [`livekit-java`](https://github.com/open-ja/livekit-java) (Rust-FFI LiveKit SDK), and [`llm-protocol-bridge`](https://github.com/open-ja/llm-protocol-bridge) (multi-protocol LLM gateway).
 - **Legacy codebase**: The previous desktop/CLI implementation is preserved on the [`old`](https://github.com/open-ja/ja/tree/old) branch.
 
 ## License

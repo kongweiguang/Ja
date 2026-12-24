@@ -764,7 +764,7 @@ MySQL 8.4 将 `-Dja.jdbc.it.dialect=MYSQL` 且 `-Dja.jdbc.it.url='jdbc:mysql://1
 
 - **官方文档站点**：[https://open-ja.github.io/ja-docs/](https://open-ja.github.io/ja-docs/)（源码位于 [`open-ja/ja-docs`](https://github.com/open-ja/ja-docs)）— 含 [实战 Cookbook](https://open-ja.github.io/ja-docs/guide/cookbook/) 与 [错误码手册](https://open-ja.github.io/ja-docs/reference/error-codes/)
 - **参考应用**：[`open-ja/ja-agent-demo`](https://github.com/open-ja/ja-agent-demo) 作为独立的 Spring Boot 3.5 + React 19 参考应用维护，保证本仓库保持纯粹的 Java 库形态。
-- **OpenJa 社区生态**：隶属 **[OpenJa（「驾」）](https://github.com/open-ja)**，同生态项目包括 [`livekit-agents-java`](https://github.com/open-ja/livekit-agents-java)（实时语音 Agent 运行时）、[`livekit-java`](https://github.com/open-ja/livekit-java)（Rust-FFI LiveKit SDK）与 [`llm-protocol-bridge`](https://github.com/open-ja/llm-protocol-bridge)（多协议 LLM 网关）。
+- **OpenJa 社区生态**：**[OpenJa（「驾」· 驾驭 Java Agent，打造企业级 Java Agent 全套解决方案）](https://github.com/open-ja)** 的核心运行时，同生态项目包括 [`livekit-agents-java`](https://github.com/open-ja/livekit-agents-java)（实时语音 Agent 运行时）、[`livekit-java`](https://github.com/open-ja/livekit-java)（Rust-FFI LiveKit SDK）与 [`llm-protocol-bridge`](https://github.com/open-ja/llm-protocol-bridge)（多协议 LLM 网关）。
 - **历史桌面/CLI 版本**：完整归档保留在 [`old`](https://github.com/open-ja/ja/tree/old) 分支。
 
 ## 开源协议
