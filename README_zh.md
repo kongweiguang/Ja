@@ -3,13 +3,12 @@
 # Ja（驾）
 
 <p align="left">
-  <a href="README.md">English</a> | <strong>简体中文</strong> · <a href="https://kongweiguang.github.io/ja-docs/">📖 在线文档</a> · <a href="https://kongweiguang.github.io/ja-docs/guide/cookbook/">实战 Cookbook</a> · <a href="https://kongweiguang.github.io/ja-docs/reference/error-codes/">错误码</a> · <a href="https://kongweiguang.github.io/ja-docs/llms.txt">llms.txt</a>
+  <a href="README.md">English</a> | <strong>简体中文</strong> · <a href="https://kongweiguang.github.io/ja-docs/">📖 在线文档</a> · <a href="https://kongweiguang.github.io/ja-docs/guide/cookbook/">实战 Cookbook</a> · <a href="https://kongweiguang.github.io/ja-docs/reference/error-codes/">错误码</a>
 </p>
 
 [![CI](https://github.com/kongweiguang/Ja/actions/workflows/ci.yml/badge.svg)](https://github.com/kongweiguang/Ja/actions/workflows/ci.yml)
 [![Maven Central](https://img.shields.io/maven-central/v/io.github.kongweiguang/ja-agent-core.svg?label=Maven%20Central)](https://central.sonatype.com/artifact/io.github.kongweiguang/ja-agent-core)
 [![Docs](https://img.shields.io/badge/Docs-Starlight-111827.svg)](https://kongweiguang.github.io/ja-docs/)
-[![llms.txt](https://img.shields.io/badge/AI-llms.txt-6366f1.svg)](https://kongweiguang.github.io/ja-docs/llms.txt)
 [![Agent Skill](https://img.shields.io/badge/Skill-npx%20skills%20add-10b981.svg)](#ai-编程-skillskillsja-agent-与-skillmd)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![JDK](https://img.shields.io/badge/JDK-21%2B-blue.svg)](#环境要求)
@@ -693,7 +692,7 @@ try (McpExtension mcp = new McpExtension(
 npx skills add kongweiguang/Ja
 ```
 
-如需单文件版，可将根目录 [`SKILL.md`](SKILL.md) 复制到业务项目的 `.agents/skills/ja-agent/SKILL.md`（或 `.claude/skills/ja-agent/SKILL.md`）。全站文档也自动输出标准 [`llms.txt`](https://kongweiguang.github.io/ja-docs/llms.txt) 与 [`llms-full.txt`](https://kongweiguang.github.io/ja-docs/llms-full.txt)。
+如需单文件版，可将根目录 [`SKILL.md`](SKILL.md) 复制到业务项目的 `.agents/skills/ja-agent/SKILL.md`（或 `.claude/skills/ja-agent/SKILL.md`）。
 
 ## 运行时与并发不变量
 
@@ -748,7 +747,7 @@ MySQL 8.4 将 `-Dja.jdbc.it.dialect=MYSQL` 且 `-Dja.jdbc.it.url='jdbc:mysql://1
 
 ## 参考应用与历史分支
 
-- **官方文档站点**：[https://kongweiguang.github.io/ja-docs/](https://kongweiguang.github.io/ja-docs/)（源码位于 [`kongweiguang/ja-docs`](https://github.com/kongweiguang/ja-docs)）— 含 [实战 Cookbook](https://kongweiguang.github.io/ja-docs/guide/cookbook/)、[错误码手册](https://kongweiguang.github.io/ja-docs/reference/error-codes/)、[`llms.txt`](https://kongweiguang.github.io/ja-docs/llms.txt) 与 [`llms-full.txt`](https://kongweiguang.github.io/ja-docs/llms-full.txt)
+- **官方文档站点**：[https://kongweiguang.github.io/ja-docs/](https://kongweiguang.github.io/ja-docs/)（源码位于 [`kongweiguang/ja-docs`](https://github.com/kongweiguang/ja-docs)）— 含 [实战 Cookbook](https://kongweiguang.github.io/ja-docs/guide/cookbook/) 与 [错误码手册](https://kongweiguang.github.io/ja-docs/reference/error-codes/)
 - **参考应用**：`ja-agent-demo` 作为独立的 Spring Boot 3.5 + React 19 参考应用维护，保证本仓库保持纯粹的 Java 库形态。
 - **历史桌面/CLI 版本**：完整归档保留在 [`old`](https://github.com/kongweiguang/Ja/tree/old) 分支。
 

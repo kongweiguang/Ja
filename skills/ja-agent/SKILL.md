@@ -12,14 +12,14 @@ metadata:
   framework: Ja
   language: Java 21+
   version: "1.0.0"
-  docs: https://kongweiguang.github.io/ja-docs/llms.txt
+  docs: https://kongweiguang.github.io/ja-docs/
 ---
 
 <!-- @author kongweiguang -->
 
 # Ja Agent Framework Skill (v1.0.0)
 
-Follow these rules whenever generating, refactoring, or reviewing Java 21 code built on **Ja** (`io.github.kongweiguang:ja-*`). For full documentation, consult <https://kongweiguang.github.io/ja-docs/llms.txt>.
+Follow these rules whenever generating, refactoring, or reviewing Java 21 code built on **Ja** (`io.github.kongweiguang:ja-*`). For full documentation, consult <https://kongweiguang.github.io/ja-docs/>.
 
 ## Critical Rules
 

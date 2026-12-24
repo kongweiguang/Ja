@@ -12,7 +12,7 @@ metadata:
 
 # Ja Agent Framework Skill (v1.0.0)
 
-> **Single-file edition.** For progressive-disclosure installs that load topic references on demand, use [`skills/ja-agent/`](skills/ja-agent/SKILL.md) via `npx skills add kongweiguang/Ja`. Full AI-ready documentation: <https://kongweiguang.github.io/ja-docs/llms.txt>.
+> **Single-file edition.** For progressive-disclosure installs that load topic references on demand, use [`skills/ja-agent/`](skills/ja-agent/SKILL.md) via `npx skills add kongweiguang/Ja`. Documentation: <https://kongweiguang.github.io/ja-docs/>.
 
 Use this skill whenever writing, refactoring, or reviewing code built on **Ja** (`io.github.kongweiguang:ja-*`), a minimal, pure Java 21 backend AI Agent runtime inspired by Pi's dual-loop architecture.
 
