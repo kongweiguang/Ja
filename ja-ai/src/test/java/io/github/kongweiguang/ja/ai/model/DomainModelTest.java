@@ -131,15 +131,19 @@ class DomainModelTest {
     @Test
     void modelRefsAndCompatibilityProfilesAreExplicit() {
         ModelRef openAi = ModelRef.openAi("gpt-test");
-        ModelRef compatible = ModelRef.openAiCompatible(
-                "vendor", "model", "http://localhost:8080/v1/", "credential-id");
+        ModelRef compatible = ModelRef.openAi(
+                "model", "http://localhost:8080/v1/", "credential-id");
 
         assertEquals("OPENAI_API_KEY", openAi.credentialId());
         assertFalse(openAi.toString().contains("secret"));
+        assertEquals("openai", compatible.provider());
         assertEquals(URI.create("http://localhost:8080/v1/chat/completions"), compatible.endpoint());
-        assertEquals("reasoning_content", CompatibilityProfile.deepSeek().reasoningContentField());
-        assertFalse(CompatibilityProfile.deepSeek().supportsReasoningEffort());
-        assertFalse(CompatibilityProfile.openAiCompatible().supportsStreamUsage());
+        assertEquals("credential-id", compatible.credentialId());
+        assertEquals(CompatibilityProfile.conservative(), compatible.compatibility());
+        assertEquals(ModelCapabilities.conservative(), compatible.capabilities());
+        assertFalse(CompatibilityProfile.conservative().supportsStreamUsage());
+        assertFalse(CompatibilityProfile.conservative().supportsReasoningEffort());
+        assertEquals("reasoning_content", CompatibilityProfile.conservative().reasoningContentField());
         assertTrue(CompatibilityProfile.standard().supportsStreamUsage());
     }
 

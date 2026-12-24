@@ -14,7 +14,7 @@ import java.net.URI;
  *
  * <p>Default vendor credential identifiers are assigned strictly when the normalized endpoint
  * origin ({@code scheme://host:effectivePort}) matches the official vendor origin. Custom or
- * OpenAI-compatible proxies never silently receive {@code OPENAI_API_KEY}, and summary routes never
+ * compatible proxies never silently receive {@code OPENAI_API_KEY}, and summary routes never
  * inherit the primary route's credential identifier across protocol or origin boundaries.
  *
  * @author kongweiguang
@@ -24,13 +24,6 @@ final class ModelRouteResolver {
     static final String EXPLICIT_API_KEY_CREDENTIAL_ID = "JA_AGENT_EXPLICIT_API_KEY";
 
     private static final URI LOCAL_ENDPOINT = URI.create("http://localhost/ja-agent");
-    private static final URI OPENAI_COMPLETIONS_ENDPOINT =
-            URI.create("https://api.openai.com/v1/chat/completions");
-    private static final URI OPENAI_RESPONSES_ENDPOINT =
-            URI.create("https://api.openai.com/v1/responses");
-    private static final URI ANTHROPIC_ENDPOINT =
-            URI.create("https://api.anthropic.com/v1/messages");
-    private static final URI MOCK_ENDPOINT = URI.create("http://localhost/mock");
 
     private ModelRouteResolver() {
     }
@@ -39,7 +32,8 @@ final class ModelRouteResolver {
      * Resolves the primary {@link ModelRef} from bound model properties.
      *
      * <p>Capabilities follow the effective API and endpoint so official OpenAI defaults do not
-     * leak to compatible proxies.
+     * leak to compatible proxies. Provider and model name are inferred when omitted so zero-config
+     * OpenAI completions/responses routes retain their defaults while other protocols fail fast.
      *
      * <p>Official endpoints receive their standard vendor credential id when neither
      * {@code credentialId} nor {@code apiKey} is specified. Custom endpoints keep {@code null}
@@ -47,34 +41,37 @@ final class ModelRouteResolver {
      */
     static ModelRef resolvePrimary(JaAgentProperties.ModelProperties model) {
         String api = requireText(model.getApi(), "ja.agent.model.api");
-        String provider = requireText(model.getProvider(), "ja.agent.model.provider");
-        String name = requireText(model.getName(), "ja.agent.model.name");
-        if (ModelApi.GOOGLE_GEMINI.equals(api)) {
-            ModelRef gemini = model.getEndpoint() == null
-                    ? ModelRef.gemini(name)
-                    : ModelRef.gemini(name, model.getEndpoint());
+        String baseUrl = normalizeOptional(model.getBaseUrl());
+        String provider = hasText(model.getProvider())
+                ? model.getProvider().strip()
+                : ModelRouteSupport.defaultProvider(api);
+        String name = resolvePrimaryName(model, api, baseUrl);
+        if (isBuiltInApi(api)) {
+            URI endpoint = ModelRouteSupport.resolveEndpoint(api, name, baseUrl);
+            if (ModelApi.GOOGLE_GEMINI.equals(api)) {
+                name = ModelRouteSupport.normalizeGeminiModelName(name);
+            }
             String credentialId = resolvePrimaryCredentialId(
-                    api, gemini.endpoint(), model.getCredentialId(), model.getApiKey());
+                    api, endpoint, model.getCredentialId(), model.getApiKey());
             return new ModelRef(
                     provider,
-                    gemini.model(),
-                    gemini.api(),
-                    gemini.endpoint(),
+                    name,
+                    api,
+                    endpoint,
                     credentialId,
-                    gemini.compatibility(),
-                    gemini.capabilities());
+                    ModelRouteSupport.defaultCompatibility(api, endpoint),
+                    ModelRouteSupport.defaultCapabilities(api, endpoint));
         }
-        URI endpoint = model.getEndpoint() == null ? defaultEndpoint(api) : model.getEndpoint();
+        URI endpoint = baseUrl == null ? LOCAL_ENDPOINT : parseCustomUri(baseUrl);
         String credentialId = resolvePrimaryCredentialId(
                 api, endpoint, model.getCredentialId(), model.getApiKey());
-        CompatibilityProfile compatibility = resolveCompatibility(api, endpoint);
         return new ModelRef(
                 provider,
                 name,
                 api,
                 endpoint,
                 credentialId,
-                compatibility,
+                ModelRouteSupport.defaultCompatibility(api, endpoint),
                 ModelRouteSupport.defaultCapabilities(api, endpoint));
     }
 
@@ -88,40 +85,54 @@ final class ModelRouteResolver {
     static ModelRef resolveSummary(
             JaAgentProperties.CompactionProperties.SummaryProperties summary,
             ModelRef primaryModel) {
-        String provider = hasText(summary.getModelProvider())
-                ? summary.getModelProvider()
-                : primaryModel.provider();
-        String name = hasText(summary.getModelName())
-                ? summary.getModelName()
-                : primaryModel.model();
         String api = hasText(summary.getModelApi())
-                ? summary.getModelApi()
+                ? summary.getModelApi().strip()
                 : primaryModel.api();
         boolean apiChanged = !api.equals(primaryModel.api());
+        String provider = hasText(summary.getModelProvider())
+                ? summary.getModelProvider().strip()
+                : (apiChanged ? ModelRouteSupport.defaultProvider(api) : primaryModel.provider());
+        String name = hasText(summary.getModelName())
+                ? summary.getModelName().strip()
+                : primaryModel.model();
+        String summaryBaseUrl = normalizeOptional(summary.getModelBaseUrl());
+        URI endpoint;
         if (ModelApi.GOOGLE_GEMINI.equals(api)) {
-            ModelRef gemini = resolveGeminiSummary(name, summary.getModelEndpoint(), primaryModel, apiChanged);
-            boolean originChanged = !sameOrigin(gemini.endpoint(), primaryModel.endpoint());
-            String credentialId = resolveSummaryCredentialId(
-                    api, gemini.endpoint(), summary.getModelCredentialId(), primaryModel, apiChanged, originChanged);
-            return new ModelRef(
-                    provider,
-                    gemini.model(),
-                    gemini.api(),
-                    gemini.endpoint(),
-                    credentialId,
-                    gemini.compatibility(),
-                    gemini.capabilities());
+            if (summaryBaseUrl != null) {
+                endpoint = ModelRouteSupport.resolveEndpoint(api, name, summaryBaseUrl);
+            } else if (apiChanged) {
+                endpoint = ModelRouteSupport.resolveEndpoint(api, name, null);
+            } else {
+                endpoint = ModelRouteSupport.resolveEndpoint(
+                        api,
+                        name,
+                        ModelRouteSupport.extractGeminiBaseUrl(
+                                primaryModel.endpoint().toString()));
+            }
+            name = ModelRouteSupport.normalizeGeminiModelName(name);
+        } else if (isBuiltInApi(api)) {
+            if (summaryBaseUrl != null) {
+                endpoint = ModelRouteSupport.resolveEndpoint(api, name, summaryBaseUrl);
+            } else if (apiChanged) {
+                endpoint = ModelRouteSupport.resolveEndpoint(api, name, null);
+            } else {
+                endpoint = primaryModel.endpoint();
+            }
+        } else {
+            if (summaryBaseUrl != null) {
+                endpoint = parseCustomUri(summaryBaseUrl);
+            } else if (apiChanged) {
+                endpoint = LOCAL_ENDPOINT;
+            } else {
+                endpoint = primaryModel.endpoint();
+            }
         }
-
-        URI endpoint = summary.getModelEndpoint() != null
-                ? summary.getModelEndpoint()
-                : (apiChanged ? defaultEndpoint(api) : primaryModel.endpoint());
         boolean originChanged = !sameOrigin(endpoint, primaryModel.endpoint());
         String credentialId = resolveSummaryCredentialId(
                 api, endpoint, summary.getModelCredentialId(), primaryModel, apiChanged, originChanged);
         CompatibilityProfile compatibility = !apiChanged && !originChanged
                 ? primaryModel.compatibility()
-                : resolveCompatibility(api, endpoint);
+                : ModelRouteSupport.defaultCompatibility(api, endpoint);
         ModelCapabilities capabilities = !apiChanged && !originChanged
                 ? primaryModel.capabilities()
                 : ModelRouteSupport.defaultCapabilities(api, endpoint);
@@ -134,17 +145,34 @@ final class ModelRouteResolver {
      * never acts as a wildcard matching unrelated provider lookups.
      */
     static String explicitCredentialId(JaAgentProperties.ModelProperties model) {
-        String api = model.getApi();
+        String api = hasText(model.getApi()) ? model.getApi().strip() : null;
         String explicitId = model.getCredentialId();
         if (hasText(explicitId)) {
             return explicitId;
         }
-        URI endpoint = model.getEndpoint();
-        if (endpoint == null && hasText(api)) {
-            endpoint = defaultEndpoint(api);
-        }
-        String official = hasText(api) ? officialDefaultCredentialId(api, endpoint) : null;
+        URI endpoint = resolveEffectiveEndpoint(model, api);
+        String official = api != null ? officialDefaultCredentialId(api, endpoint) : null;
         return official != null ? official : EXPLICIT_API_KEY_CREDENTIAL_ID;
+    }
+
+    /**
+     * Resolves the effective endpoint for explicit credential id selection without requiring a
+     * model name except for Gemini origin expansion where a placeholder is sufficient.
+     */
+    private static URI resolveEffectiveEndpoint(
+            JaAgentProperties.ModelProperties model, String api) {
+        if (api == null) {
+            return LOCAL_ENDPOINT;
+        }
+        String baseUrl = normalizeOptional(model.getBaseUrl());
+        if (!isBuiltInApi(api)) {
+            return baseUrl == null ? LOCAL_ENDPOINT : parseCustomUri(baseUrl);
+        }
+        String name = hasText(model.getName()) ? model.getName().strip() : null;
+        if (ModelApi.GOOGLE_GEMINI.equals(api) && name == null) {
+            name = "gemini";
+        }
+        return ModelRouteSupport.resolveEndpoint(api, name, baseUrl);
     }
 
     /**
@@ -165,34 +193,20 @@ final class ModelRouteResolver {
         return ModelRouteSupport.sameOrigin(left, right);
     }
 
-    /** Returns the standard endpoint for built-in protocols and a harmless local route for extensions. */
-    static URI defaultEndpoint(String api) {
-        return switch (api) {
-            case ModelApi.OPENAI_COMPLETIONS -> OPENAI_COMPLETIONS_ENDPOINT;
-            case ModelApi.OPENAI_RESPONSES -> OPENAI_RESPONSES_ENDPOINT;
-            case ModelApi.ANTHROPIC_MESSAGES -> ANTHROPIC_ENDPOINT;
-            case ModelApi.GOOGLE_GEMINI -> ModelRouteSupport.DEFAULT_GEMINI_BASE_URL;
-            case ModelApi.MOCK -> MOCK_ENDPOINT;
-            default -> LOCAL_ENDPOINT;
-        };
-    }
-
-    /**
-     * Resolves a Gemini summary route from an explicit override, default base URL (on protocol
-     * switch), or the primary route's extracted base URL so name-only overrides never inherit the
-     * primary model's expanded {@code :streamGenerateContent} path.
-     */
-    private static ModelRef resolveGeminiSummary(
-            String name, URI summaryEndpoint, ModelRef primaryModel, boolean apiChanged) {
-        if (summaryEndpoint != null) {
-            return ModelRef.gemini(name, summaryEndpoint);
+    /** Resolves the primary model name with zero-config OpenAI completion defaults only. */
+    private static String resolvePrimaryName(
+            JaAgentProperties.ModelProperties model, String api, String baseUrl) {
+        if (hasText(model.getName())) {
+            return model.getName().strip();
         }
-        if (apiChanged) {
-            return ModelRef.gemini(name);
+        if (ModelApi.MOCK.equals(api)) {
+            return "mock";
         }
-        String primaryBaseUrl = ModelRouteSupport.extractGeminiBaseUrl(primaryModel.endpoint().toString());
-        URI endpoint = ModelRouteSupport.resolveGeminiEndpoint(name, primaryBaseUrl);
-        return ModelRef.gemini(name, endpoint);
+        if ((ModelApi.OPENAI_COMPLETIONS.equals(api) || ModelApi.OPENAI_RESPONSES.equals(api))
+                && baseUrl == null) {
+            return "gpt-4.1-mini";
+        }
+        throw new IllegalArgumentException("ja.agent.model.name must not be blank");
     }
 
     /** Resolves the primary credential id without falling back to vendor keys on custom origins. */
@@ -225,14 +239,32 @@ final class ModelRouteResolver {
         return officialDefaultCredentialId(api, endpoint);
     }
 
-    /** Selects the conservative compatibility preset for non-official or extension endpoints. */
-    private static CompatibilityProfile resolveCompatibility(String api, URI endpoint) {
-        if (ModelApi.MOCK.equals(api)) {
-            return CompatibilityProfile.standard();
+    /** Returns whether the protocol has first-class route defaults in {@link ModelRouteSupport}. */
+    private static boolean isBuiltInApi(String api) {
+        return ModelApi.OPENAI_COMPLETIONS.equals(api)
+                || ModelApi.OPENAI_RESPONSES.equals(api)
+                || ModelApi.ANTHROPIC_MESSAGES.equals(api)
+                || ModelApi.GOOGLE_GEMINI.equals(api)
+                || ModelApi.MOCK.equals(api);
+    }
+
+    /** Parses an extension-defined base URL and reports syntax errors as configuration failures. */
+    private static URI parseCustomUri(String raw) {
+        try {
+            return URI.create(raw);
+        } catch (IllegalArgumentException error) {
+            throw new IllegalArgumentException(
+                    "ja.agent.model.base-url must be a valid URI: " + raw, error);
         }
-        return officialDefaultCredentialId(api, endpoint) != null
-                ? CompatibilityProfile.standard()
-                : CompatibilityProfile.openAiCompatible();
+    }
+
+    /** Normalizes optional configuration text, mapping blank values to {@code null}. */
+    private static String normalizeOptional(String value) {
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.strip();
+        return trimmed.isEmpty() ? null : trimmed;
     }
 
     /** Returns whether an optional configuration value contains non-whitespace text. */

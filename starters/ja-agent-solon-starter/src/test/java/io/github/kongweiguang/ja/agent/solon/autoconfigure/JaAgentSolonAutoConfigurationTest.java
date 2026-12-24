@@ -69,6 +69,7 @@ import io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties;
 import io.github.kongweiguang.ja.agent.solon.web.AgentSseBridge;
 import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
+import java.net.URI;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
@@ -128,6 +129,9 @@ class JaAgentSolonAutoConfigurationTest {
             assertThat(runtime.autoRecovery()).isFalse();
             assertThat(properties.getAutoRecovery()).isNull();
             assertThat(properties.getModel().getCredentialId()).isNull();
+            assertThat(properties.getModel().getProvider()).isNull();
+            assertThat(properties.getModel().getName()).isNull();
+            assertThat(properties.getModel().getBaseUrl()).isNull();
             assertThat(properties.getModel().getTtftTimeout()).isNull();
             assertThat(properties.toRuntimeSettings().ttftTimeout()).isNull();
             assertThat(runtime.maxCachedSessions()).isEqualTo(AgentRuntime.DEFAULT_MAX_CACHED_SESSIONS);
@@ -182,7 +186,7 @@ class JaAgentSolonAutoConfigurationTest {
         props.setProperty("ja.agent.model.provider", "deepseek");
         props.setProperty("ja.agent.model.name", "deepseek-chat");
         props.setProperty("ja.agent.model.api", "openai-completions");
-        props.setProperty("ja.agent.model.endpoint", "https://api.deepseek.com/v1/chat/completions");
+        props.setProperty("ja.agent.model.base-url", "https://api.deepseek.com/v1/chat/completions");
         props.setProperty("ja.agent.model.credential-id", "DEEPSEEK_API_KEY");
         props.setProperty("ja.agent.model.thinking-level", "medium");
         props.setProperty("ja.agent.model.max-tokens", "2048");
@@ -326,8 +330,12 @@ class JaAgentSolonAutoConfigurationTest {
             assertThat(bound.getSteeringMode()).isEqualTo(QueueDrainMode.ALL);
             assertThat(bound.getFollowUpMode()).isEqualTo(QueueDrainMode.ALL);
             assertThat(bound.getModel().getProvider()).isEqualTo("deepseek");
-            assertThat(bound.getModel().getEndpoint().toString())
+            assertThat(bound.getModel().getBaseUrl())
                     .isEqualTo("https://api.deepseek.com/v1/chat/completions");
+            assertThat(settings.baseUrl())
+                    .isEqualTo("https://api.deepseek.com/v1/chat/completions");
+            assertThat(runtime.model().endpoint())
+                    .isEqualTo(URI.create("https://api.deepseek.com/v1/chat/completions"));
             assertThat(bound.getModel().getThinkingLevel()).isEqualTo(ThinkingLevel.MEDIUM);
             assertThat(bound.getModel().getMaxTokens()).isEqualTo(2048);
             assertThat(ctx.getBean(AgentStore.class)).isInstanceOf(JsonlAgentStore.class);

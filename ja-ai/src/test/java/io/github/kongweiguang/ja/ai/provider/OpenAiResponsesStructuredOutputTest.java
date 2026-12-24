@@ -70,7 +70,7 @@ class OpenAiResponsesStructuredOutputTest {
                 .setBody(sse("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp-1\"}}")));
         JsonObject schema = objectSchema();
         CompletionRequest request = CompletionRequest.builder()
-                .model(responses(server))
+                .model(responses(server).withCapabilities(ModelCapabilities.openAiOfficialDefaults()))
                 .addMessage(UserMessage.text("Generate a report"))
                 .responseFormat(new ResponseFormat("incident_report_v1", schema, true))
                 .build();

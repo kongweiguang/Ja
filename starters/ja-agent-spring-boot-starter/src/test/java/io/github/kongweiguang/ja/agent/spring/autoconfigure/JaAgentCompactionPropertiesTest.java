@@ -117,7 +117,7 @@ class JaAgentCompactionPropertiesTest {
                         "ja.agent.compaction.summary.model-provider=openai",
                         "ja.agent.compaction.summary.model-name=gpt-4.1-nano",
                         "ja.agent.compaction.summary.model-api=openai-completions",
-                        "ja.agent.compaction.summary.model-endpoint=https://example.invalid/v1/chat/completions",
+                        "ja.agent.compaction.summary.model-base-url=https://example.invalid/v1/chat/completions",
                         "ja.agent.compaction.summary.model-credential-id=SUMMARY_KEY",
                         "ja.agent.compaction.overflow-recovery.enabled=false",
                         "ja.agent.compaction.overflow-recovery.max-attempts=3")
@@ -126,8 +126,8 @@ class JaAgentCompactionPropertiesTest {
                     JaAgentProperties properties = context.getBean(JaAgentProperties.class);
                     assertThat(properties.getCompaction().getPruning().getMaxPreviewChars())
                             .isEqualTo(600);
-                    assertThat(properties.getCompaction().getSummary().getModelEndpoint())
-                            .isEqualTo(URI.create("https://example.invalid/v1/chat/completions"));
+                    assertThat(properties.getCompaction().getSummary().getModelBaseUrl())
+                            .isEqualTo("https://example.invalid/v1/chat/completions");
 
                     AgentRuntime runtime = context.getBean(AgentRuntime.class);
                     assertThat(runtime.maxTokens()).isEqualTo(2_048);
@@ -236,7 +236,7 @@ class JaAgentCompactionPropertiesTest {
                 });
     }
 
-    /** Preserves Gemini endpoint normalization and capabilities on dedicated summary routes. */
+    /** Preserves Gemini endpoint normalization and custom-origin conservative capabilities. */
     @Test
     void geminiSummaryModelRefNormalizesEndpointAndPreservesCapabilities() {
         ModelRef expected = ModelRef.gemini(
@@ -251,7 +251,7 @@ class JaAgentCompactionPropertiesTest {
                         "ja.agent.compaction.summary.model-provider=google",
                         "ja.agent.compaction.summary.model-name=models/gemini-2.5-flash",
                         "ja.agent.compaction.summary.model-api=" + ModelApi.GOOGLE_GEMINI,
-                        "ja.agent.compaction.summary.model-endpoint=https://gemini.example.invalid/v1beta",
+                        "ja.agent.compaction.summary.model-base-url=https://gemini.example.invalid/v1beta",
                         "ja.agent.compaction.summary.model-credential-id=SUMMARY_GEMINI_KEY",
                         "ja.agent.compaction.keep-recent-turns=1")
                 .run(context -> {
@@ -267,7 +267,8 @@ class JaAgentCompactionPropertiesTest {
                     assertThat(actual.api()).isEqualTo(ModelApi.GOOGLE_GEMINI);
                     assertThat(actual.endpoint()).isEqualTo(expected.endpoint());
                     assertThat(actual.credentialId()).isEqualTo("SUMMARY_GEMINI_KEY");
-                    assertThat(actual.capabilities()).isEqualTo(ModelCapabilities.geminiOfficialDefaults());
+                    assertThat(actual.capabilities())
+                            .isEqualTo(ModelCapabilities.conservative());
                 });
     }
 

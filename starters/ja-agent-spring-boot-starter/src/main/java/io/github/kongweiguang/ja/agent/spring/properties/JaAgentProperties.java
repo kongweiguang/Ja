@@ -22,7 +22,6 @@ import io.github.kongweiguang.ja.ai.model.ModelApi;
 import io.github.kongweiguang.ja.ai.model.PromptCachePolicy;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
 import java.math.BigDecimal;
-import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Set;
@@ -99,10 +98,9 @@ public class JaAgentProperties {
         ContextBudget contextBudget = compaction.toContextBudget();
         ContextPolicy contextPolicy = compaction.toContextPolicy(contextBudget);
         int resolvedMaxTokens = model.getMaxTokens() == null ? DEFAULT_MAX_TOKENS : model.getMaxTokens();
-        String baseUrl = model.getEndpoint() == null ? null : model.getEndpoint().toString();
         return RuntimeSettings.builder()
                 .model(model.getName())
-                .baseUrl(baseUrl)
+                .baseUrl(model.getBaseUrl())
                 .apiKey(model.getApiKey())
                 .apiProtocol(model.getApi())
                 .systemPrompt(systemPrompt)
@@ -358,11 +356,11 @@ public class JaAgentProperties {
      * @author kongweiguang
      */
     public static class ModelProperties {
-        private String provider = "openai";
-        private String name = "gpt-4.1-mini";
+        private String provider;
+        private String name;
         /** Defaults to {@link ModelApi#OPENAI_COMPLETIONS}; the literal keeps metadata explicit. */
         private String api = "openai-completions";
-        private URI endpoint;
+        private String baseUrl;
         private String credentialId;
         private String apiKey;
         private ThinkingLevel thinkingLevel = ThinkingLevel.OFF;
@@ -400,14 +398,14 @@ public class JaAgentProperties {
             this.api = api;
         }
 
-        /** Returns the complete protocol endpoint, if explicitly configured. */
-        public URI getEndpoint() {
-            return endpoint;
+        /** Returns the optional provider base URL. */
+        public String getBaseUrl() {
+            return baseUrl;
         }
 
-        /** Sets the complete protocol endpoint. */
-        public void setEndpoint(URI endpoint) {
-            this.endpoint = endpoint;
+        /** Sets the optional provider base URL. */
+        public void setBaseUrl(String baseUrl) {
+            this.baseUrl = baseUrl;
         }
 
         /** Returns the credential lookup id, never the credential itself. */
@@ -477,7 +475,7 @@ public class JaAgentProperties {
             return "ModelProperties(provider=" + provider
                     + ", name=" + name
                     + ", api=" + api
-                    + ", endpoint=" + endpoint
+                    + ", baseUrl=" + baseUrl
                     + ", credentialId=" + credentialId
                     + ", apiKey=" + (apiKey == null || apiKey.isBlank() ? "<empty>" : "<redacted>")
                     + ", thinkingLevel=" + thinkingLevel
@@ -1383,7 +1381,7 @@ public class JaAgentProperties {
             private String modelProvider;
             private String modelName;
             private String modelApi;
-            private URI modelEndpoint;
+            private String modelBaseUrl;
             private String modelCredentialId;
 
             /** Returns the summarization mode. */
@@ -1446,14 +1444,14 @@ public class JaAgentProperties {
                 this.modelApi = modelApi;
             }
 
-            /** Returns the optional dedicated summary protocol endpoint. */
-            public URI getModelEndpoint() {
-                return modelEndpoint;
+            /** Returns the optional dedicated summary protocol base URL. */
+            public String getModelBaseUrl() {
+                return modelBaseUrl;
             }
 
-            /** Sets the optional dedicated summary protocol endpoint. */
-            public void setModelEndpoint(URI modelEndpoint) {
-                this.modelEndpoint = modelEndpoint;
+            /** Sets the optional dedicated summary protocol base URL. */
+            public void setModelBaseUrl(String modelBaseUrl) {
+                this.modelBaseUrl = modelBaseUrl;
             }
 
             /** Returns the optional dedicated summary credential lookup id. */
@@ -1549,7 +1547,7 @@ public class JaAgentProperties {
         private boolean metricsEnabled = true;
         private boolean tracingEnabled;
         private boolean histogramEnabled;
-        private Set<String> allowedProviders = Set.of("openai", "anthropic", "mock");
+        private Set<String> allowedProviders = Set.of("openai", "anthropic", "google", "mock");
         private Set<String> allowedModels = Set.of();
         private Set<String> allowedToolNames = Set.of();
 

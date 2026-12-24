@@ -103,7 +103,7 @@ class ModelCapabilitiesTest {
         assertTrue(gemini.supportsMimeType("text/markdown"));
         assertEquals(AttachmentLimits.defaults(), gemini.attachmentLimits());
 
-        ModelCapabilities conservative = ModelCapabilities.openAiCompatibleConservative();
+        ModelCapabilities conservative = ModelCapabilities.conservative();
         assertTrue(conservative.tools());
         assertFalse(conservative.nativeJsonSchema());
         assertFalse(conservative.nativeJsonSchemaWithTools());
@@ -196,7 +196,7 @@ class ModelCapabilitiesTest {
 
         ModelCapabilities conservativeIntersection =
                 ModelCapabilities.openAiOfficialDefaults()
-                        .intersect(ModelCapabilities.openAiCompatibleConservative());
+                        .intersect(ModelCapabilities.conservative());
         assertEquals(Set.of(MediaModality.TEXT), conservativeIntersection.inputModalities());
         assertEquals(Set.of(), conservativeIntersection.allowedMimeTypes());
         assertFalse(conservativeIntersection.nativeJsonSchema());
@@ -307,9 +307,9 @@ class ModelCapabilitiesTest {
                 URI.create("http://localhost:8080/custom/models/gemini-2.5-flash:streamGenerateContent?alt=sse"),
                 geminiExplicit.endpoint());
         assertEquals(
-                ModelCapabilities.openAiCompatibleConservative(),
-                ModelRef.openAiCompatible(
-                                "vendor", "model", "http://localhost:8080/v1", "credential")
+                ModelCapabilities.conservative(),
+                ModelRef.openAi(
+                                "model", "http://localhost:8080/v1", "credential")
                         .capabilities());
         assertEquals(
                 ModelCapabilities.openAiOfficialDefaults(),
@@ -317,7 +317,7 @@ class ModelCapabilitiesTest {
 
         URI endpoint = URI.create("http://localhost/v1/chat/completions");
         assertEquals(
-                ModelCapabilities.openAiCompatibleConservative(),
+                ModelCapabilities.conservative(),
                 new ModelRef(
                                 "p",
                                 "m",
@@ -327,7 +327,7 @@ class ModelCapabilitiesTest {
                                 CompatibilityProfile.standard())
                         .capabilities());
         assertEquals(
-                ModelCapabilities.openAiOfficialDefaults(),
+                ModelCapabilities.conservative(),
                 new ModelRef(
                                 "p",
                                 "m",
@@ -337,7 +337,7 @@ class ModelCapabilitiesTest {
                                 CompatibilityProfile.standard())
                         .capabilities());
         assertEquals(
-                ModelCapabilities.anthropicOfficialDefaults(),
+                ModelCapabilities.conservative(),
                 new ModelRef(
                                 "p",
                                 "m",
@@ -347,7 +347,7 @@ class ModelCapabilitiesTest {
                                 CompatibilityProfile.standard())
                         .capabilities());
         assertEquals(
-                ModelCapabilities.geminiOfficialDefaults(),
+                ModelCapabilities.conservative(),
                 new ModelRef(
                                 "p",
                                 "m",
@@ -380,11 +380,25 @@ class ModelCapabilitiesTest {
         ModelRef base = ModelRef.openAi("gpt-test");
         ModelRef moved = base.withEndpoint(URI.create("http://localhost/custom"));
         assertNull(moved.credentialId());
-        assertEquals(base.capabilities(), moved.capabilities());
-        assertSame(base.capabilities(), moved.capabilities());
-        ModelRef compatible = moved.withCompatibility(CompatibilityProfile.deepSeek());
-        assertEquals(base.capabilities(), compatible.capabilities());
-        assertSame(base.capabilities(), compatible.capabilities());
+        assertEquals(CompatibilityProfile.conservative(), moved.compatibility());
+        assertEquals(ModelCapabilities.conservative(), moved.capabilities());
+        assertTrue(moved.capabilities() != base.capabilities());
+        ModelRef sameOrigin = base.withEndpoint(
+                URI.create("https://api.openai.com:443/v1/chat/completions"));
+        assertEquals(base.credentialId(), sameOrigin.credentialId());
+        assertEquals(base.compatibility(), sameOrigin.compatibility());
+        assertSame(base.capabilities(), sameOrigin.capabilities());
+        ModelRef compatible = moved.withCompatibility(CompatibilityProfile.standard());
+        assertEquals(moved.capabilities(), compatible.capabilities());
+        assertSame(moved.capabilities(), compatible.capabilities());
+        ModelRef provided = compatible.withProvider("custom-provider");
+        assertEquals("custom-provider", provided.provider());
+        assertEquals(compatible.endpoint(), provided.endpoint());
+        assertEquals(compatible.credentialId(), provided.credentialId());
+        assertEquals(compatible.compatibility(), provided.compatibility());
+        assertSame(compatible.capabilities(), provided.capabilities());
+        assertThrows(JaException.class, () -> compatible.withProvider("   "));
+        assertThrows(NullPointerException.class, () -> compatible.withProvider(null));
         ModelCapabilities custom = ModelCapabilities.textOnly();
         ModelRef narrowed = compatible.withCapabilities(custom);
         assertSame(custom, narrowed.capabilities());

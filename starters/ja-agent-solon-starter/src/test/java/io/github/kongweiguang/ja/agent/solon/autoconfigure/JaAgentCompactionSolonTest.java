@@ -27,7 +27,6 @@ import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 import io.github.kongweiguang.ja.ai.provider.MockModelProvider;
 import io.github.kongweiguang.ja.agent.solon.JaAgentSolonPlugin;
 import io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties;
-import java.net.URI;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -65,7 +64,7 @@ class JaAgentCompactionSolonTest {
         props.setProperty("ja.agent.compaction.summary.model-provider", "deepseek");
         props.setProperty("ja.agent.compaction.summary.modelName", "deepseek-chat");
         props.setProperty("ja.agent.compaction.summary.model-api", "openai-completions");
-        props.setProperty("ja.agent.compaction.summary.model-endpoint",
+        props.setProperty("ja.agent.compaction.summary.model-base-url",
                 "https://api.deepseek.com/v1/chat/completions");
         props.setProperty("ja.agent.compaction.summary.modelCredentialId", "DEEPSEEK_KEY");
         props.setProperty("ja.agent.compaction.overflow-recovery.enabled", "false");
@@ -93,8 +92,8 @@ class JaAgentCompactionSolonTest {
             assertThat(compaction.getSummary().getModelProvider()).isEqualTo("deepseek");
             assertThat(compaction.getSummary().getModelName()).isEqualTo("deepseek-chat");
             assertThat(compaction.getSummary().getModelApi()).isEqualTo("openai-completions");
-            assertThat(compaction.getSummary().getModelEndpoint())
-                    .isEqualTo(URI.create("https://api.deepseek.com/v1/chat/completions"));
+            assertThat(compaction.getSummary().getModelBaseUrl())
+                    .isEqualTo("https://api.deepseek.com/v1/chat/completions");
             assertThat(compaction.getSummary().getModelCredentialId()).isEqualTo("DEEPSEEK_KEY");
             assertThat(compaction.getOverflowRecovery().isEnabled()).isFalse();
             assertThat(compaction.getOverflowRecovery().getMaxAttempts()).isEqualTo(3);
@@ -252,6 +251,7 @@ class JaAgentCompactionSolonTest {
         SummaryGenerator customSummary = messages -> "host-summary";
         Props props = new Props();
         props.setProperty("ja.agent.compaction.summary.mode", "model");
+        props.setProperty("ja.agent.model.name", "test-model");
         props.setProperty("ja.agent.model.api", "unregistered-api");
 
         AppContext ctx = new AppContext(props);

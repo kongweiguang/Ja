@@ -49,17 +49,8 @@ public record CompatibilityProfile(
                 .build();
     }
 
-    /** Returns the DeepSeek preset with reasoning_content and no reasoning_effort assumption. */
-    public static CompatibilityProfile deepSeek() {
-        return builder()
-                .supportsStreamUsage(true)
-                .supportsReasoningEffort(false)
-                .reasoningContentField("reasoning_content")
-                .build();
-    }
-
-    /** Returns a conservative generic compatible-provider preset. */
-    public static CompatibilityProfile openAiCompatible() {
+    /** Returns the conservative generic custom-origin preset. */
+    public static CompatibilityProfile conservative() {
         return builder()
                 .supportsStreamUsage(false)
                 .supportsReasoningEffort(false)

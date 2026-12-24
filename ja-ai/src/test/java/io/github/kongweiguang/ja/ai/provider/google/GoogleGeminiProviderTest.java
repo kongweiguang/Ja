@@ -21,6 +21,7 @@ import io.github.kongweiguang.ja.ai.json.JsonString;
 import io.github.kongweiguang.ja.ai.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.model.CompletionRequest;
 import io.github.kongweiguang.ja.ai.model.ModelApi;
+import io.github.kongweiguang.ja.ai.model.ModelCapabilities;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.model.ResponseFormat;
 import io.github.kongweiguang.ja.ai.model.StopReason;
@@ -283,6 +284,7 @@ class GoogleGeminiProviderTest {
                 .build();
 
         ModelRef model = ModelRef.gemini("gemini-2.5-flash", baseUri())
+                .withCapabilities(ModelCapabilities.geminiOfficialDefaults())
                 .withCredentialId("GEMINI_API_KEY");
         CompletionRequest req = CompletionRequest.builder()
                 .model(model)

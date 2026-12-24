@@ -233,7 +233,7 @@ class ProviderMultimodalTest {
         assertFalse(openAi.supportsMimeType("text/plain"));
 
         ModelCapabilities conservative = completionsProvider.capabilities(
-                ModelRef.openAiCompatible("vendor", "model", "http://localhost", "credential"));
+                ModelRef.openAi("model", "http://localhost", "credential"));
         assertFalse(conservative.nativeJsonSchema());
         assertEquals(Set.of(MediaModality.TEXT), conservative.inputModalities());
         assertEquals(Set.of(), conservative.allowedMimeTypes());

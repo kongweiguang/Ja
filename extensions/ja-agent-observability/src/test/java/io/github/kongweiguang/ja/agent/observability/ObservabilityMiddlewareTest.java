@@ -49,7 +49,7 @@ class ObservabilityMiddlewareTest {
         assertTrue(defaults.metricsEnabled());
         assertFalse(defaults.tracingEnabled());
         assertFalse(defaults.histogramEnabled());
-        assertEquals(Set.of("openai", "anthropic", "mock"), defaults.allowedProviders());
+        assertEquals(Set.of("openai", "anthropic", "google", "mock"), defaults.allowedProviders());
         assertEquals(Set.of(), defaults.allowedModels());
         assertEquals(Set.of(), defaults.allowedToolNames());
 

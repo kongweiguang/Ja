@@ -79,14 +79,7 @@ public record ModelCapabilities(
 
     /** Declares the conservative builder default: tools enabled, schema native only via fallback. */
     public static ModelCapabilities builderDefaults() {
-        return new ModelCapabilities(
-                true,
-                false,
-                false,
-                true,
-                Set.of(MediaModality.TEXT),
-                Set.of(),
-                AttachmentLimits.defaults());
+        return conservative();
     }
 
     /** Declares OpenAI official protocol capabilities including native schema, images, and PDF. */
@@ -133,8 +126,8 @@ public record ModelCapabilities(
                 AttachmentLimits.defaults());
     }
 
-    /** Declares a conservative OpenAI-compatible endpoint: text and tools only until configured. */
-    public static ModelCapabilities openAiCompatibleConservative() {
+    /** Declares a conservative custom endpoint: text and tools only until configured. */
+    public static ModelCapabilities conservative() {
         return new ModelCapabilities(
                 true,
                 false,

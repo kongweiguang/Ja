@@ -150,7 +150,9 @@ class CompatibilityBodyConflictTest {
                 .extraBodyParam("text", Map.of("verbosity", "low"))
                 .build();
         CompletionRequest responsesRequest = CompletionRequest.Builder.from(request(
-                        responses(server).withCompatibility(textProfile)))
+                        responses(server)
+                                .withCapabilities(ModelCapabilities.openAiOfficialDefaults())
+                                .withCompatibility(textProfile)))
                 .responseFormat(format)
                 .build();
         assertConflict(responsesProvider, responsesRequest, "text.format");

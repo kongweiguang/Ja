@@ -32,7 +32,7 @@ public record JaObservabilityOptions(
 
     /** Built-in provider allowlist used by {@link #defaults()}. */
     public static final Set<String> DEFAULT_ALLOWED_PROVIDERS =
-            Set.of("openai", "anthropic", "mock");
+            Set.of("openai", "anthropic", "google", "mock");
 
     /** Normalizes the option sets into immutable lowercase snapshots. */
     public JaObservabilityOptions {

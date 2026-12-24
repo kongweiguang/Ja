@@ -26,6 +26,7 @@ import io.github.kongweiguang.ja.ai.model.Message;
 import io.github.kongweiguang.ja.ai.model.ModelApi;
 import io.github.kongweiguang.ja.ai.model.ModelCapabilities;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
+import io.github.kongweiguang.ja.ai.model.ModelRouteSupport;
 import io.github.kongweiguang.ja.ai.model.StopReason;
 import io.github.kongweiguang.ja.ai.model.SystemMessage;
 import io.github.kongweiguang.ja.ai.model.TextContent;
@@ -217,7 +218,8 @@ public final class GoogleGeminiProvider extends AbstractStreamingProvider {
         headers.putAll(compatibility.extraHeaders());
         headers.putAll(request.headers());
 
-        URI endpoint = resolveEndpoint(request.model().endpoint());
+        URI endpoint = ModelRouteSupport.resolveEndpoint(
+                ModelApi.GOOGLE_GEMINI, request.model().model(), request.model().endpoint().toString());
         return HttpRequestSpec.post(endpoint, headers, codec().toJson(body.build()));
     }
 
@@ -226,36 +228,6 @@ public final class GoogleGeminiProvider extends AbstractStreamingProvider {
     protected StreamParser createParser(
             CompletionRequest request, AssistantMessageAccumulator accumulator) {
         return new GeminiParser(accumulator);
-    }
-
-    /**
-     * Ensures {@code :streamGenerateContent} endpoints carry {@code alt=sse} exactly once without
-     * appending any API key parameter to the URI.
-     */
-    private static URI resolveEndpoint(URI endpoint) {
-        String raw = endpoint.toString();
-        if (!raw.contains(":streamGenerateContent")) {
-            return endpoint;
-        }
-        String query = endpoint.getRawQuery();
-        if (hasAltSseParam(query)) {
-            return endpoint;
-        }
-        String separator = (query == null || query.isBlank()) ? "?" : "&";
-        return URI.create(raw + separator + "alt=sse");
-    }
-
-    /** Detects whether the query string already requests {@code alt=sse}. */
-    private static boolean hasAltSseParam(String query) {
-        if (query == null || query.isBlank()) {
-            return false;
-        }
-        for (String param : query.split("&")) {
-            if ("alt=sse".equalsIgnoreCase(param)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /** Appends a non-blank text part to {@code systemInstruction.parts}. */

@@ -26,6 +26,7 @@ import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
 import io.github.kongweiguang.ja.agent.store.AgentStore;
 import io.github.kongweiguang.ja.agent.delivery.LiveEventChannel;
+import io.github.kongweiguang.ja.agent.delivery.RuntimeSettings;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.JaTool;
 import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
@@ -53,6 +54,7 @@ import io.github.kongweiguang.ja.ai.stream.EventSubscriber;
 import io.github.kongweiguang.ja.ai.provider.MockModelProvider;
 import io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties;
 import java.math.BigDecimal;
+import java.net.URI;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
@@ -101,6 +103,9 @@ class JaAgentAutoConfigurationTest {
             assertThat(context.getBean(EventDelivery.class)).isSameAs(runtime.eventDelivery());
             assertThat(runtime.model().model()).isEqualTo("gpt-4.1-mini");
             assertThat(runtime.model().api()).isEqualTo(ModelApi.OPENAI_COMPLETIONS);
+            assertThat(properties.getModel().getProvider()).isNull();
+            assertThat(properties.getModel().getName()).isNull();
+            assertThat(properties.getModel().getBaseUrl()).isNull();
             assertThat(runtime.maxTurns()).isEqualTo(16);
             assertThat(runtime.maxTokens()).isEqualTo(4_096);
             assertThat(runtime.shutdownTimeout()).isEqualTo(Duration.ofSeconds(15L));
@@ -119,6 +124,24 @@ class JaAgentAutoConfigurationTest {
                             ModelApi.OPENAI_RESPONSES,
                             ModelApi.ANTHROPIC_MESSAGES);
         });
+    }
+
+    /** Binds {@code base-url} into both {@link RuntimeSettings} and the resolved primary model. */
+    @Test
+    void bindsBaseUrlIntoSettingsAndResolvedModelRoute() {
+        contextRunner
+                .withPropertyValues(
+                        "ja.agent.model.name=gpt-4.1",
+                        "ja.agent.model.base-url=https://gateway.example/v1")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    AgentRuntime runtime = context.getBean(AgentRuntime.class);
+                    assertThat(runtime.settings().baseUrl())
+                            .isEqualTo("https://gateway.example/v1");
+                    assertThat(runtime.model().endpoint()).isEqualTo(URI.create(
+                            "https://gateway.example/v1/chat/completions"));
+                    assertThat(runtime.model().provider()).isEqualTo("openai");
+                });
     }
 
     /** Binds shutdown deadline, auto-recovery, cache limit, and default profile selection. */

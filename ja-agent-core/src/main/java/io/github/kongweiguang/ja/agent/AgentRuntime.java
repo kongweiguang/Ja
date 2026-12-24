@@ -105,6 +105,7 @@ import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.json.JsonString;
 import io.github.kongweiguang.ja.ai.json.JsonValue;
 import io.github.kongweiguang.ja.ai.model.AttachmentLimits;
+import io.github.kongweiguang.ja.ai.model.CompatibilityProfile;
 import io.github.kongweiguang.ja.ai.model.ModelApi;
 import io.github.kongweiguang.ja.ai.model.ModelCapabilities;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
@@ -4007,7 +4008,8 @@ public final class AgentRuntime implements AutoCloseable {
         }
 
         /**
-         * Derives a {@link ModelRef} from {@link RuntimeSettings} without embedding raw secrets.
+         * Derives a {@link ModelRef} from {@link RuntimeSettings} through the protocol-first routing
+         * contract without embedding raw secrets.
          *
          * <p>Official vendor credential keys are inherited only when the resolved endpoint matches
          * the canonical official HTTPS origin; custom endpoints without an explicit API key keep
@@ -4018,71 +4020,36 @@ public final class AgentRuntime implements AutoCloseable {
             String modelName = value.model();
             String baseUrl = value.baseUrl();
             String explicitApiKey = value.apiKey();
-            return switch (protocol) {
-                case ModelApi.MOCK -> ModelRef.mock(modelName);
-                case ModelApi.ANTHROPIC_MESSAGES -> {
-                    ModelRef ref = ModelRef.anthropic(modelName);
-                    if (baseUrl != null) {
-                        ref = ref.withEndpoint(parseUri(baseUrl));
-                    }
-                    yield withCredentialId(ref, resolveSettingsCredentialId(ref, explicitApiKey));
-                }
-                case ModelApi.OPENAI_RESPONSES -> {
-                    ModelRef ref = ModelRef.openAiResponses(modelName);
-                    if (baseUrl != null) {
-                        ref = ref.withEndpoint(parseUri(baseUrl));
-                    }
-                    yield withCredentialId(ref, resolveSettingsCredentialId(ref, explicitApiKey));
-                }
-                case ModelApi.GOOGLE_GEMINI -> {
-                    URI endpoint = ModelRouteSupport.resolveGeminiEndpoint(modelName, baseUrl);
-                    ModelRef ref = ModelRef.gemini(modelName).withEndpoint(endpoint);
-                    yield withCredentialId(ref, resolveSettingsCredentialId(ref, explicitApiKey));
-                }
-                case ModelApi.OPENAI_COMPLETIONS -> {
-                    ModelRef ref = baseUrl == null
-                            ? ModelRef.openAi(modelName)
-                            : ModelRef.openAiCompatible(
-                                    "openai-compatible",
-                                    modelName,
-                                    parseUri(baseUrl),
-                                    null);
-                    yield withCredentialId(ref, resolveSettingsCredentialId(ref, explicitApiKey));
-                }
-                default -> throw JaException.invalidArgument(
-                        "Unsupported apiProtocol in RuntimeSettings: " + protocol);
-            };
-        }
-
-        /** Uses the settings API key key-id when present, otherwise only official-origin defaults. */
-        private static String resolveSettingsCredentialId(ModelRef ref, String explicitApiKey) {
-            return explicitApiKey != null
-                    ? SETTINGS_CREDENTIAL_ID
-                    : ModelRouteSupport.defaultCredentialId(ref.api(), ref.endpoint());
-        }
-
-        /** Replaces a model reference's credential lookup key, clearing defaults when {@code null}. */
-        private static ModelRef withCredentialId(ModelRef ref, String credentialId) {
-            if (Objects.equals(ref.credentialId(), credentialId)) {
-                return ref;
+            if (ModelApi.MOCK.equals(protocol)) {
+                return ModelRef.mock(modelName);
             }
-            return new ModelRef(
-                    ref.provider(),
-                    ref.model(),
-                    ref.api(),
-                    ref.endpoint(),
-                    credentialId,
-                    ref.compatibility(),
-                    ref.capabilities());
-        }
-
-        /** Parses a settings endpoint URI and reports syntax errors as invalid arguments. */
-        private static URI parseUri(String raw) {
-            try {
-                return URI.create(raw);
-            } catch (IllegalArgumentException error) {
-                throw JaException.invalidArgument("Invalid baseUrl in RuntimeSettings: " + raw);
+            if (ModelApi.OPENAI_COMPLETIONS.equals(protocol)
+                    || ModelApi.OPENAI_RESPONSES.equals(protocol)
+                    || ModelApi.ANTHROPIC_MESSAGES.equals(protocol)
+                    || ModelApi.GOOGLE_GEMINI.equals(protocol)) {
+                URI endpoint = ModelRouteSupport.resolveEndpoint(protocol, modelName, baseUrl);
+                String resolvedModelName = ModelApi.GOOGLE_GEMINI.equals(protocol)
+                        ? ModelRouteSupport.normalizeGeminiModelName(modelName)
+                        : modelName;
+                String provider = ModelRouteSupport.defaultProvider(protocol);
+                String credentialId = explicitApiKey != null
+                        ? SETTINGS_CREDENTIAL_ID
+                        : ModelRouteSupport.defaultCredentialId(protocol, endpoint);
+                CompatibilityProfile compatibility =
+                        ModelRouteSupport.defaultCompatibility(protocol, endpoint);
+                ModelCapabilities capabilities =
+                        ModelRouteSupport.defaultCapabilities(protocol, endpoint);
+                return new ModelRef(
+                        provider,
+                        resolvedModelName,
+                        protocol,
+                        endpoint,
+                        credentialId,
+                        compatibility,
+                        capabilities);
             }
+            throw JaException.invalidArgument(
+                    "Unsupported apiProtocol in RuntimeSettings: " + protocol);
         }
 
         /** Rejects user tools colliding with the synthetic structured-output protocol tool. */

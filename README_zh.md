@@ -86,7 +86,7 @@ flowchart TB
 ### 核心特性
 
 - **纯 Java 21，零厂商 SDK 锁定**：基于 JDK 21 虚拟线程、Record、Sealed Interface、OkHttp `4.12.0`、Jackson `2.19.4` 与 NetworkNT JSON Schema `1.5.9`；Maven Enforcer 显式禁止混入厂商 AI SDK 与 Jackson 3。
-- **主流流式协议原生适配**：内置 **OpenAI Chat Completions**（兼容 DeepSeek 及各类兼容网关）、**OpenAI Responses**、**Anthropic Messages** 与 **Google Gemini** 原生 SSE 适配器，具备流式工具身份强校验。
+- **主流流式协议原生适配**：内置四种线协议 **OpenAI Chat Completions**（`openai-completions`）、**OpenAI Responses**（`openai-responses`）、**Anthropic Messages**（`anthropic-messages`）与 **Google Gemini**（`google-gemini`）原生 SSE 适配器，以及本地 `mock` 协议，具备流式工具身份强校验；DeepSeek、Qwen、Ollama、vLLM、OneAPI/LiteLLM 等厂商与网关不单独设协议类型，传入 `baseUrl` 复用对应协议工厂即可。
 - **统一持久化工具批与 HITL 挂起恢复**：所有工具批在执行前均通过 `RunCommit.PrepareToolBatch` 原子落盘 `ToolIntent`；强制审批不会被 `AskInput` 绕过；挂起后零副作用释放租约，决策到达后恢复同一 `AgentRun<T>`。
 - **强类型结构化输出**：通过 `OutputContract<T>` 结合 Draft 2020-12 JSON Schema 校验并解码为 Java Record/POJO，支持 `AUTO` / `NATIVE_JSON_SCHEMA` / `TOOL_FALLBACK` 及有界自纠错。
 - **原生多模态与附件预算**：支持图片、PDF 与文本文档，执行 MIME + 魔数校验、单文件与单轮字节预算，以及按租户隔离的二进制持久化。
@@ -256,7 +256,7 @@ try (AgentRuntime runtime = Ja.agent().model(ModelRef.mock("quickstart")).build(
 }
 ```
 
-接入真实大模型时，只需将 `ModelRef.mock("quickstart")` 替换为 `ModelRef.openAi("gpt-4.1-mini")`（读取 `OPENAI_API_KEY`）、`ModelRef.anthropic("claude-sonnet-4-5")`（读取 `ANTHROPIC_API_KEY`）或 `ModelRef.openAiCompatible(...)`（支持 DeepSeek 及任意 OpenAI 兼容网关）。一次性短调用可直接使用 `Ja.quickChat(model, prompt)`。
+接入真实大模型时，只需将 `ModelRef.mock("quickstart")` 替换为 `ModelRef.openAi("gpt-4.1-mini")`（读取 `OPENAI_API_KEY`）、`ModelRef.openAiResponses(...)`、`ModelRef.anthropic("claude-sonnet-4-5")`（读取 `ANTHROPIC_API_KEY`）或 `ModelRef.gemini(...)`。四个协议工厂均提供对称重载：`(model)`、`(model, String|URI baseUrl)` 与 `(model, String|URI baseUrl, String credentialId)`。厂商与网关不是独立协议，传入对应 `baseUrl` 复用匹配协议工厂即可，例如 `ModelRef.openAi("deepseek-chat", baseUrl, "DEEPSEEK_API_KEY").withProvider("deepseek")`。`.withProvider(String)` 只修改提供方标签；`.withEndpoint(URI)` 在 Origin 或 userinfo 变化时清空 `credentialId` 并重新计算兼容档位与能力。`ModelRouteSupport.resolveEndpoint(api, model, baseOrEndpoint)` 会按协议确定性补全裸 Origin 与版本化 base（`/v1/chat/completions` 或 `/chat/completions`、`/v1/responses` 或 `/responses`、`/v1/messages` 或 `/messages`，以及 Gemini 的 `/v1beta/models/{model}:streamGenerateContent?alt=sse`），完整 endpoint 幂等，后缀冲突则快速失败。官方 Origin 使用官方凭据 ID、`standard()` 兼容档位与官方能力；自定义 Origin 在全部四种协议上均使用 `null` 凭据 ID、`conservative()` 兼容档位与 `conservative()` 能力。一次性短调用可直接使用 `Ja.quickChat(model, prompt)`。
 
 ### 2. Spring Boot Starter（`@JaTool` + 创建与 SSE 重连分离）
 
@@ -344,9 +344,11 @@ ja:
   agent:
     model:
       api: openai-completions
-      name: gpt-4.1-mini
+      name: gpt-4.1-mini # 默认为 null：仅官方 OpenAI 且未设置 base-url 时可零配置使用 gpt-4.1-mini，其余必须显式配置
+      # provider 默认为 null，由 api 推导
+      # base-url: https://api.deepseek.com/v1 # 自定义 Origin -> conservative()/conservative() 与 null credential-id
       temperature: 0.2
-      # credential-id 默认为 null，由 ModelRouteResolver 按协议与规范化官方 Origin 解析
+      # credential-id 默认为 null，仅由 ModelRouteResolver 按协议与规范化官方 Origin 解析
     store:
       type: jdbc
       auto-install-schema: false # 生产默认仅校验 Schema，DDL 建议显式安装

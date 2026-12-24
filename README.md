@@ -95,9 +95,12 @@ flowchart TB
 - **Pure Java 21, zero vendor SDKs** — built on JDK 21 virtual threads, records, sealed types,
   OkHttp `4.12.0`, Jackson `2.19.4`, and NetworkNT JSON Schema `1.5.9`. Maven Enforcer explicitly
   bans vendor AI SDKs and Jackson 3.
-- **First-class streaming protocols** — native SSE adapters for **OpenAI Chat Completions**
-  (and OpenAI-compatible endpoints such as DeepSeek / local gateways), **OpenAI Responses**,
-  **Anthropic Messages**, and **Google Gemini**, with strict streaming tool-call identity validation.
+- **First-class streaming protocols** — native SSE adapters for the four wire protocols
+  **OpenAI Chat Completions** (`openai-completions`), **OpenAI Responses** (`openai-responses`),
+  **Anthropic Messages** (`anthropic-messages`), and **Google Gemini** (`google-gemini`), plus a
+  local `mock` protocol, with strict streaming tool-call identity validation. Vendors and gateways
+  (DeepSeek, Qwen, Ollama, vLLM, OneAPI/LiteLLM) are not separate protocol types; pass a `baseUrl`
+  to the matching protocol factory.
 - **Unified durable tool batches & HITL suspensions** — every tool batch commits durable `ToolIntent`
   rows before execution via `RunCommit.PrepareToolBatch`. Mandatory approval requirements cannot be
   bypassed by `AskInput`, suspended runs release execution leases with zero side effects, and
@@ -282,8 +285,20 @@ try (AgentRuntime runtime = Ja.agent().model(ModelRef.mock("quickstart")).build(
 ```
 
 For a real model route, swap `ModelRef.mock("quickstart")` with `ModelRef.openAi("gpt-4.1-mini")`
-(using `OPENAI_API_KEY`), `ModelRef.anthropic("claude-sonnet-4-5")` (using `ANTHROPIC_API_KEY`), or
-an OpenAI-compatible endpoint. `Ja.quickChat(model, prompt)` is available for one-shot calls.
+(using `OPENAI_API_KEY`), `ModelRef.openAiResponses(...)`, `ModelRef.anthropic("claude-sonnet-4-5")`
+(using `ANTHROPIC_API_KEY`), or `ModelRef.gemini(...)`. All four protocol factories expose symmetric
+overloads `(model)`, `(model, String|URI baseUrl)`, and `(model, String|URI baseUrl, String credentialId)`.
+Vendors and gateways reuse the matching protocol by passing their base URL, for example
+`ModelRef.openAi("deepseek-chat", baseUrl, "DEEPSEEK_API_KEY").withProvider("deepseek")`.
+`.withProvider(String)` changes only the provider label, while `.withEndpoint(URI)` clears
+`credentialId` and recomputes compatibility/capabilities when the origin or userinfo changes.
+`ModelRouteSupport.resolveEndpoint(api, model, baseOrEndpoint)` expands bare origins and versioned
+bases deterministically (`/v1/chat/completions` or `/chat/completions`, `/v1/responses` or `/responses`,
+`/v1/messages` or `/messages`, and Gemini's `/v1beta/models/{model}:streamGenerateContent?alt=sse`),
+keeps complete endpoints idempotent, and fails fast on conflicting suffixes. Official origins get
+official credential IDs, `standard()` compatibility, and official capabilities; custom origins get
+`null` credential IDs, `conservative()` compatibility, and `conservative()` capabilities across all
+four protocols. `Ja.quickChat(model, prompt)` is available for one-shot calls.
 
 ### 2. Spring Boot Starter (`@JaTool` + Separate Create & Reconnectable SSE)
 
@@ -379,9 +394,11 @@ ja:
   agent:
     model:
       api: openai-completions
-      name: gpt-4.1-mini
+      name: gpt-4.1-mini # defaults to null: gpt-4.1-mini is zero-config only for official OpenAI without base-url, required otherwise
+      # provider defaults to null and is inferred from api
+      # base-url: https://api.deepseek.com/v1 # custom origin -> conservative()/conservative() and null credential-id
       temperature: 0.2
-      # credential-id defaults to null and resolves via ModelRouteResolver for official origins
+      # credential-id defaults to null and resolves via ModelRouteResolver for official origins only
     store:
       type: jdbc
       auto-install-schema: false # verify schema at startup; install DDL explicitly in prod
