@@ -3,17 +3,18 @@
 # Ja（驾）
 
 <p align="left">
-  <a href="README.md">English</a> | <strong>简体中文</strong> · <a href="https://kongweiguang.github.io/ja-docs/">📖 在线文档</a> · <a href="https://kongweiguang.github.io/ja-docs/guide/cookbook/">实战 Cookbook</a> · <a href="https://kongweiguang.github.io/ja-docs/reference/error-codes/">错误码</a>
+  <a href="README.md">English</a> | <strong>简体中文</strong> · <a href="https://github.com/open-ja">OpenJa</a> · <a href="https://open-ja.github.io/ja-docs/">📖 在线文档</a> · <a href="https://open-ja.github.io/ja-docs/guide/cookbook/">实战 Cookbook</a> · <a href="https://open-ja.github.io/ja-docs/reference/error-codes/">错误码</a>
 </p>
 
-[![CI](https://github.com/kongweiguang/Ja/actions/workflows/ci.yml/badge.svg)](https://github.com/kongweiguang/Ja/actions/workflows/ci.yml)
+[![OpenJa](https://img.shields.io/badge/Community-OpenJa-06D6E8.svg)](https://github.com/open-ja)
+[![CI](https://github.com/open-ja/ja/actions/workflows/ci.yml/badge.svg)](https://github.com/open-ja/ja/actions/workflows/ci.yml)
 [![Maven Central](https://img.shields.io/maven-central/v/io.github.kongweiguang/ja-agent-core.svg?label=Maven%20Central)](https://central.sonatype.com/artifact/io.github.kongweiguang/ja-agent-core)
-[![Docs](https://img.shields.io/badge/Docs-Starlight-111827.svg)](https://kongweiguang.github.io/ja-docs/)
+[![Docs](https://img.shields.io/badge/Docs-Starlight-111827.svg)](https://open-ja.github.io/ja-docs/)
 [![Agent Skill](https://img.shields.io/badge/Skill-npx%20skills%20add-10b981.svg)](#ai-编程-skillskillsja-agent-与-skillmd)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![JDK](https://img.shields.io/badge/JDK-21%2B-blue.svg)](#环境要求)
 [![Modules](https://img.shields.io/badge/Modules-12-blue.svg)](#模块总览)
-[![Release](https://img.shields.io/github/v/release/kongweiguang/Ja)](https://github.com/kongweiguang/Ja/releases/latest)
+[![Release](https://img.shields.io/github/v/release/open-ja/ja)](https://github.com/open-ja/ja/releases/latest)
 
 **极简、纯 Java 21 的后端 AI Agent 运行时框架，汲取 Pi 双层循环与树形会话设计精髓。**
 
@@ -21,7 +22,7 @@
 
 核心库（`ja-ai`、`ja-agent-core`）**不依赖 Spring、Solon 或 Micrometer**；可选扩展模块提供 PostgreSQL / MySQL / H2 多租户 JDBC 持久化、Streamable HTTP MCP 客户端、懒加载 `SKILL.md` 与单表 JDBC Skills、纯 JDK 本地 Workspace、CLI 驱动的 Docker 沙箱、Micrometer 可观测性，以及支持断线重连 SSE 的 Spring Boot 3.5 与 Solon 4.1 Starter。
 
-[为什么选择 Ja？](#为什么选择-ja) · [整体架构](#整体架构) · [模块总览](#模块总览) · [安装依赖](#安装依赖) · [快速开始](#快速开始) · [进阶示例](#进阶示例) · [AI 编程 Skill](#ai-编程-skillskillsja-agent-与-skillmd) · [核心不变量](#运行时与并发不变量) · [构建与测试](#构建与测试) · [在线文档](https://kongweiguang.github.io/ja-docs/)
+[为什么选择 Ja？](#为什么选择-ja) · [整体架构](#整体架构) · [模块总览](#模块总览) · [安装依赖](#安装依赖) · [快速开始](#快速开始) · [进阶示例](#进阶示例) · [AI 编程 Skill](#ai-编程-skillskillsja-agent-与-skillmd) · [核心不变量](#运行时与并发不变量) · [构建与测试](#构建与测试) · [在线文档](https://open-ja.github.io/ja-docs/)
 
 ---
 
@@ -453,7 +454,7 @@ public class RunController {
 }
 ```
 
-> 更多完整指南，请访问 **[Ja 官方使用文档](https://kongweiguang.github.io/ja-docs/)**。
+> 更多完整指南，请访问 **[Ja 官方使用文档](https://open-ja.github.io/ja-docs/)**。
 
 ## 进阶示例
 
@@ -689,7 +690,7 @@ try (McpExtension mcp = new McpExtension(
 
 ```bash
 # 推荐：安装模块化 Skill（skills/ja-agent/）
-npx skills add kongweiguang/Ja
+npx skills add open-ja/ja
 ```
 
 如需单文件版，可将根目录 [`SKILL.md`](SKILL.md) 复制到业务项目的 `.agents/skills/ja-agent/SKILL.md`（或 `.claude/skills/ja-agent/SKILL.md`）。
@@ -747,9 +748,10 @@ MySQL 8.4 将 `-Dja.jdbc.it.dialect=MYSQL` 且 `-Dja.jdbc.it.url='jdbc:mysql://1
 
 ## 参考应用与历史分支
 
-- **官方文档站点**：[https://kongweiguang.github.io/ja-docs/](https://kongweiguang.github.io/ja-docs/)（源码位于 [`kongweiguang/ja-docs`](https://github.com/kongweiguang/ja-docs)）— 含 [实战 Cookbook](https://kongweiguang.github.io/ja-docs/guide/cookbook/) 与 [错误码手册](https://kongweiguang.github.io/ja-docs/reference/error-codes/)
-- **参考应用**：`ja-agent-demo` 作为独立的 Spring Boot 3.5 + React 19 参考应用维护，保证本仓库保持纯粹的 Java 库形态。
-- **历史桌面/CLI 版本**：完整归档保留在 [`old`](https://github.com/kongweiguang/Ja/tree/old) 分支。
+- **官方文档站点**：[https://open-ja.github.io/ja-docs/](https://open-ja.github.io/ja-docs/)（源码位于 [`open-ja/ja-docs`](https://github.com/open-ja/ja-docs)）— 含 [实战 Cookbook](https://open-ja.github.io/ja-docs/guide/cookbook/) 与 [错误码手册](https://open-ja.github.io/ja-docs/reference/error-codes/)
+- **参考应用**：[`open-ja/ja-agent-demo`](https://github.com/open-ja/ja-agent-demo) 作为独立的 Spring Boot 3.5 + React 19 参考应用维护，保证本仓库保持纯粹的 Java 库形态。
+- **OpenJa 社区生态**：隶属 **[OpenJa（「驾」）](https://github.com/open-ja)**，同生态项目包括 [`livekit-agents-java`](https://github.com/open-ja/livekit-agents-java)（实时语音 Agent 运行时）、[`livekit-java`](https://github.com/open-ja/livekit-java)（Rust-FFI LiveKit SDK）与 [`llm-protocol-bridge`](https://github.com/open-ja/llm-protocol-bridge)（多协议 LLM 网关）。
+- **历史桌面/CLI 版本**：完整归档保留在 [`old`](https://github.com/open-ja/ja/tree/old) 分支。
 
 ## 开源协议
 
