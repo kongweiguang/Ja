@@ -77,6 +77,8 @@ public final class RunRecoveryScanner implements AutoCloseable {
     private final ClaimedRunHandler claimHandler;
     private final BiConsumer<RunKey, RecoveryValidationResult.Rejected> rejectionListener;
     private final OperationalMetrics operationalMetrics;
+    private final Runnable beginAdmission;
+    private final Runnable endAdmission;
     private final AtomicInteger lastBacklogCount = new AtomicInteger();
     private final ScheduledExecutorService scheduler;
     private final AtomicBoolean started = new AtomicBoolean();
@@ -202,6 +204,49 @@ public final class RunRecoveryScanner implements AutoCloseable {
             ClaimedRunHandler claimHandler,
             BiConsumer<RunKey, RecoveryValidationResult.Rejected> rejectionListener,
             OperationalMetrics operationalMetrics) {
+        this(
+                runExecutionStore,
+                sessionStore,
+                suspensionStore,
+                suspensionService,
+                recoveryValidator,
+                ownerId,
+                leaseDuration,
+                scanInterval,
+                shutdownTimeout,
+                pageSize,
+                clock,
+                admissionController,
+                claimHandler,
+                rejectionListener,
+                operationalMetrics,
+                null,
+                null);
+    }
+
+    /**
+     * Creates a scanner with an optional admission barrier. The {@code beginAdmission} and
+     * {@code endAdmission} hooks coordinate scanner validation-to-claim work with
+     * {@code AgentRuntime.drain(...)}; null hooks default to no-ops.
+     */
+    public RunRecoveryScanner(
+            RunExecutionStore runExecutionStore,
+            SessionStore sessionStore,
+            SuspensionStore suspensionStore,
+            SuspensionService suspensionService,
+            RecoveryValidator recoveryValidator,
+            String ownerId,
+            Duration leaseDuration,
+            Duration scanInterval,
+            Duration shutdownTimeout,
+            int pageSize,
+            Clock clock,
+            ExecutionAdmissionController admissionController,
+            ClaimedRunHandler claimHandler,
+            BiConsumer<RunKey, RecoveryValidationResult.Rejected> rejectionListener,
+            OperationalMetrics operationalMetrics,
+            Runnable beginAdmission,
+            Runnable endAdmission) {
         this.runExecutionStore = Objects.requireNonNull(runExecutionStore, "runExecutionStore");
         this.sessionStore = Objects.requireNonNull(sessionStore, "sessionStore");
         this.suspensionStore = Objects.requireNonNull(suspensionStore, "suspensionStore");
@@ -224,6 +269,12 @@ public final class RunRecoveryScanner implements AutoCloseable {
         this.operationalMetrics = operationalMetrics == null
                 ? OperationalMetrics.noop()
                 : operationalMetrics;
+        this.beginAdmission = beginAdmission == null ? () -> {
+            // Optional drain barrier omitted.
+        } : beginAdmission;
+        this.endAdmission = endAdmission == null ? () -> {
+            // Optional drain barrier omitted.
+        } : endAdmission;
         this.scheduler = Executors.newSingleThreadScheduledExecutor(
                 Thread.ofVirtual().name("ja-recovery-scanner-", 0L).factory());
     }
@@ -337,60 +388,96 @@ public final class RunRecoveryScanner implements AutoCloseable {
      * {@link #claimHandler}.
      */
     private Outcome processRun(StoredRun run) {
-        ExecutionAdmissionController.AdmissionPermit permit = null;
-        boolean permitTransferred = false;
+        beginAdmission.run();
         try {
-            Optional<SessionSnapshot> sessionOpt = sessionStore.find(run.sessionKey());
-            if (sessionOpt.isEmpty()) {
-                notifyRejected(
-                        run.key(),
-                        new RecoveryValidationResult.Rejected(
-                                "SESSION_MISSING",
-                                "Owning session snapshot does not exist",
-                                true));
-                return Outcome.REJECTED;
-            }
-            RunCheckpoint checkpoint = runExecutionStore.findCheckpoint(run.key()).orElse(null);
-            SuspensionBatch openSuspension = run.state() == RunState.SUSPENDED
-                    ? (checkpoint != null && checkpoint.batchId() != null
-                            ? suspensionStore.findBatch(run.key(), checkpoint.batchId()).orElse(null)
-                            : suspensionStore.findOpen(run.key()).orElse(null))
-                    : null;
-            RecoveryValidationResult validation =
-                    recoveryValidator.validate(run, checkpoint, sessionOpt.get(), openSuspension);
-            if (validation instanceof RecoveryValidationResult.Rejected rejected) {
-                notifyRejected(run.key(), rejected);
-                return Outcome.REJECTED;
-            }
-            if (admissionController != null) {
-                Optional<ExecutionAdmissionController.AdmissionPermit> acquired =
-                        admissionController.tryAcquireRun(run.sessionKey().tenantId());
-                if (acquired.isEmpty()) {
-                    return Outcome.SKIPPED;
-                }
-                permit = acquired.get();
-            }
-            // Refresh wall-clock right before claim so slow scans never issue already-expired leases.
-            Instant claimNow = clock.instant();
-            Optional<ExecutionFence> claimed = runExecutionStore.claim(
-                    run.key(), ownerId, claimNow, claimNow.plus(leaseDuration));
-            if (claimed.isEmpty()) {
+            if (closed.get() || paused.get()) {
                 return Outcome.SKIPPED;
             }
-            claimHandler.accept(run.key(), claimed.get(), permit);
-            permitTransferred = true;
-            return Outcome.CLAIMED;
-        } catch (RuntimeException error) {
-            LOGGER.warn(
-                    "Recovery scan failed for run {}: {}",
-                    run.runId(),
-                    safeMessage(error));
-            return Outcome.SKIPPED;
-        } finally {
-            if (!permitTransferred && permit != null) {
-                permit.close();
+            ExecutionAdmissionController.AdmissionPermit permit = null;
+            boolean permitTransferred = false;
+            try {
+                RunCheckpoint checkpoint = runExecutionStore.findCheckpoint(run.key()).orElse(null);
+                Optional<SessionSnapshot> sessionOpt = sessionStore.find(run.sessionKey());
+                if (sessionOpt.isEmpty()) {
+                    if (isSupersededByActiveOrAdvancedRun(run)) {
+                        return Outcome.SKIPPED;
+                    }
+                    notifyRejected(
+                            run.key(),
+                            new RecoveryValidationResult.Rejected(
+                                    "SESSION_MISSING",
+                                    "Owning session snapshot does not exist",
+                                    true));
+                    return Outcome.REJECTED;
+                }
+                SuspensionBatch openSuspension = run.state() == RunState.SUSPENDED
+                        ? (checkpoint != null && checkpoint.batchId() != null
+                                ? suspensionStore.findBatch(run.key(), checkpoint.batchId()).orElse(null)
+                                : suspensionStore.findOpen(run.key()).orElse(null))
+                        : null;
+                RecoveryValidationResult validation =
+                        recoveryValidator.validate(run, checkpoint, sessionOpt.get(), openSuspension);
+                if (validation instanceof RecoveryValidationResult.Rejected rejected) {
+                    if (rejected.terminal() && isSupersededByActiveOrAdvancedRun(run)) {
+                        return Outcome.SKIPPED;
+                    }
+                    notifyRejected(run.key(), rejected);
+                    return Outcome.REJECTED;
+                }
+                if (closed.get() || paused.get()) {
+                    return Outcome.SKIPPED;
+                }
+                if (admissionController != null) {
+                    Optional<ExecutionAdmissionController.AdmissionPermit> acquired =
+                            admissionController.tryAcquireRun(run.sessionKey().tenantId());
+                    if (acquired.isEmpty()) {
+                        return Outcome.SKIPPED;
+                    }
+                    permit = acquired.get();
+                }
+                if (closed.get() || paused.get()) {
+                    return Outcome.SKIPPED;
+                }
+                // Refresh wall-clock right before claim so slow scans never issue already-expired leases.
+                Instant claimNow = clock.instant();
+                Optional<ExecutionFence> claimed = runExecutionStore.claim(
+                        run.key(), ownerId, claimNow, claimNow.plus(leaseDuration));
+                if (claimed.isEmpty()) {
+                    return Outcome.SKIPPED;
+                }
+                claimHandler.accept(run.key(), claimed.get(), permit);
+                permitTransferred = true;
+                return Outcome.CLAIMED;
+            } catch (RuntimeException error) {
+                LOGGER.warn(
+                        "Recovery scan failed for run {}: {}",
+                        run.runId(),
+                        safeMessage(error));
+                return Outcome.SKIPPED;
+            } finally {
+                if (!permitTransferred && permit != null) {
+                    permit.close();
+                }
             }
+        } finally {
+            endAdmission.run();
         }
+    }
+
+    /**
+     * Checks whether a scan-page row has already advanced, terminated, or been claimed under an
+     * unexpired fence so concurrent worker progress never triggers false terminal rejections.
+     */
+    private boolean isSupersededByActiveOrAdvancedRun(StoredRun scannedRun) {
+        Optional<StoredRun> freshOpt = runExecutionStore.findRun(scannedRun.key());
+        if (freshOpt.isEmpty()) {
+            return true;
+        }
+        StoredRun fresh = freshOpt.get();
+        if (fresh.state().isTerminal() || fresh.revision() != scannedRun.revision()) {
+            return true;
+        }
+        return fresh.fence() != null && !fresh.fence().isExpiredAt(clock.instant());
     }
 
     /** Isolates suspension expiry failures so run recovery continues on the same tick. */

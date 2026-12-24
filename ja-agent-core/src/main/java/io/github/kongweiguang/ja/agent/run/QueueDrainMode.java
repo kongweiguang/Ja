@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-package io.github.kongweiguang.ja.agent.internal;
+package io.github.kongweiguang.ja.agent.run;
 
 /**
  * Controls how many pending messages one queue poll removes.

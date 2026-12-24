@@ -34,6 +34,7 @@ import io.github.kongweiguang.ja.agent.execution.TurnSnapshot;
 import io.github.kongweiguang.ja.agent.governance.BudgetReservation;
 import io.github.kongweiguang.ja.agent.governance.CostEstimator;
 import io.github.kongweiguang.ja.agent.governance.LoopGuardDecision;
+import io.github.kongweiguang.ja.agent.governance.MoneyAmount;
 import io.github.kongweiguang.ja.agent.governance.RunAccounting;
 import io.github.kongweiguang.ja.agent.execution.intent.ToolIntent;
 import io.github.kongweiguang.ja.agent.execution.intent.ToolIntentState;
@@ -61,13 +62,14 @@ import io.github.kongweiguang.ja.agent.store.JournalEvent;
 import io.github.kongweiguang.ja.agent.store.JournalEventDraft;
 import io.github.kongweiguang.ja.agent.store.transition.RunTransitionRules;
 import io.github.kongweiguang.ja.agent.store.codec.MessageCodec;
-import io.github.kongweiguang.ja.agent.internal.QueueDrainMode;
+import io.github.kongweiguang.ja.agent.run.QueueDrainMode;
 import io.github.kongweiguang.ja.agent.store.command.RunCommit;
 import io.github.kongweiguang.ja.agent.store.RunExecutionStore;
 import io.github.kongweiguang.ja.agent.session.SessionConflictException;
 import io.github.kongweiguang.ja.agent.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.session.SessionReadView;
 import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
+import io.github.kongweiguang.ja.agent.session.SessionStorageException;
 import io.github.kongweiguang.ja.agent.store.SessionStore;
 import io.github.kongweiguang.ja.agent.session.SessionTree;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
@@ -393,11 +395,78 @@ public final class RunEngine {
         /** Delivers the finalized terminal result once the run finishes. */
         void complete(AgentResult<?> result);
 
+        /** Marks a deferred segment-owned terminal publication for reconciliation guards. */
+        default void markTerminalPublicationPending() {
+            // Direct test handles have no session reconciliation race.
+        }
+
+        /** Clears the deferred terminal publication marker after owner completion. */
+        default void clearTerminalPublicationPending() {
+            // Direct test handles have no session reconciliation race.
+        }
+
+        /** Returns whether deferred owner completion still has terminal publication ownership. */
+        default boolean isTerminalPublicationPending() {
+            return false;
+        }
+
         /** Drains inner-loop steering messages according to {@code mode}. */
         List<UserMessage> drainSteering(QueueDrainMode mode);
 
         /** Drains outer-loop follow-up messages according to {@code mode}. */
         List<UserMessage> drainFollowUp(QueueDrainMode mode);
+
+        /**
+         * Selects the next pending command set and may close its run-scoped acceptance boundary.
+         *
+         * <p>Production handles override this to perform selection and boundary closure under the
+         * session queue lock; the default keeps direct engine test handles functional.
+         *
+         * @param steeringMode inner-loop drain policy
+         * @param followUpMode outer-loop drain policy
+         * @param allowFollowUp whether a follow-up may be selected after steering
+         * @param closeBoundaryIfEmpty whether an empty selection closes command acceptance
+         * @return selected messages in their queue category
+         */
+        default PendingQueues drainPendingCommands(
+                QueueDrainMode steeringMode,
+                QueueDrainMode followUpMode,
+                boolean allowFollowUp,
+                boolean closeBoundaryIfEmpty) {
+            List<UserMessage> steering = drainSteering(steeringMode);
+            if (!steering.isEmpty() || !allowFollowUp) {
+                return new PendingQueues(steering, List.of());
+            }
+            return new PendingQueues(List.of(), drainFollowUp(followUpMode));
+        }
+
+        /**
+         * Peeks pending live commands without removing them from bounded session queues so
+         * capacity remains reserved until durable turn persistence succeeds.
+         */
+        default PendingQueues peekPendingCommands(
+                QueueDrainMode steeringMode,
+                QueueDrainMode followUpMode,
+                boolean allowFollowUp,
+                boolean closeBoundaryIfEmpty) {
+            return drainPendingCommands(steeringMode, followUpMode, allowFollowUp, closeBoundaryIfEmpty);
+        }
+
+        /** Consumes previously peeked head messages after durable turn persistence succeeds. */
+        default void confirmPendingCommandsConsumed(int steeringCount, int followUpCount) {}
+
+        /** Reopens a closed acceptance boundary when finalization fails without committing. */
+        default void reopenPendingCommandBoundary() {}
+
+        /** Records an unresolved ambiguous turn commit for revision-based reconciliation on next load. */
+        default void deferPendingCommandAck(
+                long preCommitRevision,
+                int steeringCount,
+                int followUpCount,
+                boolean closedBoundary) {}
+
+        /** Reconciles any deferred ambiguous command acknowledgement against durable run revision. */
+        default void reconcilePendingCommandAck(long durableRevision, boolean terminal) {}
 
         /** Returns the active structured-output contract, or {@code null} when unconstrained. */
         OutputContract<?> outputContract();
@@ -514,7 +583,13 @@ public final class RunEngine {
         TraceContext callerTrace = executionSegment.traceContext() != null
                 ? executionSegment.traceContext()
                 : deps.traceBridge().capture();
-        advanceSegment(handle, initialFence, callerTrace, executionSegment);
+        try {
+            advanceSegment(handle, initialFence, callerTrace, executionSegment);
+        } finally {
+            if (!executionSegment.isDispatcherManaged()) {
+                executionSegment.completeAfterExit();
+            }
+        }
     }
 
     /**
@@ -559,11 +634,15 @@ public final class RunEngine {
             AutoCloseable ownedResource) {
         RunKey runKey = Objects.requireNonNull(handle.runKey(), "handle.runKey()");
         long segmentStartNanos = System.nanoTime();
-        try (AutoCloseable owned = ownedResource;
+        AutoCloseable ownedToClose =
+                (ownedResource instanceof ExecutionSegment execSegment && execSegment.isDispatcherManaged())
+                        ? null
+                        : ownedResource;
+        try (AutoCloseable owned = ownedToClose;
                 TraceScope ignored = deps.traceBridge().activate(callerTrace);
                 CancellationTokenSource segmentCancel = new CancellationTokenSource();
                 AutoCloseable parentReg = linkCancellation(handle.cancellation(), segmentCancel);
-                SegmentLease lease = SegmentLease.startNew(
+                SegmentLease lease = SegmentLease.create(
                         deps.runExecutionStore(),
                         runKey,
                         initialFence,
@@ -573,17 +652,48 @@ public final class RunEngine {
                         intent -> segmentCancel.cancel(
                                 defaultReason(intent == null ? null : intent.reason(), "Cancellation requested")),
                         operationalMetrics)) {
-            SegmentState segment = loadSegmentState(handle, runKey, lease, segmentCancel, segmentStartNanos);
+            if (!lease.startEnsuringFreshLease()) {
+                if (isRecoverableAfterLeaseActivationFailure(runKey, initialFence)) {
+                    throw new SessionStorageException(
+                            "Recoverable lease activation failure before execution start for run "
+                                    + runKey.runId(),
+                            null);
+                }
+                LOGGER.warn(
+                        "Stopping run segment {} because execution fence {} is no longer eligible before start",
+                        runKey.runId(),
+                        initialFence);
+                return;
+            }
+            SegmentState segment = loadSegmentState(
+                    handle,
+                    runKey,
+                    lease,
+                    segmentCancel,
+                    segmentStartNanos,
+                    ownedResource instanceof ExecutionSegment execSegment ? execSegment : null);
             if (segment == null) {
                 return;
             }
-            driveLoop(segment);
-            if (ownedResource instanceof ExecutionSegment execSegment
-                    && (segment.run.state() == RunState.SUSPENDED
-                            || segment.run.state() == RunState.OUTCOME_UNKNOWN)) {
-                execSegment.releaseSessionPermit();
+            try {
+                driveLoop(segment);
+            } finally {
+                captureUnpersistedAccounting(segment);
+            }
+            if (ownedResource instanceof ExecutionSegment execSegment) {
+                if (segment.run.state() == RunState.SUSPENDED
+                        || segment.run.state() == RunState.OUTCOME_UNKNOWN) {
+                    execSegment.releaseSessionPermit();
+                } else if (!segment.run.state().isTerminal()
+                        && (lease.isFenceLost()
+                                || lease.currentFence().isExpiredAt(deps.clock().instant()))) {
+                    execSegment.requestLeaseReacquireAfterExit();
+                }
             }
         } catch (SessionConflictException conflict) {
+            if (ownedResource instanceof ExecutionSegment execSegment) {
+                execSegment.requestLeaseReacquireAfterExit();
+            }
             LOGGER.warn(
                     "Stopping run segment {} due to store conflict/fence loss: {}",
                     runKey.runId(),
@@ -603,17 +713,127 @@ public final class RunEngine {
         }
     }
 
+    /**
+     * Checks whether a run remains eligible for local bounded reacquisition after lease activation
+     * failed, because stores return {@code FENCE_LOST} for both ordinary expiry and peer takeover.
+     */
+    private boolean isRecoverableAfterLeaseActivationFailure(
+            RunKey runKey, ExecutionFence initialFence) {
+        try {
+            Optional<StoredRun> freshOpt = deps.runExecutionStore().findRun(runKey);
+            if (freshOpt.isEmpty()) {
+                return false;
+            }
+            StoredRun fresh = freshOpt.get();
+            if (fresh.state() != RunState.ACCEPTED
+                    && fresh.state() != RunState.RUNNING
+                    && fresh.state() != RunState.CANCEL_REQUESTED) {
+                return false;
+            }
+            return fresh.fence() == null
+                    || fresh.fence().isExpiredAt(deps.clock().instant())
+                    || Objects.equals(fresh.fence().ownerId(), initialFence.ownerId());
+        } catch (RuntimeException ignored) {
+            return true;
+        }
+    }
+
+    /** Marks the segment for post-exit lease reconciliation/reacquisition and stops loop execution. */
+    private void markLeaseExpiredAndAbort(SegmentState segment, String reason) {
+        segment.finished = true;
+        if (segment.executionSegment != null) {
+            segment.executionSegment.requestLeaseReacquireAfterExit();
+        }
+        segment.cancelToken.cancel(reason);
+    }
+
+    /** Merges non-persisted settled compaction accounting monotonically into checkpoint accounting. */
+    private static RunAccounting mergeCarriedAccounting(
+            RunAccounting checkpointAccounting, RunAccounting carried) {
+        return ExecutionSegment.mergeCarriedAccounting(checkpointAccounting, carried);
+    }
+
+    /** Captures any settled usage ahead of the latest durable checkpoint before a segment exits. */
+    private static void captureUnpersistedAccounting(SegmentState segment) {
+        if (segment == null || segment.executionSegment == null || segment.run.state().isTerminal()) {
+            return;
+        }
+        RunAccounting current = segment.budgetTracker.snapshot(segment.currentActiveDuration());
+        RunAccounting persisted = segment.checkpoint.accounting();
+        if (isAccountingAhead(current, persisted)) {
+            segment.executionSegment.recordSettledAccounting(current);
+        } else {
+            segment.executionSegment.markCarriedAccountingPersisted();
+        }
+    }
+
+    /** Returns whether {@code current} contains settled charges not yet present in {@code persisted}. */
+    private static boolean isAccountingAhead(RunAccounting current, RunAccounting persisted) {
+        if (current.modelCalls() > persisted.modelCalls()
+                || current.toolCalls() > persisted.toolCalls()
+                || (current.unknownUsagePresent() && !persisted.unknownUsagePresent())
+                || current.activeDuration().compareTo(persisted.activeDuration()) > 0) {
+            return true;
+        }
+        Usage cu = current.consumedUsage();
+        Usage pu = persisted.consumedUsage();
+        if (cu.totalTokens() > pu.totalTokens()
+                || cu.inputTokens() > pu.inputTokens()
+                || cu.outputTokens() > pu.outputTokens()
+                || cu.cacheReadTokens() > pu.cacheReadTokens()
+                || cu.cacheWriteTokens() > pu.cacheWriteTokens()
+                || cu.reasoningTokens() > pu.reasoningTokens()) {
+            return true;
+        }
+        MoneyAmount currentCost = current.estimatedCost();
+        MoneyAmount persistedCost = persisted.estimatedCost();
+        return currentCost != null
+                && (persistedCost == null
+                        || (currentCost.currency().equals(persistedCost.currency())
+                                && currentCost.isGreaterThan(persistedCost)));
+    }
+
+    /** Synchronously verifies segment execution ownership before entering a billable provider call. */
+    private void verifySegmentOwnershipOrConflict(SegmentState segment, String stage) {
+        if (segment.lease.isFenceLost()
+                || segment.lease.currentFence().isExpiredAt(deps.clock().instant())) {
+            markLeaseExpiredAndAbort(segment, "Execution fence lost or expired during " + stage);
+            throw new SessionConflictException(
+                    segment.runKey.sessionId(),
+                    "Execution fence lost or expired during " + stage + " for run "
+                            + segment.runKey.runId());
+        }
+    }
+
     /** Loads authoritative run, checkpoint, and session state and announces segment start or resume. */
     private SegmentState loadSegmentState(
             RunHandle handle,
             RunKey runKey,
             SegmentLease lease,
             CancellationTokenSource segmentCancel,
-            long segmentStartNanos) {
+            long segmentStartNanos,
+            ExecutionSegment executionSegment) {
         StoredRun storedRun = deps.runExecutionStore().findRun(runKey)
                 .orElseThrow(() -> JaException.internalError(
                         "Stored run not found for key: " + runKey.runId(), null));
+        handle.reconcilePendingCommandAck(storedRun.revision(), storedRun.state().isTerminal());
         if (storedRun.state().isTerminal()) {
+            return null;
+        }
+        ExecutionFence activeFence = lease.currentFence();
+        if (storedRun.fence() == null
+                || !Objects.equals(storedRun.fence().ownerId(), activeFence.ownerId())
+                || storedRun.fence().generation() != activeFence.generation()
+                || storedRun.fence().isExpiredAt(deps.clock().instant())) {
+            if (executionSegment != null
+                    && isRecoverableAfterLeaseActivationFailure(runKey, activeFence)) {
+                executionSegment.requestLeaseReacquireAfterExit();
+            }
+            LOGGER.warn(
+                    "Stopping run segment {} because durable fence {} does not match active fence {}",
+                    runKey.runId(),
+                    storedRun.fence(),
+                    activeFence);
             return null;
         }
         if (storedRun.state() == RunState.OUTCOME_UNKNOWN) {
@@ -636,6 +856,9 @@ public final class RunEngine {
                 .orElseThrow(() -> JaException.internalError(
                         "Missing RunCheckpoint for active run: " + runKey.runId(), null));
         SessionReadView readView = deps.sessionStore().readActive(runKey.sessionKey());
+        RunAccounting initialAccounting = mergeCarriedAccounting(
+                checkpoint.accounting(),
+                executionSegment == null ? null : executionSegment.seededInitialAccounting());
         SegmentState segment = new SegmentState(
                 handle,
                 runKey,
@@ -646,13 +869,14 @@ public final class RunEngine {
                 segmentCancel,
                 new BudgetTracker(
                         checkpoint.profile().budget(),
-                        checkpoint.accounting(),
+                        initialAccounting,
                         deps.costEstimator(),
                         deps.clock(),
                         storedRun.createdAt()),
                 new LoopGuardEngine(checkpoint.profile().loopGuardPolicy()),
                 segmentStartNanos,
-                checkpoint.accounting().activeDuration());
+                initialAccounting.activeDuration(),
+                executionSegment);
 
         boolean resuming = lease.currentFence().generation() > 1L
                 || checkpoint.phase() != ExecutionPhase.PREPARE_TURN
@@ -686,6 +910,9 @@ public final class RunEngine {
                     RunState.RUNNING,
                     updated,
                     transitionEvents));
+        }
+        if (executionSegment != null) {
+            executionSegment.markInitializationCompleted();
         }
         handle.transitionState(segment.run.state());
         if (resuming) {
@@ -724,6 +951,9 @@ public final class RunEngine {
                 }
             }
         } catch (SessionConflictException conflict) {
+            if (segment.executionSegment != null) {
+                segment.executionSegment.requestLeaseReacquireAfterExit();
+            }
             LOGGER.warn(
                     "Halting run {} after fence/revision conflict: {}",
                     segment.runKey.runId(),
@@ -942,6 +1172,14 @@ public final class RunEngine {
                 segment.budgetTracker.checkDeadline(segment.currentActiveDuration());
                 CompletionRequest outbound = buildOutboundRequest(
                         segment, planned, candidate, candidateCaps, contract);
+                if (segment.lease.isFenceLost()
+                        || segment.lease.currentFence().isExpiredAt(deps.clock().instant())) {
+                    LOGGER.warn(
+                            "Stopping model invocation for run {} because execution fence is lost or expired",
+                            segment.runKey.runId());
+                    markLeaseExpiredAndAbort(segment, "Execution fence lost or expired");
+                    return;
+                }
                 BudgetReservation reservation = acquireModelReservation(segment, planned, outbound);
 
                 long callStartNanos = System.nanoTime();
@@ -963,6 +1201,16 @@ public final class RunEngine {
                         candidate,
                         MODEL_PURPOSE_TURN));
 
+                if (segment.lease.isFenceLost()
+                        || segment.lease.currentFence().isExpiredAt(deps.clock().instant())) {
+                    segment.budgetTracker.release(reservation);
+                    markLeaseExpiredAndAbort(segment, "Execution fence lost or expired");
+                    LOGGER.warn(
+                            "Stopping model invocation for run {} before streaming because execution fence is lost or expired",
+                            segment.runKey.runId());
+                    return;
+                }
+
                 AssistantMessage assistant;
                 try (CancellationTokenSource attemptCancel = new CancellationTokenSource();
                         AutoCloseable attemptLink = linkCancellation(segment.cancelToken, attemptCancel);
@@ -981,6 +1229,11 @@ public final class RunEngine {
                             doneMessage,
                             sinkError);
                 } catch (Throwable rawError) {
+                    if (rawError instanceof SessionConflictException conflict) {
+                        segment.budgetTracker.release(reservation);
+                        segment.finished = true;
+                        throw conflict;
+                    }
                     Duration duration = elapsedSince(callStartNanos);
                     JaException error;
                     if (deadlineExceeded.get()) {
@@ -1168,9 +1421,8 @@ public final class RunEngine {
     }
 
     /**
-     * Phase 4: loads authoritative intents for the active batch, applies resolved suspension items,
-     * executes eligible intents under original-order guarantees, blocks automatic advancement on
-     * {@code OUTCOME_UNKNOWN}, and commits {@link RunCommit.CommitToolBatch} otherwise.
+     * Phase 4: loads authoritative intents and enforces run deadlines around each tool dispatch,
+     * while preserving original order and blocking automatic advancement on {@code OUTCOME_UNKNOWN}.
      */
     private void handleExecuteTools(SegmentState segment) {
         String batchId = segment.checkpoint.batchId();
@@ -1285,12 +1537,21 @@ public final class RunEngine {
                     segment.cancelToken,
                     authorized,
                     (event, journalCursor) -> segment.handle.emit(event, journalCursor),
-                    lifecycle);
+                    lifecycle,
+                    () -> {
+                        if (segment.lease.isFenceLost()
+                                || segment.lease.currentFence().isExpiredAt(deps.clock().instant())) {
+                            throw new ToolBatchExecutor.IntentFenceLostException(
+                                    "Execution fence lost or expired during tool batch for run "
+                                            + segment.runKey.runId(),
+                                    null);
+                        }
+                        return segment.budgetTracker.remainingBudgetDuration(segment.currentActiveDuration());
+                    });
         } catch (ToolBatchExecutor.IntentFenceLostException fenceLost) {
             segment.budgetTracker.release(toolReservation);
             LOGGER.info("Aborting tool batch execution after losing fence for run {}", segment.runKey);
-            segment.finished = true;
-            segment.cancelToken.cancel("Execution fence lost during tool batch");
+            markLeaseExpiredAndAbort(segment, "Execution fence lost during tool batch");
             return;
         } catch (ToolBatchExecutor.IntentPersistenceException persistenceFailure) {
             // Union store-observed attempt increments with call indices confirmed committed inside
@@ -1318,6 +1579,34 @@ public final class RunEngine {
                 segment.budgetTracker.settle(null, null, Usage.ZERO, 0, executedCount);
             }
             throw persistenceFailure;
+        } catch (JaException budgetError) {
+            if (budgetError.errorCode() != JaErrorCode.BUDGET_EXCEEDED) {
+                segment.budgetTracker.release(toolReservation);
+                throw budgetError;
+            }
+            int executedCount = confirmedDispatchedCalls.size();
+            if (toolReservation != null) {
+                segment.budgetTracker.settle(toolReservation, null, Usage.ZERO, 0, executedCount);
+            } else if (executedCount > 0) {
+                segment.budgetTracker.settle(null, null, Usage.ZERO, 0, executedCount);
+            }
+            List<ToolIntent> currentBatchIntents;
+            try {
+                currentBatchIntents = deps.runExecutionStore().findIntents(segment.runKey, batchId);
+            } catch (RuntimeException lookupError) {
+                LOGGER.warn(
+                        "Failed to reload batch '{}' intents while closing run-budget rejection for run {}: {}",
+                        batchId,
+                        segment.runKey.runId(),
+                        safeError(lookupError.getMessage()));
+                throw budgetError;
+            }
+            boolean parkedUnknown = closeIntentsOnBudgetExceeded(
+                    segment, currentBatchIntents, budgetError.getMessage());
+            if (parkedUnknown) {
+                return;
+            }
+            throw budgetError;
         } catch (Throwable error) {
             segment.budgetTracker.release(toolReservation);
             throw error;
@@ -1339,6 +1628,8 @@ public final class RunEngine {
 
         RunAccounting accounting =
                 settleToolCalls(segment, toolReservation, outcome.intents(), executableAttempts);
+        segment.budgetTracker.checkDeadline(segment.currentActiveDuration());
+        accounting = segment.budgetTracker.snapshot(segment.currentActiveDuration());
         List<SessionEntry> resultEntries = buildMessageEntries(segment, outcome.messages());
         TurnSnapshot currentTurn = segment.checkpoint.turn();
         TurnSnapshot committedTurn = new TurnSnapshot(
@@ -1464,65 +1755,153 @@ public final class RunEngine {
 
         PendingQueues currentQueues = segment.checkpoint.queues();
         List<UserMessage> mergedSteering = new ArrayList<>(currentQueues.steering());
-        mergedSteering.addAll(segment.handle.drainSteering(deps.steeringMode()));
-        mergedSteering.addAll(steeringAdditions);
-        PendingMessageQueue.validate(
-                deps.pendingQueuePolicy(), mergedSteering, "Merged steering queue");
-
+        List<UserMessage> mergedFollowUp = new ArrayList<>(currentQueues.followUp());
         boolean innerToolContinuation = !toolResults.isEmpty()
                 && !syntheticOutputTurn
                 && !segment.returnDirectRequested
                 && !middlewareStop;
-        if (innerToolContinuation || awaitingCorrection || (middlewareContinue && !middlewareStop)) {
-            PendingQueues nextQueues = new PendingQueues(mergedSteering, currentQueues.followUp());
-            List<JournalEventDraft> turnDrafts = correctionDraft != null
-                    ? List.of(correctionDraft)
-                    : List.of();
-            CommitResult committed = advanceToNextTurn(
-                    segment, turnIndex + 1, nextOutputProgress, nextQueues, accounting, turnDrafts);
-            if (correctionEvent != null) {
-                segment.handle.emit(
-                        correctionEvent,
-                        cursorForEvent(committed, AgentEvent.eventType(correctionEvent)));
+        boolean internalContinuation = innerToolContinuation
+                || awaitingCorrection
+                || (middlewareContinue && !middlewareStop)
+                || !steeringAdditions.isEmpty();
+        PendingQueues peekedLive = PendingQueues.empty();
+        boolean closedLiveBoundary = false;
+        if (mergedSteering.isEmpty()) {
+            boolean allowFollowUp = !internalContinuation && mergedFollowUp.isEmpty();
+            boolean closeBoundaryIfEmpty = !internalContinuation
+                    && mergedSteering.isEmpty()
+                    && mergedFollowUp.isEmpty();
+            peekedLive = segment.handle.peekPendingCommands(
+                    deps.steeringMode(),
+                    deps.followUpMode(),
+                    allowFollowUp,
+                    closeBoundaryIfEmpty);
+            closedLiveBoundary = closeBoundaryIfEmpty
+                    && peekedLive.steering().isEmpty()
+                    && peekedLive.followUp().isEmpty();
+            mergedSteering.addAll(peekedLive.steering());
+            mergedFollowUp.addAll(peekedLive.followUp());
+        }
+        int peekedSteeringCount = peekedLive.steering().size();
+        int peekedFollowUpCount = peekedLive.followUp().size();
+        long preCommitRevision = segment.run.revision();
+        boolean commitAttempted = false;
+        try {
+            mergedSteering.addAll(steeringAdditions);
+            PendingMessageQueue.validate(
+                    deps.pendingQueuePolicy(), mergedSteering, "Merged steering queue");
+            PendingMessageQueue.validate(
+                    deps.pendingQueuePolicy(), mergedFollowUp, "Merged follow-up queue");
+
+            if (innerToolContinuation || awaitingCorrection || (middlewareContinue && !middlewareStop)) {
+                PendingQueues nextQueues = new PendingQueues(mergedSteering, currentQueues.followUp());
+                List<JournalEventDraft> turnDrafts = correctionDraft != null
+                        ? List.of(correctionDraft)
+                        : List.of();
+                commitAttempted = true;
+                CommitResult committed = advanceToNextTurn(
+                        segment, turnIndex + 1, nextOutputProgress, nextQueues, accounting, turnDrafts);
+                segment.handle.confirmPendingCommandsConsumed(peekedSteeringCount, peekedFollowUpCount);
+                if (correctionEvent != null) {
+                    segment.handle.emit(
+                            correctionEvent,
+                            cursorForEvent(committed, AgentEvent.eventType(correctionEvent)));
+                }
+                return;
+            }
+            if (!mergedSteering.isEmpty()) {
+                PendingQueues nextQueues = new PendingQueues(mergedSteering, currentQueues.followUp());
+                commitAttempted = true;
+                advanceToNextTurn(
+                        segment, turnIndex + 1, nextOutputProgress, nextQueues, accounting, List.of());
+                segment.handle.confirmPendingCommandsConsumed(peekedSteeringCount, peekedFollowUpCount);
+                return;
+            }
+
+            if (!mergedFollowUp.isEmpty()) {
+                PendingQueues nextQueues = new PendingQueues(List.of(), mergedFollowUp);
+                commitAttempted = true;
+                advanceToNextTurn(
+                        segment, turnIndex + 1, nextOutputProgress, nextQueues, accounting, List.of());
+                segment.handle.confirmPendingCommandsConsumed(peekedSteeringCount, peekedFollowUpCount);
+                return;
+            }
+
+            if (contract != null
+                    && (segment.validatedStructuredValue == null
+                            || (segment.validatedStructuredJson == null
+                                    && !(segment.validatedStructuredValue instanceof JsonObject)))) {
+                throw JaException.outputValidationFailed(
+                        "Structured output contract '"
+                                + contract.id()
+                                + "' was not satisfied before run completion");
+            }
+
+            // Terminal outcome is already known here; commit FinishRun atomically without an
+            // intermediate AdvancePhase(FINALIZE_RUN) crash window.
+            commitAttempted = true;
+            handleFinalizeRun(segment);
+        } catch (RuntimeException error) {
+            reconcilePeekedCommandsAfterError(
+                    segment,
+                    error,
+                    commitAttempted,
+                    closedLiveBoundary,
+                    preCommitRevision,
+                    peekedSteeringCount,
+                    peekedFollowUpCount);
+            throw error;
+        }
+    }
+
+    /**
+     * Reconciles peeked head commands after a turn-finalization error without dropping capacity
+     * reservation or executing an ambiguously committed command twice.
+     */
+    private void reconcilePeekedCommandsAfterError(
+            SegmentState segment,
+            RuntimeException error,
+            boolean commitAttempted,
+            boolean closedLiveBoundary,
+            long preCommitRevision,
+            int peekedSteeringCount,
+            int peekedFollowUpCount) {
+        if (!closedLiveBoundary && peekedSteeringCount == 0 && peekedFollowUpCount == 0) {
+            return;
+        }
+        if (!commitAttempted || error instanceof SessionConflictException) {
+            if (closedLiveBoundary) {
+                segment.handle.reopenPendingCommandBoundary();
             }
             return;
         }
-        if (!mergedSteering.isEmpty()) {
-            PendingQueues nextQueues = new PendingQueues(mergedSteering, currentQueues.followUp());
-            advanceToNextTurn(
-                    segment, turnIndex + 1, nextOutputProgress, nextQueues, accounting, List.of());
-            return;
+        try {
+            Optional<StoredRun> freshOpt = deps.runExecutionStore().findRun(segment.runKey);
+            if (freshOpt.isPresent()) {
+                StoredRun fresh = freshOpt.get();
+                if (fresh.revision() > preCommitRevision || fresh.state().isTerminal()) {
+                    segment.handle.confirmPendingCommandsConsumed(
+                            peekedSteeringCount, peekedFollowUpCount);
+                } else if (closedLiveBoundary) {
+                    segment.handle.reopenPendingCommandBoundary();
+                }
+                return;
+            }
+        } catch (RuntimeException readError) {
+            LOGGER.debug(
+                    "Deferring ambiguous command consumption reconciliation for run {}: {}",
+                    segment.runKey.runId(),
+                    safeError(readError.getMessage()));
         }
-
-        List<UserMessage> mergedFollowUp = new ArrayList<>(currentQueues.followUp());
-        mergedFollowUp.addAll(segment.handle.drainFollowUp(deps.followUpMode()));
-        PendingMessageQueue.validate(
-                deps.pendingQueuePolicy(), mergedFollowUp, "Merged follow-up queue");
-        if (!mergedFollowUp.isEmpty()) {
-            PendingQueues nextQueues = new PendingQueues(List.of(), mergedFollowUp);
-            advanceToNextTurn(
-                    segment, turnIndex + 1, nextOutputProgress, nextQueues, accounting, List.of());
-            return;
+        if (closedLiveBoundary || peekedSteeringCount > 0 || peekedFollowUpCount > 0) {
+            segment.handle.deferPendingCommandAck(
+                    preCommitRevision, peekedSteeringCount, peekedFollowUpCount, closedLiveBoundary);
         }
-
-        if (contract != null
-                && (segment.validatedStructuredValue == null
-                        || (segment.validatedStructuredJson == null
-                                && !(segment.validatedStructuredValue instanceof JsonObject)))) {
-            throw JaException.outputValidationFailed(
-                    "Structured output contract '"
-                            + contract.id()
-                            + "' was not satisfied before run completion");
-        }
-
-        // Terminal outcome is already known here; commit FinishRun atomically without an
-        // intermediate AdvancePhase(FINALIZE_RUN) crash window.
-        handleFinalizeRun(segment);
     }
 
     /**
      * Phase 6: settles final accounting, commits {@link RunCommit.FinishRun} releasing the session
-     * write slot, emits terminal events, releases per-run admission resources, and completes handle.
+     * write slot, and defers cursor-bearing completion until reconciliation can no longer steal it.
      */
     private void handleFinalizeRun(SegmentState segment) {
         RunState targetState = resolveTerminalState(segment);
@@ -1642,8 +2021,21 @@ public final class RunEngine {
                 terminalJson,
                 List.of(terminalDraft)));
 
-        segment.handle.complete(result);
-        deps.admissionController().releaseRun(segment.runKey);
+        segment.handle.transitionState(targetState);
+        Runnable completion = () -> {
+            try {
+                deps.admissionController().releaseRun(segment.runKey);
+                segment.handle.complete(result);
+            } finally {
+                segment.handle.clearTerminalPublicationPending();
+            }
+        };
+        if (segment.executionSegment == null) {
+            completion.run();
+        } else {
+            segment.handle.markTerminalPublicationPending();
+            segment.executionSegment.afterExit(completion);
+        }
         segment.finished = true;
     }
 
@@ -1671,23 +2063,19 @@ public final class RunEngine {
         }
     }
 
-    /** Drains pending steering (or outer follow-up) messages into the current turn planning list. */
+    /** Selects persisted checkpoint messages without consuming any live session queue a second time. */
     private void preparePendingTurnMessages(SegmentState segment) {
         if (!segment.pendingTurnMessages.isEmpty()) {
             return;
         }
         PendingQueues queues = segment.checkpoint.queues();
-        List<UserMessage> steering = new ArrayList<>(queues.steering());
-        steering.addAll(segment.handle.drainSteering(deps.steeringMode()));
-        PendingMessageQueue.validate(
-                deps.pendingQueuePolicy(), steering, "Merged steering queue");
-        if (!steering.isEmpty()) {
-            segment.pendingTurnMessages = steering;
+        if (!queues.steering().isEmpty()) {
+            segment.pendingTurnMessages = queues.steering();
             segment.consumingFollowUp = false;
             return;
         }
         if (!queues.followUp().isEmpty()) {
-            segment.pendingTurnMessages = new ArrayList<>(queues.followUp());
+            segment.pendingTurnMessages = queues.followUp();
             segment.consumingFollowUp = true;
         }
     }
@@ -1819,6 +2207,8 @@ public final class RunEngine {
         Instant deadlineInstant = effectiveDeadlineInstant(segment);
         AtomicBoolean deadlineExceeded = new AtomicBoolean(false);
         CompactionOutcome outcome;
+        segment.budgetTracker.attachOwnershipGuard(
+                () -> verifySegmentOwnershipOrConflict(segment, "compaction"));
         try (CancellationTokenSource compactionCancel = new CancellationTokenSource();
                 AutoCloseable link = linkCancellation(segment.cancelToken, compactionCancel);
                 AutoCloseable deadlineTimer = scheduleBudgetDeadlineTimer(
@@ -1834,6 +2224,16 @@ public final class RunEngine {
                     deadlineInstant,
                     ttftTimeout,
                     compactionCancel);
+        } catch (SessionConflictException conflict) {
+            RunAccounting partial = segment.budgetTracker.snapshot(segment.currentActiveDuration());
+            RunAccounting persisted = segment.checkpoint.accounting();
+            if (segment.executionSegment != null
+                    && (partial.modelCalls() > persisted.modelCalls()
+                            || partial.consumedUsage().totalTokens() > persisted.consumedUsage().totalTokens()
+                            || (partial.unknownUsagePresent() && !persisted.unknownUsagePresent()))) {
+                segment.executionSegment.recordSettledAccounting(partial);
+            }
+            throw conflict;
         } catch (JaException error) {
             if (deadlineExceeded.get()) {
                 throw JaException.of(
@@ -1856,6 +2256,8 @@ public final class RunEngine {
                         error);
             }
             throw JaException.internalError("Failed to manage compaction lifecycle", error);
+        } finally {
+            segment.budgetTracker.attachOwnershipGuard(null);
         }
         // Only record summary usage when the strategy did not already reserve/settle against the tracker
         // (legacy 7-arg CompactionStrategy implementations), avoiding double-charging ModelSummaryGenerator.
@@ -2003,8 +2405,8 @@ public final class RunEngine {
     }
 
     /**
-     * Adapts the planned request for the selected candidate model, structured-output strategy, and
-     * remaining run deadline so provider retry policies honor the active run time budget.
+     * Adapts the planned request for the selected candidate and captures its exact output strategy
+     * before streaming, so later provider changes cannot reinterpret the response.
      */
     private CompletionRequest buildOutboundRequest(
             SegmentState segment,
@@ -2015,6 +2417,7 @@ public final class RunEngine {
         CompletionRequest base = planned.request().model().equals(candidate)
                 ? planned.request()
                 : CompletionRequest.Builder.from(planned.request()).model(candidate).build();
+        segment.plannedOutputStrategy = null;
         if (contract != null) {
             OutputContract<?> effectiveContract = segment.nativeFallbackUsed
                     ? contract.withStrategy(OutputStrategyMode.TOOL_FALLBACK)
@@ -2023,7 +2426,12 @@ public final class RunEngine {
                     segment.checkpoint.output().correctionAttempts(),
                     false,
                     segment.pendingOutputViolations);
-            base = deps.structuredOutputCoordinator().prepare(base, effectiveContract, attempt, candidateCaps);
+            StructuredOutputStrategy strategy = deps.structuredOutputCoordinator()
+                    .selectStrategy(effectiveContract, candidateCaps, !base.tools().isEmpty());
+            segment.plannedOutputStrategy = strategy.mode();
+            base = strategy instanceof ToolFallbackStrategy fallback
+                    ? fallback.prepare(base, effectiveContract, attempt, candidateCaps)
+                    : strategy.prepare(base, effectiveContract, attempt);
         }
         Instant deadlineInstant = effectiveDeadlineInstant(segment);
         if (deadlineInstant != null) {
@@ -2094,6 +2502,14 @@ public final class RunEngine {
             }
             segment.handle.emit(new AgentEvent.MessageDelta(segment.runKey, attemptId, event));
         };
+        if (segment.lease.isFenceLost()
+                || segment.lease.currentFence().isExpiredAt(deps.clock().instant())) {
+            markLeaseExpiredAndAbort(segment, "Execution fence lost or expired");
+            throw new SessionConflictException(
+                    segment.runKey.sessionId(),
+                    "Execution fence lost or expired before provider invocation for run "
+                            + segment.runKey.runId());
+        }
         EventStream<AssistantMessageEvent, AssistantMessage> stream =
                 provider.stream(request, attemptCancellation, sink);
         try {
@@ -2224,8 +2640,8 @@ public final class RunEngine {
     }
 
     /**
-     * Atomically commits pending user entries plus the assistant response, closing truncated,
-     * aborted, or errored tool calls without executing them.
+     * Atomically commits the response and pins strategy/correction policy so recovery does not
+     * reinterpret a valid response using mutable runtime capabilities or contract configuration.
      */
     private ModelResponseCommit commitSuccessfulModelResponse(
             SegmentState segment,
@@ -2238,10 +2654,18 @@ public final class RunEngine {
         toAppend.add(assistant);
 
         OutputContract<?> contract = segment.handle.outputContract();
+        OutputStrategyMode effectiveStrategy = contract == null
+                ? null
+                : segment.plannedOutputStrategy != null
+                        ? segment.plannedOutputStrategy
+                        : selectEffectiveOutputStrategy(segment, candidate, contract);
+        if (effectiveStrategy != null) {
+            segment.selectedOutputStrategy = effectiveStrategy;
+        }
         boolean syntheticOutputOnly = contract != null
                 && assistant.hasToolCalls()
                 && allSyntheticStructuredOutputCalls(assistant)
-                && isToolFallbackStrategyActive(segment, candidate, contract);
+                && effectiveStrategy == OutputStrategyMode.TOOL_FALLBACK;
         boolean unexecutedToolCalls = !syntheticOutputOnly
                 && assistant.hasToolCalls()
                 && (assistant.stopReason() == StopReason.LENGTH
@@ -2313,6 +2737,16 @@ public final class RunEngine {
                 segment.checkpoint.turn().overflowRecoveryAttempts(),
                 executableTools,
                 false);
+        OutputProgress currentOutput = segment.checkpoint.output();
+        Integer maxCorrectionAttempts = currentOutput.maxCorrectionAttempts() != null
+                ? currentOutput.maxCorrectionAttempts()
+                : contract == null ? null : contract.maxCorrectionAttempts();
+        OutputProgress committedOutput = new OutputProgress(
+                currentOutput.contractId(),
+                currentOutput.contractFingerprint(),
+                currentOutput.correctionAttempts(),
+                effectiveStrategy,
+                maxCorrectionAttempts);
         RunCheckpoint nextCheckpoint = new RunCheckpoint(
                 segment.runKey,
                 segment.run.revision() + 1L,
@@ -2324,7 +2758,7 @@ public final class RunEngine {
                 segment.checkpoint.profile(),
                 updatedTurn,
                 accounting,
-                segment.checkpoint.output(),
+                committedOutput,
                 remainingQueues);
         List<JournalEventDraft> responseEvents = new ArrayList<>();
         responseEvents.add(milestoneDraft(
@@ -2480,7 +2914,14 @@ public final class RunEngine {
         return updated;
     }
 
-    /** Transitions a prepared intent through {@code RUNNING} to {@code SUCCEEDED} durably. */
+    /**
+     * Transitions direct suspension resolutions through {@code PREPARED -> RUNNING} with
+     * {@code chargeToolBudget = false}.
+     *
+     * <p>{@code ask_user} and {@code wait_subtasks} do not dispatch external tools, so their
+     * durable transition preserves the strict {@link ToolIntentState} fence without charging the
+     * run's {@code maxToolCalls} budget.
+     */
     private ToolIntent persistDirectResolution(
             SegmentState segment, ToolIntent intent, ToolResult result, Instant now) {
         if (intent.state() == ToolIntentState.PREPARED) {
@@ -2493,7 +2934,8 @@ public final class RunEngine {
                         intent.batchId(),
                         intent.callIndex(),
                         intent.attempt() + 1,
-                        List.of()));
+                        List.of(),
+                        false));
             }
             intent = copyIntent(intent, ToolIntentState.RUNNING, intent.attempt() + 1, null, now);
         }
@@ -2583,7 +3025,10 @@ public final class RunEngine {
         }
     }
 
-    /** Builds a synchronized lifecycle listener serializing parallel tool intent commits. */
+    /**
+     * Builds a synchronized lifecycle listener that checks the budget immediately before
+     * {@code RUNNING} persistence.
+     */
     private ToolBatchExecutor.IntentLifecycleListener durableIntentListener(
             SegmentState segment,
             Map<Integer, ToolIntent> originalIntents,
@@ -2604,6 +3049,13 @@ public final class RunEngine {
                         if (original != null) {
                             RunTransitionRules.verifyToolStartAllowed(segment.run, original);
                         }
+                        Optional<Duration> remainingDeadline = segment.budgetTracker
+                                .remainingBudgetDuration(segment.currentActiveDuration());
+                        if (remainingDeadline.isPresent()
+                                && (remainingDeadline.get().isZero()
+                                        || remainingDeadline.get().isNegative())) {
+                            throw JaException.budgetExceeded("Run deadline exceeded before tool dispatch");
+                        }
                         segment.commit(new RunCommit.RecordToolIntentRunning(
                                 segment.runKey,
                                 segment.run.revision(),
@@ -2621,7 +3073,8 @@ public final class RunEngine {
                                     + runningIntent.toolName() + "'",
                             error);
                 } catch (JaException error) {
-                    if (error.errorCode() == JaErrorCode.CANCELLED) {
+                    if (error.errorCode() == JaErrorCode.CANCELLED
+                            || error.errorCode() == JaErrorCode.BUDGET_EXCEEDED) {
                         throw error;
                     }
                     throw new ToolBatchExecutor.IntentPersistenceException(
@@ -2718,21 +3171,21 @@ public final class RunEngine {
         }
     }
 
-    /** Validates structured output or prepares a bounded correction request. */
+    /**
+     * Validates structured output or prepares a bounded correction request using checkpointed
+     * strategy and correction policy when available, preserving the original turn's decisions.
+     */
     private OutputCheckOutcome evaluateStructuredOutput(
             SegmentState segment, AssistantMessage assistant, OutputContract<?> contract) {
-        OutputContract<?> effectiveContract = segment.nativeFallbackUsed
-                ? contract.withStrategy(OutputStrategyMode.TOOL_FALLBACK)
-                : contract;
-        ModelRef model = segment.checkpoint.turn().model() != null
-                ? segment.checkpoint.turn().model()
-                : segment.checkpoint.profile().defaultModel();
-        ModelProvider provider = deps.providerRegistry().resolve(model);
-        ModelCapabilities caps = provider.capabilities(model).intersect(model.capabilities());
-        boolean hasBusinessTools = hasVisibleBusinessTools(segment);
-        StructuredOutputStrategy strategy = deps.structuredOutputCoordinator()
-                .selectStrategy(effectiveContract, caps, hasBusinessTools);
-        segment.selectedOutputStrategy = strategy.mode();
+        OutputStrategyMode effectiveStrategy = selectEffectiveOutputStrategy(
+                segment,
+                segment.checkpoint.turn().model() != null
+                        ? segment.checkpoint.turn().model()
+                        : segment.checkpoint.profile().defaultModel(),
+                contract);
+        OutputContract<?> effectiveContract = contract.withStrategy(effectiveStrategy);
+        StructuredOutputStrategy strategy = deps.structuredOutputCoordinator().strategyForMode(effectiveStrategy);
+        segment.selectedOutputStrategy = effectiveStrategy;
         OutputCandidate candidate = strategy.extract(assistant, effectiveContract);
         if (candidate instanceof OutputCandidate.BusinessTools) {
             return new OutputCheckOutcome(null, segment.checkpoint.output(), null, null);
@@ -2746,7 +3199,10 @@ public final class RunEngine {
         }
         List<OutputViolation> violations = ((ValidationOutcome.Invalid<?>) outcome).violations();
         int used = segment.checkpoint.output().correctionAttempts();
-        if (used < contract.maxCorrectionAttempts()) {
+        int maxAttempts = segment.checkpoint.output().maxCorrectionAttempts() != null
+                ? segment.checkpoint.output().maxCorrectionAttempts()
+                : contract.maxCorrectionAttempts();
+        if (used < maxAttempts) {
             int nextAttempt = used + 1;
             String prompt = deps.structuredOutputCoordinator().formatCorrectionPrompt(violations);
             segment.pendingOutputViolations = violations;
@@ -2756,7 +3212,7 @@ public final class RunEngine {
                     segment.runKey,
                     segment.checkpoint.turnIndex(),
                     nextAttempt,
-                    contract.maxCorrectionAttempts(),
+                    maxAttempts,
                     contract.id(),
                     "Output failed contract validation; requesting correction");
             JsonObject.Builder payload = JsonObject.builder()
@@ -2771,7 +3227,7 @@ public final class RunEngine {
             JournalEventDraft correctionDraft = milestoneDraft(
                     AgentEvent.eventType(event), null, payload.build());
             OutputProgress updatedProgress = new OutputProgress(
-                    contract.id(), contract.fingerprint(), nextAttempt);
+                    contract.id(), contract.fingerprint(), nextAttempt, effectiveStrategy, maxAttempts);
             return new OutputCheckOutcome(
                     UserMessage.text(prompt), updatedProgress, event, correctionDraft);
         }
@@ -2780,9 +3236,8 @@ public final class RunEngine {
     }
 
     /**
-     * Advances checkpoint state to a fresh turn at {@link ExecutionPhase#PREPARE_TURN} and resets
-     * all turn-scoped artifacts (including validated structured output) so stale values can never
-     * survive middleware continuation, steering, or follow-up turns.
+     * Advances checkpoint state to a fresh turn, preserving run-level correction policy while
+     * clearing the prior turn's effective and planned strategies before the next outbound request.
      */
     private CommitResult advanceToNextTurn(
             SegmentState segment,
@@ -2791,6 +3246,12 @@ public final class RunEngine {
             PendingQueues nextQueues,
             RunAccounting accounting,
             List<JournalEventDraft> events) {
+        OutputProgress nextTurnOutput = new OutputProgress(
+                outputProgress.contractId(),
+                outputProgress.contractFingerprint(),
+                outputProgress.correctionAttempts(),
+                null,
+                outputProgress.maxCorrectionAttempts());
         RunCheckpoint nextCheckpoint = new RunCheckpoint(
                 segment.runKey,
                 segment.run.revision() + 1L,
@@ -2802,7 +3263,7 @@ public final class RunEngine {
                 segment.checkpoint.profile(),
                 TurnSnapshot.initial(nextTurnIndex),
                 accounting,
-                outputProgress,
+                nextTurnOutput,
                 nextQueues);
         CommitResult committed = segment.commit(new RunCommit.AdvancePhase(
                 segment.runKey,
@@ -2822,6 +3283,7 @@ public final class RunEngine {
         segment.returnDirectRequested = false;
         segment.validatedStructuredValue = null;
         segment.validatedStructuredJson = null;
+        segment.plannedOutputStrategy = null;
         segment.selectedOutputStrategy = null;
         return committed;
     }
@@ -3058,6 +3520,9 @@ public final class RunEngine {
         try {
             handleFinalizeRun(segment);
         } catch (SessionConflictException conflict) {
+            if (segment.executionSegment != null) {
+                segment.executionSegment.requestLeaseReacquireAfterExit();
+            }
             LOGGER.warn(
                     "Unable to finalize run {} due to conflict: {}",
                     segment.runKey.runId(),
@@ -3322,34 +3787,42 @@ public final class RunEngine {
         return true;
     }
 
-    /**
-     * Checks whether synthetic structured-output tool handling is actually enabled for this model
-     * route, preventing a {@code NATIVE_JSON_SCHEMA} run from bypassing validation on stray tool
-     * calls named {@code ja_structured_output}.
-     */
-    private boolean isToolFallbackStrategyActive(
+    /** Reuses the persisted effective mode; legacy checkpoints still select from runtime inputs. */
+    private OutputStrategyMode selectEffectiveOutputStrategy(
             SegmentState segment, ModelRef model, OutputContract<?> contract) {
-        OutputContract<?> effectiveContract = segment.nativeFallbackUsed
-                ? contract.withStrategy(OutputStrategyMode.TOOL_FALLBACK)
-                : contract;
+        OutputStrategyMode checkpointed = segment.checkpoint.output().effectiveStrategy();
+        if (checkpointed != null) {
+            return checkpointed;
+        }
+        if (segment.nativeFallbackUsed) {
+            return OutputStrategyMode.TOOL_FALLBACK;
+        }
         ModelProvider provider = deps.providerRegistry().resolve(model);
         ModelCapabilities caps = provider.capabilities(model).intersect(model.capabilities());
-        boolean hasBusinessTools = hasVisibleBusinessTools(segment);
         return deps.structuredOutputCoordinator()
-                .selectStrategy(effectiveContract, caps, hasBusinessTools)
-                .mode() == OutputStrategyMode.TOOL_FALLBACK;
+                .selectStrategy(contract, caps, hasVisibleBusinessTools(segment))
+                .mode();
+    }
+
+    /** Checks whether synthetic structured-output tool handling is active for this response. */
+    private boolean isToolFallbackStrategyActive(
+            SegmentState segment, ModelRef model, OutputContract<?> contract) {
+        return selectEffectiveOutputStrategy(segment, model, contract) == OutputStrategyMode.TOOL_FALLBACK;
     }
 
     /**
      * Checks whether any business tool is visible to the model for this turn.
      *
-     * <p>Reuses the planned request's filtered {@code executableTools} when present so strategy
-     * selection matches the outbound request; falls back to filtering the turn catalog through the
-     * frozen profile when recovering directly into {@code FINALIZE_TURN}.
+     * <p>Uses the planned request or frozen checkpoint tool set before consulting the live catalog,
+     * so recovery preserves the visibility decision made when the request was dispatched.
      */
     private boolean hasVisibleBusinessTools(SegmentState segment) {
         if (segment.currentPlannedRequest != null) {
             return !segment.currentPlannedRequest.executableTools().isEmpty();
+        }
+        Set<String> checkpointTools = segment.checkpoint.turn().executableTools();
+        if (checkpointTools != null) {
+            return !checkpointTools.isEmpty();
         }
         RunProfileSnapshot profile = segment.checkpoint.profile();
         for (AgentTool tool : ensureTurnCatalog(segment).toolCatalog().tools()) {
@@ -3899,6 +4372,7 @@ public final class RunEngine {
         private final RunHandle handle;
         private final RunKey runKey;
         private final SegmentLease lease;
+        private final ExecutionSegment executionSegment;
         private final CancellationTokenSource cancelToken;
         private final BudgetTracker budgetTracker;
         private final LoopGuardEngine loopGuard;
@@ -3922,6 +4396,7 @@ public final class RunEngine {
         private Usage lastTurnUsage = Usage.ZERO;
         private boolean returnDirectRequested;
         private boolean nativeFallbackUsed;
+        private OutputStrategyMode plannedOutputStrategy;
         private OutputStrategyMode selectedOutputStrategy;
         private List<OutputViolation> pendingOutputViolations = List.of();
         private Object validatedStructuredValue;
@@ -3941,13 +4416,15 @@ public final class RunEngine {
                 BudgetTracker budgetTracker,
                 LoopGuardEngine loopGuard,
                 long segmentStartNanos,
-                Duration priorActiveDuration) {
+                Duration priorActiveDuration,
+                ExecutionSegment executionSegment) {
             this.handle = handle;
             this.runKey = runKey;
             this.session = session;
             this.run = run;
             this.checkpoint = checkpoint;
             this.lease = lease;
+            this.executionSegment = executionSegment;
             this.cancelToken = cancelToken;
             this.budgetTracker = budgetTracker;
             this.loopGuard = loopGuard;
@@ -4000,6 +4477,9 @@ public final class RunEngine {
                 run = result.run();
                 if (result.checkpoint() != null) {
                     checkpoint = result.checkpoint();
+                }
+                if (executionSegment != null) {
+                    executionSegment.markDurableProgressCommitted();
                 }
             }
             if (!result.appendedEvents().isEmpty()) {

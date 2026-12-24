@@ -6,10 +6,15 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.kongweiguang.ja.agent.workspace.file.FileInfo;
 import io.github.kongweiguang.ja.agent.workspace.local.LocalPathPolicy;
+import io.github.kongweiguang.ja.ai.error.JaErrorCode;
+import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.List;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
@@ -24,6 +29,16 @@ class LocalPathPolicyTest {
     @TempDir
     Path tempDir;
 
+    /** Keeps whitespace and newline characters in valid logical paths while rejecting empty and NUL paths. */
+    @Test
+    void fileInfoPreservesLosslessLogicalPaths() {
+        assertEquals("   ", new FileInfo("   ", false, 0L, Instant.EPOCH).path());
+        assertEquals(".\n", new FileInfo(".\n", false, 0L, Instant.EPOCH).path());
+        assertThrows(IllegalArgumentException.class, () -> new FileInfo("", false, 0L, Instant.EPOCH));
+        assertThrows(IllegalArgumentException.class, () -> new FileInfo("a\0b", false, 0L, Instant.EPOCH));
+    }
+
+    /** Verifies valid relative paths round-trip while whitespace-only paths follow host filesystem rules. */
     @Test
     void sandboxedResolvesValidRelativePathsAndRoundTrips() throws IOException {
         Path root = Files.createDirectories(tempDir.resolve("sandbox"));
@@ -31,7 +46,13 @@ class LocalPathPolicyTest {
 
         assertEquals(root.toRealPath(), policy.resolve(""));
         assertEquals(root.toRealPath(), policy.resolve("."));
-        assertEquals(root.toRealPath(), policy.resolve("   "));
+        try {
+            assertNotEquals(root.toRealPath(), policy.resolve("   "));
+        } catch (InvalidPathException | WorkspaceException error) {
+            if (File.separatorChar == '/') {
+                throw error;
+            }
+        }
 
         Path nested = policy.resolve("./src/main/App.java");
         assertEquals(root.toRealPath().resolve("src").resolve("main").resolve("App.java"), nested);
@@ -39,6 +60,54 @@ class LocalPathPolicyTest {
 
         Path backslash = policy.resolve("docs\\guide.md");
         assertEquals("docs/guide.md", policy.toLogicalPath(backslash));
+    }
+
+    /** Keeps a trailing newline path segment distinct from the workspace root when supported. */
+    @Test
+    void resolvesTrailingNewlinePathAsAChild() throws IOException {
+        Path root = Files.createDirectories(tempDir.resolve("sandbox-newline"));
+        LocalPathPolicy policy = LocalPathPolicy.sandboxed(root);
+
+        Path resolved;
+        try {
+            resolved = policy.resolve(".\n");
+        } catch (InvalidPathException | WorkspaceException error) {
+            if (File.separatorChar == '/') {
+                throw error;
+            }
+            Assumptions.assumeTrue(
+                    false,
+                    "Windows filename restrictions may reject a newline path segment: " + error.getMessage());
+            return;
+        }
+
+        assertNotEquals(policy.primaryRoot(), resolved);
+        if (File.separatorChar == '/') {
+            assertEquals(policy.primaryRoot().resolve(".\n"), resolved);
+        }
+    }
+
+    /** Verifies returned POSIX entry segments cannot alias another slash-separated logical path. */
+    @Test
+    void rejectsUnrepresentablePosixEntryNamesInPrimaryAndSecondaryRoots() throws IOException {
+        Assumptions.assumeTrue(File.separatorChar == '/', "Literal backslash filenames require POSIX");
+        Path primary = Files.createDirectories(tempDir.resolve("primary"));
+        Path secondary = Files.createDirectories(tempDir.resolve("secondary"));
+        LocalPathPolicy primaryPolicy = LocalPathPolicy.sandboxed(primary);
+        LocalPathPolicy rootedPolicy = LocalPathPolicy.rooted(List.of(primary, secondary));
+
+        for (String name : List.of("a\\b.txt", "a:b.txt")) {
+            assertThrows(WorkspaceException.class, () -> primaryPolicy.toLogicalPath(primary.resolve(name)));
+            assertThrows(WorkspaceException.class, () -> rootedPolicy.toLogicalPath(secondary.resolve(name)));
+        }
+
+        Path secondaryWithBackslash = Files.createDirectories(tempDir.resolve("secondary\\root"));
+        LocalPathPolicy rootedPolicyWithUnrepresentableRoot =
+                LocalPathPolicy.rooted(List.of(primary, secondaryWithBackslash));
+        WorkspaceException secondaryRootError = assertThrows(
+                WorkspaceException.class,
+                () -> rootedPolicyWithUnrepresentableRoot.toLogicalPath(secondaryWithBackslash.resolve("entry.txt")));
+        assertEquals(JaErrorCode.INVALID_ARGUMENT, secondaryRootError.errorCode());
     }
 
     @Test
@@ -67,6 +136,9 @@ class LocalPathPolicyTest {
             assertThrows(WorkspaceException.class, () -> policy.resolve(path),
                     () -> "Expected rejection for path: " + path);
         }
+
+        WorkspaceException trimmedNul = assertThrows(WorkspaceException.class, () -> policy.resolve(".\0"));
+        assertEquals(JaErrorCode.INVALID_ARGUMENT, trimmedNul.errorCode());
     }
 
     @Test

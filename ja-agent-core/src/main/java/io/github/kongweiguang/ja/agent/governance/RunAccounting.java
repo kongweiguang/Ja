@@ -55,6 +55,33 @@ public record RunAccounting(
     }
 
     /**
+     * Returns a copy whose tool-call count is at least {@code minimumToolCalls}.
+     *
+     * <p>Durable intent transitions can charge a tool before batch settlement; later aggregate
+     * commits therefore preserve that monotonic count even when their in-memory snapshot is stale.
+     *
+     * @param minimumToolCalls lower bound for the durable tool-call count
+     * @return accounting with the greater of the current count and the supplied lower bound
+     */
+    public RunAccounting withToolCallsAtLeast(int minimumToolCalls) {
+        if (minimumToolCalls < 0) {
+            throw JaException.invalidArgument("minimumToolCalls cannot be negative");
+        }
+        if (minimumToolCalls <= toolCalls) {
+            return this;
+        }
+        return new RunAccounting(
+                modelCalls,
+                minimumToolCalls,
+                consumedUsage,
+                reservedUsage,
+                unknownUsagePresent,
+                turnCount,
+                activeDuration,
+                estimatedCost);
+    }
+
+    /**
      * Returns a copy with updated settled invocation counts and consumed token usage.
      *
      * @param nextModelCalls updated settled model invocation count

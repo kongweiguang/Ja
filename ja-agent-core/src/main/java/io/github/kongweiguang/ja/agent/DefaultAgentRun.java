@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent;
 
+import io.github.kongweiguang.ja.agent.execution.PendingQueues;
 import io.github.kongweiguang.ja.agent.execution.internal.RunEngine;
 
 import io.github.kongweiguang.ja.agent.context.ContextManager;
@@ -15,11 +16,13 @@ import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
 import io.github.kongweiguang.ja.agent.delivery.LiveEventChannel;
 import io.github.kongweiguang.ja.agent.delivery.LiveRunEvent;
-import io.github.kongweiguang.ja.agent.internal.QueueDrainMode;
+import io.github.kongweiguang.ja.agent.run.QueueDrainMode;
 import io.github.kongweiguang.ja.agent.store.JournalEvent;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.tool.ToolCatalog;
+import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
+import io.github.kongweiguang.ja.agent.session.SessionConflictException;
 import io.github.kongweiguang.ja.ai.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.model.Usage;
 import io.github.kongweiguang.ja.ai.model.UserMessage;
@@ -30,6 +33,7 @@ import io.github.kongweiguang.ja.ai.stream.EventStream;
 import io.github.kongweiguang.ja.ai.stream.EventSubscriber;
 import io.github.kongweiguang.ja.ai.stream.SequencedEvent;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -37,11 +41,13 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -60,6 +66,57 @@ import org.slf4j.LoggerFactory;
 final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
     private static final Logger LOGGER = LoggerFactory.getLogger(DefaultAgentRun.class);
     private static final int MAX_DIAGNOSTIC_CHARS = 256;
+
+    /** Session-owned command boundary for run-scoped enqueueing and atomic queue selection. */
+    interface CommandPort {
+        /** Enqueues a steering message after validating that the target run is still accepting commands. */
+        void steer(String runId, UserMessage message);
+
+        /** Enqueues a follow-up message after validating that the target run is still accepting commands. */
+        void followUp(String runId, UserMessage message);
+
+        /** Selects pending messages and optionally closes the run's command boundary atomically. */
+        PendingQueues drain(
+                String runId,
+                QueueDrainMode steeringMode,
+                QueueDrainMode followUpMode,
+                boolean allowFollowUp,
+                boolean closeBoundaryIfEmpty);
+
+        /** Peeks pending messages without releasing queue capacity, optionally sealing an empty boundary. */
+        default PendingQueues peek(
+                String runId,
+                QueueDrainMode steeringMode,
+                QueueDrainMode followUpMode,
+                boolean allowFollowUp,
+                boolean closeBoundaryIfEmpty) {
+            return drain(runId, steeringMode, followUpMode, allowFollowUp, closeBoundaryIfEmpty);
+        }
+
+        /** Consumes previously peeked leading messages after durable turn persistence succeeds. */
+        default void confirmConsumed(String runId, int steeringCount, int followUpCount) {}
+
+        /** Reopens a closed command boundary when turn finalization fails without committing. */
+        default void reopenBoundary(String runId) {}
+
+        /** Records an unresolved ambiguous turn commit for revision-based reconciliation on next load. */
+        default void deferAck(
+                String runId,
+                long preCommitRevision,
+                int steeringCount,
+                int followUpCount,
+                boolean closedBoundary) {}
+
+        /** Reconciles any deferred ambiguous command acknowledgement against durable run revision. */
+        default void reconcileAck(String runId, long durableRevision, boolean terminal) {}
+    }
+
+    /** Serializes live sequence allocation and channel delivery for one run key. */
+    @FunctionalInterface
+    interface LiveEventPublisher {
+        /** Allocates the next live sequence and publishes {@code event} atomically per run key. */
+        void publish(RunKey runKey, Long journalCursor, AgentEvent event);
+    }
 
     private final RunKey runKey;
     private final DefaultEventStream<AgentEvent, AgentResult<T>> events;
@@ -82,18 +139,25 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
     private final Consumer<DefaultAgentRun<?>> terminalCallback;
     private final List<AgentMiddleware> middlewares;
     private final boolean restoredSnapshot;
+    private volatile CommandPort commandPort;
 
     private final AtomicReference<RunState> state;
     private final AtomicReference<AgentResult<T>> terminalResult = new AtomicReference<>();
+    private final AtomicBoolean terminalPublicationPending = new AtomicBoolean();
     private final AtomicReference<ExecutionFence> fence = new AtomicReference<>();
     private final AtomicBoolean shutdownRequested = new AtomicBoolean();
     private final AtomicBoolean pendingCancelWhileParking = new AtomicBoolean();
     private final AtomicBoolean observationFailed = new AtomicBoolean();
-    private final AtomicLong liveSequence = new AtomicLong();
+    private final AtomicBoolean terminalOutcomeClaimed = new AtomicBoolean();
+    private final AtomicLong fallbackLiveSequence = new AtomicLong();
+    private volatile LongSupplier liveSequenceSupplier = fallbackLiveSequence::incrementAndGet;
+    private volatile Runnable liveSequenceTerminalReleaser;
+    private volatile LiveEventPublisher liveEnvelopePublisher;
     private final Object publishLock = new Object();
     private final Map<String, Long> pendingCommittedCursors = new HashMap<>();
     private final Object observerLock = new Object();
     private final List<ObservedSubscription> observedSubscriptions = new ArrayList<>();
+    private final List<ObservedSubscription> detachedSubscriptions = new ArrayList<>();
     private boolean observersRegistered;
     private boolean observersClosed;
 
@@ -335,6 +399,7 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
                 null,
                 null,
                 List.of());
+        handle.terminalOutcomeClaimed.set(true);
         handle.terminalResult.set(resolvedResult);
         AgentEvent terminalEvent = terminalEventFor(stored.key(), resolvedResult);
         handle.events.complete(terminalEvent, resolvedResult);
@@ -441,14 +506,15 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
                 }
             }
             if (closeNow) {
-                subscription.close();
+                subscription.detachHandleOnly();
+                subscription.closeDelegateAfterShutdown(System.nanoTime());
             }
         }
     }
 
     /**
      * Detaches local observers during runtime shutdown without cancelling durable suspended state,
-     * allowing another runtime instance to resume the run cleanly.
+     * deferring {@link AutoCloseable} delegate cleanup until after unresolved handles settle.
      */
     void detachForShutdown() {
         shutdownRequested.set(true);
@@ -459,10 +525,29 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
             }
             observersClosed = true;
             subscriptions = new ArrayList<>(observedSubscriptions);
+            detachedSubscriptions.addAll(subscriptions);
             observedSubscriptions.clear();
         }
         for (ObservedSubscription subscription : subscriptions) {
-            subscription.close();
+            subscription.detachHandleOnly();
+        }
+    }
+
+    /**
+     * Closes detached {@link AutoCloseable} middleware observer resources after shutdown has
+     * settled unresolved handles, bounding any blocking {@code close()} by {@code deadlineNanos}.
+     */
+    void closeDetachedObservers(long deadlineNanos) {
+        List<ObservedSubscription> subscriptions;
+        synchronized (observerLock) {
+            if (detachedSubscriptions.isEmpty()) {
+                return;
+            }
+            subscriptions = new ArrayList<>(detachedSubscriptions);
+            detachedSubscriptions.clear();
+        }
+        for (ObservedSubscription subscription : subscriptions) {
+            subscription.closeDelegateAfterShutdown(deadlineNanos);
         }
     }
 
@@ -506,6 +591,24 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
         return terminalResult.get();
     }
 
+    /** Marks this handle while its segment owner still owes terminal publication. */
+    @Override
+    public void markTerminalPublicationPending() {
+        terminalPublicationPending.set(true);
+    }
+
+    /** Clears the segment owner's terminal publication marker after its completion callback runs. */
+    @Override
+    public void clearTerminalPublicationPending() {
+        terminalPublicationPending.set(false);
+    }
+
+    /** Returns whether a deferred owner callback still owns terminal handle completion. */
+    @Override
+    public boolean isTerminalPublicationPending() {
+        return terminalPublicationPending.get();
+    }
+
     /** Returns {@code true} when local observation ended exceptionally without a durable terminal state. */
     boolean isObservationFailed() {
         return observationFailed.get();
@@ -533,6 +636,60 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
         return state.get();
     }
 
+    /**
+     * Enqueues steering for the next turn while this run still owns its command-consumption window.
+     *
+     * @param message user message to insert between tool turns
+     */
+    @Override
+    public void steer(UserMessage message) {
+        commandPort().steer(runId(), Objects.requireNonNull(message, "message"));
+    }
+
+    /**
+     * Enqueues a follow-up for the next natural turn while this run still owns its command window.
+     *
+     * @param message user message to append after steering is exhausted
+     */
+    @Override
+    public void followUp(UserMessage message) {
+        commandPort().followUp(runId(), Objects.requireNonNull(message, "message"));
+    }
+
+    /** Attaches the owning session's lock-protected command operations to this handle. */
+    void commandPort(CommandPort port) {
+        commandPort = Objects.requireNonNull(port, "port");
+    }
+
+    boolean isRestoredSnapshot() { return restoredSnapshot; }
+
+    /** Wires the runtime-epoch monotonic sequence supplier and durable-terminal releaser. */
+    void liveSequenceHooks(LongSupplier sequenceSupplier, Runnable terminalReleaser) {
+        liveSequenceHooks(sequenceSupplier, terminalReleaser, null);
+    }
+
+    /** Wires live sequence allocation, terminal release, and optional serialized envelope publishing. */
+    void liveSequenceHooks(
+            LongSupplier sequenceSupplier,
+            Runnable terminalReleaser,
+            LiveEventPublisher envelopePublisher) {
+        this.liveSequenceSupplier = sequenceSupplier == null
+                ? fallbackLiveSequence::incrementAndGet
+                : sequenceSupplier;
+        this.liveSequenceTerminalReleaser = terminalReleaser;
+        this.liveEnvelopePublisher = envelopePublisher;
+    }
+
+    /** Returns the required session command port or rejects detached handle commands. */
+    private CommandPort commandPort() {
+        CommandPort port = commandPort;
+        if (port == null) {
+            throw new SessionConflictException(
+                    runKey.sessionId(), "Run '" + runId() + "' is not attached to an active session");
+        }
+        return port;
+    }
+
     /** Returns the replayable run event stream and terminal result stage. */
     @Override
     public EventStream<AgentEvent, AgentResult<T>> events() {
@@ -540,29 +697,64 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
     }
 
     /**
-     * Requests cooperative cancellation and notifies the session coordinator when the run has no
-     * actively executing segment ({@code ACCEPTED} or {@code SUSPENDED}).
+     * Persists the cancellation request before signalling local listeners so execution cannot
+     * commit an unknown outcome ahead of the durable user intent.
      *
-     * <p>Runs in {@code OUTCOME_UNKNOWN} reject {@code abort} because an operator must explicitly
-     * resolve the ambiguous side effect through {@code resolveUnknownOutcome(TERMINATE_RUN)}.
+     * <p>A restored handle does not signal its detached token when durable recovery reports an
+     * ambiguous outcome.
      */
     @Override
     public void abort(String reason) {
+        RunState initial = state.get();
+        if (initial.isTerminal()) {
+            return;
+        }
+        if (initial == RunState.OUTCOME_UNKNOWN) {
+            throw JaException.runOutcomeUnknown(
+                    "Cannot abort a run in OUTCOME_UNKNOWN; resolve it via "
+                            + "resolveUnknownOutcome(TERMINATE_RUN)");
+        }
         String effectiveReason = normalizeReason(reason);
-        RunState previous;
+        boolean durableCallbackSucceeded = abortCallback == null;
+        try {
+            if (abortCallback != null) {
+                abortCallback.accept(this, effectiveReason);
+                durableCallbackSucceeded = true;
+            }
+        } catch (JaException error) {
+            if (error.errorCode() == JaErrorCode.RUN_OUTCOME_UNKNOWN
+                    && !restoredSnapshot
+                    && state.get() == RunState.OUTCOME_UNKNOWN) {
+                LOGGER.debug(
+                        "Run {} entered OUTCOME_UNKNOWN while abort was being persisted",
+                        runKey.runId());
+            } else {
+                throw error;
+            }
+        }
+        if (!durableCallbackSucceeded) {
+            return;
+        }
         while (true) {
             RunState current = state.get();
-            if (current.isTerminal()) {
+            if (current == RunState.OUTCOME_UNKNOWN) {
                 return;
             }
-            if (current == RunState.OUTCOME_UNKNOWN) {
-                throw JaException.runOutcomeUnknown(
-                        "Cannot abort a run in OUTCOME_UNKNOWN; resolve it via "
-                                + "resolveUnknownOutcome(TERMINATE_RUN)");
+            if (current.isTerminal()) {
+                if (current == RunState.CANCELLED) {
+                    cancellation.cancel(effectiveReason);
+                }
+                return;
             }
-            previous = current;
             if (current == RunState.CANCEL_REQUESTED) {
                 break;
+            }
+            if (current == RunState.SUSPENDED) {
+                if (state.compareAndSet(current, RunState.CANCEL_REQUESTED)) {
+                    pendingCancelWhileParking.set(true);
+                    break;
+                }
+                continue;
             }
             if (!current.canTransitionTo(RunState.CANCEL_REQUESTED)) {
                 break;
@@ -571,10 +763,8 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
                 break;
             }
         }
-        cancellation.cancel(effectiveReason);
-        if (abortCallback != null
-                && (restoredSnapshot || previous == RunState.SUSPENDED || previous == RunState.ACCEPTED)) {
-            abortCallback.accept(this, effectiveReason);
+        if (state.get() != RunState.OUTCOME_UNKNOWN) {
+            cancellation.cancel(effectiveReason);
         }
     }
 
@@ -676,7 +866,7 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
     void emitWithJournalCursor(AgentEvent event, Long explicitJournalCursor) {
         Objects.requireNonNull(event, "event");
         synchronized (publishLock) {
-            if (!events.emit(event)) {
+            if (terminalOutcomeClaimed.get() || !events.emit(event)) {
                 return;
             }
             publishToLiveChannel(event, explicitJournalCursor);
@@ -713,10 +903,25 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
         }
         @SuppressWarnings("unchecked")
         AgentResult<T> typedResult = (AgentResult<T>) result;
-        if (observationFailed.get() || !terminalResult.compareAndSet(null, typedResult)) {
+        if (!terminalOutcomeClaimed.compareAndSet(false, true)) {
             return false;
         }
+        terminalResult.set(typedResult);
         forceTerminalState(typedResult.state());
+        AgentEvent terminalEvent = terminalEventFor(runKey, typedResult);
+        if (publishLive) {
+            synchronized (publishLock) {
+                publishToLiveChannel(terminalEvent, null);
+                Runnable releaser = liveSequenceTerminalReleaser;
+                if (releaser != null) {
+                    try {
+                        releaser.run();
+                    } catch (RuntimeException error) {
+                        logFailure("live sequence release", error);
+                    }
+                }
+            }
+        }
         if (terminalCallback != null) {
             try {
                 terminalCallback.accept(this);
@@ -724,12 +929,8 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
                 logFailure("terminal callback", error);
             }
         }
-        AgentEvent terminalEvent = terminalEventFor(runKey, typedResult);
         synchronized (publishLock) {
             events.complete(terminalEvent, typedResult);
-            if (publishLive) {
-                publishToLiveChannel(terminalEvent, null);
-            }
         }
         return true;
     }
@@ -739,11 +940,22 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
      * fabricating a terminal {@code FAILED} or {@code CANCELLED} {@link AgentResult}.
      */
     void failObservation(Throwable error) {
+        failObservationInternal(error, true);
+    }
+
+    /** Ends local observation after the owning session already detached this handle under its lock. */
+    void failObservationDetached(Throwable error) {
+        failObservationInternal(error, false);
+    }
+
+    /** Completes observation failure, optionally skipping re-entrant session teardown callbacks. */
+    private void failObservationInternal(Throwable error, boolean invokeTerminalCallback) {
         Objects.requireNonNull(error, "error");
-        if (terminalResult.get() != null || !observationFailed.compareAndSet(false, true)) {
+        if (!terminalOutcomeClaimed.compareAndSet(false, true)) {
             return;
         }
-        if (terminalCallback != null) {
+        observationFailed.set(true);
+        if (invokeTerminalCallback && terminalCallback != null) {
             try {
                 terminalCallback.accept(this);
             } catch (RuntimeException callbackError) {
@@ -767,6 +979,86 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
     public List<UserMessage> drainFollowUp(QueueDrainMode mode) {
         Objects.requireNonNull(mode, "mode");
         return followUpDrainer.apply(mode);
+    }
+
+    /**
+     * Atomically selects this run's next pending messages and closes its command boundary when empty.
+     *
+     * @param steeringMode inner-loop drain policy
+     * @param followUpMode outer-loop drain policy
+     * @param allowFollowUp whether follow-up may be selected after steering
+     * @param closeBoundaryIfEmpty whether an empty selection ends command acceptance for this run
+     * @return selected steering or follow-up messages
+     */
+    @Override
+    public PendingQueues drainPendingCommands(
+            QueueDrainMode steeringMode,
+            QueueDrainMode followUpMode,
+            boolean allowFollowUp,
+            boolean closeBoundaryIfEmpty) {
+        CommandPort port = commandPort;
+        if (port != null) {
+            return port.drain(runId(), steeringMode, followUpMode, allowFollowUp, closeBoundaryIfEmpty);
+        }
+        List<UserMessage> steering = drainSteering(steeringMode);
+        if (!steering.isEmpty() || !allowFollowUp) {
+            return new PendingQueues(steering, List.of());
+        }
+        return new PendingQueues(List.of(), drainFollowUp(followUpMode));
+    }
+
+    /** Peeks pending live commands without releasing queue capacity until durable commit succeeds. */
+    @Override
+    public PendingQueues peekPendingCommands(
+            QueueDrainMode steeringMode,
+            QueueDrainMode followUpMode,
+            boolean allowFollowUp,
+            boolean closeBoundaryIfEmpty) {
+        CommandPort port = commandPort;
+        if (port != null) {
+            return port.peek(runId(), steeringMode, followUpMode, allowFollowUp, closeBoundaryIfEmpty);
+        }
+        return drainPendingCommands(steeringMode, followUpMode, allowFollowUp, closeBoundaryIfEmpty);
+    }
+
+    /** Consumes previously peeked head messages once durable turn persistence has committed. */
+    @Override
+    public void confirmPendingCommandsConsumed(int steeringCount, int followUpCount) {
+        CommandPort port = commandPort;
+        if (port != null) {
+            port.confirmConsumed(runId(), steeringCount, followUpCount);
+        }
+    }
+
+    /** Reopens a closed acceptance boundary when finalization fails without committing. */
+    @Override
+    public void reopenPendingCommandBoundary() {
+        CommandPort port = commandPort;
+        if (port != null) {
+            port.reopenBoundary(runId());
+        }
+    }
+
+    /** Records an ambiguous turn commit so the next durable state load resolves command consumption. */
+    @Override
+    public void deferPendingCommandAck(
+            long preCommitRevision,
+            int steeringCount,
+            int followUpCount,
+            boolean closedBoundary) {
+        CommandPort port = commandPort;
+        if (port != null) {
+            port.deferAck(runId(), preCommitRevision, steeringCount, followUpCount, closedBoundary);
+        }
+    }
+
+    /** Reconciles a deferred ambiguous command acknowledgement against the authoritative durable revision. */
+    @Override
+    public void reconcilePendingCommandAck(long durableRevision, boolean terminal) {
+        CommandPort port = commandPort;
+        if (port != null) {
+            port.reconcileAck(runId(), durableRevision, terminal);
+        }
     }
 
     /** Returns the optional structured-output contract governing this run. */
@@ -863,11 +1155,20 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
         } else {
             journalCursor = takePendingCommittedCursor(event);
         }
+        LiveEventPublisher publisher = liveEnvelopePublisher;
+        if (publisher != null) {
+            try {
+                publisher.publish(runKey, journalCursor, event);
+            } catch (Throwable error) {
+                logFailure("live event channel publish", error);
+            }
+            return;
+        }
         if (liveEventChannel == null) {
             return;
         }
         LiveRunEvent envelope = new LiveRunEvent(
-                runKey, streamEpoch, liveSequence.incrementAndGet(), journalCursor, event);
+                runKey, streamEpoch, liveSequenceSupplier.getAsLong(), journalCursor, event);
         try {
             liveEventChannel.publish(runKey, envelope);
         } catch (Throwable error) {
@@ -970,79 +1271,138 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
         private final EventSubscriber<AgentEvent> delegate;
         private final AtomicBoolean terminalDelivered = new AtomicBoolean();
         private final AtomicBoolean completed = new AtomicBoolean();
-        private AutoCloseable handle;
-        private boolean closed;
+        private final AtomicBoolean closed = new AtomicBoolean();
+        private final AtomicBoolean delegateClosed = new AtomicBoolean();
+        private final AtomicInteger activeCallbacks = new AtomicInteger();
+        private final AtomicReference<AutoCloseable> handle = new AtomicReference<>();
+        private volatile boolean attached;
 
         private ObservedSubscription(EventSubscriber<AgentEvent> delegate) {
             this.delegate = Objects.requireNonNull(delegate, "delegate");
         }
 
-        private void attach(AutoCloseable handle) {
-            if (handle != null) {
-                this.handle = handle;
+        private void attach(AutoCloseable subscriptionHandle) {
+            if (subscriptionHandle != null) {
+                handle.set(subscriptionHandle);
+                attached = true;
+                if (closed.get()) {
+                    closeHandleOnce();
+                }
             }
         }
 
         private boolean isAttached() {
-            return handle != null;
+            return attached;
         }
 
         @Override
-        public synchronized void onEvent(SequencedEvent<AgentEvent> event) {
-            if (closed) {
+        public void onEvent(SequencedEvent<AgentEvent> event) {
+            if (closed.get()) {
                 return;
             }
-            if (isTerminal(event.event()) && !terminalDelivered.compareAndSet(false, true)) {
-                return;
-            }
-            delegate.onEvent(event);
-        }
-
-        @Override
-        public synchronized void onError(Throwable error) {
-            if (closed || !completed.compareAndSet(false, true)) {
-                return;
-            }
+            activeCallbacks.incrementAndGet();
             try {
+                if (closed.get()) {
+                    return;
+                }
+                if (isTerminal(event.event()) && !terminalDelivered.compareAndSet(false, true)) {
+                    return;
+                }
+                delegate.onEvent(event);
+            } finally {
+                if (activeCallbacks.decrementAndGet() == 0 && closed.get()) {
+                    closeDelegateOnce();
+                }
+            }
+        }
+
+        @Override
+        public void onError(Throwable error) {
+            if (closed.get() || !completed.compareAndSet(false, true)) {
+                return;
+            }
+            activeCallbacks.incrementAndGet();
+            try {
+                if (closed.get()) {
+                    return;
+                }
                 delegate.onError(error);
             } catch (Throwable callbackError) {
                 LOGGER.warn("Failed middleware observer error callback", callbackError);
             } finally {
-                close();
+                closed.set(true);
+                closeHandleOnce();
+                if (activeCallbacks.decrementAndGet() == 0) {
+                    closeDelegateOnce();
+                }
             }
         }
 
         @Override
-        public synchronized void onComplete() {
-            if (closed || !completed.compareAndSet(false, true)) {
+        public void onComplete() {
+            if (closed.get() || !completed.compareAndSet(false, true)) {
                 return;
             }
+            activeCallbacks.incrementAndGet();
             try {
+                if (closed.get()) {
+                    return;
+                }
                 delegate.onComplete();
             } catch (Throwable callbackError) {
                 LOGGER.warn("Failed middleware observer completion callback", callbackError);
             } finally {
-                close();
+                closed.set(true);
+                closeHandleOnce();
+                if (activeCallbacks.decrementAndGet() == 0) {
+                    closeDelegateOnce();
+                }
             }
         }
 
-        private synchronized void close() {
-            if (closed) {
+        private void detachHandleOnly() {
+            if (!closed.compareAndSet(false, true)) {
                 return;
             }
-            closed = true;
-            if (delegate instanceof AutoCloseable closeable) {
+            closeHandleOnce();
+        }
+
+        private void closeDelegateAfterShutdown(long deadlineNanos) {
+            if (!(delegate instanceof AutoCloseable)
+                    || delegateClosed.get()
+                    || activeCallbacks.get() > 0) {
+                return;
+            }
+            Thread closer = Thread.ofVirtual()
+                    .name("ja-observer-close")
+                    .start(this::closeDelegateOnce);
+            long remainingNanos = deadlineNanos - System.nanoTime();
+            if (remainingNanos > 0L) {
+                try {
+                    closer.join(Duration.ofNanos(remainingNanos));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+
+        private void closeHandleOnce() {
+            AutoCloseable subscriptionHandle = handle.getAndSet(null);
+            if (subscriptionHandle != null) {
+                try {
+                    subscriptionHandle.close();
+                } catch (Exception error) {
+                    LOGGER.warn("Failed to close middleware observer subscription", error);
+                }
+            }
+        }
+
+        private void closeDelegateOnce() {
+            if (delegate instanceof AutoCloseable closeable && delegateClosed.compareAndSet(false, true)) {
                 try {
                     closeable.close();
                 } catch (Exception error) {
                     LOGGER.warn("Failed to close middleware observer resource", error);
-                }
-            }
-            if (handle != null) {
-                try {
-                    handle.close();
-                } catch (Exception error) {
-                    LOGGER.warn("Failed to close middleware observer subscription", error);
                 }
             }
         }

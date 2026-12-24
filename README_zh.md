@@ -580,6 +580,10 @@ AgentResult<IncidentReport> result = run.result().toCompletableFuture().join();
 IncidentReport report = result.value();
 ```
 
+`session.promptStructured(msg, contract)` 可在同一个仍运行的 `AgentRuntime` 进程内执行，并支持
+审批挂起后继续恢复。跨进程恢复或 Runtime 重启后的恢复，必须在构建 Runtime 时通过
+`AgentRuntime.Builder.outputContract(contract)` 注册合同，供恢复的运行查找对应合同。
+
 </details>
 
 <details>

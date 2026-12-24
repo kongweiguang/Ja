@@ -51,9 +51,10 @@ import io.github.kongweiguang.ja.agent.governance.PendingQueuePolicy;
 import io.github.kongweiguang.ja.agent.governance.RunAccounting;
 import io.github.kongweiguang.ja.agent.governance.RunBudget;
 import io.github.kongweiguang.ja.agent.internal.PendingMessageQueue;
-import io.github.kongweiguang.ja.agent.internal.QueueDrainMode;
+import io.github.kongweiguang.ja.agent.run.QueueDrainMode;
 import io.github.kongweiguang.ja.agent.internal.SessionLifecycle;
 import io.github.kongweiguang.ja.agent.middleware.AgentMiddleware;
+import io.github.kongweiguang.ja.agent.middleware.TurnPlanner;
 import io.github.kongweiguang.ja.agent.output.OutputContract;
 import io.github.kongweiguang.ja.agent.output.OutputStrategyMode;
 import io.github.kongweiguang.ja.agent.output.StructuredOutputCoordinator;
@@ -62,6 +63,7 @@ import io.github.kongweiguang.ja.agent.profile.RequestPlanner;
 import io.github.kongweiguang.ja.agent.profile.RunFingerprints;
 import io.github.kongweiguang.ja.agent.profile.RunProfile;
 import io.github.kongweiguang.ja.agent.profile.RunProfileSnapshot;
+import io.github.kongweiguang.ja.agent.profile.TurnPlan;
 import io.github.kongweiguang.ja.agent.run.AgentResult;
 import io.github.kongweiguang.ja.agent.run.AgentRun;
 import io.github.kongweiguang.ja.agent.run.DrainResult;
@@ -114,8 +116,11 @@ import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.tool.ToolCatalog;
+import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
+import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolFlags;
 import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
+import io.github.kongweiguang.ja.agent.tool.ToolOutcomeUnknownException;
 import io.github.kongweiguang.ja.agent.tool.ToolOutputProjector;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
@@ -134,6 +139,7 @@ import io.github.kongweiguang.ja.ai.model.MediaModality;
 import io.github.kongweiguang.ja.ai.model.ModelApi;
 import io.github.kongweiguang.ja.ai.model.ModelCapabilities;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
+import io.github.kongweiguang.ja.ai.model.PromptCachePolicy;
 import io.github.kongweiguang.ja.ai.model.ModelRouteSupport;
 import io.github.kongweiguang.ja.ai.model.StopReason;
 import io.github.kongweiguang.ja.ai.model.TextContent;
@@ -1425,6 +1431,313 @@ class RuntimeLifecycleHardeningTest {
             AgentResult<?> finalResult =
                     observed.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
             assertEquals(RunState.CANCELLED, finalResult.state());
+        }
+    }
+
+    /** Verifies public abort intent survives an ambiguous tool result and blocks automatic continuation. */
+    @Test
+    void publicAbortIntentSurvivesOutcomeUnknownAndBlocksResolutionRetry() throws Exception {
+        assertPublicAbortOutcomeUnknownResolution(OutcomeDisposition.CONFIRM_SUCCEEDED);
+        assertPublicAbortOutcomeUnknownResolution(OutcomeDisposition.AUTHORIZE_RETRY);
+    }
+
+    /** Exercises one public abort while a non-replayable tool is in flight. */
+    private void assertPublicAbortOutcomeUnknownResolution(OutcomeDisposition disposition) throws Exception {
+        Clock clock = Clock.fixed(T0, ZoneOffset.UTC);
+        InMemoryAgentStore store = new InMemoryAgentStore(clock);
+        CountDownLatch toolEntered = new CountDownLatch(1);
+        CountDownLatch releaseTool = new CountDownLatch(1);
+        AtomicInteger toolCalls = new AtomicInteger();
+        AtomicInteger modelCalls = new AtomicInteger();
+        AgentTool chargeTool = new AgentTool() {
+            @Override
+            public ToolDefinition definition() {
+                return new ToolDefinition(
+                        "charge_card", "Charges a card", JsonObject.builder().put("type", "object").build());
+            }
+
+            @Override
+            public ToolFlags flags() {
+                return ToolFlags.builder().readOnly(false).replayPolicy(ReplayPolicy.NEVER).build();
+            }
+
+            @Override
+            public CompletionStage<ToolResult> execute(
+                    ToolCallContext context,
+                    JsonObject arguments,
+                    CancellationToken cancellation,
+                    ToolUpdateSink updates) {
+                toolCalls.incrementAndGet();
+                toolEntered.countDown();
+                try {
+                    if (!releaseTool.await(5, TimeUnit.SECONDS)) {
+                        return CompletableFuture.failedFuture(
+                                new AssertionError("Tool was not released by the regression test"));
+                    }
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                return CompletableFuture.failedFuture(new ToolOutcomeUnknownException("gateway timeout"));
+            }
+        };
+        ScriptedMockProvider scripted = new ScriptedMockProvider()
+                .enqueueToolCall("tc-abort-unknown", "charge_card", JsonObject.empty())
+                .enqueueText("must-not-run");
+        ModelProvider countedProvider = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                modelCalls.incrementAndGet();
+                return scripted.stream(request, cancellation, sink);
+            }
+        };
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .model(ModelRef.mock("m-public-abort-unknown-" + disposition.name().toLowerCase()))
+                .providerRegistry(new ProviderRegistry().register(countedProvider))
+                .tool(chargeTool)
+                .store(store)
+                .clock(clock)
+                .autoRecovery(false)
+                .build()) {
+            AgentSession session = runtime.openSession();
+            AgentRun<String> run = session.prompt("charge the card");
+            assertTrue(toolEntered.await(5, TimeUnit.SECONDS));
+            StoredRun beforeAbort = store.findRun(run.runKey()).orElseThrow();
+
+            run.abort("user cancelled");
+
+            StoredRun afterAbort = store.findRun(run.runKey()).orElseThrow();
+            assertNotNull(afterAbort.cancellation());
+            assertEquals(beforeAbort.revision(), afterAbort.revision());
+            assertEquals(beforeAbort.fence(), afterAbort.fence());
+            releaseTool.countDown();
+            waitForState(store, run.runKey(), RunState.OUTCOME_UNKNOWN);
+            StoredRun unknown = store.findRun(run.runKey()).orElseThrow();
+            String batchId = store.findCheckpoint(run.runKey()).orElseThrow().batchId();
+            assertNotNull(batchId);
+
+            if (disposition == OutcomeDisposition.CONFIRM_SUCCEEDED) {
+                session.resolveUnknownOutcome(new OutcomeResolutionRequest(
+                        run.runKey(),
+                        batchId,
+                        0,
+                        unknown.revision(),
+                        disposition,
+                        "ops",
+                        "confirmed after cancellation",
+                        "abort-confirm-" + run.runId(),
+                        ToolResult.text("charge confirmed")));
+                AgentResult<String> result = run.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+                assertEquals(RunState.CANCELLED, result.state());
+                ToolIntent confirmed = store.findIntents(run.runKey(), batchId).getFirst();
+                assertEquals(ToolIntentState.SUCCEEDED, confirmed.state());
+                assertEquals("charge confirmed", confirmed.result().text());
+            } else {
+                JaException refused = assertThrows(JaException.class, () -> session.resolveUnknownOutcome(
+                        new OutcomeResolutionRequest(
+                                run.runKey(),
+                                batchId,
+                                0,
+                                unknown.revision(),
+                                disposition,
+                                "ops",
+                                "retry after cancellation",
+                                "abort-retry-" + run.runId(),
+                                null)));
+                assertEquals(JaErrorCode.CANCELLED, refused.errorCode());
+                assertEquals(RunState.OUTCOME_UNKNOWN, store.findRun(run.runKey()).orElseThrow().state());
+            }
+            assertEquals(1, toolCalls.get());
+            assertEquals(1, modelCalls.get());
+        } finally {
+            releaseTool.countDown();
+        }
+    }
+
+    /** P1-05: a synchronous result callback can acquire the sole run permit for its next prompt. */
+    @Test
+    void terminalResultCallbackCanStartNextRunWithSinglePermit() throws Exception {
+        ScriptedMockProvider provider = new ScriptedMockProvider()
+                .enqueueText("first complete")
+                .enqueueText("second complete");
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .model(ModelRef.mock("m-p1-05-single-permit"))
+                .providerRegistry(new ProviderRegistry().register(provider))
+                .admissionPolicy(new ExecutionAdmissionPolicy(
+                        1, 1, 1, 1, Duration.ofSeconds(2)))
+                .autoRecovery(false)
+                .build()) {
+            AgentSession session = runtime.openSession();
+            AgentRun<String> first = session.prompt("first prompt");
+            AgentResult<String> second = first.result()
+                    .thenCompose(ignored -> session.prompt("next prompt").result())
+                    .toCompletableFuture()
+                    .get(5, TimeUnit.SECONDS);
+
+            assertEquals(RunState.COMPLETED, second.state());
+            assertEquals("second complete", second.finalMessage().text());
+        }
+    }
+
+    /** P1-06: one steering message is checkpointed before model entry and the next waits for recovery. */
+    @Test
+    void oneAtATimeSteeringSurvivesCallModelCrashWithoutConsumingSecondMessage() throws Exception {
+        AtomicReference<Instant> nowRef = new AtomicReference<>(T0);
+        Clock clock = mutableClock(nowRef);
+        InMemoryAgentStore backing = new InMemoryAgentStore(clock);
+        AtomicBoolean crashAfterAdvance = new AtomicBoolean(true);
+        CountDownLatch crashInjected = new CountDownLatch(1);
+        AgentStore crashStore = (AgentStore) Proxy.newProxyInstance(
+                AgentStore.class.getClassLoader(),
+                new Class<?>[] { AgentStore.class },
+                (proxy, method, args) -> {
+                    if ("commit".equals(method.getName())
+                            && args != null
+                            && args.length == 1
+                            && args[0] instanceof RunCommit.AdvancePhase advance
+                            && advance.targetPhase() == ExecutionPhase.CALL_MODEL
+                            && !advance.checkpoint().queues().steering().isEmpty()
+                            && crashAfterAdvance.compareAndSet(true, false)) {
+                        Object committed = invokeStore(backing, method, args);
+                        crashInjected.countDown();
+                        throw new SessionConflictException(
+                                advance.runKey().sessionId(), "simulated crash after CALL_MODEL checkpoint");
+                    }
+                    return invokeStore(backing, method, args);
+                });
+        CountDownLatch toolEntered = new CountDownLatch(1);
+        CountDownLatch releaseTool = new CountDownLatch(1);
+        AgentTool stepTool = new AgentTool() {
+            @Override
+            public ToolDefinition definition() {
+                return new ToolDefinition(
+                        "step_once", "Runs one step", JsonObject.builder().put("type", "object").build());
+            }
+
+            @Override
+            public ToolFlags flags() {
+                return ToolFlags.builder().readOnly(true).replayPolicy(ReplayPolicy.SAFE).build();
+            }
+
+            @Override
+            public CompletionStage<ToolResult> execute(
+                    ToolCallContext context,
+                    JsonObject arguments,
+                    CancellationToken cancellation,
+                    ToolUpdateSink updates) {
+                toolEntered.countDown();
+                try {
+                    if (!releaseTool.await(5, TimeUnit.SECONDS)) {
+                        return CompletableFuture.failedFuture(
+                                new AssertionError("Steering test tool was not released"));
+                    }
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return CompletableFuture.failedFuture(interrupted);
+                }
+                return CompletableFuture.completedFuture(ToolResult.text("step complete"));
+            }
+        };
+        CopyOnWriteArrayList<CompletionRequest> requests = new CopyOnWriteArrayList<>();
+        ScriptedMockProvider scripted = new ScriptedMockProvider()
+                .enqueueToolCall("tc-step-once", "step_once", JsonObject.empty())
+                .enqueueText("after first steering")
+                .enqueueText("after second steering");
+        ModelProvider countedProvider = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                requests.add(request);
+                return scripted.stream(request, cancellation, sink);
+            }
+        };
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .model(ModelRef.mock("m-p1-06-steering-crash"))
+                .providerRegistry(new ProviderRegistry().register(countedProvider))
+                .tool(stepTool)
+                .store(crashStore)
+                .clock(clock)
+                .executingClaimLease(Duration.ofSeconds(30))
+                .autoRecovery(false)
+                .build()) {
+            AgentSession session = runtime.openSession();
+            AgentRun<String> run = session.prompt("start steering test");
+            assertTrue(toolEntered.await(5, TimeUnit.SECONDS));
+            run.steer(UserMessage.text("steering-one"));
+            session.steer(run.runId(), UserMessage.text("steering-two"));
+            releaseTool.countDown();
+            assertTrue(crashInjected.await(5, TimeUnit.SECONDS));
+
+            RunCheckpoint afterCrash = backing.findCheckpoint(run.runKey()).orElseThrow();
+            assertEquals(ExecutionPhase.CALL_MODEL, afterCrash.phase());
+            assertEquals(1, afterCrash.queues().steering().size());
+            assertTrue(containsUserTextInMessage(afterCrash.queues().steering().getFirst(), "steering-one"));
+            assertEquals(1, requests.size(), "The selected turn must not have reached the model before recovery");
+
+            nowRef.set(T0.plusSeconds(60));
+            RunRecoveryScanner.ScanResult scan = runtime.recoveryScanner().scanOnce();
+            assertEquals(1, scan.claimedRuns());
+            AgentResult<String> result = run.result().toCompletableFuture().get(10, TimeUnit.SECONDS);
+            assertEquals(RunState.COMPLETED, result.state());
+            assertEquals(3, requests.size());
+            assertTrue(containsUserText(requests.get(1), "steering-one"));
+            assertFalse(containsUserText(requests.get(1), "steering-two"));
+            assertTrue(containsUserText(requests.get(2), "steering-two"));
+        } finally {
+            releaseTool.countDown();
+        }
+    }
+
+    /** P1-06: commands addressed to a completed run are rejected and cannot flow into the next run. */
+    @Test
+    void completedRunRejectsScopedSteeringAndFollowUpWithoutLeakingToNextRun() throws Exception {
+        CopyOnWriteArrayList<CompletionRequest> requests = new CopyOnWriteArrayList<>();
+        ScriptedMockProvider scripted = new ScriptedMockProvider()
+                .enqueueText("run a complete")
+                .enqueueText("run b complete");
+        ModelProvider countedProvider = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                requests.add(request);
+                return scripted.stream(request, cancellation, sink);
+            }
+        };
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .model(ModelRef.mock("m-p1-06-command-boundary"))
+                .providerRegistry(new ProviderRegistry().register(countedProvider))
+                .autoRecovery(false)
+                .build()) {
+            AgentSession session = runtime.openSession();
+            AgentRun<String> runA = session.prompt("run a");
+            assertEquals(RunState.COMPLETED, runA.result().toCompletableFuture().get(5, TimeUnit.SECONDS).state());
+            assertThrows(
+                    SessionConflictException.class,
+                    () -> session.steer(runA.runId(), UserMessage.text("late steering")));
+            assertThrows(
+                    SessionConflictException.class,
+                    () -> session.followUp(runA.runId(), UserMessage.text("late follow-up")));
+
+            AgentRun<String> runB = session.prompt("run b");
+            assertEquals(RunState.COMPLETED, runB.result().toCompletableFuture().get(5, TimeUnit.SECONDS).state());
+            assertEquals(2, requests.size());
+            assertFalse(containsUserText(requests.get(1), "late steering"));
+            assertFalse(containsUserText(requests.get(1), "late follow-up"));
         }
     }
 
@@ -4875,6 +5188,22 @@ class RuntimeLifecycleHardeningTest {
                 digest.digest(input.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
     }
 
+    /** Returns whether a model request contains the expected user-visible text. */
+    private static boolean containsUserText(CompletionRequest request, String needle) {
+        return request.messages().stream()
+                .filter(UserMessage.class::isInstance)
+                .map(UserMessage.class::cast)
+                .anyMatch(message -> containsUserTextInMessage(message, needle));
+    }
+
+    /** Returns whether one user message contains the expected text in any text block. */
+    private static boolean containsUserTextInMessage(UserMessage message, String needle) {
+        return message.content().stream()
+                .filter(TextContent.class::isInstance)
+                .map(TextContent.class::cast)
+                .anyMatch(text -> text.text().contains(needle));
+    }
+
     private static void waitForState(InMemoryAgentStore store, RunKey runKey, RunState expected)
             throws InterruptedException {
         long deadline = System.currentTimeMillis() + 5_000L;
@@ -5755,7 +6084,7 @@ class RuntimeLifecycleHardeningTest {
                 null,
                 OperationalMetrics.noop());
 
-        // Case A: checkpoint holds 2 steering items and live steer adds 1 during FINALIZE_TURN merge.
+        // Case A (P1-06): checkpoint-selected steering owns this turn, so live steering is not drained again.
         SessionKey mergeKey = new SessionKey("t1", "u1", "s-queue-merge");
         SessionSnapshot mergeSnap = store.create(mergeKey, "merge", Map.of());
         RunKey mergeRunKey = RunKey.of(mergeKey, "r-queue-merge");
@@ -5820,10 +6149,10 @@ class RuntimeLifecycleHardeningTest {
                                 : List.of()),
                 mergeFence);
         StoredRun finishedMerge = store.findRun(mergeRunKey).orElseThrow();
-        assertEquals(RunState.FAILED, finishedMerge.state());
-        assertEquals(JaErrorCode.EXECUTION_REJECTED.code(), finishedMerge.errorCode());
+        assertEquals(RunState.COMPLETED, finishedMerge.state());
+        assertTrue(liveDrained.get(), "live steering should drain only after the checkpoint turn clears");
         assertNotNull(mergeResult.get());
-        assertEquals(RunState.FAILED, mergeResult.get().state());
+        assertEquals(RunState.COMPLETED, mergeResult.get().state());
 
         // Case B: checkpoint restoration alone exceeds maxItems -> rejected cleanly before turn work.
         SessionKey restoreKey = new SessionKey("t1", "u1", "s-queue-restore");
@@ -6044,6 +6373,142 @@ class RuntimeLifecycleHardeningTest {
             assertEquals(JaErrorCode.BUDGET_EXCEEDED, exceeded.errorCode());
             assertTrue(elapsedMillis < 2_000L, "admission wait took " + elapsedMillis + "ms");
             assertEquals(1, rejectedAdmissionWaits.get());
+        }
+    }
+
+    /** P1-04: a later sequential tool is never dispatched after an earlier call consumes the deadline. */
+    @Test
+    void sequentialToolBatchStopsBeforeSecondToolWhenRunDeadlineExpires() throws Exception {
+        AtomicReference<Instant> nowRef = new AtomicReference<>(T0);
+        Instant deadline = T0.plusMillis(200);
+        AtomicInteger firstCalls = new AtomicInteger();
+        AtomicInteger secondCalls = new AtomicInteger();
+        AgentTool firstTool = new AgentTool() {
+            @Override
+            public ToolDefinition definition() {
+                return new ToolDefinition(
+                        "deadline_first", "Runs past the run deadline", JsonObject.empty());
+            }
+
+            @Override
+            public ToolFlags flags() {
+                return ToolFlags.builder().readOnly(false).replayPolicy(ReplayPolicy.SAFE).build();
+            }
+
+            @Override
+            public CompletionStage<ToolResult> execute(
+                    ToolCallContext context,
+                    JsonObject arguments,
+                    CancellationToken cancellation,
+                    ToolUpdateSink updates) {
+                firstCalls.incrementAndGet();
+                nowRef.set(deadline);
+                CompletableFuture<ToolResult> delayed = new CompletableFuture<>();
+                CompletableFuture.delayedExecutor(400, TimeUnit.MILLISECONDS)
+                        .execute(() -> delayed.complete(ToolResult.text("late result")));
+                return delayed;
+            }
+        };
+        AgentTool secondTool = new AgentTool() {
+            @Override
+            public ToolDefinition definition() {
+                return new ToolDefinition(
+                        "deadline_second", "Must remain undispatched", JsonObject.empty());
+            }
+
+            @Override
+            public ToolFlags flags() {
+                return ToolFlags.builder().readOnly(false).replayPolicy(ReplayPolicy.SAFE).build();
+            }
+
+            @Override
+            public CompletionStage<ToolResult> execute(
+                    ToolCallContext context,
+                    JsonObject arguments,
+                    CancellationToken cancellation,
+                    ToolUpdateSink updates) {
+                secondCalls.incrementAndGet();
+                return CompletableFuture.completedFuture(ToolResult.text("unexpected"));
+            }
+        };
+        ScriptedMockProvider provider = new ScriptedMockProvider()
+                .enqueueToolCall("tc-deadline-first", "deadline_first", JsonObject.empty())
+                .enqueueToolCall("tc-deadline-second", "deadline_second", JsonObject.empty());
+
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .model(ModelRef.mock("m-p1-04-sequential-deadline"))
+                .providerRegistry(new ProviderRegistry().register(provider))
+                .tool(firstTool)
+                .tool(secondTool)
+                .budget(RunBudget.builder().deadline(deadline).build())
+                .toolExecutionPolicy(new ToolExecutionPolicy(
+                        Duration.ofSeconds(10), ToolExecutionMode.SEQUENTIAL, 1, 1))
+                .clock(mutableClock(nowRef))
+                .autoRecovery(false)
+                .build()) {
+            AgentRun<String> run = runtime.openSession().prompt("run two sequential tools");
+            AgentResult<String> result = run.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+            assertEquals(RunState.FAILED, result.state());
+            assertEquals(JaErrorCode.BUDGET_EXCEEDED, result.failure().errorCode());
+            assertEquals(1, firstCalls.get());
+            assertEquals(0, secondCalls.get());
+        }
+    }
+
+    /** P1-04: a slow SAFE invocation uses the remaining run deadline as its effective timeout. */
+    @Test
+    void safeToolInvocationTimeoutIsBoundedByRunDeadline() throws Exception {
+        AtomicReference<Instant> nowRef = new AtomicReference<>(T0);
+        Instant deadline = T0.plusMillis(200);
+        AtomicInteger toolCalls = new AtomicInteger();
+        AgentTool slowTool = new AgentTool() {
+            @Override
+            public ToolDefinition definition() {
+                return new ToolDefinition(
+                        "deadline_slow", "Never completes within the run deadline", JsonObject.empty());
+            }
+
+            @Override
+            public ToolFlags flags() {
+                return ToolFlags.builder().readOnly(false).replayPolicy(ReplayPolicy.SAFE).build();
+            }
+
+            @Override
+            public CompletionStage<ToolResult> execute(
+                    ToolCallContext context,
+                    JsonObject arguments,
+                    CancellationToken cancellation,
+                    ToolUpdateSink updates) {
+                toolCalls.incrementAndGet();
+                nowRef.set(deadline);
+                return new CompletableFuture<>();
+            }
+        };
+        ScriptedMockProvider provider = new ScriptedMockProvider()
+                .enqueueToolCall("tc-deadline-slow", "deadline_slow", JsonObject.empty());
+
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .model(ModelRef.mock("m-p1-04-safe-deadline-timeout"))
+                .providerRegistry(new ProviderRegistry().register(provider))
+                .tool(slowTool)
+                .budget(RunBudget.builder().deadline(deadline).build())
+                .toolExecutionPolicy(new ToolExecutionPolicy(
+                        Duration.ofSeconds(10), ToolExecutionMode.SEQUENTIAL, 1, 1))
+                .clock(mutableClock(nowRef))
+                .autoRecovery(false)
+                .build()) {
+            AgentRun<String> run = runtime.openSession().prompt("run a slow safe tool");
+            long startedAt = System.nanoTime();
+            AgentResult<String> result = run.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
+
+            assertEquals(RunState.FAILED, result.state());
+            assertEquals(JaErrorCode.BUDGET_EXCEEDED, result.failure().errorCode());
+            assertEquals(1, toolCalls.get());
+            assertTrue(
+                    elapsedMillis < 2_000L,
+                    "tool wait exceeded the remaining run deadline: " + elapsedMillis + "ms");
         }
     }
 
@@ -6367,6 +6832,634 @@ class RuntimeLifecycleHardeningTest {
                     "NATIVE_JSON_SCHEMA",
                     journalCompleted.get(0).payload().getString("strategyUsed"));
         }
+    }
+
+    /** P1-02: a committed native rejection fallback must finish without another model response after recovery. */
+    @Test
+    void autoNativeFallbackStrategySurvivesFinalizeCrashAndRecoversTypedOutput() throws Exception {
+        AtomicReference<Instant> nowRef = new AtomicReference<>(T0);
+        Clock clock = mutableClock(nowRef);
+        InMemoryAgentStore backing = new InMemoryAgentStore(clock);
+        CountDownLatch crashInjected = new CountDownLatch(1);
+        AgentStore crashStore = crashAfterFinalizationResponse(backing, crashInjected);
+        AtomicInteger modelCalls = new AtomicInteger();
+        ScriptedMockProvider fallbackResponse = new ScriptedMockProvider().enqueueToolCall(
+                "tc-auto-fallback",
+                ToolFallbackStrategy.STRUCTURED_OUTPUT_TOOL,
+                JsonObject.builder().put("answer", "fallback-recovered").build());
+        ModelProvider provider = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                if (modelCalls.incrementAndGet() == 1) {
+                    throw JaException.of(
+                            JaErrorCode.UNSUPPORTED_RESPONSE_FORMAT,
+                            false,
+                            400,
+                            null,
+                            "native response format rejected",
+                            null);
+                }
+                return fallbackResponse.stream(request, cancellation, sink);
+            }
+        };
+        ModelRef model = ModelRef.mock("m-wave20b-native-fallback")
+                .withCapabilities(ModelCapabilities.openAiOfficialDefaults());
+        OutputContract<SummaryDto> contract = summaryContract(
+                "wave20b_auto_fallback_recovery", OutputStrategyMode.AUTO, 2);
+        AtomicReference<RunKey> runKeyRef = new AtomicReference<>();
+
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .model(model)
+                .providerRegistry(new ProviderRegistry().register(provider))
+                .store(crashStore)
+                .clock(clock)
+                .outputContract(contract)
+                .executingClaimLease(Duration.ofSeconds(30))
+                .autoRecovery(false)
+                .build()) {
+            AgentRun<SummaryDto> run = runtime.openSession().promptStructured(
+                    UserMessage.text("return the typed summary"), contract);
+            runKeyRef.set(run.runKey());
+            assertTrue(crashInjected.await(5, TimeUnit.SECONDS));
+            RunCheckpoint checkpoint = backing.findCheckpoint(run.runKey()).orElseThrow();
+            assertEquals(ExecutionPhase.FINALIZE_TURN, checkpoint.phase());
+            assertEquals(OutputStrategyMode.TOOL_FALLBACK, checkpoint.output().effectiveStrategy());
+            assertEquals(2, modelCalls.get());
+        }
+
+        RunKey runKey = runKeyRef.get();
+        assertNotNull(runKey);
+        nowRef.set(T0.plusSeconds(60));
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .model(model)
+                .providerRegistry(new ProviderRegistry().register(provider))
+                .store(crashStore)
+                .clock(clock)
+                .outputContract(contract)
+                .executingClaimLease(Duration.ofSeconds(30))
+                .autoRecovery(false)
+                .build()) {
+            assertEquals(1, runtime.recoveryScanner().scanOnce().claimedRuns());
+            AgentSession session = runtime.findSession(runKey.sessionKey()).orElseThrow();
+            AgentRun<?> recoveredRun = session.findRun(runKey.runId()).orElseThrow();
+            AgentResult<?> result = recoveredRun.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertEquals(RunState.COMPLETED, result.state());
+            SummaryDto value = assertInstanceOf(SummaryDto.class, result.value());
+            assertEquals("fallback-recovered", value.answer());
+            assertEquals(2, modelCalls.get(), "Finalize recovery must not make another model request");
+
+            JournalEvent completed = backing.readAfter(runKey, 0L, 200).stream()
+                    .filter(event -> "run.completed".equals(event.eventType()))
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals("TOOL_FALLBACK", completed.payload().getString("strategyUsed"));
+        }
+    }
+
+    /** P1-02: recovery uses TurnPlan's frozen empty tool set even while the live catalog has a tool. */
+    @Test
+    void frozenEmptyTurnPlanPreservesNativeStrategyAcrossFinalizeRecovery() throws Exception {
+        AtomicReference<Instant> nowRef = new AtomicReference<>(T0);
+        Clock clock = mutableClock(nowRef);
+        InMemoryAgentStore backing = new InMemoryAgentStore(clock);
+        CountDownLatch crashInjected = new CountDownLatch(1);
+        AgentStore crashStore = crashAfterFinalizationResponse(backing, crashInjected);
+        AtomicInteger modelCalls = new AtomicInteger();
+        AtomicReference<CompletionRequest> capturedRequest = new AtomicReference<>();
+        ScriptedMockProvider scripted = new ScriptedMockProvider().enqueueText("{\"answer\":\"native-recovered\"}");
+        ModelProvider provider = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                modelCalls.incrementAndGet();
+                capturedRequest.set(request);
+                return scripted.stream(request, cancellation, sink);
+            }
+        };
+        ModelCapabilities nativeWithoutTools = new ModelCapabilities(
+                true,
+                true,
+                false,
+                true,
+                Set.of(MediaModality.TEXT),
+                Set.of(),
+                AttachmentLimits.defaults());
+        ModelRef model = ModelRef.mock("m-wave20b-frozen-empty-tools").withCapabilities(nativeWithoutTools);
+        OutputContract<SummaryDto> contract = summaryContract(
+                "wave20b_frozen_empty_tools", OutputStrategyMode.AUTO, 2);
+        AgentTool catalogTool = new AgentTool() {
+            @Override
+            public ToolDefinition definition() {
+                return new ToolDefinition(
+                        "catalog_business_tool", "Remains in the runtime catalog", JsonObject.empty());
+            }
+
+            @Override
+            public CompletionStage<ToolResult> execute(
+                    ToolCallContext context,
+                    JsonObject arguments,
+                    CancellationToken cancellation,
+                    ToolUpdateSink updates) {
+                return CompletableFuture.completedFuture(ToolResult.text("unused"));
+            }
+        };
+        TurnPlanner narrowAllTools = (context, profile) -> new TurnPlan(
+                context.model(),
+                Set.of("not-in-the-catalog"),
+                null,
+                context.thinkingLevel(),
+                PromptCachePolicy.off());
+        AtomicReference<RunKey> runKeyRef = new AtomicReference<>();
+
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .model(model)
+                .providerRegistry(new ProviderRegistry().register(provider))
+                .store(crashStore)
+                .clock(clock)
+                .outputContract(contract)
+                .tool(catalogTool)
+                .turnPlanner(narrowAllTools)
+                .executingClaimLease(Duration.ofSeconds(30))
+                .autoRecovery(false)
+                .build()) {
+            AgentRun<SummaryDto> run = runtime.openSession().promptStructured(
+                    UserMessage.text("use the narrowed native response"), contract);
+            runKeyRef.set(run.runKey());
+            assertTrue(crashInjected.await(5, TimeUnit.SECONDS));
+            RunCheckpoint checkpoint = backing.findCheckpoint(run.runKey()).orElseThrow();
+            assertEquals(ExecutionPhase.FINALIZE_TURN, checkpoint.phase());
+            assertNotNull(checkpoint.turn().executableTools());
+            assertTrue(checkpoint.turn().executableTools().isEmpty());
+            assertEquals(OutputStrategyMode.NATIVE_JSON_SCHEMA, checkpoint.output().effectiveStrategy());
+            assertNotNull(capturedRequest.get().responseFormat());
+            assertTrue(capturedRequest.get().tools().isEmpty());
+            assertEquals(1, modelCalls.get());
+        }
+
+        RunKey runKey = runKeyRef.get();
+        assertNotNull(runKey);
+        nowRef.set(T0.plusSeconds(60));
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .model(model)
+                .providerRegistry(new ProviderRegistry().register(provider))
+                .store(crashStore)
+                .clock(clock)
+                .outputContract(contract)
+                .tool(catalogTool)
+                .turnPlanner(narrowAllTools)
+                .executingClaimLease(Duration.ofSeconds(30))
+                .autoRecovery(false)
+                .build()) {
+            assertEquals(1, runtime.recoveryScanner().scanOnce().claimedRuns());
+            AgentSession session = runtime.findSession(runKey.sessionKey()).orElseThrow();
+            AgentResult<?> result = session.findRun(runKey.runId())
+                    .orElseThrow()
+                    .result()
+                    .toCompletableFuture()
+                    .get(5, TimeUnit.SECONDS);
+            assertEquals(RunState.COMPLETED, result.state());
+            assertEquals("native-recovered", assertInstanceOf(SummaryDto.class, result.value()).answer());
+            assertEquals(1, modelCalls.get(), "Finalize recovery must not make another model request");
+
+            JournalEvent completed = backing.readAfter(runKey, 0L, 200).stream()
+                    .filter(event -> "run.completed".equals(event.eventType()))
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals("NATIVE_JSON_SCHEMA", completed.payload().getString("strategyUsed"));
+        }
+    }
+
+    /** P1-03: an unregistered contract pinned by the live observer resumes after its approval is granted. */
+    @Test
+    void unregisteredStructuredContractResumesAfterApprovalInSameRuntime() throws Exception {
+        ModelRef model = ModelRef.mock("m-wave20b-live-contract");
+        OutputContract<SummaryDto> contract = summaryContract(
+                "wave20b_live_contract", OutputStrategyMode.TOOL_FALLBACK, 1);
+        ScriptedMockProvider provider = new ScriptedMockProvider()
+                .enqueueToolCall("tc-wave20b-approval", "wave20b_approval_tool", JsonObject.empty())
+                .enqueueToolCall(
+                        "tc-wave20b-output",
+                        ToolFallbackStrategy.STRUCTURED_OUTPUT_TOOL,
+                        JsonObject.builder().put("answer", "approved-and-resumed").build());
+        InMemoryAgentStore store = new InMemoryAgentStore();
+
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .model(model)
+                .providerRegistry(new ProviderRegistry().register(provider))
+                .store(store)
+                .tool(approvalRequiredTool("wave20b_approval_tool"))
+                .approvalPolicy(ApprovalPolicy.defaults())
+                .autoRecovery(false)
+                .build()) {
+            AgentSession session = runtime.openSession();
+            AgentRun<SummaryDto> run = session.promptStructured(
+                    UserMessage.text("request approval before returning the DTO"), contract);
+            SuspensionBatch batch = awaitSuspension(session, run.runId());
+            session.submitSuspension(
+                    run.runId(),
+                    batch.batchId(),
+                    new SuspensionSubmission(
+                            batch.items().getFirst().itemId(),
+                            batch.revision(),
+                            "wave20b-approve-live-contract",
+                            "operator",
+                            new ApprovalAnswer(true, "approved")));
+
+            AgentResult<SummaryDto> result = run.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertEquals(RunState.COMPLETED, result.state());
+            assertEquals("approved-and-resumed", result.value().answer());
+        }
+    }
+
+    /** P1-03: a runtime without the unregistered contract rejects and fails its local observer without failing the shared row. */
+    @Test
+    void freshRuntimeRejectsUnregisteredStructuredContractWithoutStrandingObserver() throws Exception {
+        ModelRef model = ModelRef.mock("m-wave20b-missing-contract");
+        OutputContract<SummaryDto> contract = summaryContract(
+                "wave20b_missing_contract", OutputStrategyMode.TOOL_FALLBACK, 1);
+        AtomicInteger modelCalls = new AtomicInteger();
+        ScriptedMockProvider scripted = new ScriptedMockProvider()
+                .enqueueToolCall("tc-wave20b-peer-approval", "wave20b_peer_approval_tool", JsonObject.empty())
+                .enqueueToolCall(
+                        "tc-wave20b-peer-output",
+                        ToolFallbackStrategy.STRUCTURED_OUTPUT_TOOL,
+                        JsonObject.builder().put("answer", "should-not-run-here").build());
+        ModelProvider provider = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                modelCalls.incrementAndGet();
+                return scripted.stream(request, cancellation, sink);
+            }
+        };
+        InMemoryAgentStore store = new InMemoryAgentStore();
+        AgentStore originalStore = store;
+
+        try (AgentRuntime ownerRuntime = AgentRuntime.builder()
+                .model(model)
+                .providerRegistry(new ProviderRegistry().register(provider))
+                .store(originalStore)
+                .tool(approvalRequiredTool("wave20b_peer_approval_tool"))
+                .approvalPolicy(ApprovalPolicy.defaults())
+                .autoRecovery(false)
+                .build()) {
+            AgentSession ownerSession = ownerRuntime.openSession();
+            AgentRun<SummaryDto> ownerRun = ownerSession.promptStructured(
+                    UserMessage.text("request approval before cross-runtime recovery"), contract);
+            SuspensionBatch batch = awaitSuspension(ownerSession, ownerRun.runId());
+
+            try (AgentRuntime peerRuntime = AgentRuntime.builder()
+                    .model(model)
+                    .providerRegistry(new ProviderRegistry().register(provider))
+                    .store(store)
+                    .tool(approvalRequiredTool("wave20b_peer_approval_tool"))
+                    .approvalPolicy(ApprovalPolicy.defaults())
+                    .autoRecovery(false)
+                    .build()) {
+                AgentSession peerSession = peerRuntime.findSession(ownerRun.runKey().sessionKey()).orElseThrow();
+                AgentRun<?> peerObserver = peerSession.findRun(ownerRun.runId()).orElseThrow();
+                peerSession.submitSuspension(
+                        ownerRun.runId(),
+                        batch.batchId(),
+                        new SuspensionSubmission(
+                                batch.items().getFirst().itemId(),
+                                batch.revision(),
+                                "wave20b-approve-missing-contract",
+                                "operator",
+                                new ApprovalAnswer(true, "approved")));
+
+                ExecutionException observationFailure = assertThrows(
+                        ExecutionException.class,
+                        () -> peerObserver.result().toCompletableFuture().get(5, TimeUnit.SECONDS));
+                assertTrue(observationFailure.getCause().getMessage().contains("OUTPUT_CONTRACT_MISSING"));
+                JaException resumeFailure = assertThrows(
+                        JaException.class, () -> peerSession.resumeRun(ownerRun.runKey()));
+                assertTrue(resumeFailure.getMessage().contains("OUTPUT_CONTRACT_MISSING"));
+                assertEquals(RunState.SUSPENDED, store.findRun(ownerRun.runKey()).orElseThrow().state());
+                assertEquals(1, modelCalls.get());
+            }
+        }
+    }
+
+    /** P1-06: session-level steer and follow-up accepted after the final empty drain transfer to the next run once. */
+    @Test
+    void postBoundaryDeferredCommandsTransferOnceToNextRun() throws Exception {
+        ModelRef model = ModelRef.mock("m-wave25-deferred-transfer");
+        InMemoryAgentStore baseStore = new InMemoryAgentStore();
+        AtomicBoolean pauseOnce = new AtomicBoolean(true);
+        CountDownLatch beforeFinish = new CountDownLatch(1);
+        CountDownLatch releaseFinish = new CountDownLatch(1);
+        AgentStore pausingStore = (AgentStore) Proxy.newProxyInstance(
+                AgentStore.class.getClassLoader(),
+                new Class<?>[] {AgentStore.class},
+                (proxy, method, args) -> {
+                    if ("commit".equals(method.getName())
+                            && args != null
+                            && args.length == 1
+                            && args[0] instanceof RunCommit.FinishRun
+                            && pauseOnce.compareAndSet(true, false)) {
+                        beforeFinish.countDown();
+                        try {
+                            assertTrue(releaseFinish.await(5, TimeUnit.SECONDS), "releaseFinish timed out");
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            throw new IllegalStateException("Interrupted waiting to finish Run A", interrupted);
+                        }
+                    }
+                    return invokeStore(baseStore, method, args);
+                });
+
+        AtomicReference<String> phase = new AtomicReference<>("A");
+        List<String> runBUserTexts = new CopyOnWriteArrayList<>();
+        List<String> runCUserTexts = new CopyOnWriteArrayList<>();
+        ModelProvider provider = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                List<String> userTexts = request.messages().stream()
+                        .filter(UserMessage.class::isInstance)
+                        .map(Object::toString)
+                        .toList();
+                if ("B".equals(phase.get())) {
+                    runBUserTexts.clear();
+                    runBUserTexts.addAll(userTexts);
+                } else if ("C".equals(phase.get())) {
+                    runCUserTexts.clear();
+                    runCUserTexts.addAll(userTexts);
+                }
+                return new ScriptedMockProvider().enqueueText("ok").stream(request, cancellation, sink);
+            }
+        };
+
+        try (AgentRuntime runtime = AgentRuntime.builder()
+                .model(model)
+                .providerRegistry(new ProviderRegistry().register(provider))
+                .store(pausingStore)
+                .autoRecovery(false)
+                .build()) {
+            AgentSession session = runtime.openSession();
+            AgentRun<String> runA = session.prompt(UserMessage.text("run-a"));
+            try {
+                assertTrue(beforeFinish.await(5, TimeUnit.SECONDS), "Run A did not reach FinishRun");
+                session.steer(UserMessage.text("deferred-steer"));
+                session.followUp(UserMessage.text("deferred-follow-up"));
+            } finally {
+                releaseFinish.countDown();
+            }
+            assertEquals(RunState.COMPLETED, runA.result().toCompletableFuture().get(5, TimeUnit.SECONDS).state());
+
+            phase.set("B");
+            AgentRun<String> runB = session.prompt(UserMessage.text("run-b"));
+            assertEquals(RunState.COMPLETED, runB.result().toCompletableFuture().get(5, TimeUnit.SECONDS).state());
+            assertEquals(1, runBUserTexts.stream().filter(t -> t.contains("deferred-steer")).count());
+            assertEquals(1, runBUserTexts.stream().filter(t -> t.contains("deferred-follow-up")).count());
+
+            phase.set("C");
+            AgentRun<String> runC = session.prompt(UserMessage.text("run-c"));
+            assertEquals(RunState.COMPLETED, runC.result().toCompletableFuture().get(5, TimeUnit.SECONDS).state());
+            assertEquals(1, runCUserTexts.stream().filter(t -> t.contains("deferred-steer")).count());
+            assertEquals(1, runCUserTexts.stream().filter(t -> t.contains("deferred-follow-up")).count());
+        }
+    }
+
+    /** P1-06: reconciling a stale peer-owned run during Run B's FinishRun window preserves deferred commands. */
+    @Test
+    void stalePeerRunReconciliationDoesNotOverwriteActiveRunBoundary() throws Exception {
+        ModelRef model = ModelRef.mock("m-wave26-stale-peer-boundary");
+        InMemoryAgentStore baseStore = new InMemoryAgentStore();
+        CountDownLatch runAStarted = new CountDownLatch(1);
+        CountDownLatch releaseRunA = new CountDownLatch(1);
+        CountDownLatch runBBeforeFinish = new CountDownLatch(1);
+        CountDownLatch releaseRunBFinish = new CountDownLatch(1);
+        AtomicBoolean pauseRunBFinishOnce = new AtomicBoolean(true);
+        AtomicBoolean releaseOnPeerSnapshot = new AtomicBoolean(false);
+        AtomicReference<String> runAId = new AtomicReference<>("");
+        AtomicReference<AgentRun<String>> runARef = new AtomicReference<>();
+
+        ModelProvider ownerProvider = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                runAStarted.countDown();
+                try {
+                    assertTrue(releaseRunA.await(5, TimeUnit.SECONDS), "releaseRunA timed out");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("Interrupted waiting to release Run A", interrupted);
+                }
+                return new ScriptedMockProvider().enqueueText("a-done").stream(request, cancellation, sink);
+            }
+        };
+
+        AtomicReference<String> peerPhase = new AtomicReference<>("B");
+        List<String> runCUserTexts = new CopyOnWriteArrayList<>();
+        ModelProvider peerProvider = new ModelProvider() {
+            @Override
+            public String api() {
+                return ModelApi.MOCK;
+            }
+
+            @Override
+            public EventStream<AssistantMessageEvent, AssistantMessage> stream(
+                    CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
+                if ("C".equals(peerPhase.get())) {
+                    runCUserTexts.clear();
+                    runCUserTexts.addAll(request.messages().stream()
+                            .filter(UserMessage.class::isInstance)
+                            .map(Object::toString)
+                            .toList());
+                }
+                return new ScriptedMockProvider().enqueueText("ok").stream(request, cancellation, sink);
+            }
+        };
+
+        AgentStore peerStore = (AgentStore) Proxy.newProxyInstance(
+                AgentStore.class.getClassLoader(),
+                new Class<?>[] {AgentStore.class},
+                (proxy, method, args) -> {
+                    if ("find".equals(method.getName())
+                            && releaseOnPeerSnapshot.compareAndSet(true, false)) {
+                        // Release Run A AFTER peerSession.prompt("run-b") ran its initial
+                        // reconcileLocalHandles() and BEFORE snapshot() reads expectedSessionVersion
+                        // and expectedTipEntryId, so A stays pinned in reconcilableRunsById while
+                        // B is cleanly admitted and enters FinishRun.
+                        releaseRunA.countDown();
+                        AgentRun<String> runA = runARef.get();
+                        assertNotNull(runA, "runA must be started before peer snapshot");
+                        assertEquals(
+                                RunState.COMPLETED,
+                                runA.result().toCompletableFuture().get(5, TimeUnit.SECONDS).state());
+                    }
+                    if ("commit".equals(method.getName())
+                            && args != null
+                            && args.length == 1
+                            && args[0] instanceof RunCommit.FinishRun finish
+                            && !finish.runKey().runId().equals(runAId.get())
+                            && pauseRunBFinishOnce.compareAndSet(true, false)) {
+                        runBBeforeFinish.countDown();
+                        try {
+                            assertTrue(releaseRunBFinish.await(5, TimeUnit.SECONDS), "releaseRunBFinish timed out");
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            throw new IllegalStateException("Interrupted waiting to finish Run B", interrupted);
+                        }
+                    }
+                    return invokeStore(baseStore, method, args);
+                });
+
+        try (AgentRuntime ownerRuntime = AgentRuntime.builder()
+                .model(model)
+                .providerRegistry(new ProviderRegistry().register(ownerProvider))
+                .store(baseStore)
+                .autoRecovery(false)
+                .build();
+                AgentRuntime peerRuntime = AgentRuntime.builder()
+                        .model(model)
+                        .providerRegistry(new ProviderRegistry().register(peerProvider))
+                        .store(peerStore)
+                        .autoRecovery(false)
+                        .build()) {
+            AgentSession ownerSession = ownerRuntime.openSession();
+            AgentRun<String> runA = ownerSession.prompt(UserMessage.text("run-a"));
+            runAId.set(runA.runId());
+            runARef.set(runA);
+            try {
+                assertTrue(runAStarted.await(5, TimeUnit.SECONDS), "Run A did not start");
+
+                AgentSession peerSession = peerRuntime.findSession(runA.runKey().sessionKey()).orElseThrow();
+                assertTrue(peerSession.findRun(runA.runId()).isPresent(), "peer should pin running Run A");
+
+                releaseOnPeerSnapshot.set(true);
+                AgentRun<String> runB = peerSession.prompt(UserMessage.text("run-b"));
+                try {
+                    assertTrue(runBBeforeFinish.await(5, TimeUnit.SECONDS), "Run B did not reach FinishRun");
+                    // Triggers reconcileLocalHandles() which drains stale Run A during B's FinishRun window.
+                    peerSession.steer(UserMessage.text("deferred-steer-b"));
+                    peerSession.followUp(UserMessage.text("deferred-follow-up-b"));
+                } finally {
+                    releaseRunBFinish.countDown();
+                }
+                assertEquals(RunState.COMPLETED, runB.result().toCompletableFuture().get(5, TimeUnit.SECONDS).state());
+
+                peerPhase.set("C");
+                AgentRun<String> runC = peerSession.prompt(UserMessage.text("run-c"));
+                assertEquals(RunState.COMPLETED, runC.result().toCompletableFuture().get(5, TimeUnit.SECONDS).state());
+                assertEquals(1, runCUserTexts.stream().filter(t -> t.contains("deferred-steer-b")).count());
+                assertEquals(1, runCUserTexts.stream().filter(t -> t.contains("deferred-follow-up-b")).count());
+            } finally {
+                releaseRunA.countDown();
+                releaseRunBFinish.countDown();
+            }
+        }
+    }
+
+    /** Creates the stable test contract shared by structured-output recovery scenarios. */
+    private static OutputContract<SummaryDto> summaryContract(
+            String id, OutputStrategyMode strategy, int maxCorrectionAttempts) {
+        return new OutputContract<>(
+                id,
+                SummaryDto.class,
+                JsonObject.builder()
+                        .put("type", "object")
+                        .put("properties", JsonObject.builder()
+                                .put("answer", JsonObject.builder().put("type", "string").build())
+                                .build())
+                        .put("required", io.github.kongweiguang.ja.ai.json.JsonArray.of(
+                                new io.github.kongweiguang.ja.ai.json.JsonString("answer")))
+                        .put("additionalProperties", false)
+                        .build(),
+                strategy,
+                maxCorrectionAttempts);
+    }
+
+    /** Creates an approval-gated idempotent test tool for same-runtime and peer recovery scenarios. */
+    private static AgentTool approvalRequiredTool(String name) {
+        return new AgentTool() {
+            @Override
+            public ToolDefinition definition() {
+                return new ToolDefinition(name, "Requires explicit approval", JsonObject.empty());
+            }
+
+            @Override
+            public ToolFlags flags() {
+                return ToolFlags.builder()
+                        .requiresApproval(true)
+                        .replayPolicy(ReplayPolicy.SAFE)
+                        .build();
+            }
+
+            @Override
+            public CompletionStage<ToolResult> execute(
+                    ToolCallContext context,
+                    JsonObject arguments,
+                    CancellationToken cancellation,
+                    ToolUpdateSink updates) {
+                return CompletableFuture.completedFuture(ToolResult.text("approval completed"));
+            }
+        };
+    }
+
+    /** Commits one finalized response and then simulates process loss before {@code FINALIZE_TURN}. */
+    private static AgentStore crashAfterFinalizationResponse(
+            AgentStore backing, CountDownLatch crashInjected) {
+        AtomicBoolean injectOnce = new AtomicBoolean(true);
+        return (AgentStore) Proxy.newProxyInstance(
+                AgentStore.class.getClassLoader(),
+                new Class<?>[] {AgentStore.class},
+                (proxy, method, args) -> {
+                    if ("commit".equals(method.getName())
+                            && args != null
+                            && args.length == 1
+                            && args[0] instanceof RunCommit.CommitModelResponse response
+                            && response.nextPhase() == ExecutionPhase.FINALIZE_TURN
+                            && injectOnce.compareAndSet(true, false)) {
+                        Object committed = invokeStore(backing, method, args);
+                        crashInjected.countDown();
+                        throw new SessionConflictException(
+                                response.runKey().sessionId(), "simulated crash after response commit");
+                    }
+                    return invokeStore(backing, method, args);
+                });
+    }
+
+    /** Waits for an approval suspension to become visible without relying on a scheduler delay. */
+    private static SuspensionBatch awaitSuspension(AgentSession session, String runId)
+            throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 5_000L;
+        while (System.currentTimeMillis() < deadline) {
+            Optional<SuspensionBatch> batch = session.openSuspension(runId);
+            if (batch.isPresent()) {
+                return batch.get();
+            }
+            Thread.sleep(10);
+        }
+        throw new AssertionError("Run did not suspend for approval within the test deadline");
     }
 
     private static Clock mutableClock(AtomicReference<Instant> nowRef) {

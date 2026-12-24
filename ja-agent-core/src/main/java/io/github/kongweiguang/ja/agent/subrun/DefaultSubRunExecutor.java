@@ -337,6 +337,7 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
     }
 
     /** Executes validated child admission and dispatch handoff while holding the drain barrier. */
+    /** Persists child output policy in the checkpoint because recovery cannot infer it from schema identity. */
     private <T> ChildRunHandle<T> spawnWithAdmission(
             RunKey parentRun,
             RunProfileSnapshot parentProfile,
@@ -378,7 +379,12 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
                 : null;
         OutputProgress outputProgress = outputContractId == null
                 ? OutputProgress.none()
-                : new OutputProgress(outputContractId, outputContractFingerprint, 0);
+                : new OutputProgress(
+                        outputContractId,
+                        outputContractFingerprint,
+                        0,
+                        null,
+                        request.output().maxCorrectionAttempts());
 
         StoredRun initialRun = new StoredRun(
                 childRunKey,
@@ -565,6 +571,12 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
                     "startChildSessionRun returned null");
         } catch (RuntimeException error) {
             cleanupChild(childRunKey, active);
+            if (error instanceof JaException ja
+                    && ja.errorCode() == JaErrorCode.RUN_ADMISSION_OUTCOME_UNKNOWN) {
+                adapter.interruptLocalForShutdown(
+                        childRunKey, "Child session shut down before child dispatch");
+                throw ja;
+            }
             if (adapter.isShutdownCancellation(parentRun) || adapter.isRuntimeClosing()) {
                 adapter.interruptLocalForShutdown(
                         childRunKey, "Runtime shutting down before child dispatch");

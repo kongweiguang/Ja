@@ -9,8 +9,8 @@ import java.util.Objects;
  * Model routing and endpoint reference; credentials are referenced by id and never stored here.
  *
  * <p>Capabilities travel with the reference so model-specific schema and multimodal support is
- * explicit at every call site. The six-argument constructor derives a conservative default from
- * the protocol identifier to keep direct construction safe for unknown third-party endpoints.
+ * explicit at every call site. The six-argument constructor selects endpoint-aware defaults for
+ * OpenAI completions and preserves named presets for other known protocols.
  *
  * @author kongweiguang
  * @param provider provider identifier
@@ -40,10 +40,10 @@ public record ModelRef(
     }
 
     /**
-     * Creates a reference with capabilities derived conservatively from its protocol identifier.
+     * Creates a reference with capabilities derived from its protocol and endpoint.
      *
-     * <p>This overload preserves compatibility for direct callers while avoiding accidental
-     * assumption of JSON Schema or multimodal support for an unknown endpoint.
+     * <p>Direct callers receive official capabilities only for canonical OpenAI completion origins;
+     * custom or missing endpoints stay conservative while other protocols retain their presets.
      */
     public ModelRef(
             String provider,
@@ -59,10 +59,14 @@ public record ModelRef(
                 endpoint,
                 credentialId,
                 compatibility,
-                defaultCapabilities(api));
+                ModelRouteSupport.defaultCapabilities(api, endpoint));
     }
 
-    /** Creates an OpenAI chat-completions reference using the official origin's default key id. */
+    /**
+     * Creates an OpenAI chat-completions reference using the official origin's default key id.
+     *
+     * <p>Uses the shared resolver so factory and direct construction share the official preset.
+     */
     public static ModelRef openAi(String model) {
         URI endpoint = URI.create("https://api.openai.com/v1/chat/completions");
         return new ModelRef(
@@ -72,10 +76,14 @@ public record ModelRef(
                 endpoint,
                 ModelRouteSupport.defaultCredentialId(ModelApi.OPENAI_COMPLETIONS, endpoint),
                 CompatibilityProfile.standard(),
-                ModelCapabilities.openAiOfficialDefaults());
+                ModelRouteSupport.defaultCapabilities(ModelApi.OPENAI_COMPLETIONS, endpoint));
     }
 
-    /** Creates an OpenAI responses reference using the official origin's default key id. */
+    /**
+     * Creates an OpenAI responses reference using the official origin's default key id.
+     *
+     * <p>Uses the shared resolver to keep its protocol preset aligned with direct construction.
+     */
     public static ModelRef openAiResponses(String model) {
         URI endpoint = URI.create("https://api.openai.com/v1/responses");
         return new ModelRef(
@@ -85,10 +93,14 @@ public record ModelRef(
                 endpoint,
                 ModelRouteSupport.defaultCredentialId(ModelApi.OPENAI_RESPONSES, endpoint),
                 CompatibilityProfile.standard(),
-                ModelCapabilities.openAiOfficialDefaults());
+                ModelRouteSupport.defaultCapabilities(ModelApi.OPENAI_RESPONSES, endpoint));
     }
 
-    /** Creates an Anthropic messages reference using the official origin's default key id. */
+    /**
+     * Creates an Anthropic messages reference using the official origin's default key id.
+     *
+     * <p>Uses the shared resolver to keep its protocol preset aligned with direct construction.
+     */
     public static ModelRef anthropic(String model) {
         URI endpoint = URI.create("https://api.anthropic.com/v1/messages");
         return new ModelRef(
@@ -98,7 +110,7 @@ public record ModelRef(
                 endpoint,
                 ModelRouteSupport.defaultCredentialId(ModelApi.ANTHROPIC_MESSAGES, endpoint),
                 CompatibilityProfile.standard(),
-                ModelCapabilities.anthropicOfficialDefaults());
+                ModelRouteSupport.defaultCapabilities(ModelApi.ANTHROPIC_MESSAGES, endpoint));
     }
 
     /** Creates a Google Gemini native streaming reference using GEMINI_API_KEY. */
@@ -114,7 +126,8 @@ public record ModelRef(
      * explicit model-specific URLs fail fast instead of silently targeting another model. The
      * default {@code GEMINI_API_KEY} credential id is assigned only when the resolved endpoint
      * matches Google's canonical HTTPS origin; custom origins receive {@code null} and must opt in
-     * explicitly via {@link #withCredentialId(String)}.
+     * explicitly via {@link #withCredentialId(String)}. Capabilities use the shared Gemini
+     * protocol preset for both official and custom bases.
      */
     public static ModelRef gemini(String modelId, URI baseUrl) {
         Objects.requireNonNull(modelId, "modelId");
@@ -128,7 +141,7 @@ public record ModelRef(
                 endpoint,
                 ModelRouteSupport.defaultCredentialId(ModelApi.GOOGLE_GEMINI, endpoint),
                 CompatibilityProfile.standard(),
-                ModelCapabilities.geminiOfficialDefaults());
+                ModelRouteSupport.defaultCapabilities(ModelApi.GOOGLE_GEMINI, endpoint));
     }
 
     /** Creates an OpenAI-compatible chat-completions reference from a base URL. */
@@ -158,7 +171,11 @@ public record ModelRef(
                 ModelCapabilities.openAiCompatibleConservative());
     }
 
-    /** Creates a local mock reference which requires no credential. */
+    /**
+     * Creates a local mock reference which requires no credential.
+     *
+     * <p>Uses the shared mock protocol preset to match direct construction.
+     */
     public static ModelRef mock(String model) {
         return new ModelRef(
                 "mock",
@@ -167,7 +184,8 @@ public record ModelRef(
                 URI.create("http://localhost/mock"),
                 null,
                 CompatibilityProfile.standard(),
-                ModelCapabilities.openAiOfficialDefaults());
+                ModelRouteSupport.defaultCapabilities(
+                        ModelApi.MOCK, URI.create("http://localhost/mock")));
     }
 
     /** Returns a copy with different declared capabilities. */
@@ -208,21 +226,6 @@ public record ModelRef(
     public ModelRef withCompatibility(CompatibilityProfile compatibility) {
         return new ModelRef(
                 provider, model, api, endpoint, credentialId, compatibility, capabilities);
-    }
-
-    /** Selects the safe default capability preset for direct six-argument construction. */
-    private static ModelCapabilities defaultCapabilities(String api) {
-        if (api == null) {
-            throw new NullPointerException("api");
-        }
-        return switch (api) {
-            case ModelApi.OPENAI_COMPLETIONS -> ModelCapabilities.openAiCompatibleConservative();
-            case ModelApi.OPENAI_RESPONSES -> ModelCapabilities.openAiOfficialDefaults();
-            case ModelApi.ANTHROPIC_MESSAGES -> ModelCapabilities.anthropicOfficialDefaults();
-            case ModelApi.GOOGLE_GEMINI -> ModelCapabilities.geminiOfficialDefaults();
-            case ModelApi.MOCK -> ModelCapabilities.openAiOfficialDefaults();
-            default -> ModelCapabilities.builderDefaults();
-        };
     }
 
     /** Parses a URI and translates syntax failures into the module's client error. */

@@ -759,16 +759,19 @@ class Phase10LifecycleHardeningTest {
                     "side effect terminated",
                     "op-term-1",
                     null);
-            // Seed a tool semaphore entry in ExecutionAdmissionController to verify P2-B releaseRun.
-            ExecutionAdmissionController.AdmissionPermit toolPermit =
-                    runtime.admissionController().acquireTool(unknownRunKey, CancellationToken.none());
-            toolPermit.close();
-            assertTrue(runToolsMap(runtime.admissionController()).containsKey(unknownRunKey));
-
-            unknownSession.resolveUnknownOutcome(terminate);
+            // Verify ref-counted per-run tool slot stays pinned while held (even across TERMINATE_RUN)
+            // and is eagerly removed once the last holder/waiter closes.
+            try (ExecutionAdmissionController.AdmissionPermit toolPermit =
+                    runtime.admissionController().acquireTool(unknownRunKey, CancellationToken.none())) {
+                assertTrue(runToolsMap(runtime.admissionController()).containsKey(unknownRunKey));
+                unknownSession.resolveUnknownOutcome(terminate);
+                assertTrue(
+                        runToolsMap(runtime.admissionController()).containsKey(unknownRunKey),
+                        "TERMINATE_RUN must not evict an in-use ref-counted tool slot");
+            }
             assertFalse(
                     runToolsMap(runtime.admissionController()).containsKey(unknownRunKey),
-                    "TERMINATE_RUN must release per-run admission tool state");
+                    "closing the last tool permit must release per-run admission tool state");
             assertEquals(RunState.FAILED, store.findRun(unknownRunKey).orElseThrow().state());
             assertTrue(unknownSession.isIdle());
         }

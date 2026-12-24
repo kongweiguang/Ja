@@ -184,8 +184,8 @@ public class AgentSseBridge implements AutoCloseable {
 
         /** Binds the subscription handle, closing it immediately if the emitter already detached. */
         private void attach(DeliverySubscription subscription) {
-            subscriptionRef.set(subscription);
             registry.add(subscription);
+            subscriptionRef.set(subscription);
             if (finished.get()) {
                 detach();
             }

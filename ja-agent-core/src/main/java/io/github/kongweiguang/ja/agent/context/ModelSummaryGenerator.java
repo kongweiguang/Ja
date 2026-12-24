@@ -4,6 +4,7 @@ package io.github.kongweiguang.ja.agent.context;
 import io.github.kongweiguang.ja.agent.governance.BudgetReservation;
 import io.github.kongweiguang.ja.agent.governance.BudgetTracker;
 import io.github.kongweiguang.ja.agent.profile.BudgetReserver;
+import io.github.kongweiguang.ja.agent.session.SessionConflictException;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.model.AssistantMessage;
@@ -240,6 +241,9 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
             if (deadline != null && !deadline.isAfter(Instant.now())) {
                 throw JaException.budgetExceeded("Run budget deadline exceeded before summary call");
             }
+            if (tracker != null) {
+                tracker.verifyOwnership();
+            }
             boolean isLastChunk = index == chunks.size() - 1;
             boolean includeSplitPrefix = isLastChunk && !turnPrefixText.isEmpty();
             String systemPrompt = buildSystemPrompt(rollingSummary != null, includeSplitPrefix);
@@ -273,9 +277,20 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
             AtomicBoolean ttftTimedOut = new AtomicBoolean(false);
             AssistantMessage response;
             try {
-                response = invokeModel(request, cancellation, ttftTimeout, ttftTimedOut);
+                response = invokeModel(request, cancellation, ttftTimeout, ttftTimedOut, tracker);
+            } catch (SessionConflictException conflict) {
+                if (tracker != null && reservation != null) {
+                    tracker.release(reservation);
+                }
+                throw conflict;
             } catch (CompletionException error) {
                 Throwable cause = error.getCause() == null ? error : error.getCause();
+                if (cause instanceof SessionConflictException conflict) {
+                    if (tracker != null && reservation != null) {
+                        tracker.release(reservation);
+                    }
+                    throw conflict;
+                }
                 if (ttftTimedOut.get()) {
                     markUnknownIfPresent(tracker, reservation);
                     throw asTtftTimeout(ttftTimeout, cause);
@@ -491,7 +506,8 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
             CompletionRequest request,
             CancellationToken callerCancellation,
             Duration ttftTimeout,
-            AtomicBoolean ttftTimedOut) {
+            AtomicBoolean ttftTimedOut,
+            BudgetTracker tracker) {
         AtomicReference<AssistantMessage> doneMessage = new AtomicReference<>();
         AtomicReference<Throwable> sinkError = new AtomicReference<>();
         AtomicBoolean firstOutputSeen = new AtomicBoolean(false);
@@ -527,6 +543,9 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
                     sinkError.set(errorEvent.cause());
                 }
             };
+            if (tracker != null) {
+                tracker.verifyOwnership();
+            }
             EventStream<AssistantMessageEvent, AssistantMessage> stream =
                     provider.stream(request, attemptCancel, sink);
             CompletableFuture<AssistantMessage> resultFuture = stream.result().toCompletableFuture();

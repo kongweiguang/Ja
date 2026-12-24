@@ -53,6 +53,7 @@ public final class SegmentLease implements AutoCloseable {
     private final AtomicReference<CancellationIntent> cancellationIntent = new AtomicReference<>();
     private final AtomicBoolean cancelNotified = new AtomicBoolean();
     private final AtomicBoolean fenceLost = new AtomicBoolean();
+    private final AtomicBoolean definitiveFenceLost = new AtomicBoolean();
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
 
@@ -376,6 +377,7 @@ public final class SegmentLease implements AutoCloseable {
                     yield true;
                 }
                 case FENCE_LOST -> {
+                    definitiveFenceLost.set(true);
                     recordRenewFailureQuietly();
                     markFenceLost("Store rejected lease renewal for run " + runKey.runId());
                     yield false;
@@ -397,6 +399,11 @@ public final class SegmentLease implements AutoCloseable {
     /** Returns whether fencing ownership has been lost or expired irreversibly. */
     public boolean isFenceLost() {
         return fenceLost.get();
+    }
+
+    /** Returns whether the durable store explicitly rejected lease renewal with {@code FENCE_LOST}. */
+    public boolean isDefinitiveFenceLost() {
+        return definitiveFenceLost.get();
     }
 
     /** Returns whether a durable cancellation intent has been observed during lease renewal. */

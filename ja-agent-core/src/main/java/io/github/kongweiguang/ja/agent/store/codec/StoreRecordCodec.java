@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.agent.store.codec;
 
 import io.github.kongweiguang.ja.agent.execution.ExecutionPhase;
 import io.github.kongweiguang.ja.agent.execution.OutputProgress;
+import io.github.kongweiguang.ja.agent.output.OutputStrategyMode;
 import io.github.kongweiguang.ja.agent.execution.PendingQueues;
 import io.github.kongweiguang.ja.agent.execution.RunCheckpoint;
 import io.github.kongweiguang.ja.agent.execution.TurnSnapshot;
@@ -692,24 +693,33 @@ public final class StoreRecordCodec {
         }
     }
 
-    /** Encodes structured-output contract progress metadata. */
+    /** Encodes structured-output progress, including policy pinned for durable response recovery. */
     public static JsonObject outputProgressToJson(OutputProgress output) {
         Objects.requireNonNull(output, "output");
         return JsonObject.builder()
                 .put("contractId", nullable(output.contractId()))
                 .put("contractFingerprint", nullable(output.contractFingerprint()))
                 .put("correctionAttempts", output.correctionAttempts())
+                .put("effectiveStrategy", nullable(output.effectiveStrategy() == null
+                        ? null
+                        : output.effectiveStrategy().name()))
+                .put("maxCorrectionAttempts", nullableInt(output.maxCorrectionAttempts()))
                 .build();
     }
 
-    /** Decodes and validates structured-output contract progress metadata. */
+    /** Decodes structured-output progress while treating absent policy fields as legacy metadata. */
     public static OutputProgress outputProgressFromJson(JsonValue value) {
         JsonObject object = requireObject(value, "outputProgress");
         try {
+            String effectiveStrategyName = nullableString(object, "effectiveStrategy");
             return new OutputProgress(
                     nullableString(object, "contractId"),
                     nullableString(object, "contractFingerprint"),
-                    requiredInt(object, "correctionAttempts"));
+                    requiredInt(object, "correctionAttempts"),
+                    effectiveStrategyName == null
+                            ? null
+                            : parseEnum(OutputStrategyMode.class, effectiveStrategyName, "output strategy mode"),
+                    nullableInt(object, "maxCorrectionAttempts"));
         } catch (JaException error) {
             throw error;
         } catch (RuntimeException error) {

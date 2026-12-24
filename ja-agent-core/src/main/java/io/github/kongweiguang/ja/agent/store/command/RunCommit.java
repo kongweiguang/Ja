@@ -154,7 +154,30 @@ public sealed interface RunCommit permits
             String batchId,
             int callIndex,
             int attempt,
-            List<JournalEventDraft> events) implements RunCommit {
+            List<JournalEventDraft> events,
+            boolean chargeToolBudget) implements RunCommit {
+        /** Backward-compatible constructor charging the tool budget by default. */
+        public RecordToolIntentRunning(
+                RunKey runKey,
+                long expectedRevision,
+                String expectedTipEntryId,
+                ExecutionFence fence,
+                String batchId,
+                int callIndex,
+                int attempt,
+                List<JournalEventDraft> events) {
+            this(
+                    runKey,
+                    expectedRevision,
+                    expectedTipEntryId,
+                    fence,
+                    batchId,
+                    callIndex,
+                    attempt,
+                    events,
+                    true);
+        }
+
         /** Validates common commit preconditions and tool intent coordinates. */
         public RecordToolIntentRunning {
             runKey = requireKey(runKey);

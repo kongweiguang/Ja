@@ -317,6 +317,11 @@ AgentResult<IncidentReport> result = run.result().toCompletableFuture().join();
 IncidentReport report = result.value();
 ```
 
+`session.promptStructured(msg, contract)` is suitable for in-process execution and approval
+suspension/resume while the same `AgentRuntime` is live. Cross-process recovery or recovery after a
+runtime restart requires registering the contract on `AgentRuntime.Builder.outputContract(contract)`
+when building the runtime.
+
 ### 6. Multimodal Attachments & Sub-Runs
 
 ```java

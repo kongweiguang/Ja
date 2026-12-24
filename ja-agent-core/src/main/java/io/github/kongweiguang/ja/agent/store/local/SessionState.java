@@ -6,6 +6,7 @@ import io.github.kongweiguang.ja.agent.execution.RunCheckpoint;
 import io.github.kongweiguang.ja.agent.execution.intent.OutcomeResolutionRequest;
 import io.github.kongweiguang.ja.agent.execution.intent.ToolIntent;
 import io.github.kongweiguang.ja.agent.execution.intent.ToolIntentState;
+import io.github.kongweiguang.ja.agent.governance.RunAccounting;
 import io.github.kongweiguang.ja.agent.run.ExecutionFence;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
@@ -1334,11 +1335,15 @@ final class SessionState {
         replayJournalEvents(loggedRun.runId(), loggedEvents);
     }
 
+    /** Advances the phase without allowing durable tool-call charges to decrease. */
     private CommitDelta applyAdvancePhase(
             StoredRun run, RunCommit.AdvancePhase c, long nextRevision, Instant now) {
         run.state().transitionTo(c.targetState());
         run.phase().transitionTo(c.targetPhase());
         verifyCheckpointRun(c.checkpoint(), run.key());
+        RunAccounting accounting = c.checkpoint().accounting().withToolCallsAtLeast(run.accounting().toolCalls());
+        RunCheckpoint checkpoint = advanceCheckpointRevision(
+                c.checkpoint(), c.checkpoint().revision(), accounting);
         ExecutionFence nextFence = c.targetState().isBlocked() ? null : run.fence();
         StoredRun updatedRun = copyRun(
                 run,
@@ -1348,17 +1353,17 @@ final class SessionState {
                 nextFence,
                 run.firstEntryId(),
                 run.finalEntryId(),
-                c.checkpoint().accounting(),
+                accounting,
                 run.errorCode(),
                 run.errorMessage(),
                 run.terminalResultJson(),
                 now,
                 run.completedAt());
         runs.put(updatedRun.runId(), updatedRun);
-        checkpoints.put(updatedRun.runId(), c.checkpoint());
+        checkpoints.put(updatedRun.runId(), checkpoint);
         List<JournalEvent> events = appendJournalDrafts(run.key(), c.events(), now);
         CommitResult result = new CommitResult(
-                snapshot, updatedRun, c.checkpoint(), highWatermark(run.runId()), events, false);
+                snapshot, updatedRun, checkpoint, highWatermark(run.runId()), events, false);
         return new CommitDelta(
                 result, List.of(), List.of(), false, List.of(), List.of(), events, null, null);
     }
@@ -1491,6 +1496,12 @@ final class SessionState {
                 null);
     }
 
+    /**
+     * Records each newly started execution attempt in durable accounting before its side effect.
+     *
+     * <p>The existing monotonic intent attempt number is the idempotency marker, so retrying the
+     * same transition does not charge the tool twice.
+     */
     private CommitDelta applyRecordToolIntentRunning(
             StoredRun run, RunCommit.RecordToolIntentRunning c, long nextRevision, Instant now) {
         RunBatchKey batchKey = new RunBatchKey(run.runId(), c.batchId());
@@ -1505,7 +1516,15 @@ final class SessionState {
         }
         ToolIntent current = batchIntents.get(index);
         RunTransitionRules.verifyToolStartAllowed(run, current);
+        if (c.attempt() < current.attempt()) {
+            throw JaException.invalidArgument(
+                    "Tool intent attempt cannot move backward: " + current.attempt() + " -> " + c.attempt());
+        }
         current.state().transitionTo(ToolIntentState.RUNNING);
+        boolean newlyChargedAttempt = c.chargeToolBudget() && c.attempt() > current.attempt();
+        RunAccounting accounting = newlyChargedAttempt
+                ? run.accounting().withToolCallsAtLeast(Math.addExact(run.accounting().toolCalls(), 1))
+                : run.accounting();
         ToolIntent updatedIntent = new ToolIntent(
                 current.run(),
                 current.batchId(),
@@ -1536,7 +1555,7 @@ final class SessionState {
                 run.fence(),
                 run.firstEntryId(),
                 run.finalEntryId(),
-                run.accounting(),
+                accounting,
                 run.errorCode(),
                 run.errorMessage(),
                 run.terminalResultJson(),
@@ -1544,7 +1563,8 @@ final class SessionState {
                 run.completedAt());
         runs.put(updatedRun.runId(), updatedRun);
         List<JournalEvent> events = appendJournalDrafts(run.key(), c.events(), now);
-        RunCheckpoint updatedCheckpoint = advanceCheckpointRevision(checkpoints.get(run.runId()), nextRevision);
+        RunCheckpoint updatedCheckpoint = advanceCheckpointRevision(
+                checkpoints.get(run.runId()), nextRevision, accounting);
         if (updatedCheckpoint != null) {
             checkpoints.put(updatedRun.runId(), updatedCheckpoint);
         }
@@ -1632,6 +1652,7 @@ final class SessionState {
                 null);
     }
 
+    /** Commits ordered tool results without allowing durable tool-call charges to decrease. */
     private CommitDelta applyCommitToolBatch(
             StoredRun run, RunCommit.CommitToolBatch c, long nextRevision, Instant now) {
         run.phase().transitionTo(c.nextPhase());
@@ -1707,6 +1728,9 @@ final class SessionState {
         for (SuspensionBatch consumed : updatedSuspensions) {
             suspensions.put(new RunBatchKey(run.runId(), consumed.batchId()), consumed);
         }
+        RunAccounting accounting = c.accounting().withToolCallsAtLeast(run.accounting().toolCalls());
+        RunCheckpoint nextCheckpoint = advanceCheckpointRevision(
+                c.checkpoint(), c.checkpoint().revision(), accounting);
         ExecutionFence nextFence = nextState.isBlocked() ? null : run.fence();
         String nextErrorCode = c.errorCode() != null ? c.errorCode() : run.errorCode();
         String nextErrorMessage = c.errorMessage() != null ? c.errorMessage() : run.errorMessage();
@@ -1718,17 +1742,17 @@ final class SessionState {
                 nextFence,
                 run.firstEntryId(),
                 run.finalEntryId(),
-                c.accounting(),
+                accounting,
                 nextErrorCode,
                 nextErrorMessage,
                 run.terminalResultJson(),
                 now,
                 run.completedAt());
         runs.put(updatedRun.runId(), updatedRun);
-        checkpoints.put(updatedRun.runId(), c.checkpoint());
+        checkpoints.put(updatedRun.runId(), nextCheckpoint);
         List<JournalEvent> events = appendJournalDrafts(run.key(), c.events(), now);
         CommitResult result = new CommitResult(
-                updatedSnapshot, updatedRun, c.checkpoint(), highWatermark(run.runId()), events, false);
+                updatedSnapshot, updatedRun, nextCheckpoint, highWatermark(run.runId()), events, false);
         return new CommitDelta(
                 result,
                 validatedEntries,
@@ -1741,6 +1765,7 @@ final class SessionState {
                 null);
     }
 
+    /** Preserves existing durable tool-call charges while applying an operator resolution. */
     private CommitDelta applyResolveUnknownOutcome(
             StoredRun run, RunCommit.ResolveUnknownOutcome c, long nextRevision, Instant now) {
         OutcomeResolutionRequest resolution = c.resolution();
@@ -1789,6 +1814,9 @@ final class SessionState {
         String errorCode = terminal ? JaErrorCode.RUN_OUTCOME_UNKNOWN.code() : run.errorCode();
         String errorMessage = terminal ? resolution.reason() : run.errorMessage();
         Instant completedAt = terminal ? now : run.completedAt();
+        RunAccounting accounting = c.checkpoint().accounting().withToolCallsAtLeast(run.accounting().toolCalls());
+        RunCheckpoint resolvedCheckpoint = advanceCheckpointRevision(
+                c.checkpoint(), c.checkpoint().revision(), accounting);
         StoredRun updatedRun = copyRun(
                 run,
                 c.targetState(),
@@ -1797,7 +1825,7 @@ final class SessionState {
                 nextFence,
                 run.firstEntryId(),
                 run.finalEntryId(),
-                c.checkpoint().accounting(),
+                accounting,
                 errorCode,
                 errorMessage,
                 run.terminalResultJson(),
@@ -1806,7 +1834,7 @@ final class SessionState {
         runs.put(updatedRun.runId(), updatedRun);
 
         SessionSnapshot updatedSnapshot = snapshot;
-        RunCheckpoint nextCheckpoint = c.checkpoint();
+        RunCheckpoint nextCheckpoint = resolvedCheckpoint;
         boolean clearCheckpoint = false;
         if (terminal) {
             checkpoints.remove(run.runId());
@@ -1826,7 +1854,7 @@ final class SessionState {
                 snapshot = updatedSnapshot;
             }
         } else {
-            checkpoints.put(updatedRun.runId(), c.checkpoint());
+            checkpoints.put(updatedRun.runId(), resolvedCheckpoint);
         }
         List<JournalEvent> events = appendJournalDrafts(run.key(), c.events(), now);
         CommitResult result = new CommitResult(
@@ -1883,6 +1911,7 @@ final class SessionState {
                 null);
     }
 
+    /** Finishes a run while preserving tool calls charged by prior durable intent transitions. */
     private CommitDelta applyFinishRun(
             StoredRun run, RunCommit.FinishRun c, long nextRevision, Instant now) {
         StoredRun requested = c.terminalRun();
@@ -1922,6 +1951,7 @@ final class SessionState {
                 ? c.terminalResultJson()
                 : requested.terminalResultJson();
         Instant completedAt = requested.completedAt() != null ? requested.completedAt() : now;
+        RunAccounting accounting = requested.accounting().withToolCallsAtLeast(run.accounting().toolCalls());
 
         StoredRun terminalRun = new StoredRun(
                 run.key(),
@@ -1932,7 +1962,7 @@ final class SessionState {
                 firstEntryId,
                 finalEntryId,
                 requested.profile(),
-                requested.accounting(),
+                accounting,
                 requested.outputContractId(),
                 requested.outputContractFingerprint(),
                 requested.parentSessionId(),
@@ -2139,11 +2169,20 @@ final class SessionState {
         return RunTransitionRules.resolutionFingerprint(resolution);
     }
 
-    /**
-     * Advances a stored checkpoint's revision to match the committed run revision so
-     * {@code run.revision() == checkpoint.revision()} holds across every tool-intent transition.
-     */
+    /** Advances a stored checkpoint revision while preserving its existing accounting snapshot. */
     private static RunCheckpoint advanceCheckpointRevision(RunCheckpoint current, long nextRevision) {
+        return advanceCheckpointRevision(
+                current, nextRevision, current == null ? null : current.accounting());
+    }
+
+    /**
+     * Advances a checkpoint revision and aligns accounting with the transaction's durable run row.
+     *
+     * <p>Keeping these values equal lets recovery initialize its budget tracker from the exact
+     * charges committed alongside a tool-intent transition.
+     */
+    private static RunCheckpoint advanceCheckpointRevision(
+            RunCheckpoint current, long nextRevision, RunAccounting accounting) {
         if (current == null) {
             return null;
         }
@@ -2157,7 +2196,7 @@ final class SessionState {
                 current.batchId(),
                 current.profile(),
                 current.turn(),
-                current.accounting(),
+                accounting,
                 current.output(),
                 current.queues());
     }

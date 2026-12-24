@@ -1154,6 +1154,7 @@ public final class JdbcAgentStore implements AgentStore {
         });
     }
 
+    /** Advances the checkpoint without allowing durable tool-call charges to decrease. */
     private CommitResult applyAdvancePhase(
             Connection connection,
             SessionSnapshot session,
@@ -1165,6 +1166,8 @@ public final class JdbcAgentStore implements AgentStore {
         run.state().transitionTo(c.targetState());
         run.phase().transitionTo(c.targetPhase());
         verifyCheckpointRun(c.checkpoint(), run.key());
+        RunAccounting accounting = c.checkpoint().accounting().withToolCallsAtLeast(run.accounting().toolCalls());
+        RunCheckpoint checkpoint = checkpointWithAccounting(c.checkpoint(), accounting);
         ExecutionFence nextFence = c.targetState().isBlocked() ? null : run.fence();
         StoredRun updatedRun = copyRun(
                 run,
@@ -1174,18 +1177,18 @@ public final class JdbcAgentStore implements AgentStore {
                 nextFence,
                 run.firstEntryId(),
                 run.finalEntryId(),
-                c.checkpoint().accounting(),
+                accounting,
                 run.errorCode(),
                 run.errorMessage(),
                 run.terminalResultJson(),
                 now,
                 run.completedAt());
         runDao.updateRun(connection, updatedRun, generation);
-        checkpointDao.upsert(connection, c.checkpoint(), now);
+        checkpointDao.upsert(connection, checkpoint, now);
         JdbcJournalDao.AppendResult journal = journalDao.append(
                 connection, run.key(), c.events(), now);
         return new CommitResult(
-                session, updatedRun, c.checkpoint(), journal.highWatermark(), journal.appendedEvents(), false);
+                session, updatedRun, checkpoint, journal.highWatermark(), journal.appendedEvents(), false);
     }
 
     private CommitResult applyCommitModelResponse(
@@ -1319,6 +1322,12 @@ public final class JdbcAgentStore implements AgentStore {
                 updatedSession, updatedRun, c.checkpoint(), journal.highWatermark(), journal.appendedEvents(), false);
     }
 
+    /**
+     * Records each newly started execution attempt in durable accounting before its side effect.
+     *
+     * <p>The existing monotonic intent attempt number is the idempotency marker, so retrying the
+     * same transition does not charge the tool twice.
+     */
     private CommitResult applyRecordToolIntentRunning(
             Connection connection,
             SessionSnapshot session,
@@ -1332,7 +1341,15 @@ public final class JdbcAgentStore implements AgentStore {
                         "Unknown tool intent callIndex " + c.callIndex()
                                 + " in batch " + c.batchId()));
         RunTransitionRules.verifyToolStartAllowed(run, current);
+        if (c.attempt() < current.attempt()) {
+            throw JaException.invalidArgument(
+                    "Tool intent attempt cannot move backward: " + current.attempt() + " -> " + c.attempt());
+        }
         current.state().transitionTo(ToolIntentState.RUNNING);
+        boolean newlyChargedAttempt = c.chargeToolBudget() && c.attempt() > current.attempt();
+        RunAccounting accounting = newlyChargedAttempt
+                ? run.accounting().withToolCallsAtLeast(Math.addExact(run.accounting().toolCalls(), 1))
+                : run.accounting();
         ToolIntent updatedIntent = new ToolIntent(
                 current.run(),
                 current.batchId(),
@@ -1361,7 +1378,7 @@ public final class JdbcAgentStore implements AgentStore {
                 run.fence(),
                 run.firstEntryId(),
                 run.finalEntryId(),
-                run.accounting(),
+                accounting,
                 run.errorCode(),
                 run.errorMessage(),
                 run.terminalResultJson(),
@@ -1369,7 +1386,7 @@ public final class JdbcAgentStore implements AgentStore {
                 run.completedAt());
         runDao.updateRun(connection, updatedRun, generation);
         RunCheckpoint checkpoint = advanceCheckpointRevision(
-                connection, run.key(), nextRevision, now);
+                connection, run.key(), nextRevision, now, accounting);
         JdbcJournalDao.AppendResult journal = journalDao.append(
                 connection, run.key(), c.events(), now);
         return new CommitResult(
@@ -1432,6 +1449,7 @@ public final class JdbcAgentStore implements AgentStore {
                 session, updatedRun, checkpoint, journal.highWatermark(), journal.appendedEvents(), false);
     }
 
+    /** Commits ordered tool results while preserving every durable tool-call charge. */
     private CommitResult applyCommitToolBatch(
             Connection connection,
             SessionSnapshot session,
@@ -1548,6 +1566,8 @@ public final class JdbcAgentStore implements AgentStore {
         if (consumedBatch != null) {
             suspensionDao.updateBatch(connection, consumedBatch, now);
         }
+        RunAccounting accounting = c.accounting().withToolCallsAtLeast(run.accounting().toolCalls());
+        RunCheckpoint nextCheckpoint = checkpointWithAccounting(c.checkpoint(), accounting);
         ExecutionFence nextFence = nextState.isBlocked() ? null : run.fence();
         String nextErrorCode = c.errorCode() != null ? c.errorCode() : run.errorCode();
         String nextErrorMessage = c.errorMessage() != null ? c.errorMessage() : run.errorMessage();
@@ -1559,20 +1579,21 @@ public final class JdbcAgentStore implements AgentStore {
                 nextFence,
                 run.firstEntryId(),
                 run.finalEntryId(),
-                c.accounting(),
+                accounting,
                 nextErrorCode,
                 nextErrorMessage,
                 run.terminalResultJson(),
                 now,
                 run.completedAt());
         runDao.updateRun(connection, updatedRun, generation);
-        checkpointDao.upsert(connection, c.checkpoint(), now);
+        checkpointDao.upsert(connection, nextCheckpoint, now);
         JdbcJournalDao.AppendResult journal = journalDao.append(
                 connection, run.key(), c.events(), now);
         return new CommitResult(
-                updatedSession, updatedRun, c.checkpoint(), journal.highWatermark(), journal.appendedEvents(), false);
+                updatedSession, updatedRun, nextCheckpoint, journal.highWatermark(), journal.appendedEvents(), false);
     }
 
+    /** Applies operator resolution without overwriting accounting charged before the outcome. */
     private CommitResult applyResolveUnknownOutcome(
             Connection connection,
             SessionSnapshot session,
@@ -1634,6 +1655,8 @@ public final class JdbcAgentStore implements AgentStore {
         String errorCode = terminal ? JaErrorCode.RUN_OUTCOME_UNKNOWN.code() : run.errorCode();
         String errorMessage = terminal ? resolution.reason() : run.errorMessage();
         Instant completedAt = terminal ? now : run.completedAt();
+        RunAccounting accounting = c.checkpoint().accounting().withToolCallsAtLeast(run.accounting().toolCalls());
+        RunCheckpoint resolvedCheckpoint = checkpointWithAccounting(c.checkpoint(), accounting);
         StoredRun updatedRun = copyRun(
                 run,
                 c.targetState(),
@@ -1642,7 +1665,7 @@ public final class JdbcAgentStore implements AgentStore {
                 nextFence,
                 run.firstEntryId(),
                 run.finalEntryId(),
-                c.checkpoint().accounting(),
+                accounting,
                 errorCode,
                 errorMessage,
                 run.terminalResultJson(),
@@ -1651,7 +1674,7 @@ public final class JdbcAgentStore implements AgentStore {
         runDao.updateRun(connection, updatedRun, generation);
 
         SessionSnapshot updatedSession = session;
-        RunCheckpoint nextCheckpoint = c.checkpoint();
+        RunCheckpoint nextCheckpoint = resolvedCheckpoint;
         if (terminal) {
             checkpointDao.delete(connection, run.key());
             nextCheckpoint = null;
@@ -1669,7 +1692,7 @@ public final class JdbcAgentStore implements AgentStore {
                 sessionDao.updateHeader(connection, updatedSession);
             }
         } else {
-            checkpointDao.upsert(connection, c.checkpoint(), now);
+            checkpointDao.upsert(connection, resolvedCheckpoint, now);
         }
         JdbcJournalDao.AppendResult journal = journalDao.append(
                 connection, run.key(), c.events(), now);
@@ -1722,6 +1745,7 @@ public final class JdbcAgentStore implements AgentStore {
                 updatedSession, updatedRun, c.checkpoint(), journal.highWatermark(), journal.appendedEvents(), false);
     }
 
+    /** Finishes a run while preserving tool calls charged by prior durable intent transitions. */
     private CommitResult applyFinishRun(
             Connection connection,
             SessionSnapshot session,
@@ -1780,6 +1804,7 @@ public final class JdbcAgentStore implements AgentStore {
                 ? c.terminalResultJson()
                 : requested.terminalResultJson();
         Instant completedAt = requested.completedAt() != null ? requested.completedAt() : now;
+        RunAccounting accounting = requested.accounting().withToolCallsAtLeast(run.accounting().toolCalls());
 
         StoredRun terminalRun = new StoredRun(
                 run.key(),
@@ -1790,7 +1815,7 @@ public final class JdbcAgentStore implements AgentStore {
                 firstEntryId,
                 finalEntryId,
                 requested.profile(),
-                requested.accounting(),
+                accounting,
                 requested.outputContractId(),
                 requested.outputContractFingerprint(),
                 requested.parentSessionId(),
@@ -1859,10 +1884,25 @@ public final class JdbcAgentStore implements AgentStore {
                 new CommitResult(session, run, currentCheckpoint, watermark, List.of(), true));
     }
 
-    /** Advances the stored checkpoint revision so {@code run.revision() == checkpoint.revision()}. */
+    /** Advances the stored checkpoint revision while preserving its existing accounting snapshot. */
     private RunCheckpoint advanceCheckpointRevision(
             Connection connection, RunKey runKey, long nextRevision, Instant now)
             throws SQLException {
+        return advanceCheckpointRevision(connection, runKey, nextRevision, now, null);
+    }
+
+    /**
+     * Advances the stored checkpoint revision and atomically aligns its tool-call accounting.
+     *
+     * <p>This keeps recovery's budget baseline equal to the run row committed in the same JDBC
+     * transaction.
+     */
+    private RunCheckpoint advanceCheckpointRevision(
+            Connection connection,
+            RunKey runKey,
+            long nextRevision,
+            Instant now,
+            RunAccounting accounting) throws SQLException {
         Optional<RunCheckpoint> current = checkpointDao.find(connection, runKey);
         if (current.isEmpty()) {
             return null;
@@ -1878,11 +1918,34 @@ public final class JdbcAgentStore implements AgentStore {
                 existing.batchId(),
                 existing.profile(),
                 existing.turn(),
-                existing.accounting(),
+                accounting == null ? existing.accounting() : accounting,
                 existing.output(),
                 existing.queues());
         checkpointDao.upsert(connection, advanced, now);
         return advanced;
+    }
+
+    /**
+     * Returns the supplied checkpoint with accounting aligned to its enclosing run commit.
+     *
+     * <p>Only the checkpoint snapshot is rebuilt; queue and execution-phase data stay exactly as
+     * selected by the caller.
+     */
+    private static RunCheckpoint checkpointWithAccounting(
+            RunCheckpoint checkpoint, RunAccounting accounting) {
+        return new RunCheckpoint(
+                checkpoint.key(),
+                checkpoint.revision(),
+                checkpoint.phase(),
+                checkpoint.turnIndex(),
+                checkpoint.expectedTipEntryId(),
+                checkpoint.assistantEntryId(),
+                checkpoint.batchId(),
+                checkpoint.profile(),
+                checkpoint.turn(),
+                accounting,
+                checkpoint.output(),
+                checkpoint.queues());
     }
 
     private static String resolutionOperationKey(OutcomeResolutionRequest resolution) {

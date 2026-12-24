@@ -4,6 +4,7 @@ package io.github.kongweiguang.ja.agent.solon.autoconfigure;
 import io.github.kongweiguang.ja.agent.solon.properties.JaAgentProperties;
 import io.github.kongweiguang.ja.ai.model.CompatibilityProfile;
 import io.github.kongweiguang.ja.ai.model.ModelApi;
+import io.github.kongweiguang.ja.ai.model.ModelCapabilities;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.model.ModelRouteSupport;
 import java.net.URI;
@@ -37,6 +38,9 @@ final class ModelRouteResolver {
     /**
      * Resolves the primary {@link ModelRef} from bound model properties.
      *
+     * <p>Capabilities follow the effective API and endpoint so official OpenAI defaults do not
+     * leak to compatible proxies.
+     *
      * <p>Official endpoints receive their standard vendor credential id when neither
      * {@code credentialId} nor {@code apiKey} is specified. Custom endpoints keep {@code null}
      * unless an explicit credential id or inline {@code apiKey} is provided.
@@ -64,12 +68,22 @@ final class ModelRouteResolver {
         String credentialId = resolvePrimaryCredentialId(
                 api, endpoint, model.getCredentialId(), model.getApiKey());
         CompatibilityProfile compatibility = resolveCompatibility(api, endpoint);
-        return new ModelRef(provider, name, api, endpoint, credentialId, compatibility);
+        return new ModelRef(
+                provider,
+                name,
+                api,
+                endpoint,
+                credentialId,
+                compatibility,
+                ModelRouteSupport.defaultCapabilities(api, endpoint));
     }
 
     /**
      * Resolves an optional dedicated summary route while blocking implicit credential inheritance
      * whenever the summary protocol or normalized endpoint origin differs from the primary route.
+     *
+     * <p>An unchanged API and origin preserve the primary capabilities; a changed route derives
+     * endpoint-aware defaults so custom compatible endpoints stay conservative.
      */
     static ModelRef resolveSummary(
             JaAgentProperties.CompactionProperties.SummaryProperties summary,
@@ -108,7 +122,11 @@ final class ModelRouteResolver {
         CompatibilityProfile compatibility = !apiChanged && !originChanged
                 ? primaryModel.compatibility()
                 : resolveCompatibility(api, endpoint);
-        return new ModelRef(provider, name, api, endpoint, credentialId, compatibility);
+        ModelCapabilities capabilities = !apiChanged && !originChanged
+                ? primaryModel.capabilities()
+                : ModelRouteSupport.defaultCapabilities(api, endpoint);
+        return new ModelRef(
+                provider, name, api, endpoint, credentialId, compatibility, capabilities);
     }
 
     /**

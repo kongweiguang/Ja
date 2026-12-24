@@ -83,6 +83,7 @@ public final class SessionLifecycle {
      */
     public SessionPermit acquire(Operation operation) {
         Objects.requireNonNull(operation, "operation");
+        Instant now = clock.instant();
         synchronized (lock) {
             if (closing || closed) {
                 throw JaException.invalidArgument("Session is closed: " + sessionId);
@@ -93,7 +94,7 @@ public final class SessionLifecycle {
             CancellationTokenSource cancellationSource = new CancellationTokenSource();
             activeOperation = operation;
             activeCancellation = cancellationSource;
-            lastActivityAt = clock.instant();
+            lastActivityAt = now;
             return new OwnedPermit(operation, cancellationSource);
         }
     }
@@ -105,6 +106,23 @@ public final class SessionLifecycle {
     public boolean isIdle() {
         synchronized (lock) {
             return activeOperation == null && !closing && !closed;
+        }
+    }
+
+    /**
+     * Atomically transitions from idle-and-open to closing so cache eviction cannot race with a
+     * concurrent {@link #acquire(Operation)} call.
+     */
+    public boolean tryBeginCloseIfIdle() {
+        Instant now = clock.instant();
+        synchronized (lock) {
+            if (activeOperation != null || closing || closed) {
+                return false;
+            }
+            closing = true;
+            lastActivityAt = now;
+            lock.notifyAll();
+            return true;
         }
     }
 
@@ -204,6 +222,15 @@ public final class SessionLifecycle {
         }
     }
 
+    /** Returns the current clock instant without interrupting lifecycle cleanup on clock failures. */
+    private Instant safeNow() {
+        try {
+            return clock.instant();
+        } catch (RuntimeException ignored) {
+            return lastActivityAt != null ? lastActivityAt : Instant.EPOCH;
+        }
+    }
+
     /** Finalizes closure, clearing any remaining slot state and waking waiters. */
     public void markClosed() {
         synchronized (lock) {
@@ -211,7 +238,7 @@ public final class SessionLifecycle {
             closing = false;
             activeOperation = null;
             activeCancellation = null;
-            lastActivityAt = clock.instant();
+            lastActivityAt = safeNow();
             lock.notifyAll();
         }
     }
@@ -261,7 +288,7 @@ public final class SessionLifecycle {
                     activeOperation = null;
                     activeCancellation = null;
                 }
-                lastActivityAt = clock.instant();
+                lastActivityAt = safeNow();
                 lock.notifyAll();
             }
         }

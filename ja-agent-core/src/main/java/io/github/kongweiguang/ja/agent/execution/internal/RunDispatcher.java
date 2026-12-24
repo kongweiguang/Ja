@@ -6,6 +6,7 @@ import io.github.kongweiguang.ja.agent.execution.RunCheckpoint;
 import io.github.kongweiguang.ja.agent.execution.intent.ToolIntent;
 import io.github.kongweiguang.ja.agent.execution.intent.ToolIntentState;
 import io.github.kongweiguang.ja.agent.governance.ExecutionAdmissionController;
+import io.github.kongweiguang.ja.agent.governance.RunAccounting;
 import io.github.kongweiguang.ja.agent.run.ExecutionFence;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
@@ -211,7 +212,7 @@ public final class RunDispatcher {
      *     (used to converge pre-admission or during-park cancellation)
      * @param onFailure invoked when execution fails unexpectedly or dispatch failure reaches a
      *     confirmed terminal durable state
-     * @param onExited invoked once in {@code finally} after permits have been released
+     * @param onExited invoked during cleanup before segment permits are released
      */
     public void dispatch(
             ExecutionSegment segment,
@@ -242,7 +243,7 @@ public final class RunDispatcher {
      * @param postAdvance invoked after {@link RunEngine#advance(ExecutionSegment)} returns normally
      * @param onExecutionFailure invoked when an unexpected throwable escapes {@link RunEngine#advance}
      * @param onDispatchFailure invoked on pre-start executor rejection with the reconciled report
-     * @param onExited invoked once in {@code finally} after permits have been released
+     * @param onExited invoked during cleanup before segment permits are released
      */
     public void dispatch(
             ExecutionSegment segment,
@@ -259,18 +260,28 @@ public final class RunDispatcher {
             executor.execute(() -> runSegment(segment, postAdvance, onExecutionFailure, onExited));
         } catch (RuntimeException error) {
             boolean hadRunPermit = segment.runPermit() != null;
+            RunAccounting carriedAccounting = segment.carriedAccounting() != null
+                    ? segment.carriedAccounting()
+                    : segment.seededInitialAccounting();
             DispatchFailureReport report = commitPostPersistDispatchFailure(
-                    segment.handle().runKey(), segment.fence(), error);
+                    segment.handle().runKey(), segment.fence(), carriedAccounting, error);
             DispatchFailureOutcome outcome = report.outcome();
             try {
                 onDispatchFailure.onDispatchFailure(segment, error, report);
             } finally {
-                segment.close();
                 try {
                     onExited.accept(segment);
                 } finally {
-                    if (hadRunPermit) {
-                        notifyRunPermitReleased();
+                    try {
+                        segment.close();
+                    } finally {
+                        try {
+                            if (hadRunPermit) {
+                                notifyRunPermitReleased();
+                            }
+                        } finally {
+                            segment.completeAfterExit();
+                        }
                     }
                 }
             }
@@ -305,19 +316,26 @@ public final class RunDispatcher {
             BiConsumer<ExecutionSegment, Throwable> onFailure,
             Consumer<ExecutionSegment> onExited) {
         boolean hadRunPermit = segment.runPermit() != null;
-        try (ExecutionSegment held = segment;
-                TraceScope ignored = activateTrace(held.traceContext())) {
-            runEngine.advance(held);
-            postAdvance.accept(held);
+        try (TraceScope ignored = activateTrace(segment.traceContext())) {
+            segment.markDispatcherManaged();
+            runEngine.advance(segment);
+            postAdvance.accept(segment);
         } catch (Throwable error) {
             onFailure.accept(segment, error);
         } finally {
-            segment.close();
             try {
                 onExited.accept(segment);
             } finally {
-                if (hadRunPermit) {
-                    notifyRunPermitReleased();
+                try {
+                    segment.close();
+                } finally {
+                    try {
+                        if (hadRunPermit) {
+                            notifyRunPermitReleased();
+                        }
+                    } finally {
+                        segment.completeAfterExit();
+                    }
                 }
             }
         }
@@ -347,7 +365,7 @@ public final class RunDispatcher {
      * local terminal result or lose the committed journal cursor.
      */
     private DispatchFailureReport commitPostPersistDispatchFailure(
-            RunKey runKey, ExecutionFence fence, Throwable error) {
+            RunKey runKey, ExecutionFence fence, RunAccounting carriedAccounting, Throwable error) {
         try {
             Optional<StoredRun> storedOpt = runStore.findRun(runKey);
             if (storedOpt.isEmpty()) {
@@ -387,6 +405,8 @@ public final class RunDispatcher {
             String safeReason = safeMessage(error);
             JsonObject terminalResultJson = RunTransitionRules.terminalizeManualCompactionMetadata(
                     stored.terminalResultJson(), RunState.FAILED, safeReason, false);
+            RunAccounting terminalAccounting =
+                    ExecutionSegment.mergeCarriedAccounting(stored.accounting(), carriedAccounting);
             StoredRun terminal = new StoredRun(
                     runKey,
                     RunState.FAILED,
@@ -396,7 +416,7 @@ public final class RunDispatcher {
                     stored.firstEntryId(),
                     stored.finalEntryId(),
                     stored.profile(),
-                    stored.accounting(),
+                    terminalAccounting,
                     stored.outputContractId(),
                     stored.outputContractFingerprint(),
                     stored.parentSessionId(),

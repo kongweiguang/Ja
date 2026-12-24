@@ -282,6 +282,7 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
      * Lists direct entries inside {@code path} along with explicit scan and truncation metadata,
      * passing both {@link WorkspacePolicy#maxListEntries()} and
      * {@link WorkspacePolicy#maxScannedEntries()} as positional arguments to {@link #LIST_SCRIPT}.
+     * Decoded POSIX entry names are validated before any logical paths are returned.
      */
     @Override
     public DirectoryListing listWithMetadata(String path, CancellationToken cancellation) {
@@ -306,7 +307,7 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
                     "Docker workspace directory listing truncated for '" + displayPath(logical) + "'",
                     null);
         }
-        return parseListOutput(logical, result.stdoutUtf8(), policy.maxListEntries());
+        return parseListing(logical, result.stdoutUtf8(), policy.maxListEntries());
     }
 
     /** Reads a regular file enforcing {@code maxReadBytes} both inside the container and locally. */
@@ -439,11 +440,11 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
 
     /** Validates and normalizes a workspace-logical path to a forward-slash relative string. */
     static String normalizeLogicalPath(String logicalPath) {
-        if (logicalPath == null || logicalPath.isBlank() || ".".equals(logicalPath.trim())) {
-            return "";
-        }
-        if (logicalPath.indexOf('\0') >= 0) {
+        if (logicalPath != null && logicalPath.indexOf('\0') >= 0) {
             throw WorkspaceException.invalidPath("Workspace path cannot contain NUL byte");
+        }
+        if (logicalPath == null || logicalPath.isEmpty() || ".".equals(logicalPath)) {
+            return "";
         }
         String slashPath = logicalPath.replace('\\', '/');
         if (slashPath.startsWith("//?/") || slashPath.startsWith("//./")) {
@@ -630,8 +631,11 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
         }
     }
 
-    private static DirectoryListing parseListOutput(
-            String parentLogical, String output, int maxListEntries) {
+    /**
+     * Decodes the lossless NUL-delimited listing and rejects names that cannot map to one logical
+     * path segment without making later file operations resolve to a sibling.
+     */
+    static DirectoryListing parseListing(String parentLogical, String output, int maxListEntries) {
         if (output.isEmpty()) {
             throw WorkspaceException.ioFailure(
                     "Incomplete directory listing output from Docker container (missing metadata record)",
@@ -685,6 +689,7 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
             if (name.isEmpty() || ".".equals(name) || "..".equals(name)) {
                 continue;
             }
+            validateRepresentableListingName(name);
             rawEntries++;
             if (entries.size() >= maxListEntries) {
                 localTruncated = true;
@@ -706,6 +711,17 @@ public final class DockerWorkspaceFiles implements WorkspaceFiles {
         }
         entries.sort(Comparator.comparing(FileInfo::path));
         return new DirectoryListing(entries, metaScanned, metaTruncated || localTruncated);
+    }
+
+    /** Rejects POSIX names that would alias another slash-separated workspace path. */
+    static void validateRepresentableListingName(String name) {
+        if (name.indexOf('\\') >= 0
+                || name.indexOf(':') >= 0
+                || name.indexOf('\0') >= 0
+                || name.indexOf('/') >= 0) {
+            throw WorkspaceException.invalidPath(
+                    "Docker workspace entry name cannot be represented unambiguously as a workspace logical path");
+        }
     }
 
     private static int parseNonNegativeInt(String raw, String fieldName) {

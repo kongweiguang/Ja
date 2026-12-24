@@ -65,7 +65,7 @@ import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
 import io.github.kongweiguang.ja.agent.store.AgentStore;
 import io.github.kongweiguang.ja.agent.store.command.ChildRunAdmission;
-import io.github.kongweiguang.ja.agent.internal.QueueDrainMode;
+import io.github.kongweiguang.ja.agent.run.QueueDrainMode;
 import io.github.kongweiguang.ja.agent.session.SessionConflictException;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.session.SessionNotFoundException;
@@ -288,6 +288,8 @@ public final class AgentRuntime implements AutoCloseable {
     private int outstandingPendingChildDispatches;
     volatile Runnable pendingChildPollHook;
     private final Set<RunKey> pendingResumeKeys = ConcurrentHashMap.newKeySet();
+    private final ThreadLocal<Boolean> inPendingResumeDispatch =
+            ThreadLocal.withInitial(() -> Boolean.FALSE);
     private final ConcurrentLinkedQueue<RunKey> pendingResumeQueue = new ConcurrentLinkedQueue<>();
     private final AtomicInteger inFlightAdmissions = new AtomicInteger();
     private final DefaultSubRunExecutor subRunExecutor;
@@ -301,17 +303,36 @@ public final class AgentRuntime implements AutoCloseable {
     private final RunRecoveryScanner recoveryScanner;
     private final RunEngine runEngine;
     private final ConcurrentHashMap<SessionKey, AgentSession> sessions = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<SessionKey, Long> sessionAccessOrder =
+    private final ConcurrentHashMap<AgentSession, Long> sessionAccessOrder =
             new ConcurrentHashMap<>();
     private final AtomicLong accessSequence = new AtomicLong();
-    private final AtomicLong liveFallbackSequence = new AtomicLong();
+    private static final int LIVE_PUBLISH_STRIPES = 64;
+    private final Object[] livePublishStripes = createLockStripes(LIVE_PUBLISH_STRIPES);
+    private final Object sessionLifecycleLock = new Object();
+    private static final int MAX_TRACKED_LIVE_SEQUENCES = 4096;
+    private final Object liveSequenceLock = new Object();
+    private long evictedSequenceHighWater;
+    private final LinkedHashMap<RunKey, AtomicLong> liveSequencesByRunKey =
+            new LinkedHashMap<>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<RunKey, AtomicLong> eldest) {
+                    if (size() > MAX_TRACKED_LIVE_SEQUENCES) {
+                        long evicted = eldest.getValue().get();
+                        if (evicted > evictedSequenceHighWater) {
+                            evictedSequenceHighWater = evicted;
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+            };
     private final Object evictionLock = new Object();
     private final AtomicReference<RuntimeState> runtimeState =
             new AtomicReference<>(RuntimeState.RUNNING);
     private final AtomicBoolean workPumpRunning = new AtomicBoolean();
     private final AtomicBoolean workPumpRescan = new AtomicBoolean();
 
-    /** Freezes builder state, wires the 1.0 runtime graph, and starts optional recovery scanning. */
+    /** Wires shared services and makes tool admission aware of each run's remaining deadline. */
     private AgentRuntime(Builder builder, ProfileResolution resolution) {
         settings = builder.settings;
         model = resolution.defaultModel();
@@ -450,13 +471,16 @@ public final class AgentRuntime implements AutoCloseable {
                 middlewares,
                 traceBridge,
                 admissionController::acquireTool,
-                clock);
+                clock,
+                (runKey, cancellation, remainingWait) ->
+                        admissionController.acquireTool(runKey, cancellation, remainingWait));
         recoveryValidator = new RecoveryValidator(
                 this::findProfile,
                 RunFingerprints::profile,
                 this::findOutputContract,
                 this::isModelRegistered,
-                null);
+                null,
+                this::findPinnedOutputContract);
         resultResolver = new StoredRunResultResolver(store, this::findOutputContract);
         runReconciler = new RunReconciler(store, resultResolver);
         suspensionService = new SuspensionService(
@@ -518,7 +542,9 @@ public final class AgentRuntime implements AutoCloseable {
                 admissionController,
                 this::dispatchAdvance,
                 this::logRecoveryRejection,
-                operationalMetrics);
+                operationalMetrics,
+                inFlightAdmissions::incrementAndGet,
+                inFlightAdmissions::decrementAndGet);
         operationalMetrics.bindActiveSseSubscriptions(eventDelivery::activeSubscriptionCount);
         // Tracks recovery candidates skipped during the most recent scan.
         operationalMetrics.bindRecoveryBacklog(recoveryScanner::lastBacklogCount);
@@ -566,32 +592,116 @@ public final class AgentRuntime implements AutoCloseable {
      * starts concurrently while still rejecting {@code CLOSING}/{@code CLOSED}.
      */
     AgentSession openSessionForAdmittedChild(SessionKey key) {
-        RuntimeState current = runtimeState.get();
-        if (current == RuntimeState.CLOSING || current == RuntimeState.CLOSED) {
-            throw JaException.executionRejected("Agent runtime is " + current);
-        }
+        ensureSessionStateAllowed(true);
         Objects.requireNonNull(key, "key");
-        return openSessionInternal(key);
+        return openSessionInternal(key, false, true);
+    }
+
+    /** Opens and pins a child session facade so cache eviction cannot steal it before permit handoff. */
+    AgentSession openPinnedSessionForAdmittedChild(SessionKey key) {
+        ensureSessionStateAllowed(true);
+        Objects.requireNonNull(key, "key");
+        return openSessionInternal(key, true, true);
+    }
+
+    /** Opens and pins an existing durable session facade for resume/wakeup without eviction races. */
+    private Optional<AgentSession> openPinnedSessionForResume(SessionKey key) {
+        if (isNotAccepting()) {
+            return Optional.empty();
+        }
+        if (store.find(key).isEmpty()) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(openSessionInternal(key, true, false));
+        } catch (JaException error) {
+            if (error.errorCode() == JaErrorCode.EXECUTION_REJECTED && isNotAccepting()) {
+                return Optional.empty();
+            }
+            throw error;
+        }
     }
 
     /** Shared session facade lookup/creation helper keeping cache LRU accounting consistent. */
     private AgentSession openSessionInternal(SessionKey key) {
-        AgentSession session = sessions.computeIfAbsent(key, requested -> {
-            Optional<SessionSnapshot> existing = store.find(requested);
-            if (existing.isEmpty()) {
+        return openSessionInternal(key, false, false);
+    }
+
+    /** Shared session facade lookup/creation helper with optional atomic eviction pinning. */
+    private AgentSession openSessionInternal(
+            SessionKey key, boolean pinForAdmission, boolean allowDraining) {
+        for (int attempt = 0; attempt < 4; attempt++) {
+            AgentSession session = sessions.get(key);
+            if (session != null) {
+                ensureSessionStateAllowed(allowDraining);
+                touchSession(session);
+            } else {
+                SessionKey canonicalKey = resolveOrCreateSessionKey(key, allowDraining);
+                session = publishSessionIfOpen(key, canonicalKey, allowDraining);
+            }
+            if (pinForAdmission && !session.tryPinForAdmission()) {
+                sessions.remove(key, session);
+                continue;
+            }
+            try {
+                evictIdleSessionsIfNeeded(key);
+            } catch (RuntimeException error) {
+                if (pinForAdmission) {
+                    session.unpinForAdmission();
+                }
+                throw error;
+            }
+            return session;
+        }
+        throw JaException.runAdmissionOutcomeUnknown(
+                "Session '" + key.sessionId() + "' remained closing during admission handoff",
+                null);
+    }
+
+    /** Verifies the runtime state permits publishing or reusing a session facade. */
+    private void ensureSessionStateAllowed(boolean allowDraining) {
+        RuntimeState current = runtimeState.get();
+        if (current == RuntimeState.CLOSING || current == RuntimeState.CLOSED) {
+            throw JaException.executionRejected("Agent runtime is " + current);
+        }
+        if (!allowDraining && current != RuntimeState.RUNNING) {
+            throw JaException.executionRejected("Agent runtime is " + current);
+        }
+    }
+
+    /** Resolves or creates the durable session key outside {@code sessionLifecycleLock}. */
+    private SessionKey resolveOrCreateSessionKey(SessionKey requested, boolean allowDraining) {
+        Optional<SessionSnapshot> existing = store.find(requested);
+        if (existing.isEmpty()) {
+            ensureSessionStateAllowed(allowDraining);
+            try {
                 store.create(requested, DEFAULT_TITLE, Map.of());
-                return new AgentSession(requested, sessionDependencies());
+                return requested;
+            } catch (SessionConflictException conflict) {
+                existing = store.find(requested);
+                if (existing.isEmpty()) {
+                    throw conflict;
+                }
             }
-            if (!existing.get().key().equals(requested)) {
-                throw new SessionConflictException(
-                        requested.sessionId(),
-                        "Session identity is already bound to a different tenant or user");
-            }
-            return new AgentSession(existing.get().key(), sessionDependencies());
-        });
-        touchSession(key);
-        evictIdleSessionsIfNeeded(key);
-        return session;
+        }
+        if (!existing.get().key().equals(requested)) {
+            throw new SessionConflictException(
+                    requested.sessionId(),
+                    "Session identity is already bound to a different tenant or user");
+        }
+        return existing.get().key();
+    }
+
+    /** Atomically publishes a session facade only if shutdown teardown has not begun. */
+    private AgentSession publishSessionIfOpen(
+            SessionKey key, SessionKey canonicalKey, boolean allowDraining) {
+        synchronized (sessionLifecycleLock) {
+            ensureSessionStateAllowed(allowDraining);
+            AgentSession session = sessions.computeIfAbsent(
+                    key, ignored -> new AgentSession(canonicalKey, sessionDependencies()));
+            touchSession(session);
+            return session;
+        }
     }
 
     /** Returns an existing session facade by full tenant-scoped identity. */
@@ -600,7 +710,7 @@ public final class AgentRuntime implements AutoCloseable {
         Objects.requireNonNull(key, "key");
         AgentSession cached = sessions.get(key);
         if (cached != null) {
-            touchSession(key);
+            touchSession(cached);
             return cached;
         }
         SessionSnapshot snapshot = store.find(key)
@@ -609,9 +719,7 @@ public final class AgentRuntime implements AutoCloseable {
             throw new SessionConflictException(
                     key.sessionId(), "Session identity mismatch for requested tenant or user");
         }
-        AgentSession session = sessions.computeIfAbsent(
-                key, ignored -> new AgentSession(snapshot.key(), sessionDependencies()));
-        touchSession(key);
+        AgentSession session = publishSessionIfOpen(key, snapshot.key(), false);
         evictIdleSessionsIfNeeded(key);
         return session;
     }
@@ -625,8 +733,11 @@ public final class AgentRuntime implements AutoCloseable {
     public Optional<AgentSession> findSession(SessionKey key) {
         ensureOpen();
         Objects.requireNonNull(key, "key");
-        if (sessions.containsKey(key)) {
-            return Optional.of(getSession(key));
+        AgentSession cached = sessions.get(key);
+        if (cached != null) {
+            ensureOpen();
+            touchSession(cached);
+            return Optional.of(cached);
         }
         Optional<SessionSnapshot> snapshot = store.find(key);
         if (snapshot.isEmpty()) {
@@ -636,9 +747,7 @@ public final class AgentRuntime implements AutoCloseable {
             throw new SessionConflictException(
                     key.sessionId(), "Session identity mismatch for requested tenant or user");
         }
-        AgentSession session = sessions.computeIfAbsent(
-                key, ignored -> new AgentSession(snapshot.get().key(), sessionDependencies()));
-        touchSession(key);
+        AgentSession session = publishSessionIfOpen(key, snapshot.get().key(), false);
         evictIdleSessionsIfNeeded(key);
         return Optional.of(session);
     }
@@ -665,8 +774,8 @@ public final class AgentRuntime implements AutoCloseable {
         ensureOpen();
         Objects.requireNonNull(key, "key");
         AgentSession session = sessions.remove(key);
-        sessionAccessOrder.remove(key);
         if (session != null) {
+            sessionAccessOrder.remove(session);
             session.close();
         }
         store.purge(key);
@@ -1217,23 +1326,31 @@ public final class AgentRuntime implements AutoCloseable {
     }
 
     /** Returns the single pre-claim recovery validator shared across all resume paths. */
-    public RecoveryValidator recoveryValidator() {
+    RecoveryValidator recoveryValidator() {
         return recoveryValidator;
     }
 
     /** Returns the optional background recovery scanner (usable directly via {@code scanOnce()}). */
-    public RunRecoveryScanner recoveryScanner() {
+    RunRecoveryScanner recoveryScanner() {
         return recoveryScanner;
     }
 
     /** Returns the shared preflight evaluator for tool batches. */
-    public ToolBatchPreflight toolBatchPreflight() {
+    ToolBatchPreflight toolBatchPreflight() {
         return toolBatchPreflight;
     }
 
     /** Returns the shared tool batch executor. */
-    public ToolBatchExecutor toolBatchExecutor() {
+    ToolBatchExecutor toolBatchExecutor() {
         return toolBatchExecutor;
+    }
+
+    /**
+     * Triggers one bounded recovery scan cycle, returning the number of recovered runs or
+     * {@code 0} when unavailable.
+     */
+    public int recoverOnce() {
+        return recoveryScanner == null ? 0 : recoveryScanner.scanOnce().claimedRuns();
     }
 
     /** Returns a snapshot of currently cached open session facades. */
@@ -1370,7 +1487,12 @@ public final class AgentRuntime implements AutoCloseable {
             pendingResumeQueue.clear();
             cancelPendingChildDispatches();
             closeQuietly("recoveryScanner", recoveryScanner::close);
-            List<AgentSession> openSessions = List.copyOf(sessions.values());
+            List<AgentSession> openSessions;
+            synchronized (sessionLifecycleLock) {
+                openSessions = List.copyOf(sessions.values());
+                sessions.clear();
+                sessionAccessOrder.clear();
+            }
             for (AgentSession session : openSessions) {
                 long elapsed = Math.max(0L, System.nanoTime() - startNanos);
                 long remaining = Math.max(0L, budgetNanos - elapsed);
@@ -1383,8 +1505,15 @@ public final class AgentRuntime implements AutoCloseable {
                             safeMessage(error));
                 }
             }
-            sessions.clear();
-            sessionAccessOrder.clear();
+            synchronized (liveSequenceLock) {
+                for (AtomicLong counter : liveSequencesByRunKey.values()) {
+                    long seq = counter.get();
+                    if (seq > evictedSequenceHighWater) {
+                        evictedSequenceHighWater = seq;
+                    }
+                }
+                liveSequencesByRunKey.clear();
+            }
             scheduledDeadlines.values().forEach(future -> future.cancel(false));
             scheduledDeadlines.clear();
             deadlineScheduler.shutdownNow();
@@ -1484,9 +1613,13 @@ public final class AgentRuntime implements AutoCloseable {
                     OutputContract<T> output,
                     CancellationTokenSource childCancellation) {
                 AgentSession childSession =
-                        openSessionForAdmittedChild(admission.snapshot().key());
-                return childSession.startChildRun(
-                        admission, taskMessage, effectiveProfile, output, childCancellation);
+                        openPinnedSessionForAdmittedChild(admission.snapshot().key());
+                try {
+                    return childSession.startChildRun(
+                            admission, taskMessage, effectiveProfile, output, childCancellation);
+                } finally {
+                    childSession.unpinForAdmission();
+                }
             }
 
             @Override
@@ -1666,19 +1799,20 @@ public final class AgentRuntime implements AutoCloseable {
             executor.execute(() -> {
                 try {
                     tryWakeChildWait(runKey);
-                    scheduleInInstanceSuspensionDeadlines(runKey);
                 } catch (RuntimeException error) {
                     LOGGER.debug(
-                            "Post-park check failed for {}: {}",
+                            "Post-park child-wait check failed for {}: {}",
                             runKey,
                             safeMessage(error));
                 }
+                scheduleInInstanceSuspensionDeadlines(runKey, 0);
             });
         } catch (RuntimeException error) {
             LOGGER.debug(
                     "Unable to schedule post-park check for {}: {}",
                     runKey,
                     safeMessage(error));
+            retryScheduleGenericSuspensionDeadlines(runKey, 0, error);
         }
     }
 
@@ -1686,60 +1820,92 @@ public final class AgentRuntime implements AutoCloseable {
      * Arms lightweight local deadline timers for pending non-child-wait items so in-instance
      * approvals and input prompts still expire on time when {@code autoRecovery(false)}.
      */
-    private void scheduleInInstanceSuspensionDeadlines(RunKey runKey) {
+    private void scheduleInInstanceSuspensionDeadlines(RunKey runKey, int errorAttempt) {
+        scheduledDeadlines.remove(genericDeadlineRegistrationKey(runKey));
         if (isNotAccepting()) {
             return;
         }
-        Optional<SuspensionBatch> openOpt = store.findOpen(runKey);
-        if (openOpt.isEmpty() || openOpt.get().state() != SuspensionState.OPEN) {
-            return;
-        }
-        Instant now = clock.instant();
-        for (SuspensionItem item : openOpt.get().items()) {
-            if (item.state() != ItemState.PENDING
-                    || item.request() instanceof ChildWaitRequest) {
-                continue;
-            }
-            Instant deadline = item.effectiveExpiresAt();
-            if (deadline == null) {
-                continue;
-            }
-            if (!deadline.isAfter(now)) {
-                try {
-                    suspensionService.expireOpenForRun(runKey, now);
-                } catch (RuntimeException error) {
-                    LOGGER.debug(
-                            "Immediate suspension expiry failed for {}: {}",
-                            runKey,
-                            safeMessage(error));
-                }
+        try {
+            Optional<SuspensionBatch> openOpt = store.findOpen(runKey);
+            if (openOpt.isEmpty() || openOpt.get().state() != SuspensionState.OPEN) {
                 return;
             }
-            String timerKey = childWaitDeadlineKey(runKey, item.itemId());
-            long delayMillis = Math.max(0L, Duration.between(now, deadline).toMillis());
-            scheduledDeadlines.compute(timerKey, (ignored, existing) -> {
-                if (isNotAccepting() || (existing != null && !existing.isDone())) {
-                    return existing;
+            Instant now = clock.instant();
+            boolean hasDueItem = false;
+            for (SuspensionItem item : openOpt.get().items()) {
+                if (item.state() != ItemState.PENDING
+                        || item.request() instanceof ChildWaitRequest) {
+                    continue;
                 }
-                try {
-                    return deadlineScheduler.schedule(
-                            () -> fireGenericSuspensionDeadline(timerKey, runKey, item.itemId(), deadline),
-                            delayMillis,
-                            TimeUnit.MILLISECONDS);
-                } catch (RuntimeException error) {
-                    LOGGER.debug(
-                            "Unable to schedule suspension deadline for {}: {}",
-                            runKey,
-                            safeMessage(error));
-                    return null;
+                Instant deadline = item.effectiveExpiresAt();
+                if (deadline != null && !deadline.isAfter(now)) {
+                    hasDueItem = true;
+                    break;
                 }
-            });
+            }
+            if (hasDueItem) {
+                suspensionService.expireOpenForRun(runKey, now);
+                openOpt = store.findOpen(runKey);
+                if (openOpt.isEmpty() || openOpt.get().state() != SuspensionState.OPEN) {
+                    return;
+                }
+                now = clock.instant();
+            }
+            for (SuspensionItem item : openOpt.get().items()) {
+                if (item.state() != ItemState.PENDING
+                        || item.request() instanceof ChildWaitRequest) {
+                    continue;
+                }
+                Instant deadline = item.effectiveExpiresAt();
+                if (deadline == null) {
+                    continue;
+                }
+                String timerKey = childWaitDeadlineKey(runKey, item.itemId());
+                long delayMillis = Math.max(0L, Duration.between(now, deadline).toMillis());
+                armGenericSuspensionDeadlineTask(
+                        timerKey, runKey, item.itemId(), deadline, delayMillis, 0);
+            }
+        } catch (SessionNotFoundException notFound) {
+            LOGGER.debug(
+                    "Generic suspension deadline registration skipped because run/session is missing for {}: {}",
+                    runKey,
+                    safeMessage(notFound));
+        } catch (RuntimeException error) {
+            retryScheduleGenericSuspensionDeadlines(runKey, errorAttempt, error);
         }
+    }
+
+    /** Registers or refreshes one scheduled generic suspension deadline task under a stable timer key. */
+    private void armGenericSuspensionDeadlineTask(
+            String timerKey,
+            RunKey runKey,
+            String itemId,
+            Instant deadline,
+            long delayMillis,
+            int errorAttempt) {
+        scheduledDeadlines.compute(timerKey, (ignored, existing) -> {
+            if (isNotAccepting() || (existing != null && !existing.isDone())) {
+                return existing;
+            }
+            try {
+                return deadlineScheduler.schedule(
+                        () -> fireGenericSuspensionDeadline(
+                                timerKey, runKey, itemId, deadline, errorAttempt),
+                        Math.max(0L, delayMillis),
+                        TimeUnit.MILLISECONDS);
+            } catch (RuntimeException error) {
+                LOGGER.debug(
+                        "Unable to schedule suspension deadline for {}: {}",
+                        runKey,
+                        safeMessage(error));
+                return null;
+            }
+        });
     }
 
     /** Expires one in-instance pending approval/input item when its scheduled deadline arrives. */
     private void fireGenericSuspensionDeadline(
-            String timerKey, RunKey runKey, String itemId, Instant deadline) {
+            String timerKey, RunKey runKey, String itemId, Instant deadline, int errorAttempt) {
         scheduledDeadlines.remove(timerKey);
         if (isNotAccepting()) {
             return;
@@ -1758,24 +1924,128 @@ public final class AgentRuntime implements AutoCloseable {
             if (now.isBefore(deadline)) {
                 long remainingMillis = Math.max(
                         MIN_DEADLINE_RETRY_MILLIS, Duration.between(now, deadline).toMillis());
-                scheduledDeadlines.compute(timerKey, (ignored, existing) -> {
-                    if (isNotAccepting() || (existing != null && !existing.isDone())) {
-                        return existing;
-                    }
-                    return deadlineScheduler.schedule(
-                            () -> fireGenericSuspensionDeadline(timerKey, runKey, itemId, deadline),
-                            remainingMillis,
-                            TimeUnit.MILLISECONDS);
-                });
+                armGenericSuspensionDeadlineTask(
+                        timerKey, runKey, itemId, deadline, remainingMillis, 0);
                 return;
             }
             suspensionService.expireOpenForRun(runKey, now);
-        } catch (RuntimeException error) {
+        } catch (SessionNotFoundException notFound) {
             LOGGER.debug(
-                    "In-instance suspension deadline failed for {}: {}",
+                    "In-instance suspension deadline skipped because run/session is missing for {}: {}",
+                    runKey,
+                    safeMessage(notFound));
+        } catch (SessionConflictException conflict) {
+            if (isGenericItemStillPending(runKey, itemId)) {
+                retryGenericSuspensionDeadline(
+                        timerKey, runKey, itemId, deadline, errorAttempt, conflict);
+            }
+        } catch (RuntimeException error) {
+            if (isNotAccepting()) {
+                return;
+            }
+            if (error instanceof JaException ja
+                    && ja.errorCode() == JaErrorCode.SUSPENSION_CONFLICT
+                    && !isGenericItemStillPending(runKey, itemId)) {
+                return;
+            }
+            retryGenericSuspensionDeadline(timerKey, runKey, itemId, deadline, errorAttempt, error);
+        }
+    }
+
+    /** Re-checks whether a non-child-wait item remains pending; treats transient read errors as pending. */
+    private boolean isGenericItemStillPending(RunKey runKey, String itemId) {
+        if (isNotAccepting()) {
+            return false;
+        }
+        try {
+            Optional<SuspensionBatch> openOpt = store.findOpen(runKey);
+            return openOpt.isPresent()
+                    && openOpt.get().state() == SuspensionState.OPEN
+                    && openOpt.get().items().stream().anyMatch(
+                            item -> item.itemId().equals(itemId) && item.state() == ItemState.PENDING);
+        } catch (SessionNotFoundException notFound) {
+            return false;
+        } catch (RuntimeException readError) {
+            return true;
+        }
+    }
+
+    /** Schedules bounded exponential-backoff retry after a generic suspension deadline callback error. */
+    private void retryGenericSuspensionDeadline(
+            String timerKey,
+            RunKey runKey,
+            String itemId,
+            Instant deadline,
+            int errorAttempt,
+            RuntimeException error) {
+        if (isNotAccepting()) {
+            return;
+        }
+        if (errorAttempt >= MAX_DEADLINE_ERROR_RETRIES) {
+            LOGGER.warn(
+                    "In-instance suspension deadline expiry exhausted {} retries for {}: {}",
+                    MAX_DEADLINE_ERROR_RETRIES,
                     runKey,
                     safeMessage(error));
+            return;
         }
+        long delayMillis = deadlineRetryDelayMillis(errorAttempt);
+        LOGGER.debug(
+                "In-instance suspension deadline failed for {} (attempt {}/{}), retrying in {}ms: {}",
+                runKey,
+                errorAttempt + 1,
+                MAX_DEADLINE_ERROR_RETRIES,
+                delayMillis,
+                safeMessage(error));
+        armGenericSuspensionDeadlineTask(
+                timerKey, runKey, itemId, deadline, delayMillis, errorAttempt + 1);
+    }
+
+    /** Schedules bounded exponential-backoff retry for initial generic suspension deadline registration. */
+    private void retryScheduleGenericSuspensionDeadlines(
+            RunKey runKey, int errorAttempt, RuntimeException error) {
+        if (isNotAccepting()) {
+            return;
+        }
+        if (errorAttempt >= MAX_DEADLINE_ERROR_RETRIES) {
+            LOGGER.warn(
+                    "Generic suspension deadline registration exhausted {} retries for {}: {}",
+                    MAX_DEADLINE_ERROR_RETRIES,
+                    runKey,
+                    safeMessage(error));
+            return;
+        }
+        String registrationKey = genericDeadlineRegistrationKey(runKey);
+        long delayMillis = deadlineRetryDelayMillis(errorAttempt);
+        LOGGER.debug(
+                "Generic suspension deadline registration failed for {} (attempt {}/{}), retrying in {}ms: {}",
+                runKey,
+                errorAttempt + 1,
+                MAX_DEADLINE_ERROR_RETRIES,
+                delayMillis,
+                safeMessage(error));
+        scheduledDeadlines.compute(registrationKey, (ignored, existing) -> {
+            if (isNotAccepting() || (existing != null && !existing.isDone())) {
+                return existing;
+            }
+            try {
+                return deadlineScheduler.schedule(
+                        () -> scheduleInInstanceSuspensionDeadlines(runKey, errorAttempt + 1),
+                        delayMillis,
+                        TimeUnit.MILLISECONDS);
+            } catch (RuntimeException scheduleError) {
+                LOGGER.debug(
+                        "Unable to schedule generic suspension deadline retry for {}: {}",
+                        runKey,
+                        safeMessage(scheduleError));
+                return null;
+            }
+        });
+    }
+
+    /** Returns the deduplication key for retrying initial generic suspension deadline registration. */
+    private static String genericDeadlineRegistrationKey(RunKey runKey) {
+        return "generic-reg:" + runKey.tenantId() + ":" + runKey.sessionId() + ":" + runKey.runId();
     }
 
     /**
@@ -1851,6 +2121,10 @@ public final class AgentRuntime implements AutoCloseable {
         }
         if (pendingResumeKeys.add(runKey)) {
             pendingResumeQueue.add(runKey);
+        }
+        if (Boolean.TRUE.equals(inPendingResumeDispatch.get())) {
+            workPumpRescan.set(true);
+            return;
         }
         Optional<ExecutionAdmissionController.AdmissionPermit> retry =
                 runDispatcher.tryAcquireNonBlockingRunPermit(runKey.tenantId());
@@ -1929,17 +2203,25 @@ public final class AgentRuntime implements AutoCloseable {
             RunKey runKey, ExecutionAdmissionController.AdmissionPermit runPermit) {
         boolean transferred = false;
         try {
-            Optional<AgentSession> sessionOpt = findSession(runKey.sessionKey());
+            Optional<AgentSession> sessionOpt = openPinnedSessionForResume(runKey.sessionKey());
             if (sessionOpt.isEmpty()) {
                 return;
             }
-            transferred = true;
-            sessionOpt.get().resumeWithPreAcquiredPermit(runKey, runPermit);
+            AgentSession session = sessionOpt.get();
+            inPendingResumeDispatch.set(Boolean.TRUE);
+            try {
+                transferred = true;
+                session.resumeWithPreAcquiredPermit(runKey, runPermit);
+            } finally {
+                inPendingResumeDispatch.remove();
+                session.unpinForAdmission();
+            }
         } catch (RuntimeException error) {
             LOGGER.debug(
                     "Pending resume dispatch failed for {}: {}",
                     runKey,
                     safeMessage(error));
+            schedulePendingResumeRetry(runKey);
         } finally {
             if (!transferred) {
                 runPermit.close();
@@ -2045,13 +2327,18 @@ public final class AgentRuntime implements AutoCloseable {
             ExecutionAdmissionController.AdmissionPermit runPermit) {
         try {
             AgentSession childSession =
-                    openSessionForAdmittedChild(pending.admission().snapshot().key());
-            CompletionStage<ChildRunResult<T>> stage = childSession.startChildRunWithPermit(
-                    pending.admission(),
-                    pending.effectiveProfile(),
-                    pending.output(),
-                    pending.childCancellation(),
-                    runPermit);
+                    openPinnedSessionForAdmittedChild(pending.admission().snapshot().key());
+            CompletionStage<ChildRunResult<T>> stage;
+            try {
+                stage = childSession.startChildRunWithPermit(
+                        pending.admission(),
+                        pending.effectiveProfile(),
+                        pending.output(),
+                        pending.childCancellation(),
+                        runPermit);
+            } finally {
+                childSession.unpinForAdmission();
+            }
             stage.whenComplete((result, error) -> {
                 if (error != null) {
                     pending.future().completeExceptionally(error);
@@ -2547,15 +2834,93 @@ public final class AgentRuntime implements AutoCloseable {
         if (liveEventChannel == null) {
             return;
         }
-        LiveRunEvent envelope = new LiveRunEvent(
-                runKey, streamEpoch, liveFallbackSequence.incrementAndGet(), null, event);
         try {
-            liveEventChannel.publish(runKey, envelope);
+            publishLiveEnvelope(runKey, null, event);
         } catch (RuntimeException error) {
             LOGGER.debug(
                     "Failed fallback live event publish for {}: {}",
                     runKey,
                     safeMessage(error));
+        } finally {
+            try {
+                if (event instanceof AgentEvent.RunCompleted
+                        || event instanceof AgentEvent.RunFailed
+                        || (event instanceof AgentEvent.SubRunEnded
+                                && isRunTerminalForSequenceCleanup(runKey))) {
+                    releaseLiveSequence(runKey);
+                }
+            } catch (RuntimeException ignored) {
+                // Auxiliary sequence cleanup must never suppress child-wait wakeup.
+            }
+        }
+    }
+
+    /** Allocates the next live sequence and publishes atomically per run-key stripe. */
+    private void publishLiveEnvelope(RunKey runKey, Long journalCursor, AgentEvent event) {
+        if (liveEventChannel == null) {
+            return;
+        }
+        synchronized (livePublishStripe(runKey)) {
+            LiveRunEvent envelope = new LiveRunEvent(
+                    runKey, streamEpoch, nextLiveSequence(runKey), journalCursor, event);
+            liveEventChannel.publish(runKey, envelope);
+        }
+    }
+
+    /** Returns whether {@code runKey} is already terminal or absent for fallback sequence cleanup. */
+    private boolean isRunTerminalForSequenceCleanup(RunKey runKey) {
+        try {
+            return store.findRun(runKey)
+                    .map(run -> run.state().isTerminal())
+                    .orElse(true);
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    /** Allocates a fixed array of per-run lock stripes to serialize live sequence delivery. */
+    private static Object[] createLockStripes(int count) {
+        Object[] stripes = new Object[count];
+        for (int i = 0; i < count; i++) {
+            stripes[i] = new Object();
+        }
+        return stripes;
+    }
+
+    /** Maps a run key deterministically onto one live-publish lock stripe. */
+    private Object livePublishStripe(RunKey runKey) {
+        return livePublishStripes[(runKey.hashCode() & 0x7fffffff) % livePublishStripes.length];
+    }
+
+    /**
+     * Returns the next strictly monotonic live sequence for {@code runKey} in this runtime epoch,
+     * refreshing LRU recency on every emit and seeding past any evicted high-water mark.
+     */
+    private long nextLiveSequence(RunKey runKey) {
+        Objects.requireNonNull(runKey, "runKey");
+        synchronized (liveSequenceLock) {
+            AtomicLong counter = liveSequencesByRunKey.get(runKey);
+            if (counter == null) {
+                counter = new AtomicLong(evictedSequenceHighWater);
+                liveSequencesByRunKey.put(runKey, counter);
+            }
+            return counter.incrementAndGet();
+        }
+    }
+
+    /** Releases the per-run live sequence counter once all local handles for {@code runKey} settle. */
+    private void releaseLiveSequence(RunKey runKey) {
+        if (runKey == null) {
+            return;
+        }
+        synchronized (liveSequenceLock) {
+            AtomicLong removed = liveSequencesByRunKey.remove(runKey);
+            if (removed != null) {
+                long seq = removed.get();
+                if (seq > evictedSequenceHighWater) {
+                    evictedSequenceHighWater = seq;
+                }
+            }
         }
     }
 
@@ -2565,15 +2930,54 @@ public final class AgentRuntime implements AutoCloseable {
                 .map(run -> new SubRunParentScope(run.profile(), run.subrunDepth()));
     }
 
-    /**
-     * Routes a {@code READY} suspension wakeup through {@link AgentSession#resumeReadyRun(RunKey)}
-     * so local permit acquisition strictly precedes {@code store.claim(...)}.
-     */
+    /** Schedules a delayed pending-resume retry after a transient lookup or dispatch failure. */
+    private void schedulePendingResumeRetry(RunKey runKey) {
+        schedulePendingResumeRetry(runKey, 100L);
+    }
+
+    /** Schedules a delayed pending-resume retry with a caller-supplied backoff delay. */
+    private void schedulePendingResumeRetry(RunKey runKey, long delayMillis) {
+        if (isNotAccepting()) {
+            return;
+        }
+        long boundedDelay = Math.max(10L, delayMillis);
+        try {
+            reconcileScheduler.schedule(
+                    () -> {
+                        if (!isNotAccepting()) {
+                            enqueuePendingResume(runKey);
+                        }
+                    },
+                    boundedDelay,
+                    TimeUnit.MILLISECONDS);
+        } catch (RuntimeException ignored) {
+            // Runtime shutting down; durable state remains recoverable on restart.
+        }
+    }
+
+    /** Routes a {@code READY} suspension wakeup with eviction pinning and transient retry. */
     private void onSuspensionReady(RunKey runKey) {
         if (isNotAccepting()) {
             return;
         }
-        findSession(runKey.sessionKey()).ifPresent(session -> session.resumeReadyRun(runKey));
+        try {
+            Optional<AgentSession> sessionOpt = openPinnedSessionForResume(runKey.sessionKey());
+            if (sessionOpt.isEmpty()) {
+                return;
+            }
+            AgentSession session = sessionOpt.get();
+            try {
+                session.resumeReadyRun(runKey);
+            } finally {
+                session.unpinForAdmission();
+            }
+        } catch (RuntimeException error) {
+            LOGGER.debug(
+                    "Initial READY wakeup failed for {}: {}",
+                    runKey,
+                    safeMessage(error));
+            schedulePendingResumeRetry(runKey);
+        }
     }
 
     /** Submits one fenced {@code RunEngine.advance} execution transferring ownership of {@code runPermit}. */
@@ -2589,14 +2993,23 @@ public final class AgentRuntime implements AutoCloseable {
         }
         boolean transferred = false;
         try {
-            AgentSession session = openSession(runKey.sessionKey());
-            transferred = true;
-            session.advanceClaimedRun(runKey, fence, runPermit);
+            Optional<AgentSession> sessionOpt = openPinnedSessionForResume(runKey.sessionKey());
+            if (sessionOpt.isEmpty()) {
+                return;
+            }
+            AgentSession session = sessionOpt.get();
+            try {
+                transferred = true;
+                session.advanceClaimedRun(runKey, fence, runPermit);
+            } finally {
+                session.unpinForAdmission();
+            }
         } catch (RuntimeException error) {
             LOGGER.warn(
                     "Run advance failed for {}: {}",
                     runKey,
                     safeMessage(error));
+            schedulePendingResumeRetry(runKey);
         } finally {
             if (!transferred && runPermit != null) {
                 runPermit.close();
@@ -2668,25 +3081,60 @@ public final class AgentRuntime implements AutoCloseable {
                 admissionController,
                 () -> runtimeState.get() == RuntimeState.RUNNING,
                 this::enqueuePendingChild,
-                this::enqueuePendingResume,
+                new AgentSession.PendingResumeScheduler() {
+                    @Override
+                    public void enqueue(RunKey runKey) {
+                        enqueuePendingResume(runKey);
+                    }
+
+                    @Override
+                    public void scheduleRetry(RunKey runKey, long delayMillis) {
+                        schedulePendingResumeRetry(runKey, delayMillis);
+                    }
+                },
                 inFlightAdmissions::incrementAndGet,
                 inFlightAdmissions::decrementAndGet,
                 costEstimator,
                 ttftTimeout,
                 toolOutputProjector,
                 compactionDeadlineScheduler,
-                operationalMetrics);
+                operationalMetrics,
+                this::nextLiveSequence,
+                this::releaseLiveSequence,
+                this::publishLiveEnvelope);
     }
 
     /** Logs pre-claim recovery rejections with sanitized diagnostics. */
     private void logRecoveryRejection(
             RunKey runKey, RecoveryValidationResult.Rejected rejected) {
-        LOGGER.debug(
-                "Skipping recovery for {}: code={}, terminal={}, reason={}",
+        String reason = SensitiveDataSanitizer.sanitizeDiagnostic(rejected.reason(), MAX_DIAGNOSTIC_CHARS);
+        if (!rejected.terminal()) {
+            LOGGER.debug(
+                    "Skipping recovery for {}: code={}, reason={}", runKey, rejected.code(), reason);
+            return;
+        }
+        String registrationHint = "OUTPUT_CONTRACT_MISSING".equals(rejected.code())
+                        || "OUTPUT_CONTRACT_MISMATCH".equals(rejected.code())
+                ? "; recoverable structured runs require a matching contract registered with AgentRuntime.Builder.outputContract(...)"
+                : "";
+        LOGGER.warn(
+                "Recovery rejected for {}: code={}, reason={}{}",
                 runKey,
                 rejected.code(),
-                rejected.terminal(),
-                SensitiveDataSanitizer.sanitizeDiagnostic(rejected.reason(), MAX_DIAGNOSTIC_CHARS));
+                reason,
+                registrationHint);
+        AgentSession localSession = sessions.get(runKey.sessionKey());
+        if (localSession != null) {
+            localSession.failLiveObserversForRecoveryRejection(runKey, rejected);
+        }
+    }
+
+    /** Resolves a same-runtime contract pinned to an observer of the exact run key. */
+    private Optional<OutputContract<?>> findPinnedOutputContract(RunKey runKey, String contractId) {
+        AgentSession localSession = sessions.get(runKey.sessionKey());
+        return localSession == null
+                ? Optional.empty()
+                : localSession.findPinnedOutputContract(runKey, contractId);
     }
 
     /** Checks whether a model route is resolvable by the configured provider registry. */
@@ -2773,8 +3221,13 @@ public final class AgentRuntime implements AutoCloseable {
     }
 
     /** Records the latest access sequence for LRU idle-session eviction. */
-    private void touchSession(SessionKey key) {
-        sessionAccessOrder.put(key, accessSequence.incrementAndGet());
+    private void touchSession(AgentSession session) {
+        sessions.computeIfPresent(session.key(), (ignored, current) -> {
+            if (current == session) {
+                sessionAccessOrder.put(session, accessSequence.incrementAndGet());
+            }
+            return current;
+        });
     }
 
     /**
@@ -2786,42 +3239,45 @@ public final class AgentRuntime implements AutoCloseable {
             return;
         }
         List<AgentSession> evicted = new ArrayList<>();
-        synchronized (evictionLock) {
-            int excess = sessions.size() - maxCachedSessions;
-            if (excess <= 0) {
-                return;
-            }
-            List<Map.Entry<SessionKey, AgentSession>> candidates = new ArrayList<>(sessions.entrySet());
-            candidates.sort(Comparator.comparingLong(
-                    entry -> sessionAccessOrder.getOrDefault(entry.getKey(), 0L)));
-            for (Map.Entry<SessionKey, AgentSession> entry : candidates) {
+        try {
+            synchronized (evictionLock) {
+                int excess = sessions.size() - maxCachedSessions;
                 if (excess <= 0) {
-                    break;
+                    return;
                 }
-                SessionKey candidateKey = entry.getKey();
-                if (candidateKey.equals(protectedKey)) {
-                    continue;
-                }
-                AgentSession candidate = entry.getValue();
-                if (!candidate.isIdle()) {
-                    continue;
-                }
-                if (sessions.remove(candidateKey, candidate)) {
-                    sessionAccessOrder.remove(candidateKey);
+                List<Map.Entry<SessionKey, AgentSession>> candidates = new ArrayList<>(sessions.entrySet());
+                candidates.sort(Comparator.comparingLong(
+                        entry -> sessionAccessOrder.getOrDefault(entry.getValue(), 0L)));
+                for (Map.Entry<SessionKey, AgentSession> entry : candidates) {
+                    if (excess <= 0) {
+                        break;
+                    }
+                    SessionKey candidateKey = entry.getKey();
+                    if (candidateKey.equals(protectedKey)) {
+                        continue;
+                    }
+                    AgentSession candidate = entry.getValue();
+                    if (!candidate.tryClaimIdleForEviction()) {
+                        continue;
+                    }
                     evicted.add(candidate);
-                    excess--;
+                    if (sessions.remove(candidateKey, candidate)) {
+                        sessionAccessOrder.remove(candidate);
+                        excess--;
+                    }
                 }
             }
-        }
-        for (AgentSession session : evicted) {
-            closeQuietly("evictedSession:" + session.key().sessionId(), session::close);
+        } finally {
+            for (AgentSession session : evicted) {
+                closeQuietly("evictedSession:" + session.key().sessionId(), session::finishEvictedClose);
+            }
         }
     }
 
     /** Removes a closed facade without affecting durable store state. */
     private void removeSession(AgentSession session) {
         sessions.remove(session.key(), session);
-        sessionAccessOrder.remove(session.key());
+        sessionAccessOrder.remove(session);
     }
 
     /** Waits briefly within the remaining shutdown budget for an executor to terminate. */

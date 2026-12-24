@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Thread-safe per-run budget controller implementing {@code reserve -> execute -> settle / release
@@ -33,6 +34,7 @@ public final class BudgetTracker implements BudgetReserver {
     private final Clock clock;
     private final Instant runStartedAt;
     private final Map<String, BudgetReservation> activeReservations = new LinkedHashMap<>();
+    private final AtomicReference<Runnable> ownershipGuard = new AtomicReference<>();
 
     private int modelCalls;
     private int toolCalls;
@@ -85,6 +87,19 @@ public final class BudgetTracker implements BudgetReserver {
     /** Returns the recorded start instant for the tracked run. */
     public Instant runStartedAt() {
         return runStartedAt;
+    }
+
+    /** Attaches or clears an optional synchronous execution-ownership check run before billable calls. */
+    public void attachOwnershipGuard(Runnable guard) {
+        ownershipGuard.set(guard);
+    }
+
+    /** Invokes the attached execution-ownership guard, throwing if execution ownership has expired. */
+    public void verifyOwnership() {
+        Runnable guard = ownershipGuard.get();
+        if (guard != null) {
+            guard.run();
+        }
     }
 
     /**

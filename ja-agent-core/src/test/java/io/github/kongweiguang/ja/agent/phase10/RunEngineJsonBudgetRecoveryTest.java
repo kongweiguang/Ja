@@ -28,7 +28,7 @@ import io.github.kongweiguang.ja.agent.governance.ExecutionAdmissionPolicy;
 import io.github.kongweiguang.ja.agent.governance.LoopGuardPolicy;
 import io.github.kongweiguang.ja.agent.governance.RunAccounting;
 import io.github.kongweiguang.ja.agent.governance.RunBudget;
-import io.github.kongweiguang.ja.agent.internal.QueueDrainMode;
+import io.github.kongweiguang.ja.agent.run.QueueDrainMode;
 import io.github.kongweiguang.ja.agent.output.OutputContract;
 import io.github.kongweiguang.ja.agent.output.StructuredOutputCoordinator;
 import io.github.kongweiguang.ja.agent.output.StructuredOutputJson;

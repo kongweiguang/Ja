@@ -48,6 +48,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -62,10 +63,12 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -74,8 +77,8 @@ import org.slf4j.LoggerFactory;
  * {@link ToolExecutionPolicy}, optional admission permits, and {@link ExecutionTraceBridge}.
  *
  * <p>Each invocation runs with an independent linked {@link CancellationTokenSource} and a single
- * {@link AtomicBoolean} completion gate so late results, progressive updates, and persistence
- * callbacks arriving after timeout or cancellation are deterministically dropped. On timeout or
+ * {@link AtomicInteger} execution gate so invocation admission is mutually exclusive with timeout
+ * closure. On timeout or mid-flight cancellation, read-only or {@code SAFE} tools settle as
  * mid-flight cancellation, read-only or {@code SAFE} tools settle as {@code FAILED}, while
  * side-effecting tools transition to {@code OUTCOME_UNKNOWN} for human reconciliation.
  *
@@ -85,12 +88,17 @@ public final class ToolBatchExecutor {
     private static final Logger LOGGER = LoggerFactory.getLogger(ToolBatchExecutor.class);
     private static final String ABORTED_MESSAGE = "Operation aborted";
     private static final int MAX_ERROR_CHARS = 4_096;
+    private static final int GATE_PENDING = 0;
+    private static final int GATE_INVOKING = 1;
+    private static final int GATE_CLOSED_BEFORE_INVOKE = 2;
+    private static final int GATE_COMPLETED_AFTER_INVOKE = 3;
 
     private final ToolOutputProjector outputProjector;
     private final ApprovalPolicy approvalPolicy;
     private final List<AgentMiddleware> middlewares;
     private final ExecutionTraceBridge traceBridge;
     private final BiFunction<RunKey, CancellationToken, AutoCloseable> permitSupplier;
+    private final DeadlineAwarePermitSupplier deadlineAwarePermitSupplier;
     private final Clock clock;
 
     /** Creates an executor with default output projection, approval policy, no-op trace, and UTC clock. */
@@ -112,6 +120,21 @@ public final class ToolBatchExecutor {
             ExecutionTraceBridge traceBridge,
             BiFunction<RunKey, CancellationToken, AutoCloseable> permitSupplier,
             Clock clock) {
+        this(outputProjector, approvalPolicy, middlewares, traceBridge, permitSupplier, clock, null);
+    }
+
+    /**
+     * Creates an executor with an optional deadline-aware admission path while preserving the
+     * legacy permit supplier for direct callers that do not pass a run deadline.
+     */
+    public ToolBatchExecutor(
+            ToolOutputProjector outputProjector,
+            ApprovalPolicy approvalPolicy,
+            List<AgentMiddleware> middlewares,
+            ExecutionTraceBridge traceBridge,
+            BiFunction<RunKey, CancellationToken, AutoCloseable> permitSupplier,
+            Clock clock,
+            DeadlineAwarePermitSupplier deadlineAwarePermitSupplier) {
         this.outputProjector = Objects.requireNonNull(outputProjector, "outputProjector");
         this.approvalPolicy = Objects.requireNonNull(approvalPolicy, "approvalPolicy");
         this.middlewares = List.copyOf(Objects.requireNonNull(middlewares, "middlewares"));
@@ -119,6 +142,7 @@ public final class ToolBatchExecutor {
         this.permitSupplier = permitSupplier == null ? (runKey, token) -> () -> {
             // Optional admission permit omitted.
         } : permitSupplier;
+        this.deadlineAwarePermitSupplier = deadlineAwarePermitSupplier;
         this.clock = Objects.requireNonNull(clock, "clock");
     }
 
@@ -183,6 +207,43 @@ public final class ToolBatchExecutor {
             boolean authorized,
             BiConsumer<AgentEvent, Long> eventConsumer,
             IntentLifecycleListener lifecycle) {
+        return execute(
+                runKey,
+                intents,
+                tools,
+                policy,
+                cancellation,
+                authorized,
+                eventConsumer,
+                lifecycle,
+                Optional::empty);
+    }
+
+    /**
+     * Executes eligible intents using the remaining run deadline to bound admission and invocation
+     * waits; the legacy overload remains unbounded for standalone callers.
+     *
+     * @param runKey tenant-scoped run identity
+     * @param intents frozen intents to execute or reuse
+     * @param tools immutable tool catalog snapshot
+     * @param policy execution timeout, concurrency mode, and replay limits
+     * @param cancellation parent cooperative cancellation token
+     * @param authorized whether caller authorization remains valid for {@code SAFE} crash replays
+     * @param eventConsumer listener receiving live tool events and optional committed journal cursor
+     * @param lifecycle listener recording durable {@code RUNNING} and outcome intent transitions
+     * @param remainingDeadline supplier for remaining wall-clock or active-duration budget
+     * @return immutable original-order batch outcome
+     */
+    public BatchOutcome execute(
+            RunKey runKey,
+            List<ToolIntent> intents,
+            ToolCatalog tools,
+            ToolExecutionPolicy policy,
+            CancellationToken cancellation,
+            boolean authorized,
+            BiConsumer<AgentEvent, Long> eventConsumer,
+            IntentLifecycleListener lifecycle,
+            Supplier<Optional<Duration>> remainingDeadline) {
         Objects.requireNonNull(runKey, "runKey");
         Objects.requireNonNull(intents, "intents");
         Objects.requireNonNull(tools, "tools");
@@ -193,6 +254,9 @@ public final class ToolBatchExecutor {
         } : eventConsumer;
         IntentLifecycleListener listener =
                 lifecycle == null ? IntentLifecycleListener.noop() : lifecycle;
+        Supplier<Optional<Duration>> deadlineSupplier = remainingDeadline == null
+                ? Optional::empty
+                : remainingDeadline;
         List<ToolIntent> ordered = new ArrayList<>(intents);
         ordered.sort(Comparator.comparingInt(ToolIntent::callIndex));
         List<Plan> plans = new ArrayList<>(ordered.size());
@@ -204,8 +268,8 @@ public final class ToolBatchExecutor {
                         .filter(Plan::isExecutable)
                         .allMatch(plan -> plan.tool().executionMode() == ToolExecutionMode.PARALLEL);
         List<CompletedCall> completed = parallel
-                ? executeParallel(runKey, plans, policy, cancellation, events, listener)
-                : executeSequential(runKey, plans, policy, cancellation, events, listener);
+                ? executeParallel(runKey, plans, policy, cancellation, events, listener, deadlineSupplier)
+                : executeSequential(runKey, plans, policy, cancellation, events, listener, deadlineSupplier);
         completed.sort(Comparator.comparingInt(call -> call.updatedIntent().callIndex()));
         return toBatchOutcome(completed);
     }
@@ -320,9 +384,8 @@ public final class ToolBatchExecutor {
     }
 
     /**
-     * Executes parallel-safe calls bounded by {@link ToolExecutionPolicy#maxConcurrent()}, awaiting
-     * futures in completion order so fence loss on any peer cancels the shared batch token and
-     * unwinds immediately without blocking behind slower sibling calls.
+     * Executes parallel-safe calls bounded by {@link ToolExecutionPolicy#maxConcurrent()}, using the
+     * run deadline for admission and invocation waits while preserving unknown outcomes.
      */
     private List<CompletedCall> executeParallel(
             RunKey runKey,
@@ -330,7 +393,8 @@ public final class ToolBatchExecutor {
             ToolExecutionPolicy policy,
             CancellationToken cancellation,
             BiConsumer<AgentEvent, Long> events,
-            IntentLifecycleListener lifecycle) {
+            IntentLifecycleListener lifecycle,
+            Supplier<Optional<Duration>> remainingDeadline) {
         int maxConcurrent = Math.max(1, policy.maxConcurrent());
         Semaphore concurrencyGate = new Semaphore(maxConcurrent);
         int poolSize = Math.max(1, plans.size());
@@ -362,12 +426,14 @@ public final class ToolBatchExecutor {
                                 callerTrace,
                                 concurrencyGate,
                                 events,
-                                lifecycle));
+                                lifecycle,
+                                remainingDeadline));
                 futures.add(future);
                 futurePlans.put(future, plan);
             }
             List<CompletedCall> completed = new ArrayList<>(plans.size());
-            RuntimeException batchAbort = null;
+            RuntimeException fatalAbort = null;
+            List<JaException> budgetExceededErrors = new ArrayList<>(0);
             for (int index = 0; index < plans.size(); index++) {
                 Future<CompletedCall> future;
                 try {
@@ -385,17 +451,31 @@ public final class ToolBatchExecutor {
                     completed.add(awaitFuture(
                             runKey, plan, future, batchCancellation, batchAbortedByFence, events, lifecycle));
                 } catch (IntentFenceLostException | IntentPersistenceException | SessionConflictException error) {
-                    batchAbort = error;
+                    fatalAbort = error;
                     batchAbortedByFence.set(true);
                     batchCancellation.cancel(abortReason(error));
                     for (Future<CompletedCall> pending : futures) {
                         pending.cancel(true);
                     }
                     break;
+                } catch (JaException error) {
+                    if (error.errorCode() != JaErrorCode.BUDGET_EXCEEDED) {
+                        throw error;
+                    }
+                    if (budgetExceededErrors.isEmpty()) {
+                        budgetExceededErrors.add(error);
+                    }
+                    completed.add(closeBeforeDispatch(
+                            runKey, plan, error.getMessage(), false, events, lifecycle));
                 }
             }
-            if (batchAbort != null) {
-                throw batchAbort;
+            if (fatalAbort != null) {
+                throw fatalAbort;
+            }
+            if (!budgetExceededErrors.isEmpty()
+                    && completed.stream().noneMatch(
+                            call -> call.updatedIntent().state() == ToolIntentState.OUTCOME_UNKNOWN)) {
+                throw budgetExceededErrors.getFirst();
             }
             return completed;
         } finally {
@@ -404,29 +484,65 @@ public final class ToolBatchExecutor {
         }
     }
 
-    /** Executes eligible intents sequentially while preserving original order for all rows. */
+    /** Executes eligible intents sequentially, checking the deadline before each dispatch. */
     private List<CompletedCall> executeSequential(
             RunKey runKey,
             List<Plan> plans,
             ToolExecutionPolicy policy,
             CancellationToken cancellation,
             BiConsumer<AgentEvent, Long> events,
-            IntentLifecycleListener lifecycle) {
+            IntentLifecycleListener lifecycle,
+            Supplier<Optional<Duration>> remainingDeadline) {
         TraceContext callerTrace = traceBridge.capture();
         AtomicBoolean batchAbortedByFence = new AtomicBoolean();
         List<CompletedCall> completed = new ArrayList<>(plans.size());
-        for (Plan plan : plans) {
-            if (!plan.isExecutable()) {
-                completed.add(finalizeNonExecuted(runKey, plan, events, lifecycle));
-            } else {
+        for (int index = 0; index < plans.size(); index++) {
+            Plan plan = plans.get(index);
+            try {
+                if (!plan.isExecutable()) {
+                    completed.add(finalizeNonExecuted(runKey, plan, events, lifecycle));
+                    continue;
+                }
+                requireRemainingDeadline(remainingDeadline);
                 completed.add(executeExecutable(
-                        runKey, plan, policy, cancellation, batchAbortedByFence, callerTrace, events, lifecycle));
+                        runKey,
+                        plan,
+                        policy,
+                        cancellation,
+                        batchAbortedByFence,
+                        callerTrace,
+                        events,
+                        lifecycle,
+                        remainingDeadline));
+            } catch (JaException error) {
+                if (error.errorCode() != JaErrorCode.BUDGET_EXCEEDED) {
+                    throw error;
+                }
+                for (int remainingIndex = index; remainingIndex < plans.size(); remainingIndex++) {
+                    Plan remainingPlan = plans.get(remainingIndex);
+                    if (remainingPlan.isExecutable()) {
+                        completed.add(closeBeforeDispatch(
+                                runKey,
+                                remainingPlan,
+                                error.getMessage(),
+                                false,
+                                events,
+                                lifecycle));
+                    } else {
+                        completed.add(finalizeNonExecuted(runKey, remainingPlan, events, lifecycle));
+                    }
+                }
+                if (completed.stream()
+                        .noneMatch(call -> call.updatedIntent().state() == ToolIntentState.OUTCOME_UNKNOWN)) {
+                    throw error;
+                }
+                return completed;
             }
         }
         return completed;
     }
 
-    /** Acquires the batch concurrency semaphore before running one parallel tool invocation. */
+    /** Acquires the batch concurrency semaphore within the remaining run deadline. */
     private CompletedCall executeWithGate(
             RunKey runKey,
             Plan plan,
@@ -436,9 +552,15 @@ public final class ToolBatchExecutor {
             TraceContext callerTrace,
             Semaphore concurrencyGate,
             BiConsumer<AgentEvent, Long> events,
-            IntentLifecycleListener lifecycle) {
+            IntentLifecycleListener lifecycle,
+            Supplier<Optional<Duration>> remainingDeadline) {
         try {
-            concurrencyGate.acquire();
+            Optional<Duration> remaining = requireRemainingDeadline(remainingDeadline);
+            if (remaining.isEmpty()) {
+                concurrencyGate.acquire();
+            } else if (!concurrencyGate.tryAcquire(timeoutNanos(remaining.get()), TimeUnit.NANOSECONDS)) {
+                throw JaException.budgetExceeded("Run deadline exceeded waiting for tool batch admission");
+            }
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
             if (batchAbortedByFence.get()) {
@@ -451,7 +573,15 @@ public final class ToolBatchExecutor {
                 return lateDroppedPlaceholder(plan.intent(), plan.tool(), clock.instant());
             }
             return executeExecutable(
-                    runKey, plan, policy, batchCancellation, batchAbortedByFence, callerTrace, events, lifecycle);
+                    runKey,
+                    plan,
+                    policy,
+                    batchCancellation,
+                    batchAbortedByFence,
+                    callerTrace,
+                    events,
+                    lifecycle,
+                    remainingDeadline);
         } catch (IntentFenceLostException | IntentPersistenceException | SessionConflictException abort) {
             // Set the abort flag and cancel the shared batch token BEFORE releasing the
             // semaphore so queued sibling tasks wake up observing aborted state and never dispatch.
@@ -529,7 +659,7 @@ public final class ToolBatchExecutor {
         ToolIntent intent = plan.intent();
         if (intent.state() == ToolIntentState.RUNNING) {
             return cancelled
-                    ? handleCancellation(runKey, intent, plan.tool(), Duration.ZERO, events, lifecycle)
+                    ? handleCancellation(runKey, intent, plan.tool(), Duration.ZERO, false, events, lifecycle)
                     : markOutcomeUnknown(
                             runKey, intent, plan.tool(), reason, Duration.ZERO, clock.instant(), events, lifecycle);
         }
@@ -548,6 +678,33 @@ public final class ToolBatchExecutor {
         return new CompletedCall(updated, plan.tool(), error, message);
     }
 
+    /** Reads the latest run deadline and rejects dispatch once it has expired. */
+    private static Optional<Duration> requireRemainingDeadline(
+            Supplier<Optional<Duration>> remainingDeadline) {
+        Optional<Duration> remaining = readRemainingDeadline(remainingDeadline);
+        if (remaining.isPresent()
+                && (remaining.get().isZero() || remaining.get().isNegative())) {
+            throw JaException.budgetExceeded("Run deadline exceeded before tool dispatch");
+        }
+        return remaining;
+    }
+
+    /** Treats an absent supplier result as no deadline for standalone executor callers. */
+    private static Optional<Duration> readRemainingDeadline(
+            Supplier<Optional<Duration>> remainingDeadline) {
+        Optional<Duration> remaining = remainingDeadline.get();
+        return remaining == null ? Optional.empty() : remaining;
+    }
+
+    /** Converts a positive timeout to nanoseconds without overflowing for an effectively unbounded cap. */
+    private static long timeoutNanos(Duration timeout) {
+        try {
+            return Math.max(1L, timeout.toNanos());
+        } catch (ArithmeticException overflow) {
+            return Long.MAX_VALUE;
+        }
+    }
+
     /** Closes an executable intent that was cancelled before entering tool execution. */
     private CompletedCall closeWithoutExecution(
             RunKey runKey,
@@ -559,9 +716,8 @@ public final class ToolBatchExecutor {
     }
 
     /**
-     * Executes one eligible intent with linked cancellation, synchronized permit ownership acquired
-     * prior to {@code RUNNING} persistence, interruptible timeout wait, and outcome persistence
-     * strictly outside the wait {@code try/catch} so store/fence failures propagate cleanly.
+     * Executes one eligible intent with linked cancellation, deadline-bounded admission and
+     * invocation waits, and outcome persistence outside the timeout wait so store failures propagate.
      */
     private CompletedCall executeExecutable(
             RunKey runKey,
@@ -571,7 +727,8 @@ public final class ToolBatchExecutor {
             AtomicBoolean batchAbortedByFence,
             TraceContext callerTrace,
             BiConsumer<AgentEvent, Long> events,
-            IntentLifecycleListener lifecycle) {
+            IntentLifecycleListener lifecycle,
+            Supplier<Optional<Duration>> remainingDeadline) {
         if (parentCancellation.isCancelled()) {
             if (batchAbortedByFence.get()) {
                 return lateDroppedPlaceholder(plan.intent(), plan.tool(), clock.instant());
@@ -580,17 +737,22 @@ public final class ToolBatchExecutor {
         }
         AgentTool tool = plan.tool();
         ToolIntent intent = plan.intent();
+        Duration admissionWait = requireRemainingDeadline(remainingDeadline).orElse(null);
         int nextAttempt = plan.nextAttempt();
         CancellationTokenSource toolCancellation = new CancellationTokenSource();
         CompletableFuture<ToolResult> outcome = new CompletableFuture<>();
+        CompletableFuture<Duration> invocationTimeoutReady = new CompletableFuture<>();
         AutoCloseable parentRegistration = parentCancellation.onCancel(() -> {
             toolCancellation.cancel("Parent cancelled: " + parentCancellation.reason());
             outcome.completeExceptionally(JaException.cancelled(parentCancellation.reason()));
+            invocationTimeoutReady.completeExceptionally(JaException.cancelled(parentCancellation.reason()));
         });
         PermitHolder permitHolder = new PermitHolder();
         try {
             try {
-                AutoCloseable acquired = permitSupplier.apply(runKey, toolCancellation);
+                AutoCloseable acquired = deadlineAwarePermitSupplier == null
+                        ? permitSupplier.apply(runKey, toolCancellation)
+                        : deadlineAwarePermitSupplier.acquire(runKey, toolCancellation, admissionWait);
                 if (!permitHolder.attach(acquired)) {
                     closeQuietly(acquired, "tool admission permit");
                 }
@@ -598,6 +760,9 @@ public final class ToolBatchExecutor {
                 Throwable cause = unwrap(admissionError);
                 if (batchAbortedByFence.get()) {
                     return lateDroppedPlaceholder(intent, tool, clock.instant());
+                }
+                if (cause instanceof JaException ja && ja.errorCode() == JaErrorCode.BUDGET_EXCEEDED) {
+                    throw ja;
                 }
                 boolean cancelled = parentCancellation.isCancelled()
                         || cause instanceof CancellationException
@@ -613,6 +778,7 @@ public final class ToolBatchExecutor {
                 }
                 return closeBeforeDispatch(runKey, plan, ABORTED_MESSAGE, true, events, lifecycle);
             }
+            requireRemainingDeadline(remainingDeadline);
 
             ToolIntent runningIntent = new ToolIntent(
                     intent.run(),
@@ -644,12 +810,11 @@ public final class ToolBatchExecutor {
                 throw error;
             }
 
-            long startedAt = System.nanoTime();
-            Duration timeout = policy.timeout();
-            AtomicBoolean finished = new AtomicBoolean();
+            AtomicInteger executionGate = new AtomicInteger(GATE_PENDING);
+            AtomicBoolean deadlineBoundTimeout = new AtomicBoolean();
             AtomicReference<Thread> invokeThread = new AtomicReference<>();
             ToolUpdateSink updates = partial -> publishUpdate(
-                    runKey, runningIntent, tool, toolCancellation, partial, finished, events);
+                    runKey, runningIntent, tool, toolCancellation, partial, executionGate, events);
             ToolCallContext callContext = new ToolCallContext(
                     runKey.sessionKey(),
                     runKey,
@@ -667,8 +832,31 @@ public final class ToolBatchExecutor {
                     nextAttempt,
                     runningIntent.arguments()), null);
 
+            long startedAt = System.nanoTime();
+            Optional<Duration> remaining = readRemainingDeadline(remainingDeadline);
+            if (remaining.isPresent()
+                    && (remaining.get().isZero() || remaining.get().isNegative())) {
+                return failBeforeInvocation(
+                        runKey,
+                        runningIntent,
+                        tool,
+                        JaErrorCode.BUDGET_EXCEEDED,
+                        "Run deadline expired before tool invocation",
+                        elapsedSince(startedAt),
+                        events,
+                        lifecycle);
+            }
+            Duration timeout = policy.timeout();
+            if (remaining.isPresent() && remaining.get().compareTo(timeout) <= 0) {
+                timeout = remaining.get();
+                deadlineBoundTimeout.set(true);
+            }
+            Duration initialTimeout = timeout;
+            AtomicReference<Duration> effectiveTimeout = new AtomicReference<>(initialTimeout);
+
             ToolResult rawResult = null;
             Throwable waitFailure = null;
+            boolean closedBeforeInvoke = false;
             boolean wonGate = false;
             try {
                 // Dispatch tool invocation onto a dedicated virtual thread so even a synchronously
@@ -676,21 +864,43 @@ public final class ToolBatchExecutor {
                 Thread started = Thread.ofVirtual()
                         .name("ja-tool-invoke-" + runningIntent.toolCallId())
                         .start(() -> {
-                            if (finished.get() || toolCancellation.isCancelled()) {
-                                return;
-                            }
-                            try {
-                                CompletionStage<ToolResult> stage;
-                                try (TraceScope ignored = traceBridge.activate(callerTrace)) {
-                                    stage = tool.execute(
-                                            callContext,
-                                            runningIntent.arguments(),
-                                            toolCancellation,
-                                            updates);
+                            try (TraceScope ignored = traceBridge.activate(callerTrace)) {
+                                if (toolCancellation.isCancelled() || isExecutionGateClosed(executionGate)) {
+                                    invocationTimeoutReady.completeExceptionally(
+                                            new CancellationException("Tool invocation cancelled before start"));
+                                    return;
                                 }
+                                Optional<Duration> freshRemaining = readRemainingDeadline(remainingDeadline);
+                                if (freshRemaining.isPresent()
+                                        && (freshRemaining.get().isZero()
+                                                || freshRemaining.get().isNegative())) {
+                                    JaException expired = JaException.budgetExceeded(
+                                            "Run deadline expired before tool invocation");
+                                    invocationTimeoutReady.completeExceptionally(expired);
+                                    outcome.completeExceptionally(expired);
+                                    return;
+                                }
+                                Duration freshTimeout = policy.timeout();
+                                if (freshRemaining.isPresent()
+                                        && freshRemaining.get().compareTo(freshTimeout) <= 0) {
+                                    freshTimeout = freshRemaining.get();
+                                    deadlineBoundTimeout.set(true);
+                                }
+                                effectiveTimeout.set(freshTimeout);
+                                invocationTimeoutReady.complete(freshTimeout);
+                                requireRemainingDeadline(remainingDeadline);
+                                if (toolCancellation.isCancelled()
+                                        || !executionGate.compareAndSet(GATE_PENDING, GATE_INVOKING)) {
+                                    return;
+                                }
+                                CompletionStage<ToolResult> stage = tool.execute(
+                                        callContext,
+                                        runningIntent.arguments(),
+                                        toolCancellation,
+                                        updates);
                                 if (stage == null) {
                                     permitHolder.release();
-                                    if (!finished.get()) {
+                                    if (!isExecutionGateClosed(executionGate)) {
                                         outcome.completeExceptionally(JaException.internalError(
                                                 "Tool returned a null CompletionStage", null));
                                     }
@@ -698,7 +908,7 @@ public final class ToolBatchExecutor {
                                 }
                                 stage.whenComplete((result, error) -> {
                                     permitHolder.release();
-                                    if (finished.get()) {
+                                    if (isExecutionGateClosed(executionGate)) {
                                         return;
                                     }
                                     if (error != null) {
@@ -712,25 +922,37 @@ public final class ToolBatchExecutor {
                                 });
                             } catch (Throwable error) {
                                 permitHolder.release();
-                                if (!finished.get()) {
+                                invocationTimeoutReady.completeExceptionally(unwrap(error));
+                                if (!isExecutionGateClosed(executionGate)) {
                                     outcome.completeExceptionally(unwrap(error));
                                 }
                             }
                         });
                 invokeThread.set(started);
-                rawResult = outcome.get(Math.max(1L, timeout.toMillis()), TimeUnit.MILLISECONDS);
-                wonGate = finished.compareAndSet(false, true);
+                Duration invocationTimeout = invocationTimeoutReady.get(
+                        timeoutNanos(initialTimeout), TimeUnit.NANOSECONDS);
+                rawResult = outcome.get(timeoutNanos(invocationTimeout), TimeUnit.NANOSECONDS);
+                closedBeforeInvoke = executionGate.compareAndSet(
+                        GATE_PENDING, GATE_CLOSED_BEFORE_INVOKE);
+                wonGate = closedBeforeInvoke || executionGate.compareAndSet(
+                        GATE_INVOKING, GATE_COMPLETED_AFTER_INVOKE);
             } catch (Throwable error) {
                 waitFailure = unwrap(error);
+                closedBeforeInvoke = executionGate.compareAndSet(
+                        GATE_PENDING, GATE_CLOSED_BEFORE_INVOKE);
+                wonGate = closedBeforeInvoke || executionGate.compareAndSet(
+                        GATE_INVOKING, GATE_COMPLETED_AFTER_INVOKE);
                 if (waitFailure instanceof TimeoutException) {
-                    toolCancellation.cancel("Tool timed out after " + timeout);
+                    toolCancellation.cancel(deadlineBoundTimeout.get()
+                            ? "Run budget deadline exceeded after " + effectiveTimeout.get()
+                            : "Tool timed out after " + effectiveTimeout.get());
                 } else if (waitFailure instanceof InterruptedException) {
                     Thread.currentThread().interrupt();
                     toolCancellation.cancel("Tool interrupted");
                 }
-                wonGate = finished.compareAndSet(false, true);
             } finally {
-                finished.set(true);
+                executionGate.compareAndSet(GATE_PENDING, GATE_CLOSED_BEFORE_INVOKE);
+                executionGate.compareAndSet(GATE_INVOKING, GATE_COMPLETED_AFTER_INVOKE);
                 permitHolder.release();
                 if (waitFailure instanceof TimeoutException
                         || waitFailure instanceof InterruptedException
@@ -741,10 +963,32 @@ public final class ToolBatchExecutor {
                     }
                 }
             }
+            if (waitFailure instanceof IntentFenceLostException fenceLost) {
+                batchAbortedByFence.set(true);
+                throw fenceLost;
+            }
             if (!wonGate || batchAbortedByFence.get()) {
                 return lateDroppedPlaceholder(runningIntent, tool, clock.instant());
             }
             Duration duration = elapsedSince(startedAt);
+            if (closedBeforeInvoke
+                    && (waitFailure instanceof TimeoutException
+                            || (waitFailure instanceof JaException ja
+                                    && ja.errorCode() == JaErrorCode.BUDGET_EXCEEDED))) {
+                JaErrorCode code = deadlineBoundTimeout.get()
+                        || (waitFailure instanceof JaException)
+                        ? JaErrorCode.BUDGET_EXCEEDED
+                        : JaErrorCode.TOOL_TIMEOUT;
+                return failBeforeInvocation(
+                        runKey,
+                        runningIntent,
+                        tool,
+                        code,
+                        "Tool did not start before " + code.code() + " deadline",
+                        duration,
+                        events,
+                        lifecycle);
+            }
             if (waitFailure == null) {
                 return finalizeCompletedTool(
                         runKey,
@@ -757,7 +1001,14 @@ public final class ToolBatchExecutor {
             }
             if (waitFailure instanceof TimeoutException) {
                 return handleTimeout(
-                        runKey, runningIntent, tool, timeout, duration, events, lifecycle);
+                        runKey,
+                        runningIntent,
+                        tool,
+                        effectiveTimeout.get(),
+                        duration,
+                        deadlineBoundTimeout.get(),
+                        events,
+                        lifecycle);
             }
             if (waitFailure instanceof ToolOutcomeUnknownException) {
                 return markOutcomeUnknown(
@@ -774,7 +1025,7 @@ public final class ToolBatchExecutor {
                     || waitFailure instanceof CancellationException
                     || waitFailure instanceof InterruptedException) {
                 return handleCancellation(
-                        runKey, runningIntent, tool, duration, events, lifecycle);
+                        runKey, runningIntent, tool, duration, !closedBeforeInvoke, events, lifecycle);
             }
             ToolResult errorResult = ToolResult.error(safeError(
                             "Tool execution failed: " + safeMessage(waitFailure)))
@@ -788,9 +1039,36 @@ public final class ToolBatchExecutor {
         }
     }
 
+    /** Records a failed intent when deadline or timeout prevents tool code from starting. */
+    private CompletedCall failBeforeInvocation(
+            RunKey runKey,
+            ToolIntent runningIntent,
+            AgentTool tool,
+            JaErrorCode errorCode,
+            String reason,
+            Duration duration,
+            BiConsumer<AgentEvent, Long> events,
+            IntentLifecycleListener lifecycle) {
+        Instant now = clock.instant();
+        ToolResult failedResult = ToolResult.error(
+                        errorCode.code() + ": " + safeError(reason))
+                .withDuration(duration);
+        ToolIntent failedIntent = withState(
+                runningIntent, ToolIntentState.FAILED, failedResult, failedResult, now);
+        emitToolExecutionEnd(events, lifecycle, runKey, failedIntent, failedResult);
+        ToolResultMessage message = new ToolResultMessage(
+                failedIntent.toolCallId(),
+                failedIntent.toolName(),
+                failedResult.content(),
+                true,
+                now,
+                duration);
+        return new CompletedCall(failedIntent, tool, failedResult, message);
+    }
+
     /**
-     * Classifies a tool timeout: read-only or {@code SAFE} tools settle as {@code FAILED} with
-     * {@code TOOL_TIMEOUT}; side-effecting tools become {@code OUTCOME_UNKNOWN}.
+     * Classifies policy or run-budget timeouts: read-only or {@code SAFE} tools settle as
+     * {@code FAILED}, while side-effecting tools become {@code OUTCOME_UNKNOWN}.
      */
     private CompletedCall handleTimeout(
             RunKey runKey,
@@ -798,10 +1076,14 @@ public final class ToolBatchExecutor {
             AgentTool tool,
             Duration timeout,
             Duration duration,
+            boolean deadlineBoundTimeout,
             BiConsumer<AgentEvent, Long> events,
             IntentLifecycleListener lifecycle) {
         Instant now = clock.instant();
-        String message = JaErrorCode.TOOL_TIMEOUT.code()
+        JaErrorCode errorCode = deadlineBoundTimeout
+                ? JaErrorCode.BUDGET_EXCEEDED
+                : JaErrorCode.TOOL_TIMEOUT;
+        String message = errorCode.code()
                 + ": Tool '" + runningIntent.toolName() + "' timed out after " + timeout;
         if (isSafeSideEffect(tool)) {
             ToolResult failedResult = ToolResult.error(safeError(message)).withDuration(duration);
@@ -821,16 +1103,26 @@ public final class ToolBatchExecutor {
                 runKey, runningIntent, tool, message, duration, now, events, lifecycle);
     }
 
-    /** Classifies mid-flight cancellation using the same safe-vs-unknown side-effect boundary. */
+    /** Supplies a permit acquisition path that can apply the remaining run deadline to its wait. */
+    @FunctionalInterface
+    public interface DeadlineAwarePermitSupplier {
+        /** Acquires a permit within an optional remaining run-budget duration. */
+        AutoCloseable acquire(RunKey runKey, CancellationToken cancellation, Duration remainingWait);
+    }
+
+    /**
+     * Classifies mid-flight cancellation using the same safe-vs-unknown side-effect boundary.
+     */
     private CompletedCall handleCancellation(
             RunKey runKey,
             ToolIntent runningIntent,
             AgentTool tool,
             Duration duration,
+            boolean invoked,
             BiConsumer<AgentEvent, Long> events,
             IntentLifecycleListener lifecycle) {
         Instant now = clock.instant();
-        if (isSafeSideEffect(tool)) {
+        if (!invoked || isSafeSideEffect(tool)) {
             ToolResult failedResult = ToolResult.error(ABORTED_MESSAGE).withDuration(duration);
             ToolIntent failedIntent = withState(
                     runningIntent, ToolIntentState.FAILED, failedResult, failedResult, now);
@@ -950,16 +1242,16 @@ public final class ToolBatchExecutor {
         return new CompletedCall(completedIntent, tool, projectedResult, message);
     }
 
-    /** Publishes projected live updates only while the invocation has not finished or timed out. */
+    /** Publishes projected live updates only while the execution gate remains open. */
     private void publishUpdate(
             RunKey runKey,
             ToolIntent intent,
             AgentTool tool,
             CancellationToken cancellation,
             ToolResult partial,
-            AtomicBoolean finished,
+            AtomicInteger executionGate,
             BiConsumer<AgentEvent, Long> events) {
-        if (partial == null || finished.get()) {
+        if (partial == null || isExecutionGateClosed(executionGate)) {
             return;
         }
         try {
@@ -972,7 +1264,7 @@ public final class ToolBatchExecutor {
                     cancellation,
                     ToolUpdateSink.noop());
             ToolResult projected = outputProjector.project(context, tool, partial);
-            if (projected != null && !finished.get()) {
+            if (projected != null && !isExecutionGateClosed(executionGate)) {
                 events.accept(new AgentEvent.ToolExecutionUpdate(
                         runKey, intent.toolCallId(), intent.toolName(), projected), null);
             }
@@ -984,7 +1276,14 @@ public final class ToolBatchExecutor {
         }
     }
 
+    /** Returns whether timeout or completion has closed the tool invocation gate. */
+    private static boolean isExecutionGateClosed(AtomicInteger executionGate) {
+        int state = executionGate.get();
+        return state == GATE_CLOSED_BEFORE_INVOKE || state == GATE_COMPLETED_AFTER_INVOKE;
+    }
+
     /** Awaits one parallel future while propagating fence/store conflicts cleanly. */
+    /** Preserves budget failures while awaiting a parallel call so the batch cannot complete. */
     private CompletedCall awaitFuture(
             RunKey runKey,
             Plan plan,
@@ -1011,6 +1310,9 @@ public final class ToolBatchExecutor {
             }
             if (cause instanceof SessionConflictException conflict) {
                 throw conflict;
+            }
+            if (cause instanceof JaException ja && ja.errorCode() == JaErrorCode.BUDGET_EXCEEDED) {
+                throw ja;
             }
             if (batchAbortedByFence.get()) {
                 return lateDroppedPlaceholder(plan.intent(), plan.tool(), clock.instant());

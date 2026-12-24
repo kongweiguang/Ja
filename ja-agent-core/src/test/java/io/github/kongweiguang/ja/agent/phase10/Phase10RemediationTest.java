@@ -36,7 +36,7 @@ import io.github.kongweiguang.ja.agent.governance.CostEstimator;
 import io.github.kongweiguang.ja.agent.governance.ExecutionAdmissionController;
 import io.github.kongweiguang.ja.agent.governance.ExecutionAdmissionPolicy;
 import io.github.kongweiguang.ja.agent.governance.RunAccounting;
-import io.github.kongweiguang.ja.agent.internal.QueueDrainMode;
+import io.github.kongweiguang.ja.agent.run.QueueDrainMode;
 import io.github.kongweiguang.ja.agent.middleware.ContextContributor;
 import io.github.kongweiguang.ja.agent.middleware.GuardrailDecision;
 import io.github.kongweiguang.ja.agent.middleware.ToolGuardrail;

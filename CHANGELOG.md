@@ -32,6 +32,7 @@ Production-hardening release across runtime lifecycle, durable storage, model st
 - Kept execution leases renewed during `CANCEL_REQUESTED`, allowed confirmed non-`SAFE` tool results to commit before closing, kept parallel batches in `OUTCOME_UNKNOWN` until all unknown intents are resolved, and prevented silent replay when cancellation and `OUTCOME_UNKNOWN` coexist.
 - Continued `EventDelivery` replay past historically recovered `run.suspended` and `tool.outcome_unknown` events until reaching current authoritative DB state.
 - Fixed `RunRecoveryScanner` scan-boundary stability, refreshed `clock.instant()` per `claim`, and decoupled lightweight due-suspension scheduling from full recovery scans.
+- Moved `QueueDrainMode` to `io.github.kongweiguang.ja.agent.run`, bundled `META-INF/LICENSE` and `NOTICE` in binary/source JARs, scoped `steer` / `followUp` per run, and fixed atomic tool-call accounting, cancellation, and workspace path handling.
 - Enforced `RunBudget.deadline` / `maxActiveDuration` cancellation timers during `CALL_MODEL` and `ModelSummaryGenerator` calls, and clamped command timeouts in both `LocalCommandExecutor` and `DockerCommandExecutor`.
 
 ## [0.3.2] - 2026-12-22

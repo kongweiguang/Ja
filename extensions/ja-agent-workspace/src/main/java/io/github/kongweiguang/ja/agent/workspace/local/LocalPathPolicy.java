@@ -2,6 +2,7 @@
 package io.github.kongweiguang.ja.agent.workspace.local;
 
 import io.github.kongweiguang.ja.agent.workspace.WorkspaceException;
+import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -102,11 +103,11 @@ public final class LocalPathPolicy {
      * junctions cannot escape the matched root directory.
      */
     public Path resolve(String logicalPath) {
-        if (logicalPath == null || logicalPath.isBlank() || ".".equals(logicalPath.trim())) {
-            return primaryRoot();
-        }
-        if (logicalPath.indexOf('\0') >= 0) {
+        if (logicalPath != null && logicalPath.indexOf('\0') >= 0) {
             throw WorkspaceException.invalidPath("Workspace path cannot contain NUL byte");
+        }
+        if (logicalPath == null || logicalPath.isEmpty() || ".".equals(logicalPath)) {
+            return primaryRoot();
         }
 
         String slashPath = logicalPath.replace('\\', '/');
@@ -158,7 +159,9 @@ public final class LocalPathPolicy {
      *
      * <p>Paths inside the primary root render relative to that root so round-tripping through
      * {@link #resolve(String)} remains portable; secondary-root entries in {@link Mode#ROOTED}
-     * retain their normalized absolute form so subsequent calls target the same root.
+     * retain their normalized absolute form so subsequent calls target the same root. POSIX names
+     * with literal backslashes, colons, or NUL bytes fail because logical paths cannot encode them
+     * without aliasing another entry.
      */
     public String toLogicalPath(Path hostPath) {
         Objects.requireNonNull(hostPath, "hostPath");
@@ -168,13 +171,35 @@ public final class LocalPathPolicy {
             return "";
         }
         if (normalized.startsWith(primary)) {
-            return primary.relativize(normalized).toString().replace('\\', '/');
+            Path relative = primary.relativize(normalized);
+            validateRepresentablePath(relative);
+            return relative.toString().replace('\\', '/');
         }
         Path matched = findContainingRoot(normalized);
         if (matched == null) {
             throw WorkspaceException.accessDenied("Path is outside allowed workspace roots");
         }
+        validateRepresentablePath(normalized);
         return normalized.toString().replace('\\', '/');
+    }
+
+    /**
+     * Rejects POSIX filename segments that cannot round-trip through slash-separated logical paths;
+     * Windows filesystem rules already prohibit these characters in actual filename segments.
+     */
+    static void validateRepresentableSegment(String segment, boolean posix) {
+        if (posix && (segment.indexOf('\\') >= 0 || segment.indexOf(':') >= 0 || segment.indexOf('\0') >= 0)) {
+            throw WorkspaceException.invalidPath(
+                    "POSIX entry name cannot be represented unambiguously as a workspace logical path");
+        }
+    }
+
+    /** Checks each path element for characters that cannot be emitted unambiguously as a logical path. */
+    private static void validateRepresentablePath(Path path) {
+        boolean posix = File.separatorChar == '/';
+        for (Path segment : path) {
+            validateRepresentableSegment(segment.toString(), posix);
+        }
     }
 
     /** Returns a deterministic SHA-256 hex digest covering mode and canonical root paths. */

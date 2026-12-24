@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.workspace.local;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -15,6 +17,7 @@ import io.github.kongweiguang.ja.agent.workspace.file.DirectoryListing;
 import io.github.kongweiguang.ja.agent.workspace.file.FileContent;
 import io.github.kongweiguang.ja.agent.workspace.file.FileInfo;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
+import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -108,6 +111,94 @@ class LocalWorkspaceInternalsTest {
         assertEquals("sub/note.txt", info.path());
         assertEquals(9L, info.sizeBytes());
         assertEquals("committed", Files.readString(root.resolve("sub/note.txt")));
+    }
+
+    /** Verifies POSIX-only ambiguous characters deterministically, including on Windows test hosts. */
+    @Test
+    void validatesRepresentableSegmentsAgainstTheSelectedHostModel() {
+        for (String invalid : List.of("a\\b.txt", "a:b.txt", "bad\0name.txt")) {
+            assertThrows(
+                    WorkspaceException.class,
+                    () -> LocalPathPolicy.validateRepresentableSegment(invalid, true));
+        }
+        assertDoesNotThrow(() -> LocalPathPolicy.validateRepresentableSegment("a\\b.txt", false));
+        assertDoesNotThrow(() -> LocalPathPolicy.validateRepresentableSegment("C:", false));
+        assertDoesNotThrow(() -> LocalPathPolicy.validateRepresentableSegment("a_b\nc\n", true));
+    }
+
+    /** Confirms a literal POSIX backslash entry fails listing while logical sibling operations stay exact. */
+    @Test
+    void rejectsUnrepresentablePosixListingAndKeepsLogicalSiblingOperationsExact() throws IOException {
+        Assumptions.assumeTrue(File.separatorChar == '/', "Literal backslash filenames require POSIX");
+        Path root = Files.createDirectories(tempDir.resolve("alias-root"));
+        Path literalEntry = root.resolve("a\\b.txt");
+        Path logicalEntry = root.resolve("a").resolve("b.txt");
+        Files.createDirectories(logicalEntry.getParent());
+        Files.writeString(literalEntry, "literal-entry");
+        Files.writeString(logicalEntry, "logical-entry");
+        LocalWorkspaceFiles files = new LocalWorkspaceFiles(
+                LocalPathPolicy.sandboxed(root), WorkspacePolicy.defaults());
+
+        assertThrows(WorkspaceException.class, () -> files.list("", CancellationToken.none()));
+        assertEquals("logical-entry", files.read("a/b.txt", CancellationToken.none()).asUtf8String());
+        assertEquals("a/b.txt", files.stat("a/b.txt", CancellationToken.none()).orElseThrow().path());
+        assertEquals(
+                "a/b.txt",
+                files.write("a/b.txt", FileContent.ofUtf8("updated-entry"), CancellationToken.none()).path());
+        assertEquals("updated-entry", Files.readString(logicalEntry));
+        assertEquals("literal-entry", Files.readString(literalEntry));
+        assertTrue(files.delete("a/b.txt", CancellationToken.none()));
+        assertFalse(Files.exists(logicalEntry));
+        assertEquals("literal-entry", Files.readString(literalEntry));
+
+        Files.delete(literalEntry);
+        Files.writeString(root.resolve("a:b.txt"), "colon-entry");
+        assertThrows(WorkspaceException.class, () -> files.list("", CancellationToken.none()));
+    }
+
+    /** Exercises whitespace-only POSIX names through post-move metadata, replacement, stat, and listing. */
+    @Test
+    void preservesWhitespaceOnlyPosixFilenameAcrossWriteReplacementAndListing() throws IOException {
+        Assumptions.assumeTrue(File.separatorChar == '/', "Whitespace-only filename test requires POSIX");
+        Path root = Files.createDirectories(tempDir.resolve("whitespace-root"));
+        LocalWorkspaceFiles files = new LocalWorkspaceFiles(
+                LocalPathPolicy.sandboxed(root), WorkspacePolicy.defaults());
+        String name = "   ";
+
+        FileInfo created = files.write(name, FileContent.ofUtf8("before"), CancellationToken.none());
+        assertEquals(name, created.path());
+        assertEquals(name, files.stat(name, CancellationToken.none()).orElseThrow().path());
+        assertEquals(List.of(name), files.list("", CancellationToken.none()).stream()
+                .map(FileInfo::path)
+                .toList());
+
+        FileInfo replaced = files.write(name, FileContent.ofUtf8("after"), CancellationToken.none());
+        assertEquals(name, replaced.path());
+        assertEquals("after", Files.readString(root.resolve(name)));
+        assertEquals(name, files.stat(name, CancellationToken.none()).orElseThrow().path());
+        assertEquals(List.of(name), files.list("", CancellationToken.none()).stream()
+                .map(FileInfo::path)
+                .toList());
+    }
+
+    /** Keeps newline characters representable because the logical format reserves only path separators. */
+    @Test
+    void preservesTrailingNewlineFilenameAcrossLocalFileOperations() throws IOException {
+        Assumptions.assumeTrue(File.separatorChar == '/', "Control-character filenames require POSIX");
+        Path root = Files.createDirectories(tempDir.resolve("newline-root"));
+        LocalWorkspaceFiles files = new LocalWorkspaceFiles(
+                LocalPathPolicy.sandboxed(root), WorkspacePolicy.defaults());
+        String name = "a_b\nc\n";
+
+        FileInfo created = files.write(name, FileContent.ofUtf8("before"), CancellationToken.none());
+        assertEquals(name, created.path());
+        assertEquals(List.of(name), files.list("", CancellationToken.none()).stream()
+                .map(FileInfo::path)
+                .toList());
+        assertEquals("before", files.read(name, CancellationToken.none()).asUtf8String());
+        assertEquals(name, files.write(name, FileContent.ofUtf8("after"), CancellationToken.none()).path());
+        assertEquals("after", files.read(name, CancellationToken.none()).asUtf8String());
+        assertTrue(files.delete(name, CancellationToken.none()));
     }
 
     @Test

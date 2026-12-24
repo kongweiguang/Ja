@@ -365,7 +365,13 @@ class Phase10SubRunSuspensionEventsTest {
                     now,
                     now);
 
-            RecoveryValidationResult valid = runtime.recoveryValidator()
+            RecoveryValidator baselineValidator = new RecoveryValidator(
+                    id -> Optional.of(childProfile),
+                    ignored -> AgentRuntime.profileFingerprint(childProfile),
+                    id -> Optional.empty(),
+                    ignored -> true,
+                    null);
+            RecoveryValidationResult valid = baselineValidator
                     .validate(suspendedChild, checkpoint, childSession, readyBatch);
             assertInstanceOf(RecoveryValidationResult.Valid.class, valid);
 

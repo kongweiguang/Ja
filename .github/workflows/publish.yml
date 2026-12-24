@@ -319,6 +319,13 @@ jobs:
           for path in sorted(p for p in staging_dir.rglob("*") if p.is_file()):
               rel = path.relative_to(staging_dir).as_posix()
               name = path.name
+              if name.endswith(".jar") and not name.endswith("-javadoc.jar"):
+                  with zipfile.ZipFile(path, "r") as artifact_jar:
+                      entries = set(artifact_jar.namelist())
+                  required = {"META-INF/LICENSE", "META-INF/NOTICE"}
+                  missing = required - entries
+                  if missing:
+                      raise SystemExit(f"{path} is missing required metadata: {sorted(missing)}")
               if name == "maven-metadata.xml" or name.startswith("maven-metadata.xml."):
                   continue
               if name.endswith((".jar", ".pom")):

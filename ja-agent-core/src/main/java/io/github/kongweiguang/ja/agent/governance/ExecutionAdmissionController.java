@@ -35,7 +35,7 @@ public final class ExecutionAdmissionController {
     private final Semaphore globalRuns;
     private final ConcurrentHashMap<String, TenantSlot> tenantRuns = new ConcurrentHashMap<>();
     private final Semaphore globalTools;
-    private final ConcurrentHashMap<RunKey, Semaphore> runTools = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<RunKey, TenantSlot> runTools = new ConcurrentHashMap<>();
 
     /**
      * Creates a controller enforcing the configured concurrency limits and wait timeout with no-op
@@ -167,22 +167,50 @@ public final class ExecutionAdmissionController {
      *     EXECUTION_REJECTED} when {@link ExecutionAdmissionPolicy#acquireTimeout()} expires
      */
     public AdmissionPermit acquireTool(RunKey runKey, CancellationToken cancellation) {
+        return acquireTool(runKey, cancellation, null);
+    }
+
+    /**
+     * Acquires both per-run and global tool permits within the tighter of the admission policy and
+     * an optional run-budget deadline, so permit waiting cannot consume execution past the budget.
+     *
+     * @param runKey owning run identity
+     * @param cancellation cooperative cancellation token, or {@code null} for never-cancelled
+     * @param remainingBudget optional remaining run deadline to cap the complete permit wait
+     * @return idempotent permit releasing both quotas when closed
+     * @throws JaException with {@code BUDGET_EXCEEDED} when the run deadline expires, or with
+     *     {@code EXECUTION_REJECTED} when the admission policy timeout expires first
+     */
+    public AdmissionPermit acquireTool(
+            RunKey runKey, CancellationToken cancellation, Duration remainingBudget) {
         Objects.requireNonNull(runKey, "runKey");
         CancellationToken token = cancellation == null ? CancellationToken.none() : cancellation;
-        long deadlineNanos = computeDeadlineNanos(policy.acquireTimeout());
-        Semaphore runToolSemaphore =
-                runTools.computeIfAbsent(
-                        runKey,
-                        ignored -> new Semaphore(policy.maxConcurrentToolsPerRun(), true));
-
-        acquireSemaphore(runToolSemaphore, token, deadlineNanos, "per-run tool", false);
+        Duration timeout = policy.acquireTimeout();
+        boolean budgetBound = false;
+        if (remainingBudget != null) {
+            if (remainingBudget.isZero() || remainingBudget.isNegative()) {
+                throw JaException.budgetExceeded("Run deadline exceeded before tool admission");
+            }
+            if (remainingBudget.compareTo(timeout) <= 0) {
+                timeout = remainingBudget;
+                budgetBound = true;
+            }
+        }
+        long deadlineNanos = computeDeadlineNanos(timeout);
+        TenantSlot runToolSlot = retainRunToolSlot(runKey);
         try {
-            acquireSemaphore(globalTools, token, deadlineNanos, "global tool", false);
+            acquireSemaphore(runToolSlot.semaphore, token, deadlineNanos, "per-run tool", budgetBound);
         } catch (RuntimeException failure) {
-            runToolSemaphore.release();
+            releaseRunToolSlot(runKey, runToolSlot, false);
             throw failure;
         }
-        return combinedPermit(runToolSemaphore, globalTools);
+        try {
+            acquireSemaphore(globalTools, token, deadlineNanos, "global tool", budgetBound);
+        } catch (RuntimeException failure) {
+            releaseRunToolSlot(runKey, runToolSlot, true);
+            throw failure;
+        }
+        return toolPermit(runKey, runToolSlot);
     }
 
     /** Returns the approximate count of currently active global run permits. */
@@ -208,7 +236,8 @@ public final class ExecutionAdmissionController {
      */
     public void releaseRun(RunKey runKey) {
         if (runKey != null) {
-            runTools.remove(runKey);
+            runTools.computeIfPresent(
+                    runKey, (ignored, slot) -> slot.waitersAndHolders.get() == 0 ? null : slot);
         }
     }
 
@@ -248,6 +277,44 @@ public final class ExecutionAdmissionController {
                     globalRuns.release();
                 } finally {
                     releaseTenantSlot(tenantId, slot, true);
+                }
+            }
+        };
+    }
+
+    /** Atomically looks up or creates a per-run tool slot while counting this waiter/holder. */
+    private TenantSlot retainRunToolSlot(RunKey runKey) {
+        return runTools.compute(runKey, (ignored, existing) -> {
+            TenantSlot slot = existing != null
+                    ? existing
+                    : new TenantSlot(policy.maxConcurrentToolsPerRun());
+            slot.waitersAndHolders.incrementAndGet();
+            return slot;
+        });
+    }
+
+    /** Releases a per-run tool slot permit and removes the map entry only when ref-count hits zero. */
+    private void releaseRunToolSlot(RunKey runKey, TenantSlot slot, boolean releasePermit) {
+        if (releasePermit) {
+            slot.semaphore.release();
+        }
+        runTools.computeIfPresent(runKey, (ignored, current) -> {
+            if (current == slot && current.waitersAndHolders.decrementAndGet() == 0) {
+                return null;
+            }
+            return current;
+        });
+    }
+
+    /** Creates an idempotent tool permit releasing global quota before per-run slot ref-count. */
+    private AdmissionPermit toolPermit(RunKey runKey, TenantSlot slot) {
+        AtomicBoolean released = new AtomicBoolean(false);
+        return () -> {
+            if (released.compareAndSet(false, true)) {
+                try {
+                    globalTools.release();
+                } finally {
+                    releaseRunToolSlot(runKey, slot, true);
                 }
             }
         };
@@ -329,18 +396,6 @@ public final class ExecutionAdmissionController {
                 : reason;
     }
 
-    private static AdmissionPermit combinedPermit(Semaphore first, Semaphore second) {
-        AtomicBoolean released = new AtomicBoolean(false);
-        return () -> {
-            if (released.compareAndSet(false, true)) {
-                try {
-                    second.release();
-                } finally {
-                    first.release();
-                }
-            }
-        };
-    }
 
     /**
      * Idempotent handle releasing acquired concurrency permits on {@link #close()}.

@@ -20,10 +20,10 @@ import org.slf4j.LoggerFactory;
  * Default bounded multi-observer stream using on-demand serial virtual-thread drains per subscription.
  *
  * <p>Producers never wait for subscriber capacity. A full queue isolates only that subscriber, while
- * callback failures are contained by the same boundary. Publication, retained history, terminal state,
- * and result completion are coordinated by one monitor so late subscribers observe a consistent stream.
- * Idle subscriptions retain no parked dispatch thread; each queued delivery schedules one serial drain
- * worker which exits as soon as its queue is empty.
+ * callback failures are contained by the same boundary. Publication, retained history, and terminal
+ * state share one monitor; result completion follows subscriber signalling so late subscribers
+ * observe a consistent stream. Idle subscriptions retain no parked dispatch thread; each queued
+ * delivery schedules one serial drain worker which exits as soon as its queue is empty.
  *
  * @author kongweiguang
  * @param <E> event type
@@ -115,7 +115,11 @@ public final class DefaultEventStream<E, R> implements EventStream<E, R> {
     }
 
     /**
-     * Atomically publishes a terminal event, marks the stream terminated, and completes the result.
+     * Atomically publishes a terminal event and marks stream state before completing external
+     * stages.
+     *
+     * <p>Result callbacks may run synchronously, so they execute after releasing the stream monitor
+     * and after current subscribers have received their terminal signal.
      *
      * @return false when another terminal transition won the race
      */
@@ -127,15 +131,15 @@ public final class DefaultEventStream<E, R> implements EventStream<E, R> {
             SequencedEvent<E> sequenced = terminalEvent == null ? null : appendHistory(terminalEvent);
             terminated = true;
             terminalComplete = true;
-            result.complete(value);
             for (Subscription subscription : new ArrayList<>(subscribers.values())) {
                 if (sequenced != null && !offerOrIsolate(subscription, sequenced)) {
                     continue;
                 }
                 subscription.signalTerminal(Terminal.COMPLETE, null);
             }
-            return true;
         }
+        result.complete(value);
+        return true;
     }
 
     /** Fails without an additional terminal event. */
@@ -144,7 +148,11 @@ public final class DefaultEventStream<E, R> implements EventStream<E, R> {
     }
 
     /**
-     * Atomically publishes a terminal error event, marks the stream terminated, and fails the result.
+     * Atomically publishes a terminal error event and marks stream state before failing external
+     * stages.
+     *
+     * <p>Result callbacks may run synchronously, so they execute after releasing the stream monitor
+     * and after current subscribers have received their terminal signal.
      *
      * @return false when another terminal transition won the race
      */
@@ -158,15 +166,15 @@ public final class DefaultEventStream<E, R> implements EventStream<E, R> {
             terminated = true;
             terminalComplete = false;
             terminalError = error;
-            result.completeExceptionally(error);
             for (Subscription subscription : new ArrayList<>(subscribers.values())) {
                 if (sequenced != null && !offerOrIsolate(subscription, sequenced)) {
                     continue;
                 }
                 subscription.signalTerminal(Terminal.ERROR, error);
             }
-            return true;
         }
+        result.completeExceptionally(error);
+        return true;
     }
 
     /**

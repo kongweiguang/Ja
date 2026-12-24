@@ -6,6 +6,7 @@ import io.github.kongweiguang.ja.agent.execution.RunCheckpoint;
 import io.github.kongweiguang.ja.agent.output.OutputContract;
 import io.github.kongweiguang.ja.agent.profile.RunProfile;
 import io.github.kongweiguang.ja.agent.profile.RunProfileSnapshot;
+import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
 import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
@@ -14,6 +15,7 @@ import io.github.kongweiguang.ja.agent.suspension.SuspensionState;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -32,6 +34,7 @@ public final class RecoveryValidator {
     private final Function<String, Optional<OutputContract<?>>> contractResolver;
     private final Predicate<ModelRef> modelRegistered;
     private final Predicate<String> toolAllowed;
+    private final BiFunction<RunKey, String, Optional<OutputContract<?>>> pinnedContractResolver;
 
     /**
      * Creates a validator with all runtime registry and permission predicates explicit.
@@ -48,11 +51,37 @@ public final class RecoveryValidator {
             Function<String, Optional<OutputContract<?>>> contractResolver,
             Predicate<ModelRef> modelRegistered,
             Predicate<String> toolAllowed) {
+        this(profileResolver, profileFingerprint, contractResolver, modelRegistered, toolAllowed, null);
+    }
+
+    /**
+     * Creates a validator with a same-runtime fallback for contracts pinned to local run observers.
+     *
+     * <p>The registry remains first choice; the scoped fallback is consulted only when the contract
+     * is absent there, keeping cross-process recovery registry-only.
+     *
+     * @param profileResolver resolves active server-registered profiles by identifier
+     * @param profileFingerprint optional deterministic fingerprint calculator matching admission
+     * @param contractResolver resolves registered structured-output contracts by identifier
+     * @param modelRegistered returns whether a candidate model route is currently registered
+     * @param toolAllowed optional top-level runtime predicate verifying tool availability/permission
+     * @param pinnedContractResolver resolves a matching contract from the local observer for one run
+     */
+    public RecoveryValidator(
+            Function<String, Optional<RunProfile>> profileResolver,
+            Function<RunProfile, String> profileFingerprint,
+            Function<String, Optional<OutputContract<?>>> contractResolver,
+            Predicate<ModelRef> modelRegistered,
+            Predicate<String> toolAllowed,
+            BiFunction<RunKey, String, Optional<OutputContract<?>>> pinnedContractResolver) {
         this.profileResolver = Objects.requireNonNull(profileResolver, "profileResolver");
         this.profileFingerprint = profileFingerprint;
         this.contractResolver = Objects.requireNonNull(contractResolver, "contractResolver");
         this.modelRegistered = Objects.requireNonNull(modelRegistered, "modelRegistered");
         this.toolAllowed = toolAllowed == null ? name -> true : toolAllowed;
+        this.pinnedContractResolver = pinnedContractResolver == null
+                ? (runKey, contractId) -> Optional.empty()
+                : pinnedContractResolver;
     }
 
     /** Creates a validator without explicit profile fingerprint or runtime tool predicate overrides. */
@@ -97,8 +126,33 @@ public final class RecoveryValidator {
             SessionSnapshot session,
             long expectedRevision,
             SuspensionBatch openSuspension) {
+        return validate(run, checkpoint, session, expectedRevision, openSuspension, contractResolver);
+    }
+
+    /**
+     * Validates recovery using an optional live-handle contract fallback for same-runtime resumes.
+     *
+     * <p>The immutable runtime registry remains authoritative when it has the id; the fallback only
+     * permits a pinned observer's original contract to finish its own in-flight run.
+     *
+     * @param run durable run record to validate
+     * @param checkpoint latest durable checkpoint for {@code run}, nullable only when {@code ACCEPTED}
+     * @param session current session header snapshot
+     * @param expectedRevision optimistic revision expected on both run and checkpoint
+     * @param openSuspension open suspension batch for {@code run}, required when {@code SUSPENDED}
+     * @param effectiveContractResolver resolves the registered contract or pinned observer fallback
+     * @return {@link RecoveryValidationResult.Valid} or a structured rejection with terminal flag
+     */
+    public RecoveryValidationResult validate(
+            StoredRun run,
+            RunCheckpoint checkpoint,
+            SessionSnapshot session,
+            long expectedRevision,
+            SuspensionBatch openSuspension,
+            Function<String, Optional<OutputContract<?>>> effectiveContractResolver) {
         Objects.requireNonNull(run, "run");
         Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(effectiveContractResolver, "effectiveContractResolver");
         if (expectedRevision < 0L) {
             return rejected("INVALID_REVISION", "Expected revision must be non-negative", true);
         }
@@ -122,7 +176,8 @@ public final class RecoveryValidator {
         if (profileResult != null) {
             return profileResult;
         }
-        RecoveryValidationResult contractResult = validateContract(run, checkpoint);
+        RecoveryValidationResult contractResult =
+                validateContract(run, checkpoint, effectiveContractResolver);
         if (contractResult != null) {
             return contractResult;
         }
@@ -204,18 +259,18 @@ public final class RecoveryValidator {
                     "Checkpoint run key does not match stored run",
                     true);
         }
-        if (!Objects.equals(checkpoint.expectedTipEntryId(), session.tipEntryId())) {
-            return rejected(
-                    "TIP_MISMATCH",
-                    "Checkpoint expected tip does not match current session tip",
-                    true);
-        }
         if (checkpoint.revision() != expectedRevision) {
             return rejected(
                     "REVISION_MISMATCH",
                     "Checkpoint revision " + checkpoint.revision()
                             + " does not match expected revision " + expectedRevision,
                     false);
+        }
+        if (!Objects.equals(checkpoint.expectedTipEntryId(), session.tipEntryId())) {
+            return rejected(
+                    "TIP_MISMATCH",
+                    "Checkpoint expected tip does not match current session tip",
+                    true);
         }
         return null;
     }
@@ -296,7 +351,10 @@ public final class RecoveryValidator {
     }
 
     /** Verifies registered structured-output contract presence and fingerprint when declared. */
-    private RecoveryValidationResult validateContract(StoredRun run, RunCheckpoint checkpoint) {
+    private RecoveryValidationResult validateContract(
+            StoredRun run,
+            RunCheckpoint checkpoint,
+            Function<String, Optional<OutputContract<?>>> effectiveContractResolver) {
         String contractId = checkpoint != null && checkpoint.output().contractId() != null
                 ? checkpoint.output().contractId()
                 : run.outputContractId();
@@ -307,21 +365,28 @@ public final class RecoveryValidator {
         if (contractId == null) {
             return null;
         }
-        Optional<OutputContract<?>> contractOpt = contractResolver.apply(contractId);
-        if (contractOpt.isEmpty()) {
+        Optional<OutputContract<?>> registered = effectiveContractResolver.apply(contractId);
+        if (registered.isPresent()
+                && expectedFingerprint != null
+                && expectedFingerprint.equals(registered.get().fingerprint())) {
+            return null;
+        }
+        Optional<OutputContract<?>> pinned = pinnedContractResolver.apply(run.key(), contractId);
+        if (pinned.isPresent()
+                && expectedFingerprint != null
+                && expectedFingerprint.equals(pinned.get().fingerprint())) {
+            return null;
+        }
+        if (registered.isEmpty() && pinned.isEmpty()) {
             return rejected(
                     "OUTPUT_CONTRACT_MISSING",
                     "OutputContract '" + contractId + "' is not registered in this runtime",
                     true);
         }
-        OutputContract<?> contract = contractOpt.get();
-        if (expectedFingerprint == null || !expectedFingerprint.equals(contract.fingerprint())) {
-            return rejected(
-                    "OUTPUT_CONTRACT_MISMATCH",
-                    "OutputContract fingerprint mismatch for '" + contractId + "'",
-                    true);
-        }
-        return null;
+        return rejected(
+                "OUTPUT_CONTRACT_MISMATCH",
+                "OutputContract fingerprint mismatch for '" + contractId + "'",
+                true);
     }
 
     /** Builds a rejected result with a consistent code, reason, and terminality flag. */

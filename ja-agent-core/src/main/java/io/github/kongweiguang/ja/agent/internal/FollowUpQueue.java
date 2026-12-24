@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.internal;
 
+import io.github.kongweiguang.ja.agent.run.QueueDrainMode;
+
 import io.github.kongweiguang.ja.agent.governance.PendingQueuePolicy;
 import io.github.kongweiguang.ja.ai.model.UserMessage;
 import java.util.List;
@@ -42,6 +44,26 @@ public final class FollowUpQueue {
     /** Drains follow-ups using the configured outer-loop mode. */
     public List<UserMessage> drain(QueueDrainMode mode) {
         return delegate.drain(mode);
+    }
+
+    /** Peeks leading follow-up messages without removing them or releasing queue capacity. */
+    public List<UserMessage> peek(QueueDrainMode mode) {
+        return delegate.peek(mode);
+    }
+
+    /** Removes up to {@code count} leading follow-up messages after durable commit succeeds. */
+    public void consumeHead(int count) {
+        delegate.consumeHead(count);
+    }
+
+    /** Returns an immutable snapshot of queued follow-up messages without draining. */
+    public List<UserMessage> snapshot() {
+        return delegate.snapshot();
+    }
+
+    /** Atomically replaces queued follow-up messages after validating bounds. */
+    public void restore(List<UserMessage> restored) {
+        delegate.restore(restored);
     }
 
     /** Clears pending follow-up messages. */

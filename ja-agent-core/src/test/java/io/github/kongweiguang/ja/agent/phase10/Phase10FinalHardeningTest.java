@@ -4,6 +4,7 @@ package io.github.kongweiguang.ja.agent.phase10;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -34,7 +35,7 @@ import io.github.kongweiguang.ja.agent.governance.ExecutionAdmissionPolicy;
 import io.github.kongweiguang.ja.agent.governance.LoopGuardPolicy;
 import io.github.kongweiguang.ja.agent.governance.RunAccounting;
 import io.github.kongweiguang.ja.agent.governance.RunBudget;
-import io.github.kongweiguang.ja.agent.internal.QueueDrainMode;
+import io.github.kongweiguang.ja.agent.run.QueueDrainMode;
 import io.github.kongweiguang.ja.agent.middleware.GuardrailDecision;
 import io.github.kongweiguang.ja.agent.middleware.ToolGuardrail;
 import io.github.kongweiguang.ja.agent.output.OutputContract;
@@ -49,6 +50,7 @@ import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
 import io.github.kongweiguang.ja.agent.session.EntryBatch;
 import io.github.kongweiguang.ja.agent.session.EntryType;
+import io.github.kongweiguang.ja.agent.session.SessionConflictException;
 import io.github.kongweiguang.ja.agent.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
@@ -696,6 +698,96 @@ class Phase10FinalHardeningTest {
         assertEquals(JaErrorCode.BUDGET_EXCEEDED, terminal.get().failure().errorCode());
         assertEquals(1, terminal.get().accounting().toolCalls());
         assertEquals(1, executions.get(), "Second tool call must be blocked by maxToolCalls=1");
+    }
+
+    /** P1-1 recovery boundary: a confirmed tool result stays charged when batch closure is lost. */
+    @Test
+    void crashAfterToolIntentResultKeepsBudgetChargeAndBlocksNextTool() {
+        Phase9TestFixtures.MutableClock clock = new Phase9TestFixtures.MutableClock(BASE_TIME);
+        InMemoryAgentStore backing = new InMemoryAgentStore(clock);
+        AtomicBoolean failBatchClose = new AtomicBoolean(true);
+        RunExecutionStore faulting = new FaultingRunStore(backing, commit -> {
+            if (commit instanceof RunCommit.CommitToolBatch && failBatchClose.compareAndSet(true, false)) {
+                return new SessionConflictException("s-p1-1-crash-budget", "simulated worker loss after result commit");
+            }
+            return null;
+        });
+        AtomicInteger firstCalls = new AtomicInteger();
+        AtomicInteger secondCalls = new AtomicInteger();
+        AgentTool firstTool = Phase9TestFixtures.tool(
+                "charge_first",
+                ToolFlags.builder().readOnly(false).replayPolicy(ReplayPolicy.NEVER).build(),
+                (context, arguments) -> {
+                    firstCalls.incrementAndGet();
+                    return CompletableFuture.completedFuture(ToolResult.text("first charged"));
+                });
+        AgentTool secondTool = Phase9TestFixtures.tool(
+                "charge_second",
+                ToolFlags.builder().readOnly(false).replayPolicy(ReplayPolicy.NEVER).build(),
+                (context, arguments) -> {
+                    secondCalls.incrementAndGet();
+                    return CompletableFuture.completedFuture(ToolResult.text("second charged"));
+                });
+        ToolCatalog catalog = new ToolCatalog().register(firstTool).register(secondTool).freeze();
+        ModelRef model = ModelRef.mock("test-model");
+        SessionKey sessionKey = new SessionKey("t", "u", "s-p1-1-crash-budget");
+        RunProfileSnapshot snapshot = defaultSnapshot(
+                model, sessionKey, RunBudget.builder().maxToolCalls(1).build());
+        CommitResult started = seedRunWithToolCalls(
+                backing,
+                sessionKey,
+                "run-p1-1-crash-budget",
+                snapshot,
+                List.of(ToolCall.of("c1", "charge_first", JsonObject.empty())),
+                clock);
+        ToolIntent firstIntent = preparedIntent(
+                started.run().key(),
+                "batch-p1-1-crash",
+                0,
+                "c1",
+                "charge_first",
+                ToolBatchPreflight.computeToolFingerprint(firstTool, ApprovalPolicy.defaults()),
+                ReplayPolicy.NEVER,
+                started.run().fence().generation(),
+                clock.instant());
+        CommitResult ready = commitExecuteToolsBatch(
+                backing, started, "batch-p1-1-crash", List.of(firstIntent), null, clock);
+        Phase9TestFixtures.ScriptedProvider provider = new Phase9TestFixtures.ScriptedProvider()
+                .enqueueToolCall("c2", "charge_second", JsonObject.empty());
+        RunEngine interruptedEngine = newEngine(backing, faulting, provider, clock);
+        AtomicReference<AgentResult<?>> firstTerminal = new AtomicReference<>();
+        AtomicReference<RunState> firstState = new AtomicReference<>();
+        interruptedEngine.advance(
+                minimalHandle(started.run().key(), catalog, firstTerminal, firstState, CancellationToken.none()),
+                ready.run().fence());
+
+        StoredRun afterCrash = backing.findRun(started.run().key()).orElseThrow();
+        RunCheckpoint checkpointAfterCrash = backing.findCheckpoint(started.run().key()).orElseThrow();
+        assertEquals(1, afterCrash.accounting().toolCalls());
+        assertEquals(1, checkpointAfterCrash.accounting().toolCalls());
+        assertEquals(ToolIntentState.SUCCEEDED,
+                backing.findIntents(started.run().key(), "batch-p1-1-crash").getFirst().state());
+        assertNull(firstTerminal.get());
+
+        clock.advance(Duration.ofMinutes(6L));
+        ExecutionFence recoveredFence = backing.claim(
+                started.run().key(),
+                "owner-recovery",
+                clock.instant(),
+                clock.instant().plus(Duration.ofMinutes(5L))).orElseThrow();
+        RunEngine recoveryEngine = newEngine(backing, backing, provider, clock);
+        AtomicReference<AgentResult<?>> terminal = new AtomicReference<>();
+        AtomicReference<RunState> lastState = new AtomicReference<>();
+        recoveryEngine.advance(
+                minimalHandle(started.run().key(), catalog, terminal, lastState, CancellationToken.none()),
+                recoveredFence);
+
+        assertNotNull(terminal.get());
+        assertEquals(RunState.FAILED, terminal.get().state());
+        assertEquals(JaErrorCode.BUDGET_EXCEEDED, terminal.get().failure().errorCode());
+        assertEquals(1, terminal.get().accounting().toolCalls());
+        assertEquals(1, firstCalls.get());
+        assertEquals(0, secondCalls.get(), "The second business tool must not execute after recovery");
     }
 
     /** P1-2: a persisted RUNNING/NEVER intent still parks as OUTCOME_UNKNOWN even after the live tool drifted to readOnly/SAFE. */

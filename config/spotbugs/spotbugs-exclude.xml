@@ -80,6 +80,13 @@
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
 
+    <!-- The run handle is a live lifecycle port used to advance this execution segment. -->
+    <Match>
+        <Class name="io.github.kongweiguang.ja.agent.execution.internal.ExecutionSegment"/>
+        <Field name="handle"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+
     <!-- Validated exception constructors never publish this; every concrete subclass is final. -->
     <Match>
         <Class name="io.github.kongweiguang.ja.agent.error.AgentException"/>

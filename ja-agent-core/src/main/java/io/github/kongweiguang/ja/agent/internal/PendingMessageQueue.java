@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.internal;
 
+import io.github.kongweiguang.ja.agent.run.QueueDrainMode;
+
 import io.github.kongweiguang.ja.agent.governance.PendingQueuePolicy;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.model.AttachmentContent;
@@ -93,6 +95,40 @@ public class PendingMessageQueue {
             totalBytes = 0L;
         }
         return List.copyOf(drained);
+    }
+
+    /**
+     * Returns up to the requested leading messages without removing them so queue capacity stays
+     * reserved until durable persistence succeeds.
+     */
+    public synchronized List<UserMessage> peek(QueueDrainMode mode) {
+        Objects.requireNonNull(mode, "mode");
+        if (messages.isEmpty()) {
+            return List.of();
+        }
+        if (mode == QueueDrainMode.ALL) {
+            return List.copyOf(messages);
+        }
+        return List.of(messages.peekFirst());
+    }
+
+    /**
+     * Removes up to {@code count} leading messages after durable persistence confirms consumption,
+     * keeping byte accounting consistent.
+     */
+    public synchronized void consumeHead(int count) {
+        if (count < 0) {
+            throw JaException.invalidArgument("count cannot be negative");
+        }
+        int toRemove = Math.min(count, messages.size());
+        for (int index = 0; index < toRemove; index++) {
+            messages.removeFirst();
+            long removedBytes = messageSizes.removeFirst();
+            totalBytes = Math.max(0L, totalBytes - removedBytes);
+        }
+        if (messages.isEmpty()) {
+            totalBytes = 0L;
+        }
     }
 
     /** Returns an immutable snapshot of pending messages without draining the queue. */

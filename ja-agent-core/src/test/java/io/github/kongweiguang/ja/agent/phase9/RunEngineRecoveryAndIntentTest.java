@@ -361,10 +361,9 @@ class RunEngineRecoveryAndIntentTest {
             StoredRun unknownRun = store.findRun(runKey).orElseThrow();
             assertEquals(RunState.OUTCOME_UNKNOWN, unknownRun.state());
 
-            // Automatic recovery validator must block OUTCOME_UNKNOWN.
-            RecoveryValidationResult autoCheck = runtime.recoveryValidator().validate(
-                    unknownRun, store.findCheckpoint(runKey).orElse(null), store.find(sessionKey).orElseThrow(), null);
-            assertEquals("RUN_OUTCOME_UNKNOWN", ((RecoveryValidationResult.Rejected) autoCheck).code());
+            // Automatic recovery must leave OUTCOME_UNKNOWN untouched for explicit reconciliation.
+            assertEquals(0, runtime.recoverOnce());
+            assertEquals(RunState.OUTCOME_UNKNOWN, store.findRun(runKey).orElseThrow().state());
 
             ToolResult confirmed = switch (disposition) {
                 case CONFIRM_SUCCEEDED -> ToolResult.text("confirmed-ok");

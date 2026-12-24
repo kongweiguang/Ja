@@ -164,6 +164,70 @@ class DefaultEventStreamTest {
         stream.close();
     }
 
+    /**
+     * Verifies synchronous result callbacks run after terminal signals can reach subscribers.
+     *
+     * <p>The latch has no timeout so the bounded producer wait detects a lock-order regression.
+     */
+    @Test
+    void completesResultCallbackAfterSubscriberCompletionSignal() throws Exception {
+        DefaultEventStream<String, String> stream = new DefaultEventStream<>();
+        CountDownLatch subscriberCompleted = new CountDownLatch(1);
+        AutoCloseable subscription = stream.subscribe(
+                subscriber(new ArrayList<>(), subscriberCompleted, new AtomicReference<>()));
+        ExecutorService completionExecutor = Executors.newSingleThreadExecutor();
+        var resultCallback = stream.result()
+                .thenRun(() -> awaitUninterruptibly(subscriberCompleted))
+                .toCompletableFuture();
+
+        try {
+            Future<Boolean> completion = completionExecutor.submit(
+                    () -> stream.complete("terminal", "done"));
+            assertTrue(completion.get(5, TimeUnit.SECONDS));
+            resultCallback.get(5, TimeUnit.SECONDS);
+            assertEquals(0, subscriberCompleted.getCount());
+        } finally {
+            completionExecutor.shutdownNow();
+            subscription.close();
+            stream.close();
+        }
+    }
+
+    /**
+     * Verifies a synchronous failure handler runs after the subscriber receives its error signal.
+     *
+     * <p>The bounded producer wait prevents a regression from leaving the test thread stuck.
+     */
+    @Test
+    void completesFailureHandlerAfterSubscriberErrorSignal() throws Exception {
+        DefaultEventStream<String, String> stream = new DefaultEventStream<>();
+        CountDownLatch subscriberFailed = new CountDownLatch(1);
+        AtomicReference<Throwable> subscriberFailure = new AtomicReference<>();
+        AutoCloseable subscription = stream.subscribe(
+                subscriber(new ArrayList<>(), subscriberFailed, subscriberFailure));
+        ExecutorService completionExecutor = Executors.newSingleThreadExecutor();
+        var resultCallback = stream.result()
+                .handle((value, error) -> {
+                    awaitUninterruptibly(subscriberFailed);
+                    return null;
+                })
+                .toCompletableFuture();
+        IllegalStateException expected = new IllegalStateException("expected terminal failure");
+
+        try {
+            Future<Boolean> failure = completionExecutor.submit(
+                    () -> stream.fail("error-event", expected));
+            assertTrue(failure.get(5, TimeUnit.SECONDS));
+            resultCallback.get(5, TimeUnit.SECONDS);
+            assertEquals(0, subscriberFailed.getCount());
+            assertEquals(expected, subscriberFailure.get());
+        } finally {
+            completionExecutor.shutdownNow();
+            subscription.close();
+            stream.close();
+        }
+    }
+
     /** Verifies late subscribers replay retained history and terminal state after result completion. */
     @Test
     void replaysHistoryForLateSubscribers() throws Exception {

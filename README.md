@@ -619,6 +619,11 @@ AgentResult<IncidentReport> result = run.result().toCompletableFuture().join();
 IncidentReport report = result.value();
 ```
 
+The run-local `session.promptStructured(msg, contract)` overload supports execution and approval
+suspension/resume within the same live `AgentRuntime`. Cross-process recovery or recovery after a
+runtime restart requires registering the contract with `AgentRuntime.Builder.outputContract(contract)`
+when building the runtime, so recovered runs can resolve it.
+
 </details>
 
 <details>

@@ -18,6 +18,7 @@ import io.github.kongweiguang.ja.agent.workspace.file.FileInfo;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -57,10 +58,25 @@ class DockerWorkspaceFilesTest {
         assertThrows(WorkspaceException.class, () -> files.read("\\\\server\\share\\a", CancellationToken.none()));
         assertThrows(WorkspaceException.class, () -> files.read("foo:bar", CancellationToken.none()));
         assertThrows(WorkspaceException.class, () -> files.read("foo\0bar", CancellationToken.none()));
+        WorkspaceException trimmedNul = assertThrows(
+                WorkspaceException.class, () -> DockerWorkspaceFiles.normalizeLogicalPath(".\0"));
+        assertEquals(JaErrorCode.INVALID_ARGUMENT, trimmedNul.errorCode());
         assertThrows(WorkspaceException.class, () -> files.read("", CancellationToken.none()));
         assertThrows(WorkspaceException.class, () -> files.write(".", FileContent.ofUtf8("x"), CancellationToken.none()));
         assertThrows(WorkspaceException.class, () -> files.delete("", CancellationToken.none()));
         assertEquals(null, invoked.get());
+    }
+
+    /** Confirms whitespace-only logical paths survive Docker write and stat metadata parsing. */
+    @Test
+    void preservesWhitespaceOnlyPathInDockerStatMetadata() {
+        DockerWorkspaceFiles files = createFiles(
+                WorkspacePolicy.builder().allowCommands(true).build(),
+                (argv, stdin, timeout, maxBytes, cancel) -> ok("F\t5\t1700000000\n"));
+
+        FileInfo written = files.write("   ", FileContent.ofUtf8("hello"), CancellationToken.none());
+        assertEquals("   ", written.path());
+        assertEquals("   ", files.stat("   ", CancellationToken.none()).orElseThrow().path());
     }
 
     @Test
@@ -278,6 +294,68 @@ class DockerWorkspaceFilesTest {
         assertFalse(entries.get(1).directory());
         assertEquals(12L, entries.get(1).sizeBytes());
         assertEquals(entries, files.list("sub", CancellationToken.none()));
+    }
+
+    /** Preserves a trailing newline so a POSIX filename cannot alias the workspace root. */
+    @Test
+    void preservesTrailingNewlineInLogicalPathNormalization() {
+        assertEquals(".\n", DockerWorkspaceFiles.normalizeLogicalPath(".\n"));
+    }
+
+    /** Ensures decoded POSIX entry names cannot produce ambiguous workspace logical paths. */
+    @Test
+    void rejectsUnrepresentableListingNamesBeforeReturningAnyEntries() {
+        for (String name : List.of("a\\b.txt", "a:b.txt", "a/b.txt")) {
+            String raw = "F\t1\t1700000000\t" + name + "\0META\t1\t0\0";
+            WorkspaceException error = assertThrows(
+                    WorkspaceException.class,
+                    () -> DockerWorkspaceFiles.parseListing("", raw, 10));
+            assertEquals(JaErrorCode.INVALID_ARGUMENT, error.errorCode());
+        }
+
+        WorkspaceException nulError = assertThrows(
+                WorkspaceException.class,
+                () -> DockerWorkspaceFiles.validateRepresentableListingName("a\0b.txt"));
+        assertEquals(JaErrorCode.INVALID_ARGUMENT, nulError.errorCode());
+        String nulDelimitedName = "F\t1\t1700000000\ta\0b\0META\t2\t0\0";
+        assertThrows(
+                WorkspaceException.class,
+                () -> DockerWorkspaceFiles.parseListing("", nulDelimitedName, 10));
+        assertEquals("docs/guide.md", DockerWorkspaceFiles.normalizeLogicalPath("docs\\guide.md"));
+    }
+
+    /** Confirms Docker list fails closed while CRUD scripts target only the slash-separated sibling. */
+    @Test
+    void rejectsUnrepresentablePosixEntryAndKeepsLogicalSiblingOperationsExact(
+            @TempDir Path tempDir) throws IOException, InterruptedException {
+        assumeTrue(File.separatorChar == '/', "Literal backslash filenames require POSIX");
+        String sh = findPosixShell();
+        assumeTrue(sh != null, "POSIX sh is required to execute workspace scripts");
+        Path root = Files.createDirectories(tempDir.resolve("docker-alias-root"));
+        Path literalEntry = root.resolve("a\\b.txt");
+        Path logicalEntry = root.resolve("a").resolve("b.txt");
+        Files.createDirectories(logicalEntry.getParent());
+        Files.writeString(literalEntry, "literal-entry");
+        Files.writeString(logicalEntry, "logical-entry");
+        String rootPosix = toPosixPath(sh, root);
+        DockerSandboxOptions options = DockerSandboxOptions.builder("alpine:3.20")
+                .workspaceDir(rootPosix)
+                .policy(WorkspacePolicy.builder().allowCommands(true).build())
+                .build();
+        DockerWorkspaceFiles files = new DockerWorkspaceFiles(
+                "cid-test", options, posixShellRunner(sh, null));
+
+        assertThrows(WorkspaceException.class, () -> files.list("", CancellationToken.none()));
+        assertEquals("logical-entry", files.read("a/b.txt", CancellationToken.none()).asUtf8String());
+        assertEquals("a/b.txt", files.stat("a/b.txt", CancellationToken.none()).orElseThrow().path());
+        assertEquals(
+                "a/b.txt",
+                files.write("a/b.txt", FileContent.ofUtf8("updated-entry"), CancellationToken.none()).path());
+        assertEquals("updated-entry", Files.readString(logicalEntry));
+        assertEquals("literal-entry", Files.readString(literalEntry));
+        assertTrue(files.delete("a/b.txt", CancellationToken.none()));
+        assertFalse(Files.exists(logicalEntry));
+        assertEquals("literal-entry", Files.readString(literalEntry));
     }
 
     @Test
@@ -649,13 +727,14 @@ class DockerWorkspaceFilesTest {
         assertFalse(raw.stdoutUtf8().contains("META\t"));
     }
 
+    /** Verifies trailing newlines survive LIST_SCRIPT decoding and logical path normalization. */
     @Test
     void listScriptPreservesTrailingNewlineFilenamesForStatAndMetadata(@TempDir Path tempDir)
             throws Exception {
         Path workDir = Files.createDirectories(tempDir.resolve("work"));
         Path fakeBin = Files.createDirectories(tempDir.resolve("bin"));
         Path statLog = tempDir.resolve("stat-size.arg");
-        String expectedName = "a\\b\nc\n";
+        String expectedName = "a_b\nc\n";
         boolean createdRealFile;
         try {
             Files.writeString(
@@ -699,12 +778,13 @@ class DockerWorkspaceFilesTest {
             FileInfo entry = listing.entries().get(0);
             assertFalse(entry.directory());
             assertEquals(expectedName, entry.path());
+            assertEquals(expectedName, DockerWorkspaceFiles.normalizeLogicalPath(entry.path()));
             assertEquals(321L, entry.sizeBytes());
             assertEquals(expectedEntry, Files.readString(statLog, StandardCharsets.UTF_8));
             return;
         }
 
-        // Windows NTFS forbids \ and \n in filenames; run the synthetic [ wrapper solely under bash
+        // Windows NTFS forbids newlines in filenames; run the synthetic [ wrapper solely under bash
         // so Dash /bin/sh never executes bash-specific syntax.
         String bash = findBashShell();
         assumeTrue(bash != null, "bash is required for synthetic trailing-newline fallback test");
@@ -712,7 +792,7 @@ class DockerWorkspaceFilesTest {
         String statLogPosix = toPosixPath(bash, statLog);
         String expectedEntry = rootPosix + "/" + expectedName;
 
-        // Fake find invokes LIST_SCRIPT's real inner sh -c encoder with the raw path containing \, \n, and trailing \n.
+        // Fake find invokes LIST_SCRIPT's real inner sh -c encoder with embedded and trailing newlines.
         writeExecutable(fakeBin.resolve("find"), "#!/bin/sh\n"
                 + "while [ \"$#\" -gt 0 ] && [ \"$1\" != \"-exec\" ]; do shift; done\n"
                 + "shift\n"
@@ -721,11 +801,10 @@ class DockerWorkspaceFilesTest {
                 + "sh_script=\"$1\"; shift\n"
                 + "sh_arg0=\"$1\"; shift\n"
                 + "nl='\n'\n"
-                + "bs='\\'\n"
-                + "entry_s=$(printf '%s/a%sb%sc%s' '" + rootPosix + "' \"$bs\" \"$nl\" \"$nl\" && printf x)\n"
+                + "entry_s=$(printf '%s/a_b%sc%s' '" + rootPosix + "' \"$nl\" \"$nl\" && printf x)\n"
                 + "entry=${entry_s%x}\n"
                 + "exec \"$sh_cmd\" \"$sh_flag\" \"$sh_script\" \"$sh_arg0\" \"$entry\"\n");
-        // Fake readlink preserves backslashes, embedded newlines, and trailing newlines without stripping.
+        // Fake readlink preserves the embedded and trailing newlines without stripping them.
         writeExecutable(fakeBin.resolve("readlink"), "#!/bin/sh\n"
                 + "if [ \"$1\" = \"-f\" ]; then shift; fi\n"
                 + "if [ \"$1\" = \"--\" ]; then shift; fi\n"
@@ -744,8 +823,7 @@ class DockerWorkspaceFilesTest {
                 + "fi\n");
 
         String testWrapperPrefix = "ja_nl='\n'\n"
-                + "ja_bs='\\'\n"
-                + "ja_mock_s=$(printf '%s/a%sb%sc%s' '" + rootPosix + "' \"$ja_bs\" \"$ja_nl\" \"$ja_nl\" && printf x)\n"
+                + "ja_mock_s=$(printf '%s/a_b%sc%s' '" + rootPosix + "' \"$ja_nl\" \"$ja_nl\" && printf x)\n"
                 + "ja_mock_entry=${ja_mock_s%x}\n"
                 + "[() {\n"
                 + "  if builtin [ \"$#\" -eq 3 ] && builtin [ \"$1\" = \"-e\" ] && builtin [ \"$2\" = \"$ja_mock_entry\" ]; then\n"
@@ -784,6 +862,7 @@ class DockerWorkspaceFilesTest {
         FileInfo entry = listing.entries().get(0);
         assertFalse(entry.directory());
         assertEquals(expectedName, entry.path());
+        assertEquals(expectedName, DockerWorkspaceFiles.normalizeLogicalPath(entry.path()));
         assertEquals(321L, entry.sizeBytes());
         assertEquals(Instant.ofEpochSecond(1700000009L), entry.lastModified());
         assertEquals(expectedEntry, Files.readString(statLog, StandardCharsets.UTF_8));

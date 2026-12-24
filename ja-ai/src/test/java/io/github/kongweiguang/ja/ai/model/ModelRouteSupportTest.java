@@ -43,6 +43,87 @@ class ModelRouteSupportTest {
                         URI.create("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse")));
     }
 
+    /**
+     * Verifies endpoint-aware OpenAI completion defaults and parity with each protocol factory.
+     *
+     * <p>Null endpoints remain safe for resolution, while the ModelRef constructor still rejects
+     * them as invalid route data.
+     */
+    @Test
+    void resolvesDefaultCapabilitiesByApiAndEndpoint() {
+        URI officialOpenAi = URI.create("https://api.openai.com/v1/chat/completions");
+        URI customOpenAi = URI.create("http://127.0.0.1:3425/v1/chat/completions");
+        CompatibilityProfile compatibility = CompatibilityProfile.standard();
+
+        ModelRef directOpenAi = new ModelRef(
+                "openai",
+                "gpt-4.1",
+                ModelApi.OPENAI_COMPLETIONS,
+                officialOpenAi,
+                "OPENAI_API_KEY",
+                compatibility);
+        assertEquals(ModelCapabilities.openAiOfficialDefaults(), directOpenAi.capabilities());
+        assertEquals(
+                ModelRef.openAi("gpt-4.1").capabilities(),
+                directOpenAi.capabilities());
+        assertEquals(
+                ModelCapabilities.openAiOfficialDefaults(),
+                ModelRouteSupport.defaultCapabilities(ModelApi.OPENAI_COMPLETIONS, officialOpenAi));
+
+        ModelRef customOpenAiRef = new ModelRef(
+                "custom", "gpt-4.1", ModelApi.OPENAI_COMPLETIONS,
+                customOpenAi, "CUSTOM_KEY", compatibility);
+        assertEquals(
+                ModelCapabilities.openAiCompatibleConservative(),
+                customOpenAiRef.capabilities());
+        assertEquals(
+                ModelCapabilities.openAiCompatibleConservative(),
+                ModelRouteSupport.defaultCapabilities(ModelApi.OPENAI_COMPLETIONS, null));
+
+        assertEquals(
+                ModelCapabilities.openAiOfficialDefaults(),
+                ModelRouteSupport.defaultCapabilities(
+                        ModelApi.OPENAI_RESPONSES,
+                        URI.create("https://api.openai.com/v1/responses")));
+        assertEquals(
+                ModelCapabilities.openAiOfficialDefaults(),
+                ModelRouteSupport.defaultCapabilities(ModelApi.OPENAI_RESPONSES, null));
+        assertEquals(
+                ModelCapabilities.anthropicOfficialDefaults(),
+                ModelRouteSupport.defaultCapabilities(
+                        ModelApi.ANTHROPIC_MESSAGES,
+                        URI.create("https://api.anthropic.com/v1/messages")));
+        assertEquals(
+                ModelCapabilities.anthropicOfficialDefaults(),
+                ModelRouteSupport.defaultCapabilities(ModelApi.ANTHROPIC_MESSAGES, null));
+        assertEquals(
+                ModelCapabilities.geminiOfficialDefaults(),
+                ModelRouteSupport.defaultCapabilities(
+                        ModelApi.GOOGLE_GEMINI,
+                        URI.create("https://generativelanguage.googleapis.com/v1beta")));
+        assertEquals(
+                ModelCapabilities.geminiOfficialDefaults(),
+                ModelRouteSupport.defaultCapabilities(ModelApi.GOOGLE_GEMINI, null));
+        assertEquals(
+                ModelCapabilities.openAiOfficialDefaults(),
+                ModelRouteSupport.defaultCapabilities(ModelApi.MOCK, null));
+        assertEquals(
+                ModelCapabilities.builderDefaults(),
+                ModelRouteSupport.defaultCapabilities("unknown-api", null));
+        assertThrows(
+                NullPointerException.class,
+                () -> ModelRouteSupport.defaultCapabilities(null, officialOpenAi));
+        assertThrows(
+                NullPointerException.class,
+                () -> new ModelRef(
+                        "openai",
+                        "gpt-4.1",
+                        ModelApi.OPENAI_COMPLETIONS,
+                        null,
+                        null,
+                        compatibility));
+    }
+
     /** Verifies non-official, downgraded, non-canonical-port, spoofed, and userinfo URLs return null/false. */
     @Test
     void rejectsNonOfficialAndSpoofedOrigins() {

@@ -79,6 +79,31 @@ public final class ModelRouteSupport {
     }
 
     /**
+     * Selects protocol defaults, restricting OpenAI completions to declared official origins.
+     *
+     * <p>Protocols without endpoint-specific capability presets retain their factory defaults;
+     * missing or non-official OpenAI completion endpoints use the conservative preset.
+     *
+     * @param api protocol identifier
+     * @param endpoint complete protocol endpoint, or {@code null} when unavailable
+     * @return the capability preset for the protocol and endpoint
+     * @throws NullPointerException when {@code api} is {@code null}
+     */
+    public static ModelCapabilities defaultCapabilities(String api, URI endpoint) {
+        Objects.requireNonNull(api, "api");
+        return switch (api) {
+            case ModelApi.OPENAI_COMPLETIONS -> isOfficialOrigin(api, endpoint)
+                    ? ModelCapabilities.openAiOfficialDefaults()
+                    : ModelCapabilities.openAiCompatibleConservative();
+            case ModelApi.OPENAI_RESPONSES -> ModelCapabilities.openAiOfficialDefaults();
+            case ModelApi.ANTHROPIC_MESSAGES -> ModelCapabilities.anthropicOfficialDefaults();
+            case ModelApi.GOOGLE_GEMINI -> ModelCapabilities.geminiOfficialDefaults();
+            case ModelApi.MOCK -> ModelCapabilities.openAiOfficialDefaults();
+            default -> ModelCapabilities.builderDefaults();
+        };
+    }
+
+    /**
      * Computes {@code scheme://host:effectivePort} in lower case, or {@code null} when the URI is
      * missing a scheme or host.
      */

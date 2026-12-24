@@ -329,6 +329,7 @@ public final class EventDelivery implements AutoCloseable {
         private final AtomicBoolean active = new AtomicBoolean(true);
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private final AtomicBoolean counted = new AtomicBoolean(false);
+        private final Object releaseLock = new Object();
         private final AtomicBoolean gapPending = new AtomicBoolean(false);
         private final AtomicBoolean liveClosed = new AtomicBoolean(false);
         private final AtomicLong pendingCatchUpWatermark = new AtomicLong(-1L);
@@ -395,9 +396,7 @@ public final class EventDelivery implements AutoCloseable {
         /** Detaches only this subscriber and interrupts its writer thread without touching the run. */
         @Override
         public void close() {
-            if (!closed.compareAndSet(false, true)) {
-                return;
-            }
+            closed.set(true);
             releaseResources();
             Thread thread = writerThread;
             if (thread != null) {
@@ -791,12 +790,14 @@ public final class EventDelivery implements AutoCloseable {
 
         /** Detaches handles, clears queued events, and decrements the active counter at most once. */
         private void releaseResources() {
-            active.set(false);
-            closeQuietly(catchUpHandle.getAndSet(null));
-            closeQuietly(liveHandle.getAndSet(null));
-            queue.clear();
-            if (counted.compareAndSet(true, false)) {
-                activeSubscriptions.decrementAndGet();
+            synchronized (releaseLock) {
+                active.set(false);
+                closeQuietly(catchUpHandle.getAndSet(null));
+                closeQuietly(liveHandle.getAndSet(null));
+                queue.clear();
+                if (counted.compareAndSet(true, false)) {
+                    activeSubscriptions.decrementAndGet();
+                }
             }
         }
 

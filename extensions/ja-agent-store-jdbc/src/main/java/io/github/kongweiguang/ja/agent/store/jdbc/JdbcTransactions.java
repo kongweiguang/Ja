@@ -34,10 +34,12 @@ final class JdbcTransactions {
         try (Connection connection = dataSource.getConnection()) {
             boolean originalAutoCommit = connection.getAutoCommit();
             Throwable failure = null;
+            boolean committed = false;
             try {
                 connection.setAutoCommit(false);
                 T result = work.run(connection);
                 connection.commit();
+                committed = true;
                 return result;
             } catch (SQLException error) {
                 failure = error;
@@ -51,10 +53,17 @@ final class JdbcTransactions {
                 try {
                     connection.setAutoCommit(originalAutoCommit);
                 } catch (SQLException restoreError) {
-                    if (failure == null) {
+                    if (failure != null) {
+                        failure.addSuppressed(restoreError);
+                    } else if (committed) {
+                        System.getLogger(JdbcTransactions.class.getName()).log(
+                                System.Logger.Level.DEBUG,
+                                "Committed JDBC transaction for " + action
+                                        + " but failed restoring autoCommit",
+                                restoreError);
+                    } else {
                         throw restoreError;
                     }
-                    failure.addSuppressed(restoreError);
                 }
             }
         } catch (SQLException error) {

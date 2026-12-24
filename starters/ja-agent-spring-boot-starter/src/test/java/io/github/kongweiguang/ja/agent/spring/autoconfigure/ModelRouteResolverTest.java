@@ -7,7 +7,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
+import io.github.kongweiguang.ja.ai.model.MediaModality;
 import io.github.kongweiguang.ja.ai.model.ModelApi;
+import io.github.kongweiguang.ja.ai.model.ModelCapabilities;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import java.net.URI;
 import org.junit.jupiter.api.Test;
@@ -19,6 +21,53 @@ import org.junit.jupiter.api.Test;
  * @author kongweiguang
  */
 class ModelRouteResolverTest {
+    /** Checks that endpoint origin, not the OpenAI-compatible protocol alone, selects capabilities. */
+    @Test
+    void resolvesEndpointAwareOpenAiCapabilities() {
+        JaAgentProperties.ModelProperties official = new JaAgentProperties.ModelProperties();
+        official.setApi(ModelApi.OPENAI_COMPLETIONS);
+        ModelCapabilities officialCapabilities = ModelRef.openAi("gpt-4.1").capabilities();
+        assertThat(officialCapabilities.nativeJsonSchema()).isTrue();
+        assertThat(officialCapabilities.supportsModality(MediaModality.IMAGE)).isTrue();
+        assertThat(officialCapabilities.supportsMimeType("application/pdf")).isTrue();
+        assertThat(ModelRouteResolver.resolvePrimary(official).capabilities())
+                .isEqualTo(officialCapabilities);
+
+        JaAgentProperties.ModelProperties explicitOfficial = new JaAgentProperties.ModelProperties();
+        explicitOfficial.setApi(ModelApi.OPENAI_COMPLETIONS);
+        explicitOfficial.setEndpoint(URI.create("https://api.openai.com/v1/chat/completions"));
+        assertThat(ModelRouteResolver.resolvePrimary(explicitOfficial).capabilities())
+                .isEqualTo(officialCapabilities);
+
+        JaAgentProperties.ModelProperties compatible = new JaAgentProperties.ModelProperties();
+        compatible.setApi(ModelApi.OPENAI_COMPLETIONS);
+        compatible.setEndpoint(URI.create("http://127.0.0.1:3425/v1/chat/completions"));
+        assertThat(ModelRouteResolver.resolvePrimary(compatible).capabilities())
+                .isEqualTo(ModelCapabilities.openAiCompatibleConservative());
+    }
+
+    /** Recomputes summary capabilities only when its API or origin departs from the primary route. */
+    @Test
+    void summaryRouteCapabilitiesFollowEndpointOriginChanges() {
+        ModelRef officialPrimary = ModelRef.openAi("gpt-4.1");
+        JaAgentProperties.CompactionProperties.SummaryProperties customSummary =
+                new JaAgentProperties.CompactionProperties.SummaryProperties();
+        customSummary.setModelEndpoint(URI.create("http://127.0.0.1:3425/v1/chat/completions"));
+        assertThat(ModelRouteResolver.resolveSummary(customSummary, officialPrimary).capabilities())
+                .isEqualTo(ModelCapabilities.openAiCompatibleConservative());
+
+        JaAgentProperties.ModelProperties customPrimaryProperties =
+                new JaAgentProperties.ModelProperties();
+        customPrimaryProperties.setApi(ModelApi.OPENAI_COMPLETIONS);
+        customPrimaryProperties.setEndpoint(URI.create("http://127.0.0.1:3425/v1/chat/completions"));
+        ModelRef customPrimary = ModelRouteResolver.resolvePrimary(customPrimaryProperties);
+        JaAgentProperties.CompactionProperties.SummaryProperties officialSummary =
+                new JaAgentProperties.CompactionProperties.SummaryProperties();
+        officialSummary.setModelEndpoint(URI.create("https://api.openai.com/v1/chat/completions"));
+        assertThat(ModelRouteResolver.resolveSummary(officialSummary, customPrimary).capabilities())
+                .isEqualTo(ModelRef.openAi("gpt-4.1").capabilities());
+    }
+
     /** Assigns standard vendor credential ids only on canonical HTTPS official origins. */
     @Test
     void officialOriginsReceiveStandardVendorCredentialIds() {

@@ -97,6 +97,21 @@ public final class StructuredOutputCoordinator {
     }
 
     /**
+     * Resolves a checkpointed concrete mode without reselecting against current model/tool capabilities.
+     *
+     * @param mode persisted effective output strategy
+     * @return the stateless strategy implementation for that mode
+     */
+    public StructuredOutputStrategy strategyForMode(OutputStrategyMode mode) {
+        Objects.requireNonNull(mode, "mode");
+        return switch (mode) {
+            case NATIVE_JSON_SCHEMA -> nativeStrategy;
+            case TOOL_FALLBACK -> toolFallbackStrategy;
+            case AUTO -> throw JaException.invalidArgument("A checkpointed effective strategy cannot be AUTO");
+        };
+    }
+
+    /**
      * Convenience path that selects a strategy and prepares the request in one step.
      *
      * @param request base completion request

@@ -43,7 +43,7 @@ import io.github.kongweiguang.ja.agent.governance.ExecutionAdmissionPolicy;
 import io.github.kongweiguang.ja.agent.governance.MoneyAmount;
 import io.github.kongweiguang.ja.agent.governance.RunAccounting;
 import io.github.kongweiguang.ja.agent.governance.RunBudget;
-import io.github.kongweiguang.ja.agent.internal.QueueDrainMode;
+import io.github.kongweiguang.ja.agent.run.QueueDrainMode;
 import io.github.kongweiguang.ja.agent.middleware.AgentMiddleware;
 import io.github.kongweiguang.ja.agent.output.OutputContract;
 import io.github.kongweiguang.ja.agent.output.StructuredOutputCoordinator;
@@ -137,6 +137,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -1144,6 +1145,203 @@ class ExecutionGovernanceHardeningTest {
         assertEquals(journalEvents.get(0).cursor(), liveCursors.get(liveIndices.get(0)));
         assertEquals(journalEvents.get(1).cursor(), liveCursors.get(liveIndices.get(1)));
         assertEquals(journalEvents.get(2).cursor(), liveCursors.get(liveIndices.get(2)));
+    }
+
+    /** P0-03: an ambiguous sibling never suppresses a parallel durable intent-persistence failure. */
+    @Test
+    void parallelOutcomeUnknownDoesNotSuppressIntentPersistenceFailure() {
+        RunKey runKey = RunKey.of(
+                new SessionKey("t", "u", "s-parallel-persistence"), "r-parallel-persistence");
+        CountDownLatch unknownOutcomePersisted = new CountDownLatch(1);
+        AtomicReference<ToolIntentState> unknownOutcomeState = new AtomicReference<>();
+        AgentTool unknownTool = new AgentTool() {
+            @Override
+            public ToolDefinition definition() {
+                return new ToolDefinition("unknown_side_effect", "desc", JsonObject.empty());
+            }
+
+            @Override
+            public ToolFlags flags() {
+                return ToolFlags.builder().readOnly(false).replayPolicy(ReplayPolicy.NEVER).build();
+            }
+
+            @Override
+            public ToolExecutionMode executionMode() {
+                return ToolExecutionMode.PARALLEL;
+            }
+
+            @Override
+            public CompletionStage<ToolResult> execute(
+                    ToolCallContext context,
+                    JsonObject arguments,
+                    CancellationToken cancellation,
+                    ToolUpdateSink updates) {
+                return CompletableFuture.failedFuture(new ToolOutcomeUnknownException("gateway timeout"));
+            }
+        };
+        AgentTool persistenceFailureTool = new AgentTool() {
+            @Override
+            public ToolDefinition definition() {
+                return new ToolDefinition("persist_failure", "desc", JsonObject.empty());
+            }
+
+            @Override
+            public ToolFlags flags() {
+                return ToolFlags.builder().readOnly(false).replayPolicy(ReplayPolicy.NEVER).build();
+            }
+
+            @Override
+            public ToolExecutionMode executionMode() {
+                return ToolExecutionMode.PARALLEL;
+            }
+
+            @Override
+            public CompletionStage<ToolResult> execute(
+                    ToolCallContext context,
+                    JsonObject arguments,
+                    CancellationToken cancellation,
+                    ToolUpdateSink updates) {
+                try {
+                    if (!unknownOutcomePersisted.await(2, TimeUnit.SECONDS)) {
+                        return CompletableFuture.failedFuture(
+                                new IllegalStateException("Unknown sibling did not reach durable outcome"));
+                    }
+                    Thread.sleep(25L);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return CompletableFuture.failedFuture(interrupted);
+                }
+                return CompletableFuture.completedFuture(ToolResult.text("finished"));
+            }
+        };
+        String batchId = "b-parallel-persistence";
+        ToolIntent unknownIntent = new ToolIntent(
+                runKey,
+                batchId,
+                0,
+                "call-unknown",
+                "unknown_side_effect",
+                JsonObject.empty(),
+                ToolBatchPreflight.computeToolFingerprint(unknownTool, ApprovalPolicy.defaults()),
+                ReplayPolicy.NEVER,
+                "exec-unknown",
+                ToolIntentState.PREPARED,
+                0,
+                0L,
+                null,
+                null,
+                null,
+                BASE_TIME,
+                ToolOrigin.local());
+        ToolIntent persistenceIntent = new ToolIntent(
+                runKey,
+                batchId,
+                1,
+                "call-persist",
+                "persist_failure",
+                JsonObject.empty(),
+                ToolBatchPreflight.computeToolFingerprint(
+                        persistenceFailureTool, ApprovalPolicy.defaults()),
+                ReplayPolicy.NEVER,
+                "exec-persist",
+                ToolIntentState.PREPARED,
+                0,
+                0L,
+                null,
+                null,
+                null,
+                BASE_TIME,
+                ToolOrigin.local());
+        ToolBatchExecutor.IntentLifecycleListener listener =
+                new ToolBatchExecutor.IntentLifecycleListener() {
+            @Override
+            public void onRunning(ToolIntent runningIntent, int attempt) {
+                // Start transition accepted.
+            }
+
+            @Override
+            public void onOutcome(ToolIntent updatedIntent) {
+                if (updatedIntent.callIndex() == 0) {
+                    unknownOutcomeState.set(updatedIntent.state());
+                    unknownOutcomePersisted.countDown();
+                } else {
+                    throw new ToolBatchExecutor.IntentPersistenceException("Outcome commit failed");
+                }
+            }
+        };
+
+        ToolBatchExecutor.IntentPersistenceException failure = assertThrows(
+                ToolBatchExecutor.IntentPersistenceException.class,
+                () -> new ToolBatchExecutor().execute(
+                        runKey,
+                        List.of(unknownIntent, persistenceIntent),
+                        new ToolCatalog().register(unknownTool).register(persistenceFailureTool).freeze(),
+                        new ToolExecutionPolicy(Duration.ofSeconds(5), ToolExecutionMode.PARALLEL, 2, 1),
+                        CancellationToken.none(),
+                        true,
+                        event -> {},
+                        listener));
+
+        assertEquals("Outcome commit failed", failure.getMessage());
+        assertEquals(0L, unknownOutcomePersisted.getCount());
+        assertEquals(ToolIntentState.OUTCOME_UNKNOWN, unknownOutcomeState.get());
+    }
+
+    /** P1-04: expiration during ToolExecutionStart emission prevents the actual tool invocation. */
+    @Test
+    void deadlineIsResampledAfterToolStartEventBeforeInvocation() {
+        RunKey runKey = RunKey.of(new SessionKey("t", "u", "s-tool-deadline"), "r-tool-deadline");
+        AtomicBoolean startEventEmitted = new AtomicBoolean();
+        AtomicInteger invoked = new AtomicInteger();
+        AtomicReference<ToolIntent> persistedOutcome = new AtomicReference<>();
+        AgentTool tool = new AgentTool() {
+            @Override
+            public ToolDefinition definition() {
+                return new ToolDefinition("deadline_tool", "desc", JsonObject.empty());
+            }
+
+            @Override
+            public ToolFlags flags() {
+                return ToolFlags.builder().readOnly(false).replayPolicy(ReplayPolicy.NEVER).build();
+            }
+
+            @Override
+            public ToolExecutionMode executionMode() {
+                return ToolExecutionMode.PARALLEL;
+            }
+
+            @Override
+            public CompletionStage<ToolResult> execute(
+                    ToolCallContext context,
+                    JsonObject arguments,
+                    CancellationToken cancellation,
+                    ToolUpdateSink updates) {
+                invoked.incrementAndGet();
+                return CompletableFuture.completedFuture(ToolResult.text("invoked"));
+            }
+        };
+        ToolIntent intent = preparedIntent(runKey, "b-tool-deadline", tool, "exec-tool-deadline");
+        ToolBatchExecutor.BatchOutcome outcome = new ToolBatchExecutor().execute(
+                runKey,
+                List.of(intent),
+                new ToolCatalog().register(tool).freeze(),
+                new ToolExecutionPolicy(Duration.ofSeconds(5), ToolExecutionMode.PARALLEL, 1, 1),
+                CancellationToken.none(),
+                true,
+                (event, ignoredCursor) -> {
+                    if (event instanceof AgentEvent.ToolExecutionStart) {
+                        startEventEmitted.set(true);
+                    }
+                },
+                recordingOutcomeListener(persistedOutcome),
+                () -> Optional.of(startEventEmitted.get() ? Duration.ZERO : Duration.ofSeconds(30)));
+
+        assertEquals(0, invoked.get());
+        assertEquals(ToolIntentState.FAILED, outcome.intents().getFirst().state());
+        assertEquals(ToolIntentState.FAILED, persistedOutcome.get().state());
+        assertTrue(((TextContent) outcome.messages().getFirst().content().getFirst())
+                .text()
+                .contains(JaErrorCode.BUDGET_EXCEEDED.code()));
     }
 
     /** P1-06: cancel-close and budget-exhaustion-close persist durable tool.execution_end before live emit. */

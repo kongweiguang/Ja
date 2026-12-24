@@ -1389,6 +1389,116 @@ public abstract class StoreContract {
         Assertions.assertEquals(mcpOrigin, store.findIntents(runKey, "b-mu").get(1).origin());
     }
 
+    /**
+     * Verifies a tool attempt is charged atomically with RUNNING intent state and remains charged
+     * before the surrounding tool batch is committed.
+     */
+    @Test
+    void recordToolIntentRunningChargesAccountingExactlyOnceBeforeBatchCommit() {
+        SessionKey key = SessionKey.of("s-tool-budget-contract");
+        store.create(key, "Tool Budget", Map.of());
+        RunKey runKey = RunKey.of(key, "r-tool-budget");
+        ExecutionFence fence = liveFence("owner-1", 1L, 300L);
+        CommitResult started = startRun(
+                key, 0L, null, userEntry("e-1", key, null, 1L, "work"), runKey, fence, "op-tool-budget");
+        CommitResult running = store.commit(new RunCommit.AdvancePhase(
+                runKey,
+                started.run().revision(),
+                "e-1",
+                fence,
+                ExecutionPhase.CALL_MODEL,
+                RunState.RUNNING,
+                checkpoint(runKey, started.run().revision() + 1L, ExecutionPhase.CALL_MODEL, "e-1", started.run().profile()),
+                List.of()));
+        CommitResult preparingPhase = store.commit(new RunCommit.AdvancePhase(
+                runKey,
+                running.run().revision(),
+                "e-1",
+                fence,
+                ExecutionPhase.PREPARE_TOOLS,
+                RunState.RUNNING,
+                checkpoint(
+                        runKey,
+                        running.run().revision() + 1L,
+                        ExecutionPhase.PREPARE_TOOLS,
+                        "e-1",
+                        started.run().profile()),
+                List.of()));
+        ToolIntent preparedIntent = new ToolIntent(
+                runKey,
+                "b-tool-budget",
+                0,
+                "tc-budget",
+                "charge",
+                JsonObject.empty(),
+                "fp-budget",
+                ReplayPolicy.NEVER,
+                "ek-budget",
+                ToolIntentState.PREPARED,
+                0,
+                fence.generation(),
+                null,
+                null,
+                null,
+                T0,
+                ToolOrigin.local());
+        CommitResult prepared = store.commit(new RunCommit.PrepareToolBatch(
+                runKey,
+                preparingPhase.run().revision(),
+                "e-1",
+                fence,
+                EntryBatch.of(List.of()),
+                List.of(preparedIntent),
+                null,
+                RunState.RUNNING,
+                ExecutionPhase.EXECUTE_TOOLS,
+                checkpointWithBatch(
+                        runKey,
+                        preparingPhase.run().revision() + 1L,
+                        ExecutionPhase.EXECUTE_TOOLS,
+                        "e-1",
+                        "b-tool-budget",
+                        started.run().profile()),
+                List.of()));
+
+        CommitResult marked = store.commit(new RunCommit.RecordToolIntentRunning(
+                runKey,
+                prepared.run().revision(),
+                "e-1",
+                fence,
+                "b-tool-budget",
+                0,
+                1,
+                List.of()));
+        Assertions.assertEquals(1, marked.run().accounting().toolCalls());
+        Assertions.assertEquals(1, marked.checkpoint().accounting().toolCalls());
+
+        CommitResult replayedAttempt = store.commit(new RunCommit.RecordToolIntentRunning(
+                runKey,
+                marked.run().revision(),
+                "e-1",
+                fence,
+                "b-tool-budget",
+                0,
+                1,
+                List.of()));
+        Assertions.assertEquals(1, replayedAttempt.run().accounting().toolCalls());
+        Assertions.assertEquals(1, replayedAttempt.checkpoint().accounting().toolCalls());
+
+        CommitResult result = store.commit(new RunCommit.CommitToolIntentResult(
+                runKey,
+                replayedAttempt.run().revision(),
+                "e-1",
+                fence,
+                "b-tool-budget",
+                0,
+                ToolIntentState.SUCCEEDED,
+                ToolResult.text("charged"),
+                List.of()));
+        Assertions.assertEquals(1, result.run().accounting().toolCalls());
+        Assertions.assertEquals(1, result.checkpoint().accounting().toolCalls());
+    }
+
     /** Verifies {@link ToolOrigin} and authoritative audit metadata survive {@code CommitToolBatch}. */
     @Test
     void commitToolBatchPreservesAuthoritativeAuditAndToolOrigin() {

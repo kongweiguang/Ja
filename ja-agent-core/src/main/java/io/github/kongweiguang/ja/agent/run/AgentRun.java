@@ -3,6 +3,8 @@ package io.github.kongweiguang.ja.agent.run;
 
 import io.github.kongweiguang.ja.agent.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
+import io.github.kongweiguang.ja.agent.session.SessionConflictException;
+import io.github.kongweiguang.ja.ai.model.UserMessage;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
 import java.util.concurrent.CompletionStage;
 
@@ -44,4 +46,32 @@ public interface AgentRun<T> {
 
     /** Requests cooperative cancellation and safe closure of visible unexecuted tool calls. */
     void abort(String reason);
+
+    /**
+     * Enqueues one steering message for this run's next turn.
+     *
+     * <p>Implementations without a live session command port reject the request so it cannot be
+     * silently routed to another run.
+     *
+     * @param message user message to select at the next turn boundary
+     * @throws SessionConflictException when this handle is detached or has closed its command window
+     */
+    default void steer(UserMessage message) {
+        throw new SessionConflictException(
+                sessionId(), "This AgentRun implementation does not own a live session command port");
+    }
+
+    /**
+     * Enqueues one follow-up message for this run's next natural turn.
+     *
+     * <p>Implementations without a live session command port reject the request so it cannot be
+     * silently routed to another run.
+     *
+     * @param message user message to select after steering is exhausted
+     * @throws SessionConflictException when this handle is detached or has closed its command window
+     */
+    default void followUp(UserMessage message) {
+        throw new SessionConflictException(
+                sessionId(), "This AgentRun implementation does not own a live session command port");
+    }
 }

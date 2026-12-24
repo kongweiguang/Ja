@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.agent.context;
 
 import io.github.kongweiguang.ja.agent.profile.BudgetReserver;
 import io.github.kongweiguang.ja.agent.session.EntryType;
+import io.github.kongweiguang.ja.agent.session.SessionConflictException;
 import io.github.kongweiguang.ja.agent.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.session.SessionTree;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
@@ -175,6 +176,8 @@ public final class DefaultCompactionStrategy implements CompactionStrategy {
                     summaryGenerator.summarize(
                             summaryInput, budgetReserver, deadline, ttftTimeout, cancellation),
                     "summaryGenerator output");
+        } catch (SessionConflictException conflict) {
+            throw conflict;
         } catch (JaException error) {
             Duration elapsed = elapsedSince(startNanos);
             if (error.errorCode() == JaErrorCode.CANCELLED) {

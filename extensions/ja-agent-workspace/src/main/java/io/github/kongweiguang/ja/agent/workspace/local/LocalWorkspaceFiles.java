@@ -86,6 +86,8 @@ final class LocalWorkspaceFiles implements WorkspaceFiles {
     /**
      * Lists direct entries using a bounded top-K max-heap while capping raw directory traversal at
      * {@link WorkspacePolicy#maxScannedEntries()} so massive directories cannot stall or exhaust I/O.
+     * Every confined name is validated before top-K selection so an unrepresentable POSIX name
+     * fails the listing instead of being silently omitted or aliased.
      */
     @Override
     public DirectoryListing listWithMetadata(String path, CancellationToken cancellation) {
@@ -115,10 +117,11 @@ final class LocalWorkspaceFiles implements WorkspaceFiles {
                 Path child = iterator.next();
                 scanned++;
                 String name = Objects.toString(child.getFileName(), "");
+                String logical = pathPolicy.toLogicalPath(child);
                 if (topEntries.size() == maxEntries && name.compareTo(topEntries.peek().name()) >= 0) {
                     continue;
                 }
-                if (isConfinedEntry(child)) {
+                if (isConfinedEntry(logical)) {
                     topEntries.add(new ListCandidate(name, child));
                     if (topEntries.size() > maxEntries) {
                         topEntries.poll();
@@ -377,10 +380,9 @@ final class LocalWorkspaceFiles implements WorkspaceFiles {
         }
     }
 
-    /** Skips directory entries whose real path escapes the allowed root without failing the listing. */
-    private boolean isConfinedEntry(Path entry) {
+    /** Skips resolved targets that escape an allowed root; the caller validates each logical name first. */
+    private boolean isConfinedEntry(String logical) {
         try {
-            String logical = pathPolicy.toLogicalPath(entry);
             pathPolicy.resolve(logical);
             return true;
         } catch (WorkspaceException error) {
