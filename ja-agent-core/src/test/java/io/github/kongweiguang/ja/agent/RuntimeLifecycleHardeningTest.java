@@ -1470,13 +1470,11 @@ class RuntimeLifecycleHardeningTest {
                     ToolUpdateSink updates) {
                 toolCalls.incrementAndGet();
                 toolEntered.countDown();
-                try {
-                    if (!releaseTool.await(5, TimeUnit.SECONDS)) {
-                        return CompletableFuture.failedFuture(
-                                new AssertionError("Tool was not released by the regression test"));
-                    }
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
+                // Wait past abort-induced interruption so the non-interruptible remote call stays
+                // in flight until the test verifies the pre-outcome abort revision/fence snapshot.
+                if (!awaitUninterruptibly(releaseTool, Duration.ofSeconds(5))) {
+                    return CompletableFuture.failedFuture(
+                            new AssertionError("Tool was not released by the regression test"));
                 }
                 return CompletableFuture.failedFuture(new ToolOutcomeUnknownException("gateway timeout"));
             }
@@ -1557,6 +1555,29 @@ class RuntimeLifecycleHardeningTest {
             assertEquals(1, modelCalls.get());
         } finally {
             releaseTool.countDown();
+        }
+    }
+
+    /** Awaits {@code latch} until {@code timeout}, keeping the interrupt flag restored on exit. */
+    private static boolean awaitUninterruptibly(CountDownLatch latch, Duration timeout) {
+        long deadlineNanos = System.nanoTime() + timeout.toNanos();
+        boolean interrupted = false;
+        try {
+            while (true) {
+                long remainingNanos = deadlineNanos - System.nanoTime();
+                if (remainingNanos <= 0L) {
+                    return latch.getCount() == 0L;
+                }
+                try {
+                    return latch.await(remainingNanos, TimeUnit.NANOSECONDS);
+                } catch (InterruptedException ignored) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
