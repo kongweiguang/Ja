@@ -6,10 +6,8 @@ import io.github.kongweiguang.ja.agent.trace.TraceContext;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.error.SensitiveDataSanitizer;
-import io.github.kongweiguang.ja.ai.json.JsonArray;
 import io.github.kongweiguang.ja.ai.json.JsonCodec;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
-import io.github.kongweiguang.ja.ai.json.JsonValue;
 import io.github.kongweiguang.ja.ai.spi.HttpRequestSpec;
 import io.github.kongweiguang.ja.ai.spi.HttpResponseSpec;
 import io.github.kongweiguang.ja.ai.spi.HttpTransport;
@@ -36,8 +34,6 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -59,7 +55,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -77,7 +72,7 @@ import org.slf4j.LoggerFactory;
 public final class StreamableHttpMcpClient
         implements McpClient, McpResourceClient, McpPromptClient {
     /** Protocol revision implemented by this client. */
-    public static final String PROTOCOL_VERSION = "2025-03-26";
+    public static final String PROTOCOL_VERSION = McpProtocolOperations.PROTOCOL_VERSION;
     /** Default upper bound on cached remote MCP sessions before idle LRU eviction triggers. */
     public static final int DEFAULT_MAX_SESSIONS = 512;
     /** Default idle lifetime for cached remote MCP sessions. */
@@ -92,7 +87,6 @@ public final class StreamableHttpMcpClient
     private static final String TRACESTATE_HEADER = "tracestate";
     private static final String SYSTEM_SCOPE = "";
     private static final int MAX_ERROR_BODY_CHARS = 256;
-    private static final int MAX_LIST_PAGES = 1_000;
     private static final Set<String> NON_CREDENTIAL_HEADERS = Set.of(
             "accept",
             "content-type",
@@ -106,6 +100,7 @@ public final class StreamableHttpMcpClient
     private final HttpTransport transport;
     private final JsonCodec codec;
     private final McpResponseDecoder decoder;
+    private final McpProtocolOperations protocolOperations;
     private final McpCredentialResolver credentialResolver;
     private final ExecutionTraceBridge traceBridge;
     private final McpEndpointPolicy endpointPolicy;
@@ -326,6 +321,7 @@ public final class StreamableHttpMcpClient
         this.transport = Objects.requireNonNull(transport, "transport");
         this.codec = Objects.requireNonNull(codec, "codec");
         this.decoder = new McpResponseDecoder(codec);
+        this.protocolOperations = new McpProtocolOperations(decoder);
         this.ownsTransport = ownsTransport;
         this.credentialResolver = credentialResolver == null
                 ? McpCredentialResolver.empty()
@@ -344,6 +340,12 @@ public final class StreamableHttpMcpClient
         this.maxSessions = maxSessions;
         this.sessionTtl = sessionTtl;
         this.clock = Objects.requireNonNull(clock, "clock");
+        // Reject stdio before any custom policy can accidentally treat it as a permissive HTTP URI.
+        if ("stdio".equalsIgnoreCase(config.endpoint().getScheme())) {
+            throw JaException.invalidArgument(
+                    "MCP stdio endpoint cannot be used with StreamableHttpMcpClient; "
+                            + "use McpExtension.stdio(...) or StdioMcpClient instead");
+        }
         this.endpointPolicy.validate(config.endpoint());
         this.executor = Executors.newVirtualThreadPerTaskExecutor();
         this.streamingTransportNotifies = transport instanceof OkHttpStreamableTransport;
@@ -426,12 +428,7 @@ public final class StreamableHttpMcpClient
         ResolvedScope scope = acquireScope(context);
         try {
             ensureInitialized(scope, cancellation);
-            return paginateList(
-                    scope,
-                    "tools/list",
-                    "tools",
-                    decoder::toolDescriptor,
-                    cancellation);
+            return protocolOperations.listTools(protocolExchange(scope, true), cancellation);
         } finally {
             releaseSession(scope.session());
         }
@@ -472,19 +469,8 @@ public final class StreamableHttpMcpClient
             } catch (JaException error) {
                 throw McpTransportException.notSent(error);
             }
-            JsonObject params = JsonObject.builder()
-                    .put("name", toolName)
-                    .put("arguments", arguments)
-                    .build();
-            JsonObject response = requestEnvelope(scope, "tools/call", params, cancellation, true);
-            try {
-                return decoder.callResult(
-                        decoder.resultObject(response, "tools/call"), config.id(), toolName);
-            } catch (McpTransportException error) {
-                throw error;
-            } catch (JaException error) {
-                throw McpTransportException.maybeSent(error);
-            }
+            return protocolOperations.callTool(
+                    protocolExchange(scope, true), config.id(), toolName, arguments, cancellation);
         } finally {
             releaseSession(scope.session());
         }
@@ -506,12 +492,7 @@ public final class StreamableHttpMcpClient
         ResolvedScope scope = acquireScope(context);
         try {
             ensureInitialized(scope, cancellation);
-            return paginateList(
-                    scope,
-                    "resources/list",
-                    "resources",
-                    decoder::resourceDescriptor,
-                    cancellation);
+            return protocolOperations.listResources(protocolExchange(scope, true), cancellation);
         } finally {
             releaseSession(scope.session());
         }
@@ -537,9 +518,8 @@ public final class StreamableHttpMcpClient
         ResolvedScope scope = acquireScope(context);
         try {
             ensureInitialized(scope, cancellation);
-            JsonObject params = JsonObject.builder().put("uri", uri).build();
-            JsonObject response = requestEnvelope(scope, "resources/read", params, cancellation, true);
-            return decoder.resourceContent(decoder.resultObject(response, "resources/read"), uri);
+            return protocolOperations.readResource(
+                    protocolExchange(scope, true), uri, cancellation);
         } finally {
             releaseSession(scope.session());
         }
@@ -561,12 +541,7 @@ public final class StreamableHttpMcpClient
         ResolvedScope scope = acquireScope(context);
         try {
             ensureInitialized(scope, cancellation);
-            return paginateList(
-                    scope,
-                    "prompts/list",
-                    "prompts",
-                    decoder::promptDescriptor,
-                    cancellation);
+            return protocolOperations.listPrompts(protocolExchange(scope, true), cancellation);
         } finally {
             releaseSession(scope.session());
         }
@@ -592,21 +567,18 @@ public final class StreamableHttpMcpClient
             throw JaException.invalidArgument("MCP prompt name cannot be blank");
         }
         Map<String, String> safeArgs = arguments == null ? Map.of() : arguments;
-        JsonObject.Builder argBuilder = JsonObject.builder();
-        safeArgs.forEach((key, value) -> argBuilder.put(
-                Objects.requireNonNull(key, "prompt argument name"),
-                Objects.requireNonNull(value, "prompt argument value")));
+        // Retain the existing pre-connect validation order for null argument keys and values.
+        safeArgs.forEach((key, value) -> {
+            Objects.requireNonNull(key, "prompt argument name");
+            Objects.requireNonNull(value, "prompt argument value");
+        });
         ensureOpen();
         cancellation.throwIfCancelled();
         ResolvedScope scope = acquireScope(context);
         try {
             ensureInitialized(scope, cancellation);
-            JsonObject.Builder params = JsonObject.builder().put("name", name);
-            if (!safeArgs.isEmpty()) {
-                params.put("arguments", argBuilder.build());
-            }
-            JsonObject response = requestEnvelope(scope, "prompts/get", params.build(), cancellation, true);
-            return decoder.promptResult(decoder.resultObject(response, "prompts/get"));
+            return protocolOperations.getPrompt(
+                    protocolExchange(scope, true), name, safeArgs, cancellation);
         } finally {
             releaseSession(scope.session());
         }
@@ -623,28 +595,7 @@ public final class StreamableHttpMcpClient
     /** Probes initialization and discovery, converting ordinary server failures into a status snapshot. */
     @Override
     public McpServerStatus probe(CancellationToken cancellation) {
-        Objects.requireNonNull(cancellation, "cancellation");
-        try {
-            initialize(cancellation);
-            List<McpToolDescriptor> tools = listTools(cancellation);
-            return new McpServerStatus(
-                    config.id(), config.endpoint(), true, tools.size(), null, Instant.now());
-        } catch (RuntimeException error) {
-            if (cancellation.isCancelled()) {
-                cancellation.throwIfCancelled();
-            }
-            if (error instanceof JaException jaException
-                    && jaException.errorCode() == JaErrorCode.CANCELLED) {
-                throw jaException;
-            }
-            return new McpServerStatus(
-                    config.id(),
-                    config.endpoint(),
-                    false,
-                    0,
-                    safeMessage(error),
-                    Instant.now());
-        }
+        return protocolOperations.probe(config, this::initialize, this::listTools, cancellation);
     }
 
     /** Closes active requests, listeners, isolated sessions, executor, and owned transport. */
@@ -692,22 +643,11 @@ public final class StreamableHttpMcpClient
             }
             session.sessionId = null;
             session.protocolVersion = PROTOCOL_VERSION;
-            JsonObject params = JsonObject.builder()
-                    .put("protocolVersion", PROTOCOL_VERSION)
-                    .put("capabilities", JsonObject.empty())
-                    .put("clientInfo", JsonObject.builder()
-                            .put("name", "Ja Agent MCP")
-                            .put("version", "0.3.3")
-                            .build())
-                    .build();
             try {
-                JsonObject response = requestEnvelope(scope, "initialize", params, cancellation, false);
-                JsonObject result = decoder.resultObject(response, "initialize");
-                String negotiatedVersion = decoder.optionalString(result, "protocolVersion");
-                if (negotiatedVersion != null && !negotiatedVersion.isBlank()) {
-                    session.protocolVersion = negotiatedVersion;
-                }
-                notify(scope, "notifications/initialized", null, cancellation);
+                protocolOperations.initialize(
+                        protocolExchange(scope, false),
+                        negotiated -> session.protocolVersion = negotiated,
+                        cancellation);
                 ensureOpen();
                 if (isCurrentGeneration(session)) {
                     session.initialized = true;
@@ -904,45 +844,26 @@ public final class StreamableHttpMcpClient
         return new SessionScopeKey(config.id(), tenantScope, userScope, credentialHash);
     }
 
-    /** Shared cursor-based pagination loop guarding against repeated cursors and runaway streams. */
-    private <T> List<T> paginateList(
-            ResolvedScope scope,
-            String method,
-            String arrayField,
-            Function<JsonValue, T> mapper,
-            CancellationToken cancellation) {
-        List<T> items = new ArrayList<>();
-        Set<String> cursors = new HashSet<>();
-        String cursor = null;
-        int pages = 0;
-        do {
-            cancellation.throwIfCancelled();
-            JsonObject params = cursor == null
-                    ? JsonObject.empty()
-                    : JsonObject.builder().put("cursor", cursor).build();
-            JsonObject response = requestEnvelope(scope, method, params, cancellation, true);
-            JsonObject result = decoder.resultObject(response, method);
-            JsonValue value = result.get(arrayField);
-            if (!(value instanceof JsonArray array)) {
-                throw JaException.protocolError(
-                        "MCP " + method + " result is missing a " + arrayField + " array");
+    /**
+     * Adapts this client's scoped HTTP exchange to the shared protocol operations.
+     *
+     * <p>Only the initialize request omits the protocol header. Notifications always use the
+     * existing notification path, which includes the version captured by the negotiation callback.
+     */
+    private McpExchange protocolExchange(ResolvedScope scope, boolean includeProtocol) {
+        return new McpExchange() {
+            @Override
+            public JsonObject request(
+                    String method, JsonObject params, CancellationToken cancellation) {
+                return requestEnvelope(scope, method, params, cancellation, includeProtocol);
             }
-            for (JsonValue item : array.values()) {
-                items.add(mapper.apply(item));
+
+            @Override
+            public void notify(
+                    String method, JsonObject params, CancellationToken cancellation) {
+                StreamableHttpMcpClient.this.notify(scope, method, params, cancellation);
             }
-            String nextCursor = decoder.optionalString(result, "nextCursor");
-            cursor = nextCursor == null || nextCursor.isBlank() ? null : nextCursor;
-            if (cursor != null && !cursors.add(cursor)) {
-                throw JaException.protocolError(
-                        "MCP " + method + " returned a repeated nextCursor");
-            }
-            pages++;
-            if (pages >= MAX_LIST_PAGES && cursor != null) {
-                throw JaException.protocolError(
-                        "MCP " + method + " exceeded the pagination safety limit");
-            }
-        } while (cursor != null);
-        return List.copyOf(items);
+        };
     }
 
     /** Writes one JSON-RPC request and decodes its correlated response inside {@code scope}. */
@@ -1306,6 +1227,12 @@ public final class StreamableHttpMcpClient
         McpEndpointPolicy policy = endpointPolicy == null
                 ? McpEndpointPolicy.allowAbsoluteHttp()
                 : endpointPolicy;
+        // Owned transports are created before the full constructor, so guard this earlier path too.
+        if ("stdio".equalsIgnoreCase(config.endpoint().getScheme())) {
+            throw JaException.invalidArgument(
+                    "MCP stdio endpoint cannot be used with StreamableHttpMcpClient; "
+                            + "use McpExtension.stdio(...) or StdioMcpClient instead");
+        }
         policy.validate(config.endpoint());
         return new OkHttpStreamableTransport(config, codec, policy);
     }

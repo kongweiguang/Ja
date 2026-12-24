@@ -11,7 +11,9 @@ import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.CancellationTokenSource;
+import io.github.kongweiguang.ja.agent.mcp.transport.StdioMcpClient;
 import io.github.kongweiguang.ja.agent.mcp.transport.StreamableHttpMcpClient;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -122,7 +124,7 @@ public final class McpExtension implements AgentExtension {
             ExecutionTraceBridge traceBridge,
             Duration refreshCoalesceDelay) {
         this(
-                configs,
+                requireHttpConfigs(configs),
                 config -> new StreamableHttpMcpClient(config, credentialResolver, traceBridge),
                 ResourceOwnership.OWNED,
                 traceBridge,
@@ -213,6 +215,52 @@ public final class McpExtension implements AgentExtension {
         }
         this.bindings = List.copyOf(created);
         this.listChangedRegistrations = List.copyOf(registrations);
+    }
+
+    /** Creates an owned stdio extension with an empty environment and default launch identity. */
+    public static McpExtension stdio(McpServerConfig config, List<String> command) {
+        return stdio(config, command, Map.of(), null, null);
+    }
+
+    /**
+     * Creates an owned stdio extension whose close operation always destroys its subprocess.
+     *
+     * <p>The full constructor is intentional: stdio factories bypass the HTTP-default constructor's
+     * scheme rejection while retaining the same discovery, refresh, and ownership behavior.
+     */
+    public static McpExtension stdio(
+            McpServerConfig config,
+            List<String> command,
+            Map<String, String> environment,
+            Path workingDirectory,
+            String environmentRevision) {
+        Objects.requireNonNull(config, "config");
+        Objects.requireNonNull(command, "command");
+        return new McpExtension(
+                List.of(config),
+                cfg -> new StdioMcpClient(
+                        cfg, command, environment, workingDirectory, environmentRevision),
+                ResourceOwnership.OWNED,
+                ExecutionTraceBridge.noop(),
+                DEFAULT_REFRESH_COALESCE_DELAY);
+    }
+
+    /**
+     * Returns an immutable HTTP-only configuration snapshot after rejecting stdio up front.
+     *
+     * <p>Snapshot creation and validation happen while constructor arguments are evaluated, before
+     * the full constructor can isolate factory failures or observe a concurrently mutated list.
+     */
+    private static List<McpServerConfig> requireHttpConfigs(List<McpServerConfig> configs) {
+        List<McpServerConfig> snapshot = List.copyOf(Objects.requireNonNull(configs, "configs"));
+        for (McpServerConfig config : snapshot) {
+            if ("stdio".equalsIgnoreCase(config.endpoint().getScheme())) {
+                throw JaException.invalidArgument(
+                        "MCP stdio endpoint cannot be used with new McpExtension(McpServerConfig...); "
+                                + "use McpExtension.stdio(...) or StdioMcpClient instead");
+            }
+        }
+        return snapshot;
     }
 
     /** Returns the stable extension name registered in {@code ExtensionRegistry}. */

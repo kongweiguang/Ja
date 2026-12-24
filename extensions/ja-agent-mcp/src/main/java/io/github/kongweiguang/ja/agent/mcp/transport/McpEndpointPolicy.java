@@ -86,6 +86,11 @@ public interface McpEndpointPolicy {
     static void requireAbsoluteHttp(URI endpoint) {
         Objects.requireNonNull(endpoint, "endpoint");
         String scheme = endpoint.getScheme();
+        if ("stdio".equalsIgnoreCase(scheme)) {
+            throw JaException.invalidArgument(
+                    "MCP stdio endpoint cannot be used with StreamableHttpMcpClient; "
+                            + "use McpExtension.stdio(...) or StdioMcpClient instead");
+        }
         if (!endpoint.isAbsolute()
                 || scheme == null
                 || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))) {

@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.agent.mcp;
 
 import io.github.kongweiguang.ja.ai.error.JaException;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -14,7 +15,7 @@ import java.util.Objects;
  *
  * @author kongweiguang
  * @param id stable server identity used for diagnostics and default tool names
- * @param endpoint Streamable HTTP endpoint
+ * @param endpoint Streamable HTTP endpoint or opaque stdio identity
  * @param headers additional HTTP headers, such as authorization metadata
  * @param timeout maximum time allowed for one transport operation
  * @param requiresApproval whether calls through the adapter require explicit approval
@@ -32,6 +33,38 @@ public record McpServerConfig(
         boolean includeUserInSessionScope) {
     /** Default per-operation timeout which keeps a broken optional server bounded. */
     public static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(30L);
+
+    private static final char[] UPPER_HEX = "0123456789ABCDEF".toCharArray();
+
+    /**
+     * Creates a stdio configuration with secure approval defaults and no custom tool prefix.
+     *
+     * <p>The id is encoded as an opaque URI so launch details never become URI authorities, paths,
+     * queries, or fragments.
+     */
+    public static McpServerConfig stdio(String id) {
+        return stdio(id, DEFAULT_TIMEOUT, true, null);
+    }
+
+    /**
+     * Creates a stdio configuration whose opaque endpoint contains only the percent-encoded id.
+     *
+     * <p>UTF-8 bytes outside the RFC 3986 unreserved set are encoded with uppercase hex, preventing
+     * command, environment, and filesystem data from acquiring URI semantics.
+     */
+    public static McpServerConfig stdio(
+            String id, Duration timeout, boolean requiresApproval, String toolPrefix) {
+        if (id == null || id.isBlank()) {
+            throw JaException.invalidArgument("MCP server id cannot be null or blank");
+        }
+        return new McpServerConfig(
+                id,
+                URI.create("stdio:" + percentEncode(id)),
+                Map.of(),
+                timeout,
+                requiresApproval,
+                toolPrefix);
+    }
 
     /** Validates the configuration and takes defensive snapshots of mutable values. */
     public McpServerConfig {
@@ -140,6 +173,28 @@ public record McpServerConfig(
             redacted.append("#[redacted]");
         }
         return redacted.toString();
+    }
+
+    /** Percent-encodes every non-unreserved UTF-8 byte without introducing URI delimiters. */
+    private static String percentEncode(String value) {
+        StringBuilder encoded = new StringBuilder(value.length());
+        for (byte byteValue : value.getBytes(StandardCharsets.UTF_8)) {
+            int current = byteValue & 0xFF;
+            if (current >= 'A' && current <= 'Z'
+                    || current >= 'a' && current <= 'z'
+                    || current >= '0' && current <= '9'
+                    || current == '-'
+                    || current == '.'
+                    || current == '_'
+                    || current == '~') {
+                encoded.append((char) current);
+            } else {
+                encoded.append('%')
+                        .append(UPPER_HEX[current >>> 4])
+                        .append(UPPER_HEX[current & 0x0F]);
+            }
+        }
+        return encoded.toString();
     }
 
     /** Copies headers while rejecting null names and values at the trust boundary. */

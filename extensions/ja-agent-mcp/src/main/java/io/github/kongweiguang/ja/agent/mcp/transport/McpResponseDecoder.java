@@ -400,33 +400,65 @@ final class McpResponseDecoder {
         }
         boolean hasResult = object.containsKey("result");
         boolean hasError = object.containsKey("error");
+        JsonValue id = object.get("id");
+        boolean correlated = idMatches(id, requestId);
         if (!hasResult && !hasError) {
+            return correlated ? decodeEnvelope(object, requestId, false) : null;
+        }
+        // HTTP/SSE parse errors are allowed to use the JSON-RPC null id; stdio never uses this path.
+        boolean nullErrorId = hasError && (id == null || id instanceof JsonNull);
+        if (!correlated && !nullErrorId) {
             return null;
         }
-        if (!(object.get("jsonrpc") instanceof JsonString version) || !"2.0".equals(version.value())) {
+        return decodeEnvelope(object, requestId, nullErrorId);
+    }
+
+    /**
+     * Validates one stdio response envelope and maps its JSON-RPC error without losing dispatch state.
+     *
+     * <p>Unlike HTTP/SSE stream selection, this entry point is strict: every response must have an
+     * exact correlated id, including error responses. Validation is shared with HTTP through the
+     * private overload below so the two transports cannot drift on envelope or error rules.
+     */
+    JsonObject decodeEnvelope(JsonObject envelope, long requestId) {
+        return decodeEnvelope(envelope, requestId, false);
+    }
+
+    /** Applies common envelope rules, with the HTTP-only null-id parse-error exception explicit. */
+    private JsonObject decodeEnvelope(
+            JsonObject envelope, long requestId, boolean allowNullErrorId) {
+        if (envelope == null) {
+            throw McpTransportException.maybeSent(
+                    JaException.protocolError("MCP response envelope is null"));
+        }
+        if (!(envelope.get("jsonrpc") instanceof JsonString version)
+                || !"2.0".equals(version.value())) {
             throw McpTransportException.maybeSent(
                     JaException.protocolError("MCP response is not a JSON-RPC 2.0 message"));
         }
+        boolean hasResult = envelope.containsKey("result");
+        boolean hasError = envelope.containsKey("error");
         if (hasResult && hasError) {
             throw McpTransportException.maybeSent(
                     JaException.protocolError("MCP JSON-RPC response contains both result and error"));
         }
-        JsonValue id = object.get("id");
-        boolean correlated = idMatches(id, requestId);
-        if (!correlated && !(hasError && id == null)) {
-            return null;
-        }
-        if (hasError) {
-            throw jsonRpcError(object.get("error"));
-        }
-        if (!hasResult) {
+        if (!hasResult && !hasError) {
             throw McpTransportException.maybeSent(
                     JaException.protocolError("MCP JSON-RPC response contains neither result nor error"));
         }
-        return object;
+        JsonValue id = envelope.get("id");
+        boolean nullErrorId = hasError && (id == null || id instanceof JsonNull);
+        if (!idMatches(id, requestId) && !(allowNullErrorId && nullErrorId)) {
+            throw McpTransportException.maybeSent(
+                    JaException.protocolError("MCP response id does not match request " + requestId));
+        }
+        if (hasError) {
+            throw jsonRpcError(envelope.get("error"));
+        }
+        return envelope;
     }
 
-    /** Compares numeric ids and their string representation without losing integer precision. */
+    /** Compares numeric ids and their canonical string representation without losing precision. */
     static boolean idMatches(JsonValue id, long requestId) {
         if (id instanceof JsonNumber number) {
             return number.value().compareTo(BigDecimal.valueOf(requestId)) == 0;
@@ -434,8 +466,14 @@ final class McpResponseDecoder {
         return id instanceof JsonString string && string.value().equals(Long.toString(requestId));
     }
 
-    /** Maps a valid JSON-RPC error object to a definitive response-received protocol failure. */
-    private McpTransportException jsonRpcError(JsonValue value) {
+    /**
+     * Maps a structured JSON-RPC error to a response-received failure with explicit rejection certainty.
+     *
+     * <p>Protocol rejection codes are known not to have executed the requested method. Internal,
+     * server, and unknown codes remain ambiguous because the server may have performed side effects
+     * before reporting the error. Malformed error objects remain post-send decode failures.
+     */
+    McpTransportException jsonRpcError(JsonValue value) {
         if (!(value instanceof JsonObject error)) {
             throw McpTransportException.maybeSent(
                     JaException.protocolError("MCP JSON-RPC error is not an object"));
@@ -470,10 +508,14 @@ final class McpResponseDecoder {
                     codec.toJson(data), MAX_ERROR_DIAGNOSTIC_CHARS);
             diagnostic.append("; data=").append(rendered);
         }
+        boolean definitiveRejection = switch (code) {
+            case -32700, -32600, -32601, -32602 -> true;
+            default -> false;
+        };
         return McpTransportException.responseReceived(
                 JaException.of(
                         JaErrorCode.PROTOCOL_ERROR, false, null, null, diagnostic.toString(), null),
-                true);
+                definitiveRejection);
     }
 
     /** Converts one MCP content block, using text placeholders for types the shared AI union cannot represent. */

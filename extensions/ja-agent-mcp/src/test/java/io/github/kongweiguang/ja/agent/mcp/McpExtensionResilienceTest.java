@@ -8,12 +8,16 @@ import static io.github.kongweiguang.ja.agent.mcp.support.McpTestSupport.json;
 import static io.github.kongweiguang.ja.agent.mcp.support.McpTestSupport.toolsResult;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.kongweiguang.ja.agent.extension.ExtensionRegistry;
 import io.github.kongweiguang.ja.agent.extension.ExtensionSnapshot;
 import io.github.kongweiguang.ja.agent.extension.ResourceOwnership;
 import io.github.kongweiguang.ja.agent.tool.ToolCatalog;
+import io.github.kongweiguang.ja.agent.trace.ExecutionTraceBridge;
+import io.github.kongweiguang.ja.ai.error.JaErrorCode;
+import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import java.net.URI;
@@ -280,6 +284,31 @@ class McpExtensionResilienceTest {
 
         registry.closeOwned();
         assertTrue(closed.get());
+    }
+
+    /** Verifies HTTP-default constructors reject stdio before per-server factory isolation. */
+    @Test
+    void httpDefaultConstructorsRejectStdioUpFront() {
+        McpServerConfig config = McpServerConfig.stdio("local");
+
+        JaException varargs = assertThrows(
+                JaException.class, () -> new McpExtension(config));
+        JaException list = assertThrows(
+                JaException.class, () -> new McpExtension(List.of(config)));
+        JaException threeArg = assertThrows(
+                JaException.class,
+                () -> new McpExtension(
+                        List.of(config),
+                        McpCredentialResolver.empty(),
+                        ExecutionTraceBridge.noop()));
+
+        for (JaException error : List.of(varargs, list, threeArg)) {
+            assertEquals(JaErrorCode.INVALID_ARGUMENT, error.errorCode());
+            assertEquals(
+                    "MCP stdio endpoint cannot be used with new McpExtension(McpServerConfig...); "
+                            + "use McpExtension.stdio(...) or StdioMcpClient instead",
+                    error.getMessage());
+        }
     }
 
     /** Creates a minimal stub MCP client for ownership and snapshot tests. */
