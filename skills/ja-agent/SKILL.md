@@ -1,7 +1,7 @@
 ---
 name: ja-agent
 description: >
-  Builds, reviews, and debugs Java 21 backend AI agents using the Ja framework (`io.github.kongweiguang:ja-*`, v0.3.3).
+  Builds, reviews, and debugs Java 21 backend AI agents using the Ja framework (`io.github.kongweiguang:ja-*`, v0.3.4).
   Use when working with `Ja`, `AgentRuntime`, `AgentSession`, `AgentRun`, `@JaTool`, `ToolGuardrail`, `AgentMiddleware`,
   `ToolOrigin`, HITL `SuspensionBatch`, `OutputContract` structured output, multimodal attachments, sub-runs,
   JDBC/JSONL Tree Sessions, MCP, `SKILL.md`/JDBC Skills, Workspace/Docker Sandbox, Micrometer observability,
@@ -11,13 +11,13 @@ compatibility: Requires Java 21+ with the -parameters compiler flag. Works with 
 metadata:
   framework: Ja
   language: Java 21+
-  version: "0.3.3"
+  version: "0.3.4"
   docs: https://kongweiguang.github.io/ja-docs/
 ---
 
 <!-- @author kongweiguang -->
 
-# Ja Agent Framework Skill (v0.3.3)
+# Ja Agent Framework Skill (v0.3.4)
 
 Follow these rules whenever generating, refactoring, or reviewing Java 21 code built on **Ja** (`io.github.kongweiguang:ja-*`). For full documentation, consult <https://kongweiguang.github.io/ja-docs/>.
 
@@ -37,7 +37,7 @@ Follow these rules whenever generating, refactoring, or reviewing Java 21 code b
 
 ### ALWAYS
 1. Compile with `--release 21` and `-parameters` (no `--enable-preview`).
-2. Import `io.github.kongweiguang:ja-bom:0.3.3` for aligned module versions (and include an SLF4J binding such as `logback-classic` in the application).
+2. Import `io.github.kongweiguang:ja-bom:0.3.4` for aligned module versions (and include an SLF4J binding such as `logback-classic` in the application).
 3. Pass `RunRequest.builder().operationKey(...)` on user-facing write endpoints.
 4. Split `POST /runs` (idempotent create, returns `runId`) from `GET /runs/{runId}/events` (reconnectable SSE with `Last-Event-ID`).
 5. Prefer **Java `Record`** for `@JaTool` object parameters and `OutputContracts.forRecord(id, MyRecord.class)` for structured output (register on `AgentRuntime.Builder.outputContract(...)` if cross-process recovery is needed).
@@ -45,7 +45,7 @@ Follow these rules whenever generating, refactoring, or reviewing Java 21 code b
 
 ## API Pitfall Anti-Hallucination Checklist
 
-| Wrong / Hallucinated / `0.3.0–0.3.2` | Correct Ja 0.3.3 API |
+| Wrong / Hallucinated / `0.3.0–0.3.2` | Correct Ja 0.3.4 API |
 | --- | --- |
 | `.sessionStore(store)` | **`.store(store)`** on `AgentRuntime.Builder` |
 | `session.prompt(text, operationKey)` | **`session.start(RunRequest.builder().text(text).operationKey(opKey).build())`** |
@@ -74,7 +74,7 @@ Follow these rules whenever generating, refactoring, or reviewing Java 21 code b
 | Leaving `credentialId` null for a keyless local Ollama/vLLM route | Call **`.withoutCredential()`** in Java, or set **`ja.agent.model.anonymous: true`** (`ja.agent.compaction.summary.model-anonymous: true`) in starter YAML |
 | Passing embedded userinfo in `ModelRef.withEndpoint(URI)` | Rejected with `INVALID_ARGUMENT`; pass a `credentialId` instead |
 
-## Maven Coordinates (v0.3.3)
+## Maven Coordinates (v0.3.4)
 
 Group ID: `io.github.kongweiguang`. Core modules (`ja-ai`, `ja-agent-core`) have zero Spring, Solon, or Micrometer dependencies.
 

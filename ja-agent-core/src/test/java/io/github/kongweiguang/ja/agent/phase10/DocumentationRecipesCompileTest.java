@@ -56,7 +56,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Compile-and-execute gate verifying the canonical README and {@code SKILL.md} recipes against the
- * real Ja 0.3.3 API so documentation can never drift out of compilation.
+ * real Ja 0.3.4 API so documentation can never drift out of compilation.
  *
  * @author kongweiguang
  */

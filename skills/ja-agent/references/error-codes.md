@@ -1,6 +1,6 @@
 <!-- @author kongweiguang -->
 
-# Ja 0.3.3 Error Codes (`JaErrorCode`)
+# Ja 0.3.4 Error Codes (`JaErrorCode`)
 
 | Code | Enum | HTTP | Retryable | Recovery Action |
 | --- | --- | --- | --- | --- |

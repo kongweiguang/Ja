@@ -97,20 +97,20 @@ flowchart TB
 
 | 模块 | Maven 坐标 | 职责定位 |
 | --- | --- | --- |
-| `ja-ai` | `io.github.kongweiguang:ja-ai:0.3.3` | 厂商中立的模型、消息、多模态附件、领域 JSON 与有界背压 `EventStream`；基于 OkHttp `4.12.0` 与 Jackson `2.19.4` 的主流流式协议适配器。 |
-| `ja-agent-core` | `io.github.kongweiguang:ja-agent-core:0.3.3` | Agent 运行时：Pi 双层循环、`SteeringQueue` / `FollowUpQueue`、树形会话 + CAS、统一挂起/HITL 审批、结构化输出、子任务委派、中间件/守卫、上下文压缩与 Memory/JSONL 存储。零 Spring / Micrometer 依赖。 |
-| `extensions/ja-agent-store-jdbc` | `io.github.kongweiguang:ja-agent-store-jdbc:0.3.3` | 多租户 JDBC `AgentStore` 实现（`ja_schema_version` + 10 张存储表），含事务 CAS、运行租约、持久化取消意图、复合游标、`ddlScript(JdbcDialect)`、二进制附件与完整 Schema / 排序规则校验（支持 PostgreSQL 16、MySQL 8.4、H2）。 |
-| `extensions/ja-agent-mcp` | `io.github.kongweiguang:ja-agent-mcp:0.3.3` | Streamable HTTP 与 stdio MCP 客户端及远程工具 `AgentExtension`，支持懒发现、`DispatchState` / `OUTCOME_UNKNOWN` 映射、`McpEndpointPolicy` SSRF 校验、带引用计数的 Session LRU+TTL、`tools/list_changed` 刷新联动与配置脱敏。 |
-| `extensions/ja-agent-skills` | `io.github.kongweiguang:ja-agent-skills:0.3.3` | 可插拔 `SKILL.md` 源（文件系统 / Classpath / 内存），支持 `SkillScope` 多租户隔离、`SkillsExtension.scoped(...)`、`onSnapshotChanged` 刷新监听、动态目录注入与 `read_skill` 按需读取全文。 |
-| `extensions/ja-agent-skills-jdbc` | `io.github.kongweiguang:ja-agent-skills-jdbc:0.3.3` | 单表 `ja_skill` JDBC `SkillSource`（`JdbcSkillSource`）、版本化建表与校验（`JdbcSkillSchema`，含 `ja_schema_version` 与 `ddlScript(Dialect)`）及读写分离的 `JdbcSkillWriter`（支持 H2 / PostgreSQL 16 / MySQL 8.4 `utf8mb4_0900_bin`）。 |
-| `extensions/ja-agent-workspace` | `io.github.kongweiguang:ja-agent-workspace:0.3.3` | 纯 JDK `Workspace` SPI、`LocalWorkspaceProvider`（`SANDBOXED`/`ROOTED`、SHA-256 `SessionKey` 隔离、`maxScannedEntries` 有界扫描、默认关闭本地命令）与单一策略来源的 `WorkspaceExtension(provider)`。 |
-| `extensions/ja-agent-sandbox-docker` | `io.github.kongweiguang:ja-agent-sandbox-docker:0.3.3` | 零重依赖 Docker CLI 沙箱后端（`DockerSecurityPolicy` 默认 `--cap-drop=ALL`/`no-new-privileges`/`--pids-limit=256`、默认 `network=none`、`ja.namespace`/`ja.owner` 标签、引用计数复用、断连/超时转 `OUTCOME_UNKNOWN`）。 |
-| `extensions/ja-agent-observability` | `io.github.kongweiguang:ja-agent-observability:0.3.3` | 可选 **37 项**低基数 Micrometer 指标（30 项事件 + 7 项实时运维：租约续期失败、恢复扫描/积压、准入等待、SSE、MCP 与沙箱）、**7 项** `Observation` 中间件与 `OtelExecutionTraceBridge`。 |
-| `starters/ja-agent-spring-boot-starter` | `io.github.kongweiguang:ja-agent-spring-boot-starter:0.3.3` | Spring Boot `3.5.14` 自动装配 `AgentRuntime`、Memory/JSONL/JDBC `AgentStore`、`ModelRouteResolver`、`@JaTool` Bean 扫描、可选 `OtelExecutionTraceBridge`、Actuator `JaAgentHealthIndicator` 以及支持断线重连的 `AgentSseBridge`。 |
-| `starters/ja-agent-solon-starter` | `io.github.kongweiguang:ja-agent-solon-starter:0.3.3` | Solon `4.1.1` SPI 插件自动装配、显式 `ja.agent.*` `Props` 绑定（Memory/JSONL/JDBC、`temperature`、`http.*`、`sse.max-timeout`、三态 `autoRecovery`）、`ModelRouteResolver`、`@JaTool` Bean 扫描、可选 `OtelExecutionTraceBridge` 以及 `solon-web-sse` `AgentSseBridge`。 |
-| `ja-agent-testkit` | `io.github.kongweiguang:ja-agent-testkit:0.3.3` | `test` scope 确定性测试工具集（`ScriptedModelScenario`、`RecordingTool`、`ApprovalScenario`、`ManualClock`、`FaultInjectingStore`、`StoreContract`）。 |
+| `ja-ai` | `io.github.kongweiguang:ja-ai:0.3.4` | 厂商中立的模型、消息、多模态附件、领域 JSON 与有界背压 `EventStream`；基于 OkHttp `4.12.0` 与 Jackson `2.19.4` 的主流流式协议适配器。 |
+| `ja-agent-core` | `io.github.kongweiguang:ja-agent-core:0.3.4` | Agent 运行时：Pi 双层循环、`SteeringQueue` / `FollowUpQueue`、树形会话 + CAS、统一挂起/HITL 审批、结构化输出、子任务委派、中间件/守卫、上下文压缩与 Memory/JSONL 存储。零 Spring / Micrometer 依赖。 |
+| `extensions/ja-agent-store-jdbc` | `io.github.kongweiguang:ja-agent-store-jdbc:0.3.4` | 多租户 JDBC `AgentStore` 实现（`ja_schema_version` + 10 张存储表），含事务 CAS、运行租约、持久化取消意图、复合游标、`ddlScript(JdbcDialect)`、二进制附件与完整 Schema / 排序规则校验（支持 PostgreSQL 16、MySQL 8.4、H2）。 |
+| `extensions/ja-agent-mcp` | `io.github.kongweiguang:ja-agent-mcp:0.3.4` | Streamable HTTP 与 stdio MCP 客户端及远程工具 `AgentExtension`，支持懒发现、`DispatchState` / `OUTCOME_UNKNOWN` 映射、`McpEndpointPolicy` SSRF 校验、带引用计数的 Session LRU+TTL、`tools/list_changed` 刷新联动与配置脱敏。 |
+| `extensions/ja-agent-skills` | `io.github.kongweiguang:ja-agent-skills:0.3.4` | 可插拔 `SKILL.md` 源（文件系统 / Classpath / 内存），支持 `SkillScope` 多租户隔离、`SkillsExtension.scoped(...)`、`onSnapshotChanged` 刷新监听、动态目录注入与 `read_skill` 按需读取全文。 |
+| `extensions/ja-agent-skills-jdbc` | `io.github.kongweiguang:ja-agent-skills-jdbc:0.3.4` | 单表 `ja_skill` JDBC `SkillSource`（`JdbcSkillSource`）、版本化建表与校验（`JdbcSkillSchema`，含 `ja_schema_version` 与 `ddlScript(Dialect)`）及读写分离的 `JdbcSkillWriter`（支持 H2 / PostgreSQL 16 / MySQL 8.4 `utf8mb4_0900_bin`）。 |
+| `extensions/ja-agent-workspace` | `io.github.kongweiguang:ja-agent-workspace:0.3.4` | 纯 JDK `Workspace` SPI、`LocalWorkspaceProvider`（`SANDBOXED`/`ROOTED`、SHA-256 `SessionKey` 隔离、`maxScannedEntries` 有界扫描、默认关闭本地命令）与单一策略来源的 `WorkspaceExtension(provider)`。 |
+| `extensions/ja-agent-sandbox-docker` | `io.github.kongweiguang:ja-agent-sandbox-docker:0.3.4` | 零重依赖 Docker CLI 沙箱后端（`DockerSecurityPolicy` 默认 `--cap-drop=ALL`/`no-new-privileges`/`--pids-limit=256`、默认 `network=none`、`ja.namespace`/`ja.owner` 标签、引用计数复用、断连/超时转 `OUTCOME_UNKNOWN`）。 |
+| `extensions/ja-agent-observability` | `io.github.kongweiguang:ja-agent-observability:0.3.4` | 可选 **37 项**低基数 Micrometer 指标（30 项事件 + 7 项实时运维：租约续期失败、恢复扫描/积压、准入等待、SSE、MCP 与沙箱）、**7 项** `Observation` 中间件与 `OtelExecutionTraceBridge`。 |
+| `starters/ja-agent-spring-boot-starter` | `io.github.kongweiguang:ja-agent-spring-boot-starter:0.3.4` | Spring Boot `3.5.14` 自动装配 `AgentRuntime`、Memory/JSONL/JDBC `AgentStore`、`ModelRouteResolver`、`@JaTool` Bean 扫描、可选 `OtelExecutionTraceBridge`、Actuator `JaAgentHealthIndicator` 以及支持断线重连的 `AgentSseBridge`。 |
+| `starters/ja-agent-solon-starter` | `io.github.kongweiguang:ja-agent-solon-starter:0.3.4` | Solon `4.1.1` SPI 插件自动装配、显式 `ja.agent.*` `Props` 绑定（Memory/JSONL/JDBC、`temperature`、`http.*`、`sse.max-timeout`、三态 `autoRecovery`）、`ModelRouteResolver`、`@JaTool` Bean 扫描、可选 `OtelExecutionTraceBridge` 以及 `solon-web-sse` `AgentSseBridge`。 |
+| `ja-agent-testkit` | `io.github.kongweiguang:ja-agent-testkit:0.3.4` | `test` scope 确定性测试工具集（`ScriptedModelScenario`、`RecordingTool`、`ApprovalScenario`、`ManualClock`、`FaultInjectingStore`、`StoreContract`）。 |
 
-> 父 POM（`io.github.kongweiguang:ja-parent:0.3.3`）、独立 `ja-bom` 加上以上 **12 个库模块**（共 **14 个 Reactor 工程**）构成完整构建，业务按需引入即可。
+> 父 POM（`io.github.kongweiguang:ja-parent:0.3.4`）、独立 `ja-bom` 加上以上 **12 个库模块**（共 **14 个 Reactor 工程**）构成完整构建，业务按需引入即可。
 
 ## 安装依赖
 
@@ -124,7 +124,7 @@ flowchart TB
     <dependency>
       <groupId>io.github.kongweiguang</groupId>
       <artifactId>ja-bom</artifactId>
-      <version>0.3.3</version>
+      <version>0.3.4</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>
@@ -137,58 +137,58 @@ flowchart TB
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>ja-agent-core</artifactId>
-  <version>0.3.3</version>
+  <version>0.3.4</version>
 </dependency>
 
 <!-- 或接入 Spring Boot 3.5 Starter（自动引入 ja-ai + ja-agent-core + 自动装配） -->
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>ja-agent-spring-boot-starter</artifactId>
-  <version>0.3.3</version>
+  <version>0.3.4</version>
 </dependency>
 
 <!-- 或接入 Solon 4.1 Starter（自动引入 ja-ai + ja-agent-core + SPI 插件自动装配） -->
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>ja-agent-solon-starter</artifactId>
-  <version>0.3.3</version>
+  <version>0.3.4</version>
 </dependency>
 
 <!-- 按需引入的可选生态模块 -->
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>ja-agent-store-jdbc</artifactId>
-  <version>0.3.3</version>
+  <version>0.3.4</version>
 </dependency>
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>ja-agent-mcp</artifactId>
-  <version>0.3.3</version>
+  <version>0.3.4</version>
 </dependency>
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>ja-agent-skills</artifactId>
-  <version>0.3.3</version>
+  <version>0.3.4</version>
 </dependency>
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>ja-agent-skills-jdbc</artifactId>
-  <version>0.3.3</version>
+  <version>0.3.4</version>
 </dependency>
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>ja-agent-workspace</artifactId>
-  <version>0.3.3</version>
+  <version>0.3.4</version>
 </dependency>
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>ja-agent-sandbox-docker</artifactId>
-  <version>0.3.3</version>
+  <version>0.3.4</version>
 </dependency>
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>ja-agent-observability</artifactId>
-  <version>0.3.3</version>
+  <version>0.3.4</version>
 </dependency>
 ```
 
@@ -196,7 +196,7 @@ flowchart TB
 
 ```kotlin
 dependencies {
-    implementation(platform("io.github.kongweiguang:ja-bom:0.3.3"))
+    implementation(platform("io.github.kongweiguang:ja-bom:0.3.4"))
     implementation("io.github.kongweiguang:ja-agent-core")
     // 可选扩展模块：
     // implementation("io.github.kongweiguang:ja-agent-spring-boot-starter")
@@ -215,7 +215,7 @@ dependencies {
 
 ```groovy
 dependencies {
-    implementation platform('io.github.kongweiguang:ja-bom:0.3.3')
+    implementation platform('io.github.kongweiguang:ja-bom:0.3.4')
     implementation 'io.github.kongweiguang:ja-agent-core'
     // 可选扩展模块：
     // implementation 'io.github.kongweiguang:ja-agent-spring-boot-starter'

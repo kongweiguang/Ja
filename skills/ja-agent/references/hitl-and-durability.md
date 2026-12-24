@@ -1,6 +1,6 @@
 <!-- @author kongweiguang -->
 
-# Ja 0.3.3 HITL, Durability & Graceful Drain
+# Ja 0.3.4 HITL, Durability & Graceful Drain
 
 ## 1. Bounded, Terminal-Aware Approval Resume Loop
 

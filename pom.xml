@@ -6,7 +6,7 @@
 
     <groupId>io.github.kongweiguang</groupId>
     <artifactId>ja-parent</artifactId>
-    <version>0.3.3</version>
+    <version>0.3.4</version>
     <packaging>pom</packaging>
 
     <name>Ja Parent</name>
@@ -37,7 +37,7 @@
         <connection>scm:git:https://github.com/kongweiguang/Ja.git</connection>
         <developerConnection>scm:git:ssh://git@github.com/kongweiguang/Ja.git</developerConnection>
         <url>https://github.com/kongweiguang/Ja</url>
-        <tag>v0.3.3</tag>
+        <tag>v0.3.4</tag>
     </scm>
 
     <properties>

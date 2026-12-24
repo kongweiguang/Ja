@@ -1,16 +1,16 @@
 ---
 name: ja-agent
-description: Expert Java 21 developer skill for the Ja backend AI Agent runtime framework (`io.github.kongweiguang:ja-*`, v0.3.3). Use when building, reviewing, or debugging Java 21 agents with `Ja`, `AgentRuntime`, `AgentSession`, `AgentRun`, `@JaTool`, `ToolGuardrail`, `AgentMiddleware`, HITL suspension/resume, `OutputContract` structured output, multimodal attachments, sub-runs, JDBC/JSONL Tree Sessions, MCP, `SKILL.md` / JDBC Skills, Workspace / Docker Sandbox, Micrometer observability, `ja-agent-spring-boot-starter`, or `ja-agent-solon-starter`.
+description: Expert Java 21 developer skill for the Ja backend AI Agent runtime framework (`io.github.kongweiguang:ja-*`, v0.3.4). Use when building, reviewing, or debugging Java 21 agents with `Ja`, `AgentRuntime`, `AgentSession`, `AgentRun`, `@JaTool`, `ToolGuardrail`, `AgentMiddleware`, HITL suspension/resume, `OutputContract` structured output, multimodal attachments, sub-runs, JDBC/JSONL Tree Sessions, MCP, `SKILL.md` / JDBC Skills, Workspace / Docker Sandbox, Micrometer observability, `ja-agent-spring-boot-starter`, or `ja-agent-solon-starter`.
 license: Apache-2.0
 metadata:
   framework: Ja
   language: Java 21+
-  version: "0.3.3"
+  version: "0.3.4"
 ---
 
 <!-- @author kongweiguang -->
 
-# Ja Agent Framework Skill (v0.3.3)
+# Ja Agent Framework Skill (v0.3.4)
 
 > **Single-file edition.** For progressive-disclosure installs that load topic references on demand, use [`skills/ja-agent/`](skills/ja-agent/SKILL.md) via `npx skills add kongweiguang/Ja`. Documentation: <https://kongweiguang.github.io/ja-docs/>.
 
@@ -42,7 +42,7 @@ Use this skill whenever writing, refactoring, or reviewing code built on **Ja** 
 
 ### API Pitfall Anti-Hallucination Checklist
 
-| Wrong / Hallucinated | Correct Ja 0.3.3 API |
+| Wrong / Hallucinated | Correct Ja 0.3.4 API |
 | --- | --- |
 | `.sessionStore(store)` | **`.store(store)`** on `AgentRuntime.Builder` |
 | `session.prompt(text, operationKey)` | **`session.start(RunRequest.builder().text(text).operationKey(operationKey).build())`** |
@@ -81,7 +81,7 @@ Use this skill whenever writing, refactoring, or reviewing code built on **Ja** 
 
 ---
 
-## Maven Coordinates (v0.3.3)
+## Maven Coordinates (v0.3.4)
 
 Group ID for all modules: `io.github.kongweiguang`.
 
@@ -378,7 +378,7 @@ String childSummary = child.result().toCompletableFuture().join().summaryText();
 
 ### 7. Spring Boot 3.5 Starter (Separate Create & SSE Reconnect)
 
-Dependency: `io.github.kongweiguang:ja-agent-spring-boot-starter:0.3.3` (+ `spring-boot-starter-web` for SSE).
+Dependency: `io.github.kongweiguang:ja-agent-spring-boot-starter:0.3.4` (+ `spring-boot-starter-web` for SSE).
 
 Starter properties are protocol-first: `ja.agent.model.base-url` is an optional base, versioned base, or complete endpoint; `provider` defaults to `null` and is inferred from `api`; `name` defaults to `null` (`gpt-4.1-mini` is zero-config only for official OpenAI without `base-url`, `mock` for `api: mock`, otherwise required). Dedicated compaction summary routes use `ja.agent.compaction.summary.model-base-url` (`String`) alongside `model-provider` / `model-name` / `model-api` / `model-credential-id` / `model-anonymous`. Both starters default `ja.agent.observability.allowed-providers` to `["openai", "anthropic", "google", "mock"]`. For keyless local endpoints (Ollama/vLLM), call `.withoutCredential()` on the `ModelRef` in Java or set `ja.agent.model.anonymous: true` (`ja.agent.compaction.summary.model-anonymous: true`) in YAML.
 
@@ -456,7 +456,7 @@ public class RunController {
 
 ### 8. Solon 4.1 Starter (Separate Create & SSE Reconnect)
 
-Dependency: `io.github.kongweiguang:ja-agent-solon-starter:0.3.3` (+ optional `org.noear:solon-web-sse:4.1.1` for SSE).
+Dependency: `io.github.kongweiguang:ja-agent-solon-starter:0.3.4` (+ optional `org.noear:solon-web-sse:4.1.1` for SSE).
 
 ```java
 @Controller

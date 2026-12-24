@@ -1,6 +1,6 @@
 <!-- @author kongweiguang -->
 
-# Ja 0.3.3 Spring Boot 3.5 & Solon 4.1 Starters + Reconnectable SSE
+# Ja 0.3.4 Spring Boot 3.5 & Solon 4.1 Starters + Reconnectable SSE
 
 ## 1. Dependency, `-parameters` & Jackson 2 Baseline
 

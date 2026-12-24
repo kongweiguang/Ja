@@ -4,6 +4,28 @@ All notable changes to Ja are documented here. This project follows [Keep a Chan
 
 <!-- @author kongweiguang -->
 
+## [0.3.4] - 2026-12-24
+
+Closes the stdio MCP client lifecycle and decouples shared `AgentRuntime` infrastructure from dynamic, versioned `RunProfile` definitions with strict authorization ceilings.
+
+### Added
+
+- **Complete stdio MCP client & shared protocol layer (`ja-agent-mcp`)**: Added `StdioMcpClient` (`McpClient`, `McpResourceClient`, `McpPromptClient`) with OWNED/BORROWED transport constructors, `McpServerConfig.stdio(...)` generating safe percent-encoded opaque `stdio:<id>` URIs, `McpExtension.stdio(...)` (`ResourceOwnership.OWNED`), `McpClient.environmentFingerprint()`, `StdioMcpTransport.environmentFingerprint()` (deterministic length-prefixed SHA-256 over transport type, argv, normalized workdir, env keys + hashed values, and optional `environmentRevision`), shared composition helpers `McpProtocolOperations` / `McpExchange`, and generation-bound `StdioSession` with single-flight per-generation handshakes and restart tool-schema drift checks.
+- **Dynamic versioned `RunProfile` & strict ceilings (`ja-agent-core`)**: Added `RunProfileResolver` SPI, `InMemoryRunProfileRegistry` (atomic immutable snapshots, per-`(scope, profileId, version)` immutability, historical recovery retention, and tenant revocation tombstones), `ProfileCeiling` (AND-composed model policy, explicit tool/MCP scopes, budget, `maxTurns`, and approval constraints), three-state `AccessScope` (`ALL` / `NONE` / `ONLY`), declarative `ApprovalConstraints` with `ApprovalPolicy.tighten(ApprovalConstraints)`, pure-dynamic `AgentRuntime` mode (no static model/profile required when `profileResolver` is supplied), and scoped `AgentRuntime.validateProfile(SessionKey, String)` / `describeProfile(SessionKey, String)`.
+
+### Changed
+
+- Extended `RunProfile`, `RunProfileSnapshot`, `RunFingerprints`, and `StoreRecordCodec` (zero JDBC DDL changes; backward-compatible v2/v3 JSON decoding and fingerprint matching) with `version`, `toolScope`, `mcpServerScope`, `contextPolicy`, `approvalConstraints`, `maxTurns`, and `fingerprintVersion`.
+- `RecoveryValidator` now independently validates pinned historical profile definitions and active authorization/ceilings (failing closed when revoked or deleted) and returns non-terminal `PROFILE_RESOLVER_UNAVAILABLE` on transient retryable resolver failures.
+- `DefaultSubRunExecutor` resolves child profiles through `RunProfileResolver` with `SessionKey`, preserves real profile versions, and inherits/tightens parent `AccessScope`, `ApprovalConstraints`, `ContextPolicy`, `maxTurns`, `RunBudget`, and `ProfileCeiling`.
+- `StreamableHttpMcpClient`, `McpEndpointPolicy`, and HTTP-default `McpExtension` constructors now fail fast with clear `INVALID_ARGUMENT` diagnostics when given opaque `stdio:` URIs.
+
+### Fixed
+
+- Unified JSON-RPC envelope validation and canonical ID matching across HTTP and stdio MCP transports via `McpResponseDecoder.decodeEnvelope(...)` (preventing padded ids like `"01"` from colliding with `1`), mapping pre-execution protocol rejections (`-32700`, `-32600`, `-32601`, `-32602`) to `definitiveRejection = true` and server/internal/unknown codes (`-32603`, `-32000..-32099`) to `OUTCOME_UNKNOWN`.
+- Eliminated the generation-swap race in `StdioMcpTransport` by restricting subprocess spawning exclusively to `acquireSession()`, isolating single-flight handshake cancellation from peer waiters, keeping pagination pinned to one generation, verifying tool schema digests before post-restart `tools/call`, and dispatching `tools/list_changed` notifications asynchronously off the stdout reader thread.
+- Eliminated empty-set allowlist privilege escalation via three-state `AccessScope`, removed silent `resolveProfileOrDefault` recovery fallbacks in `AgentSession`, enforced the runtime `ApprovalArgumentProjector` redaction floor in `ToolBatchPreflight` (guardrail `AskApproval` supplies only reason), propagated per-run `effectiveApprovalPolicy` / `effectiveContextPolicy` / `effectiveMaxTurns` across `RequestPlanner`, `RunEngine` (including budget reservation), `ToolBatchPreflight`, `ToolBatchExecutor`, and durable abort, and decoupled caller-request fingerprints so `operationKey` retries survive profile hot-updates.
+
 ## [0.3.3] - 2026-12-24
 
 Unified architecture and production-hardening release across runtime lifecycle, durable storage, protocol-first model routing, authoritative event delivery, extensions, starters, and release CI.
