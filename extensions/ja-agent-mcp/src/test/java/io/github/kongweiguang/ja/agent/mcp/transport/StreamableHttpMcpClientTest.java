@@ -155,6 +155,30 @@ class StreamableHttpMcpClientTest {
         assertEquals("session-1", call.getHeader("Mcp-Session-Id"));
     }
 
+    /** Verifies the negotiated version is published before initialized and reused on later requests. */
+    @Test
+    void negotiatedProtocolVersionIsUsedAfterInitialize() throws Exception {
+        server.enqueue(json(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\"}}",
+                "negotiated-session"));
+        server.enqueue(accepted());
+        server.enqueue(json(toolsResult(2, "echo"), null));
+
+        try (StreamableHttpMcpClient client = newClient(Duration.ofSeconds(2))) {
+            client.initialize(CancellationToken.none());
+            assertEquals(1, client.listTools(CancellationToken.none()).size());
+        }
+
+        RecordedRequest initialize = takeRequest(server);
+        assertEquals("initialize", requestJson(initialize).getString("method"));
+        assertNull(initialize.getHeader("MCP-Protocol-Version"));
+        RecordedRequest initialized = takeRequest(server);
+        assertEquals("notifications/initialized", requestJson(initialized).getString("method"));
+        assertEquals("2025-06-18", initialized.getHeader("MCP-Protocol-Version"));
+        RecordedRequest list = takeRequest(server);
+        assertEquals("2025-06-18", list.getHeader("MCP-Protocol-Version"));
+    }
+
     /** Verifies the same complete flow when every request response is an SSE stream. */
     @Test
     void sseRoundTripDecodesMessageEvents() throws Exception {
@@ -817,6 +841,34 @@ class StreamableHttpMcpClientTest {
             assertNotEquals(t1FirstSession, client.sessionId(t1));
             assertEquals(2, client.cachedSessionCount());
             t1Worker.join(1_000L);
+        }
+    }
+
+    /** Verifies stdio is rejected clearly even when a custom HTTP policy is permissive. */
+    @Test
+    void stdioEndpointIsRejectedWithDefaultAndPermissivePolicies() {
+        McpServerConfig config = McpServerConfig.stdio("local");
+
+        JaException defaultPolicy = assertThrows(
+                JaException.class, () -> new StreamableHttpMcpClient(config));
+        JaException permissivePolicy = assertThrows(
+                JaException.class,
+                () -> new StreamableHttpMcpClient(
+                        config,
+                        McpCredentialResolver.empty(),
+                        ExecutionTraceBridge.noop(),
+                        ignored -> {
+                            // Deliberately permit every URI to exercise the client's own guard.
+                        },
+                        1,
+                        Duration.ofMinutes(1L)));
+
+        for (JaException error : List.of(defaultPolicy, permissivePolicy)) {
+            assertEquals(JaErrorCode.INVALID_ARGUMENT, error.errorCode());
+            assertEquals(
+                    "MCP stdio endpoint cannot be used with StreamableHttpMcpClient; "
+                            + "use McpExtension.stdio(...) or StdioMcpClient instead",
+                    error.getMessage());
         }
     }
 

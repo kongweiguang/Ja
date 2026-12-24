@@ -52,12 +52,15 @@ import io.github.kongweiguang.ja.ai.model.ToolResultMessage;
 import io.github.kongweiguang.ja.ai.spi.ProviderRegistry;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.provider.MockModelProvider;
+import io.github.kongweiguang.ja.agent.mcp.transport.StdioMcpClient;
 import io.github.kongweiguang.ja.agent.mcp.transport.StreamableHttpMcpClient;
 import io.github.kongweiguang.ja.agent.mcp.support.McpTestSupport;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
@@ -75,6 +78,7 @@ import okhttp3.mockwebserver.RecordedRequest;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Adapter unit and real 1.0 AgentRuntime integration tests.
@@ -411,6 +415,98 @@ class McpToolAdapterTest {
         assertFalse(adapter.environmentFingerprint().contains("secret-v1"));
     }
 
+    /** Verifies null client fingerprints retain the exact legacy hash and non-null values append once. */
+    @Test
+    void clientFingerprintPreservesLegacyHashAndAppendsTransportIdentity() {
+        McpServerConfig config = new McpServerConfig(
+                "payments",
+                URI.create("https://pay-a.example.com/mcp"),
+                Map.of(),
+                Duration.ofSeconds(5L),
+                true,
+                null);
+        McpToolDescriptor descriptor =
+                new McpToolDescriptor("charge", "Charge card", JsonObject.empty());
+
+        McpToolAdapter legacy = new McpToolAdapter(config, descriptor, noopClient());
+        McpToolAdapter explicitNull =
+                new McpToolAdapter(config, descriptor, fingerprintClient(null));
+        McpToolAdapter withClientIdentity =
+                new McpToolAdapter(config, descriptor, fingerprintClient("abc"));
+
+        assertEquals(
+                "5be9304ccccb6f9a8535efd96408a1737780a07f3f73bccd1a08bda116165009",
+                legacy.environmentFingerprint());
+        assertEquals(legacy.environmentFingerprint(), explicitNull.environmentFingerprint());
+        assertEquals(
+                "e3e561cc64255b3a6d056ef54f45a798377187b54409396170afe8ef84ecabed",
+                withClientIdentity.environmentFingerprint());
+    }
+
+    /** Verifies real stdio launch identity changes approval fingerprints without exposing env values. */
+    @Test
+    void stdioLaunchIdentityChangesFingerprintWithoutLeakingSecrets(@TempDir Path tempDir) {
+        String secret = "plain-text-environment-secret";
+        McpServerConfig config =
+                McpServerConfig.stdio("payments", Duration.ofSeconds(5L), true, null);
+        McpToolDescriptor descriptor =
+                new McpToolDescriptor("charge", "Charge card", JsonObject.empty());
+        List<StdioMcpClient> clients = new ArrayList<>();
+        try {
+            McpToolAdapter baseline = stdioAdapter(
+                    config,
+                    descriptor,
+                    List.of("java", "server"),
+                    Map.of("TOKEN", secret),
+                    tempDir,
+                    "revision-1",
+                    clients);
+            McpToolAdapter changedCommand = stdioAdapter(
+                    config,
+                    descriptor,
+                    List.of("java", "other-server"),
+                    Map.of("TOKEN", secret),
+                    tempDir,
+                    "revision-1",
+                    clients);
+            McpToolAdapter changedEnvironment = stdioAdapter(
+                    config,
+                    descriptor,
+                    List.of("java", "server"),
+                    Map.of("TOKEN", "different-secret"),
+                    tempDir,
+                    "revision-1",
+                    clients);
+            McpToolAdapter changedWorkdir = stdioAdapter(
+                    config,
+                    descriptor,
+                    List.of("java", "server"),
+                    Map.of("TOKEN", secret),
+                    tempDir.resolve("other"),
+                    "revision-1",
+                    clients);
+            McpToolAdapter changedRevision = stdioAdapter(
+                    config,
+                    descriptor,
+                    List.of("java", "server"),
+                    Map.of("TOKEN", secret),
+                    tempDir,
+                    "revision-2",
+                    clients);
+
+            assertNotEquals(baseline.environmentFingerprint(), changedCommand.environmentFingerprint());
+            assertNotEquals(
+                    baseline.environmentFingerprint(), changedEnvironment.environmentFingerprint());
+            assertNotEquals(baseline.environmentFingerprint(), changedWorkdir.environmentFingerprint());
+            assertNotEquals(baseline.environmentFingerprint(), changedRevision.environmentFingerprint());
+            assertFalse(baseline.environmentFingerprint().contains(secret));
+            assertFalse(baseline.environmentFingerprint().contains("different-secret"));
+            assertFalse(config.toString().contains(secret));
+        } finally {
+            clients.forEach(StdioMcpClient::close);
+        }
+    }
+
     /** Verifies post-dispatch ambiguity maps to {@link ToolOutcomeUnknownException} while explicit errors do not. */
     @Test
     void dispatchStateControlsOutcomeUnknownMapping() throws Exception {
@@ -421,9 +517,15 @@ class McpToolAdapterTest {
         server.enqueue(accepted());
         // HTTP 502 gateway failure -> MAY_HAVE_BEEN_SENT -> ToolOutcomeUnknownException
         server.enqueue(new MockResponse().setResponseCode(502).setBody("bad gateway"));
-        // Explicit JSON-RPC error -> RESPONSE_RECEIVED -> normal JaException (PROTOCOL_ERROR)
+        // Invalid params is a definitive pre-execution rejection; internal/server errors are ambiguous.
         server.enqueue(json(
-                "{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32000,\"message\":\"rejected\"}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32602,\"message\":\"invalid params\"}}",
+                null));
+        server.enqueue(json(
+                "{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32603,\"message\":\"internal\"}}",
+                null));
+        server.enqueue(json(
+                "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32000,\"message\":\"server\"}}",
                 null));
 
         McpServerConfig config = config(server, "bank", Duration.ofSeconds(2L), true);
@@ -463,6 +565,22 @@ class McpToolAdapterTest {
             assertEquals(DispatchState.RESPONSE_RECEIVED, rpcCause.dispatchState());
             assertTrue(rpcCause.definitiveRejection());
             assertEquals(JaErrorCode.PROTOCOL_ERROR, rpcCause.errorCode());
+
+            for (int code : new int[] {-32603, -32000}) {
+                ExecutionException ambiguous = assertThrows(
+                        ExecutionException.class,
+                        () -> adapter.execute(
+                                        context, JsonObject.empty(), CancellationToken.none(), ToolUpdateSink.noop())
+                                .toCompletableFuture()
+                                .get(5L, TimeUnit.SECONDS));
+                ToolOutcomeUnknownException ambiguousOutcome =
+                        assertInstanceOf(ToolOutcomeUnknownException.class, ambiguous.getCause());
+                McpTransportException ambiguousCause = assertInstanceOf(
+                        McpTransportException.class, ambiguousOutcome.getCause());
+                assertEquals(DispatchState.RESPONSE_RECEIVED, ambiguousCause.dispatchState());
+                assertFalse(ambiguousCause.definitiveRejection(), "Error code " + code);
+                assertEquals(JaErrorCode.PROTOCOL_ERROR, ambiguousCause.errorCode());
+            }
         }
 
         // Pre-send failure -> NOT_SENT -> propagates without ToolOutcomeUnknownException
@@ -776,6 +894,55 @@ class McpToolAdapterTest {
     /** Extracts a simple numeric JSON-RPC id from a mock request body. */
     private static long requestJsonId(String body) {
         return McpTestSupport.CODEC.parseObject(body).getInt("id");
+    }
+
+    /** Creates a real stdio client for metadata fingerprints without starting its subprocess. */
+    private static McpToolAdapter stdioAdapter(
+            McpServerConfig config,
+            McpToolDescriptor descriptor,
+            List<String> command,
+            Map<String, String> environment,
+            Path workingDirectory,
+            String revision,
+            List<StdioMcpClient> clients) {
+        StdioMcpClient client =
+                new StdioMcpClient(config, command, environment, workingDirectory, revision);
+        clients.add(client);
+        return new McpToolAdapter(config, descriptor, client);
+    }
+
+    /** Creates an inert client with an explicit transport fingerprint for canonical hash tests. */
+    private static McpClient fingerprintClient(String fingerprint) {
+        return new McpClient() {
+            @Override
+            public void initialize(CancellationToken cancellation) {
+            }
+
+            @Override
+            public List<McpToolDescriptor> listTools(CancellationToken cancellation) {
+                return List.of();
+            }
+
+            @Override
+            public McpCallResult callTool(
+                    String toolName, JsonObject arguments, CancellationToken cancellation) {
+                throw new AssertionError("Not used by fingerprint tests");
+            }
+
+            @Override
+            public String environmentFingerprint() {
+                return fingerprint;
+            }
+
+            @Override
+            public McpServerStatus probe(CancellationToken cancellation) {
+                throw new AssertionError("Not used by fingerprint tests");
+            }
+
+            @Override
+            public void close() {
+            }
+        };
     }
 
     /** Returns a minimal inert MCP client for metadata-only adapter tests. */

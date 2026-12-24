@@ -84,7 +84,7 @@ public final class McpToolAdapter implements AgentTool {
                 .replayPolicy(ReplayPolicy.NEVER)
                 .build();
         this.origin = ToolOrigin.mcp(config.id(), descriptor.name());
-        this.environmentFingerprint = computeEnvironmentFingerprint(config, descriptor.name());
+        this.environmentFingerprint = computeEnvironmentFingerprint(config, descriptor.name(), client);
     }
 
     /** Returns the immutable model-facing tool definition. */
@@ -219,9 +219,14 @@ public final class McpToolAdapter implements AgentTool {
         return false;
     }
 
-    /** Computes a collision-free SHA-256 digest excluding secrets and headers. */
+    /**
+     * Computes a collision-free SHA-256 digest excluding secrets and headers.
+     *
+     * <p>The original canonical form remains byte-for-byte unchanged for clients without a
+     * transport fingerprint; stdio clients append one length-prefixed non-secret identity.
+     */
     private static String computeEnvironmentFingerprint(
-            McpServerConfig config, String remoteToolName) {
+            McpServerConfig config, String remoteToolName, McpClient client) {
         String id = config.id();
         String endpoint = config.endpoint().toString();
         String requiresApproval = Boolean.toString(config.requiresApproval());
@@ -229,6 +234,10 @@ public final class McpToolAdapter implements AgentTool {
                 + endpoint.length() + ":" + endpoint + "\n"
                 + remoteToolName.length() + ":" + remoteToolName + "\n"
                 + requiresApproval.length() + ":" + requiresApproval;
+        String clientFingerprint = client.environmentFingerprint();
+        if (clientFingerprint != null) {
+            canonical += "\n" + clientFingerprint.length() + ":" + clientFingerprint;
+        }
         return sha256(canonical);
     }
 

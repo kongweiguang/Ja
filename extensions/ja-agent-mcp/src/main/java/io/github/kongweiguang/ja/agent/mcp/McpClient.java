@@ -41,6 +41,14 @@ public interface McpClient extends AutoCloseable {
     }
 
     /**
+     * Returns an optional transport-level non-secret environment fingerprint to incorporate into
+     * tool approval fingerprints, or {@code null} when endpoint/policy fields already identify it.
+     */
+    default String environmentFingerprint() {
+        return null;
+    }
+
+    /**
      * Registers an optional listener invoked when the server reports
      * {@code notifications/tools/list_changed}.
      *

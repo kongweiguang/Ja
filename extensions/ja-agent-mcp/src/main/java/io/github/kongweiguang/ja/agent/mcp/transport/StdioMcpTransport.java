@@ -10,6 +10,7 @@ import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.json.JsonString;
 import io.github.kongweiguang.ja.ai.json.JsonValue;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
+import io.github.kongweiguang.ja.ai.stream.CancellationTokenSource;
 import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import io.github.kongweiguang.ja.agent.mcp.McpRequestContext;
 import io.github.kongweiguang.ja.agent.mcp.McpServerConfig;
@@ -22,22 +23,28 @@ import java.io.InputStream;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.TreeMap;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import org.slf4j.Logger;
@@ -69,8 +76,11 @@ public final class StdioMcpTransport implements McpTransport {
     private final List<String> command;
     private final Map<String, String> environment;
     private final Path workingDirectory;
+    private final String fingerprintWorkingDirectory;
     private final Duration timeout;
+    private final String environmentRevision;
     private final JsonCodec codec;
+    private final McpResponseDecoder decoder;
     private final int maxStderrLines;
     private final int maxStderrBytes;
     private final int maxStdoutFrameBytes;
@@ -82,6 +92,8 @@ public final class StdioMcpTransport implements McpTransport {
     private final Deque<String> stderrBuffer = new ArrayDeque<>();
     private final List<Runnable> listChangedListeners = new CopyOnWriteArrayList<>();
     private final AtomicBoolean closed = new AtomicBoolean();
+    private final AtomicLong nextGenerationId = new AtomicLong(1L);
+    private final AtomicLong requestIds = new AtomicLong(1L);
 
     private int stderrBytes;
     private volatile ProcessGeneration activeGeneration;
@@ -121,6 +133,29 @@ public final class StdioMcpTransport implements McpTransport {
     }
 
     /**
+     * Creates a stdio transport with an optional environment revision for fingerprint drift detection.
+     *
+     * <p>The revision is preserved exactly, including an empty string; {@code null} is a distinct
+     * absent marker. It is hashed into the fingerprint but never included in diagnostics.
+     */
+    public StdioMcpTransport(
+            String serverId,
+            List<String> command,
+            Map<String, String> environment,
+            Path workingDirectory,
+            Duration timeout,
+            String environmentRevision) {
+        this(
+                serverId,
+                command,
+                environment,
+                workingDirectory,
+                timeout,
+                new JacksonJsonCodec(),
+                environmentRevision);
+    }
+
+    /**
      * Creates a stdio transport with explicit ports and bounded stderr retention.
      *
      * @param serverId logical MCP server identifier for diagnostics
@@ -146,6 +181,29 @@ public final class StdioMcpTransport implements McpTransport {
                 codec,
                 DEFAULT_MAX_STDERR_LINES,
                 DEFAULT_MAX_STDERR_BYTES);
+    }
+
+    /** Creates a transport with an explicit codec and environment revision. */
+    public StdioMcpTransport(
+            String serverId,
+            List<String> command,
+            Map<String, String> environment,
+            Path workingDirectory,
+            Duration timeout,
+            JsonCodec codec,
+            String environmentRevision) {
+        this(
+                serverId,
+                command,
+                environment,
+                workingDirectory,
+                timeout,
+                codec,
+                DEFAULT_MAX_STDERR_LINES,
+                DEFAULT_MAX_STDERR_BYTES,
+                DEFAULT_MAX_STDOUT_FRAME_BYTES,
+                DEFAULT_MAX_STDERR_FRAME_BYTES,
+                environmentRevision);
     }
 
     /**
@@ -207,6 +265,39 @@ public final class StdioMcpTransport implements McpTransport {
             int maxStderrBytes,
             int maxStdoutFrameBytes,
             int maxStderrFrameBytes) {
+        this(
+                serverId,
+                command,
+                environment,
+                workingDirectory,
+                timeout,
+                codec,
+                maxStderrLines,
+                maxStderrBytes,
+                maxStdoutFrameBytes,
+                maxStderrFrameBytes,
+                null);
+    }
+
+    /**
+     * Full constructor with bounded frames and an optional exact environment revision.
+     *
+     * <p>Existing constructors delegate here with a {@code null} revision. A non-null revision is
+     * intentionally not trimmed so fingerprint behavior is deterministic and callers can distinguish
+     * an explicitly empty revision from an absent one.
+     */
+    public StdioMcpTransport(
+            String serverId,
+            List<String> command,
+            Map<String, String> environment,
+            Path workingDirectory,
+            Duration timeout,
+            JsonCodec codec,
+            int maxStderrLines,
+            int maxStderrBytes,
+            int maxStdoutFrameBytes,
+            int maxStderrFrameBytes,
+            String environmentRevision) {
         Objects.requireNonNull(serverId, "serverId");
         if (serverId.isBlank()) {
             throw JaException.invalidArgument("MCP stdio serverId cannot be blank");
@@ -238,12 +329,82 @@ public final class StdioMcpTransport implements McpTransport {
         this.command = commandCopy;
         this.environment = Collections.unmodifiableMap(envCopy);
         this.workingDirectory = workingDirectory;
+        this.fingerprintWorkingDirectory = workingDirectory == null
+                ? null
+                : workingDirectory.toAbsolutePath().normalize().toString();
         this.timeout = timeout;
+        this.environmentRevision = environmentRevision;
         this.codec = Objects.requireNonNull(codec, "codec");
+        this.decoder = new McpResponseDecoder(this.codec);
         this.maxStderrLines = maxStderrLines;
         this.maxStderrBytes = maxStderrBytes;
         this.maxStdoutFrameBytes = maxStdoutFrameBytes;
         this.maxStderrFrameBytes = maxStderrFrameBytes;
+    }
+
+    /**
+     * Returns a deterministic SHA-256 fingerprint of the non-secret stdio launch identity.
+     *
+     * <p>Argument and key lengths are UTF-8 byte lengths, preventing delimiter and argv-boundary
+     * collisions. Environment values contribute only their own SHA-256 digests. PID, generation,
+     * start time, and timeout are deliberately excluded so restarts and timeout tuning do not cause
+     * false environment drift.
+     */
+    public String environmentFingerprint() {
+        StringBuilder canonical = new StringBuilder();
+        canonical.append("transport:");
+        appendLengthPrefixed(canonical, "stdio");
+        canonical.append("command-count:").append(command.size()).append('\n');
+        for (String argument : command) {
+            appendLengthPrefixed(canonical, argument);
+        }
+        if (fingerprintWorkingDirectory == null) {
+            canonical.append("workdir:null\n");
+        } else {
+            canonical.append("workdir:");
+            appendLengthPrefixed(canonical, fingerprintWorkingDirectory);
+        }
+        canonical.append("environment-count:").append(environment.size()).append('\n');
+        for (Map.Entry<String, String> entry : new TreeMap<>(environment).entrySet()) {
+            canonical.append("env-key:");
+            appendLengthPrefixed(canonical, entry.getKey());
+            canonical.append("env-value-sha256:")
+                    .append(sha256Hex(entry.getValue()))
+                    .append('\n');
+        }
+        if (environmentRevision == null) {
+            canonical.append("revision:null\n");
+        } else {
+            canonical.append("revision:");
+            appendLengthPrefixed(canonical, environmentRevision);
+        }
+        return sha256Hex(canonical.toString());
+    }
+
+    /** Appends one unambiguous UTF-8 length-prefixed fingerprint component. */
+    private static void appendLengthPrefixed(StringBuilder target, String value) {
+        int length = value.getBytes(StandardCharsets.UTF_8).length;
+        target.append(length).append(':').append(value).append('\n');
+    }
+
+    /** Hashes one fingerprint component without exposing its plaintext in the resulting identity. */
+    private static String sha256Hex(String value) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(value.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException error) {
+            throw JaException.internalError(
+                    "SHA-256 is unavailable for MCP stdio environment fingerprint", error);
+        }
+    }
+
+    /** Advances the generated-id sequence past a caller-supplied id when doing so is safe. */
+    private void reserveRequestId(long requestId) {
+        if (requestId < 0L) {
+            return;
+        }
+        long minimum = requestId == Long.MAX_VALUE ? Long.MAX_VALUE : requestId + 1L;
+        requestIds.accumulateAndGet(minimum, (current, candidate) -> Math.max(current, candidate));
     }
 
     /** Returns {@code true} when the active subprocess generation is valid and still alive. */
@@ -259,7 +420,7 @@ public final class StdioMcpTransport implements McpTransport {
         }
     }
 
-    /** Sends one JSON-RPC request over stdin and waits up to {@code timeout} for its stdout response. */
+    /** Sends one caller-supplied JSON-RPC request while retaining its original id and envelope. */
     @Override
     public JsonObject sendRequest(
             JsonObject request,
@@ -269,12 +430,35 @@ public final class StdioMcpTransport implements McpTransport {
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(cancellation, "cancellation");
         final long requestId;
-        final ProcessGeneration generation;
         try {
             ensureOpen();
             cancellation.throwIfCancelled();
             requestId = extractRequestId(request);
-            generation = ensureStarted();
+        } catch (JaException error) {
+            throw McpTransportException.notSent(error);
+        }
+        reserveRequestId(requestId);
+        StdioSession session = acquireSession(cancellation);
+        return session.sendRequest(request, requestId, cancellation);
+    }
+
+    /**
+     * Executes one request on exactly the supplied generation and validates its correlated response.
+     *
+     * <p>This helper never starts a process. Transport errors already carrying a dispatch state are
+     * propagated unchanged, which is essential for JSON-RPC response-received classification.
+     */
+    private JsonObject sendRequestOnGeneration(
+            ProcessGeneration generation,
+            JsonObject request,
+            long requestId,
+            CancellationToken cancellation) {
+        Objects.requireNonNull(request, "request");
+        Objects.requireNonNull(cancellation, "cancellation");
+        try {
+            ensureOpen();
+            cancellation.throwIfCancelled();
+            ensureGenerationActive(generation);
         } catch (JaException error) {
             throw McpTransportException.notSent(error);
         }
@@ -286,12 +470,16 @@ public final class StdioMcpTransport implements McpTransport {
             throw McpTransportException.notSent(
                     JaException.invalidArgument("Duplicate in-flight MCP stdio request id: " + requestId));
         }
-        AutoCloseable registration = cancellation.onCancel(() ->
-                future.completeExceptionally(JaException.cancelled(cancellation.reason())));
+        AutoCloseable registration = cancellation.onCancel(() -> future.completeExceptionally(
+                JaException.cancelled(
+                        cancellation.reason() == null
+                                ? "MCP stdio request was cancelled"
+                                : cancellation.reason())));
         try {
             cancellation.throwIfCancelled();
             writeLineBounded(generation, codec.toJson(request), deadlineNanos, cancellation, writeState);
-            return future.get(remainingNanos(deadlineNanos), TimeUnit.NANOSECONDS);
+            JsonObject rawResponse = future.get(remainingNanos(deadlineNanos), TimeUnit.NANOSECONDS);
+            return decoder.decodeEnvelope(rawResponse, requestId);
         } catch (TimeoutException error) {
             throw wrapByDispatch(
                     JaException.networkTimeout(
@@ -311,9 +499,7 @@ public final class StdioMcpTransport implements McpTransport {
         } catch (ExecutionException error) {
             Throwable cause = error.getCause();
             if (cause instanceof McpTransportException transportError) {
-                throw isDispatching(writeState)
-                        ? transportError
-                        : McpTransportException.notSent(transportError);
+                throw transportError;
             }
             if (cause instanceof JaException jaException) {
                 throw wrapByDispatch(jaException, isDispatching(writeState));
@@ -335,7 +521,7 @@ public final class StdioMcpTransport implements McpTransport {
         }
     }
 
-    /** Sends one JSON-RPC notification line over stdin within the configured timeout/cancellation bound. */
+    /** Sends one caller-supplied notification on the currently acquired generation only. */
     @Override
     public void sendNotification(
             JsonObject notification,
@@ -344,11 +530,21 @@ public final class StdioMcpTransport implements McpTransport {
             CancellationToken cancellation) {
         Objects.requireNonNull(notification, "notification");
         Objects.requireNonNull(cancellation, "cancellation");
-        final ProcessGeneration generation;
+        StdioSession session = acquireSession(cancellation);
+        session.sendNotification(notification, cancellation);
+    }
+
+    /** Writes a notification to a pinned generation without any subprocess restart fallback. */
+    private void sendNotificationOnGeneration(
+            ProcessGeneration generation,
+            JsonObject notification,
+            CancellationToken cancellation) {
+        Objects.requireNonNull(notification, "notification");
+        Objects.requireNonNull(cancellation, "cancellation");
         try {
             ensureOpen();
             cancellation.throwIfCancelled();
-            generation = ensureStarted();
+            ensureGenerationActive(generation);
         } catch (JaException error) {
             throw McpTransportException.notSent(error);
         }
@@ -359,6 +555,28 @@ public final class StdioMcpTransport implements McpTransport {
                 deadlineNanos,
                 cancellation,
                 new AtomicReference<>(WriteState.PENDING));
+    }
+
+    /** Returns the next transport-wide generated JSON-RPC request id. */
+    long nextRequestId() {
+        return requestIds.getAndIncrement();
+    }
+
+    /**
+     * Acquires a session pinned to one live generation; this is the sole subprocess-start entry point.
+     *
+     * <p>Returning a new lightweight session for each caller avoids sharing caller cancellation or
+     * handshake wait state while retaining the same underlying process and pending-request map.
+     */
+    StdioSession acquireSession(CancellationToken cancellation) {
+        Objects.requireNonNull(cancellation, "cancellation");
+        try {
+            ensureOpen();
+            cancellation.throwIfCancelled();
+            return new StdioSession(ensureStarted());
+        } catch (JaException error) {
+            throw McpTransportException.notSent(error);
+        }
     }
 
     /** Registers a listener invoked when stdout emits {@code notifications/tools/list_changed}. */
@@ -383,8 +601,8 @@ public final class StdioMcpTransport implements McpTransport {
             current = activeGeneration;
             activeGeneration = null;
         }
-        if (current != null && current.invalidated.compareAndSet(false, true)) {
-            terminateGeneration(
+        if (current != null) {
+            invalidateGeneration(
                     current,
                     McpTransportException.maybeSent(
                             JaException.cancelled("MCP stdio transport closed")));
@@ -392,7 +610,12 @@ public final class StdioMcpTransport implements McpTransport {
         listChangedListeners.clear();
     }
 
-    /** Launches a subprocess generation and starts virtual-thread stdout/stderr pumps as needed. */
+    /**
+     * Launches or reuses a subprocess generation for {@link #acquireSession(CancellationToken)} only.
+     *
+     * <p>Session methods deliberately cannot call this method, preventing an invalidated pinned
+     * generation from silently turning into a fresh, uninitialized process during a call.
+     */
     private ProcessGeneration ensureStarted() {
         ProcessGeneration current = activeGeneration;
         if (current != null && !current.invalidated.get() && current.process.isAlive()) {
@@ -427,7 +650,8 @@ public final class StdioMcpTransport implements McpTransport {
             }
             BufferedWriter writer = new BufferedWriter(
                     new OutputStreamWriter(launched.getOutputStream(), StandardCharsets.UTF_8));
-            ProcessGeneration generation = new ProcessGeneration(launched, writer);
+            ProcessGeneration generation = new ProcessGeneration(
+                    nextGenerationId.getAndIncrement(), launched, writer);
             activeGeneration = generation;
             generation.stderrThread = Thread.ofVirtual()
                     .name("ja-mcp-stdio-err-" + serverId)
@@ -575,7 +799,9 @@ public final class StdioMcpTransport implements McpTransport {
                 throw McpTransportException.notSent(
                         JaException.invalidArgument("MCP stdio transport is closed"));
             }
-            if (activeGeneration != generation || generation.invalidated.get()) {
+            if (activeGeneration != generation
+                    || generation.invalidated.get()
+                    || !generation.process.isAlive()) {
                 writeState.compareAndSet(WriteState.PENDING, WriteState.TIMED_OUT);
                 throw McpTransportException.notSent(
                         JaException.providerError(
@@ -678,14 +904,16 @@ public final class StdioMcpTransport implements McpTransport {
         }
         boolean hasResult = object.containsKey("result");
         boolean hasError = object.containsKey("error");
-        if (hasResult || hasError) {
-            Long id = optionalId(object.get("id"));
-            if (id != null) {
-                CompletableFuture<JsonObject> waiter = target.pendingRequests.remove(id);
-                if (waiter != null) {
-                    waiter.complete(object);
-                }
+        Long id = optionalId(object.get("id"));
+        if (id != null) {
+            CompletableFuture<JsonObject> waiter = target.pendingRequests.remove(id);
+            if (waiter != null) {
+                // Route every correlated envelope so the shared decoder can reject malformed ones.
+                waiter.complete(object);
+                return;
             }
+        }
+        if (hasResult || hasError) {
             return;
         }
         if (McpResponseDecoder.containsToolsListChanged(object)) {
@@ -752,14 +980,30 @@ public final class StdioMcpTransport implements McpTransport {
     }
 
     /**
-     * Marks a subprocess generation invalid, detaches it so the next {@link #ensureStarted()}
-     * spawns a clean process, fails its pending futures, and terminates it without holding
-     * {@code writeLock}.
+     * Invalidates one generation, wakes handshake and request waiters, and terminates its process.
+     *
+     * <p>The init lock linearizes handshake completion against invalidation. Process destruction and
+     * stream closes happen after releasing that lock and never require {@code lifecycleLock} or
+     * {@code writeLock}, so a failed handshake cannot block unrelated generations behind I/O.
      */
     private void invalidateGeneration(ProcessGeneration target, JaException failure) {
-        if (target == null || !target.invalidated.compareAndSet(false, true)) {
+        if (target == null) {
             return;
         }
+        final Throwable initFailure;
+        synchronized (target.initLock) {
+            if (!target.invalidated.compareAndSet(false, true)) {
+                return;
+            }
+            // Some bounded-write paths still hold a raw JaException; waiters need the same
+            // transport classification as the initiating caller without rewriting existing states.
+            initFailure = failure instanceof McpTransportException
+                    ? failure
+                    : McpTransportException.maybeSent(failure);
+        }
+        // Cancellation listeners and waiter callbacks must not run under the generation monitor.
+        target.initCancellation.cancel(failure.getMessage());
+        target.initFuture.completeExceptionally(initFailure);
         detachGeneration(target);
         terminateGeneration(target, failure);
     }
@@ -826,7 +1070,13 @@ public final class StdioMcpTransport implements McpTransport {
         return id;
     }
 
-    /** Parses a numeric or string-encoded integer JSON-RPC id, or returns {@code null}. */
+    /**
+     * Parses only canonical integer ids, rejecting fractional, overflowing, padded, and signed strings.
+     *
+     * <p>This routing check mirrors {@link McpResponseDecoder#idMatches(JsonValue, long)}: numeric
+     * {@code 1.0} is an exact integer, while string {@code "01"}, {@code "+1"}, and {@code "-0"}
+     * are not canonical decimal representations and can never complete request {@code 1}.
+     */
     private static Long optionalId(JsonValue value) {
         if (value == null || value instanceof JsonNull) {
             return null;
@@ -836,7 +1086,8 @@ public final class StdioMcpTransport implements McpTransport {
                 return number.value().longValueExact();
             }
             if (value instanceof JsonString string) {
-                return Long.valueOf(string.value());
+                long parsed = Long.parseLong(string.value());
+                return string.value().equals(Long.toString(parsed)) ? parsed : null;
             }
         } catch (ArithmeticException | NumberFormatException error) {
             return null;
@@ -877,6 +1128,263 @@ public final class StdioMcpTransport implements McpTransport {
                 : McpTransportException.notSent(error);
     }
 
+    /** A handshake action running against one pinned session and its transport-owned token. */
+    @FunctionalInterface
+    interface CheckedInitAction {
+        /** Runs initialization without holding either transport I/O lock. */
+        void run(StdioSession session, CancellationToken cancellation);
+    }
+
+    /**
+     * A lightweight client bound by object identity to exactly one {@link ProcessGeneration}.
+     *
+     * <p>No method on this class starts a replacement subprocess. This makes stale sessions fail
+     * definitively after invalidation instead of accidentally sending an uninitialized request to a
+     * new process. Handshake single-flight state lives on the generation, not on individual callers.
+     *
+     * @author kongweiguang
+     */
+    final class StdioSession {
+        private final ProcessGeneration generation;
+
+        /** Creates a pinned view; only {@link #acquireSession(CancellationToken)} may instantiate it. */
+        private StdioSession(ProcessGeneration generation) {
+            this.generation = Objects.requireNonNull(generation, "generation");
+        }
+
+        /** Returns the monotonic identity of the pinned subprocess generation. */
+        long generationId() {
+            return generation.id;
+        }
+
+        /** Returns whether this exact generation is still active, valid, and alive. */
+        boolean isAlive() {
+            return activeGeneration == generation
+                    && !generation.invalidated.get()
+                    && generation.process.isAlive();
+        }
+
+        /** Builds and sends a generated-id request on the pinned generation. */
+        JsonObject sendRequest(
+                String method, JsonObject params, CancellationToken cancellation) {
+            Objects.requireNonNull(method, "method");
+            Objects.requireNonNull(cancellation, "cancellation");
+            if (method.isBlank()) {
+                throw McpTransportException.notSent(
+                        JaException.invalidArgument("MCP stdio method cannot be blank"));
+            }
+            long requestId = nextRequestId();
+            JsonObject.Builder request = JsonObject.builder()
+                    .put("jsonrpc", "2.0")
+                    .put("id", requestId)
+                    .put("method", method);
+            if (params != null) {
+                request.put("params", params);
+            }
+            return sendRequestOnGeneration(generation, request.build(), requestId, cancellation);
+        }
+
+        /** Sends a caller-supplied envelope without replacing its id. */
+        JsonObject sendRequest(JsonObject request, CancellationToken cancellation) {
+            Objects.requireNonNull(request, "request");
+            Objects.requireNonNull(cancellation, "cancellation");
+            final long requestId;
+            try {
+                requestId = extractRequestId(request);
+            } catch (JaException error) {
+                throw McpTransportException.notSent(error);
+            }
+            reserveRequestId(requestId);
+            return sendRequest(request, requestId, cancellation);
+        }
+
+        /** Sends an already validated caller envelope with its retained id. */
+        private JsonObject sendRequest(
+                JsonObject request, long requestId, CancellationToken cancellation) {
+            return sendRequestOnGeneration(generation, request, requestId, cancellation);
+        }
+
+        /** Builds and sends a notification, omitting {@code params} when it is {@code null}. */
+        void sendNotification(
+                String method, JsonObject params, CancellationToken cancellation) {
+            Objects.requireNonNull(method, "method");
+            Objects.requireNonNull(cancellation, "cancellation");
+            if (method.isBlank()) {
+                throw McpTransportException.notSent(
+                        JaException.invalidArgument("MCP stdio method cannot be blank"));
+            }
+            JsonObject.Builder notification = JsonObject.builder()
+                    .put("jsonrpc", "2.0")
+                    .put("method", method);
+            if (params != null) {
+                notification.put("params", params);
+            }
+            sendNotificationOnGeneration(generation, notification.build(), cancellation);
+        }
+
+        /** Sends a caller-supplied notification without adding or replacing any fields. */
+        void sendNotification(JsonObject notification, CancellationToken cancellation) {
+            sendNotificationOnGeneration(generation, notification, cancellation);
+        }
+
+        /**
+         * Runs one handshake per generation while allowing each caller independent cancellation.
+         *
+         * <p>The initiator is a dedicated virtual thread using the generation's transport-owned
+         * token. Every caller, including the caller that won the initiation race, waits through a
+         * per-caller future; cancelling or timing out one waiter never cancels the shared future.
+         */
+        void ensureInitialized(
+                CheckedInitAction initAction, CancellationToken cancellation) {
+            Objects.requireNonNull(initAction, "initAction");
+            Objects.requireNonNull(cancellation, "cancellation");
+            try {
+                ensureOpen();
+                cancellation.throwIfCancelled();
+                ensureGenerationActive(generation);
+            } catch (JaException error) {
+                throw McpTransportException.notSent(error);
+            }
+            if (generation.initialized) {
+                return;
+            }
+            long deadlineNanos = System.nanoTime() + timeoutNanos(timeout);
+            boolean initiate;
+            synchronized (generation.initLock) {
+                try {
+                    cancellation.throwIfCancelled();
+                    ensureOpen();
+                    ensureGenerationActive(generation);
+                } catch (JaException error) {
+                    throw McpTransportException.notSent(error);
+                }
+                if (generation.initialized) {
+                    return;
+                }
+                initiate = !generation.initStarted;
+                if (initiate) {
+                    generation.initStarted = true;
+                }
+            }
+            if (initiate) {
+                try {
+                    Thread.ofVirtual()
+                            .name("ja-mcp-stdio-init-" + serverId + "-" + generation.id)
+                            .start(() -> runInitialization(initAction));
+                } catch (Throwable error) {
+                    invalidateGeneration(generation, initializationFailure(error));
+                }
+            }
+            awaitInitialization(cancellation, deadlineNanos);
+        }
+
+        /** Executes the shared action and publishes success only if this generation is still current. */
+        private void runInitialization(CheckedInitAction initAction) {
+            try {
+                generation.initCancellation.throwIfCancelled();
+                initAction.run(this, generation.initCancellation);
+                synchronized (generation.initLock) {
+                    if (!closed.get()
+                            && activeGeneration == generation
+                            && !generation.invalidated.get()
+                            && generation.process.isAlive()) {
+                        generation.initialized = true;
+                        generation.initFuture.complete(null);
+                        return;
+                    }
+                }
+                throw McpTransportException.notSent(JaException.providerError(
+                        withStderr("MCP stdio subprocess generation was invalidated during initialization"),
+                        true,
+                        null,
+                        null));
+            } catch (Throwable error) {
+                invalidateGeneration(generation, initializationFailure(error));
+            }
+        }
+
+        /** Waits with caller-local cancellation and deadline while leaving the shared handshake intact. */
+        private void awaitInitialization(
+                CancellationToken cancellation, long deadlineNanos) {
+            CompletableFuture<Void> callerWait = new CompletableFuture<>();
+            AutoCloseable registration = cancellation.onCancel(() ->
+                    callerWait.completeExceptionally(JaException.cancelled(
+                            cancellation.reason() == null
+                                    ? "MCP stdio initialization was cancelled"
+                                    : cancellation.reason())));
+            generation.initFuture.whenComplete((ignored, failure) -> {
+                if (failure == null) {
+                    callerWait.complete(null);
+                } else {
+                    callerWait.completeExceptionally(unwrapFailure(failure));
+                }
+            });
+            try {
+                cancellation.throwIfCancelled();
+                callerWait.get(remainingNanos(deadlineNanos), TimeUnit.NANOSECONDS);
+            } catch (TimeoutException error) {
+                throw McpTransportException.notSent(JaException.networkTimeout(
+                        withStderr("MCP stdio initialization wait timed out after " + timeout), error));
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                throw cancelledWait(cancellation, error);
+            } catch (CancellationException error) {
+                throw cancelledWait(cancellation, error);
+            } catch (ExecutionException error) {
+                Throwable cause = unwrapFailure(error);
+                if (cancellation.isCancelled()) {
+                    throw cancelledWait(cancellation, cause);
+                }
+                if (cause instanceof McpTransportException transportError) {
+                    throw transportError;
+                }
+                if (cause instanceof JaException jaException) {
+                    throw jaException;
+                }
+                throw McpTransportException.maybeSent(JaException.providerError(
+                        withStderr("MCP stdio initialization failed: " + safeMessage(cause)),
+                        true,
+                        null,
+                        cause));
+            } catch (JaException error) {
+                if (cancellation.isCancelled()) {
+                    throw cancelledWait(cancellation, error);
+                }
+                throw error;
+            } finally {
+                closeQuietly(registration);
+            }
+        }
+
+        /** Converts an initiator failure without clobbering an existing transport classification. */
+        private McpTransportException initializationFailure(Throwable error) {
+            Throwable cause = unwrapFailure(error);
+            if (cause instanceof McpTransportException transportError) {
+                return transportError;
+            }
+            if (cause instanceof JaException jaException) {
+                return McpTransportException.maybeSent(jaException);
+            }
+            if (cause instanceof CancellationException) {
+                return McpTransportException.maybeSent(
+                        JaException.cancelled("MCP stdio initialization was cancelled", cause));
+            }
+            return McpTransportException.maybeSent(JaException.providerError(
+                    withStderr("MCP stdio initialization failed: " + safeMessage(cause)),
+                    true,
+                    null,
+                    cause));
+        }
+
+        /** Builds the required not-sent cancellation failure for one waiter only. */
+        private static McpTransportException cancelledWait(
+                CancellationToken cancellation, Throwable cause) {
+            String reason = cancellation.reason();
+            return McpTransportException.notSent(JaException.cancelled(
+                    reason == null ? "MCP stdio initialization was cancelled" : reason, cause));
+        }
+    }
+
     /** Monotonic per-request write state preventing timed-out queued writers from dispatching. */
     private enum WriteState {
         PENDING,
@@ -886,18 +1394,39 @@ public final class StdioMcpTransport implements McpTransport {
 
     /** Isolated state owned by one subprocess generation so stale streams cannot affect restarts. */
     private static final class ProcessGeneration {
+        private final long id;
         private final Process process;
         private final BufferedWriter stdin;
         private final AtomicBoolean invalidated = new AtomicBoolean();
         private final ConcurrentHashMap<Long, CompletableFuture<JsonObject>> pendingRequests =
                 new ConcurrentHashMap<>();
+        private final Object initLock = new Object();
+        private final CompletableFuture<Void> initFuture = new CompletableFuture<>();
+        private final CancellationTokenSource initCancellation = new CancellationTokenSource();
+        private boolean initStarted;
+        private volatile boolean initialized;
         private volatile Thread stdoutThread;
         private volatile Thread stderrThread;
 
         /** Creates generation state wrapping a freshly started subprocess and its stdin writer. */
-        private ProcessGeneration(Process process, BufferedWriter stdin) {
+        private ProcessGeneration(long id, Process process, BufferedWriter stdin) {
+            this.id = id;
             this.process = process;
             this.stdin = stdin;
+        }
+    }
+
+    /** Rejects operations after close or when the pinned generation is no longer usable. */
+    private void ensureGenerationActive(ProcessGeneration generation) {
+        ensureOpen();
+        if (activeGeneration != generation
+                || generation.invalidated.get()
+                || !generation.process.isAlive()) {
+            throw McpTransportException.notSent(JaException.providerError(
+                    withStderr("MCP stdio subprocess generation was invalidated"),
+                    true,
+                    null,
+                    null));
         }
     }
 
@@ -907,6 +1436,16 @@ public final class StdioMcpTransport implements McpTransport {
             throw McpTransportException.notSent(
                     JaException.invalidArgument("MCP stdio transport is closed"));
         }
+    }
+
+    /** Unwraps asynchronous completion wrappers without hiding the original transport failure. */
+    private static Throwable unwrapFailure(Throwable error) {
+        Throwable current = error;
+        while ((current instanceof ExecutionException || current instanceof CompletionException)
+                && current.getCause() != null) {
+            current = current.getCause();
+        }
+        return current;
     }
 
     /** Produces a bounded sanitized diagnostic message from any throwable. */

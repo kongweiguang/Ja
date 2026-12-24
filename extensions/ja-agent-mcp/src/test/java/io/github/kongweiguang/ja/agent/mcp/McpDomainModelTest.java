@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.github.kongweiguang.ja.agent.mcp.transport.McpEndpointPolicy;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.trace.TraceContext;
+import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import java.util.Set;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
@@ -188,6 +189,43 @@ class McpDomainModelTest {
         String fragmentOnlyRendered = fragmentOnly.toString();
         assertTrue(fragmentOnlyRendered.contains("https://host/path#[redacted]"));
         assertFalse(fragmentOnlyRendered.contains("only-frag"));
+    }
+
+    /** Verifies stdio ids stay opaque, UTF-8 encoded, and clearly rejected by HTTP policy. */
+    @Test
+    void stdioConfigurationEncodesOpaqueIdentityAndValidatesIds() {
+        McpServerConfig config = McpServerConfig.stdio(
+                "a b/中文?#!@%:~", Duration.ofSeconds(7L), false, "local");
+
+        assertEquals("stdio", config.endpoint().getScheme());
+        assertTrue(config.endpoint().isOpaque());
+        assertEquals(
+                "stdio:a%20b%2F%E4%B8%AD%E6%96%87%3F%23%21%40%25%3A~",
+                config.endpoint().toString());
+        assertEquals(Duration.ofSeconds(7L), config.timeout());
+        assertFalse(config.requiresApproval());
+        assertEquals("local", config.toolPrefix());
+        assertTrue(config.headers().isEmpty());
+
+        McpServerConfig defaults = McpServerConfig.stdio("AZaz09-._~");
+        assertEquals("stdio:AZaz09-._~", defaults.endpoint().toString());
+        assertEquals(McpServerConfig.DEFAULT_TIMEOUT, defaults.timeout());
+        assertTrue(defaults.requiresApproval());
+        assertNull(defaults.toolPrefix());
+
+        JaException nullId = assertThrows(JaException.class, () -> McpServerConfig.stdio(null));
+        JaException blankId = assertThrows(JaException.class, () -> McpServerConfig.stdio(" "));
+        assertEquals(JaErrorCode.INVALID_ARGUMENT, nullId.errorCode());
+        assertEquals(JaErrorCode.INVALID_ARGUMENT, blankId.errorCode());
+
+        JaException rejected = assertThrows(
+                JaException.class,
+                () -> McpEndpointPolicy.allowAbsoluteHttp().validate(config.endpoint()));
+        assertEquals(JaErrorCode.INVALID_ARGUMENT, rejected.errorCode());
+        assertEquals(
+                "MCP stdio endpoint cannot be used with StreamableHttpMcpClient; "
+                        + "use McpExtension.stdio(...) or StdioMcpClient instead",
+                rejected.getMessage());
     }
 
     /** Verifies host allowlist and private-address SSRF guards reject disallowed endpoints. */
