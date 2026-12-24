@@ -697,7 +697,7 @@ public final class StreamableHttpMcpClient
                     .put("capabilities", JsonObject.empty())
                     .put("clientInfo", JsonObject.builder()
                             .put("name", "Ja Agent MCP")
-                            .put("version", "1.0.0")
+                            .put("version", "0.3.3")
                             .build())
                     .build();
             try {

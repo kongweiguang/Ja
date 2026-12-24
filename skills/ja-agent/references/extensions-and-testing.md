@@ -1,6 +1,6 @@
 <!-- @author kongweiguang -->
 
-# Ja 1.0 Extensions, `SKILL.md` Authoring & Testing
+# Ja 0.3.3 Extensions, `SKILL.md` Authoring & Testing
 
 ## 1. `SKILL.md` Authoring Spec (Lazy Loading)
 
