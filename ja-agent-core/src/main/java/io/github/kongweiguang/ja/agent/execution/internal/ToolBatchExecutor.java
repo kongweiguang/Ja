@@ -183,6 +183,33 @@ public final class ToolBatchExecutor {
                 lifecycle);
     }
 
+    /** Executes with a per-run approval policy and a simple event consumer. */
+    public BatchOutcome execute(
+            RunKey runKey,
+            List<ToolIntent> intents,
+            ToolCatalog tools,
+            ToolExecutionPolicy policy,
+            CancellationToken cancellation,
+            boolean authorized,
+            Consumer<AgentEvent> eventConsumer,
+            IntentLifecycleListener lifecycle,
+            ApprovalPolicy effectiveApprovalPolicy) {
+        Consumer<AgentEvent> events = eventConsumer == null ? event -> {
+            // Event observer omitted.
+        } : eventConsumer;
+        return execute(
+                runKey,
+                intents,
+                tools,
+                policy,
+                cancellation,
+                authorized,
+                (event, ignoredCursor) -> events.accept(event),
+                lifecycle,
+                Optional::empty,
+                effectiveApprovalPolicy);
+    }
+
     /**
      * Executes eligible frozen intents under {@code policy}, forwarding exact committed
      * {@code journalCursor} values alongside live milestone events, and returns all outcomes in
@@ -219,6 +246,30 @@ public final class ToolBatchExecutor {
                 Optional::empty);
     }
 
+    /** Executes with a per-run approval policy and journal-cursor-aware events. */
+    public BatchOutcome execute(
+            RunKey runKey,
+            List<ToolIntent> intents,
+            ToolCatalog tools,
+            ToolExecutionPolicy policy,
+            CancellationToken cancellation,
+            boolean authorized,
+            BiConsumer<AgentEvent, Long> eventConsumer,
+            IntentLifecycleListener lifecycle,
+            ApprovalPolicy effectiveApprovalPolicy) {
+        return execute(
+                runKey,
+                intents,
+                tools,
+                policy,
+                cancellation,
+                authorized,
+                eventConsumer,
+                lifecycle,
+                Optional::empty,
+                effectiveApprovalPolicy);
+    }
+
     /**
      * Executes eligible intents using the remaining run deadline to bound admission and invocation
      * waits; the legacy overload remains unbounded for standalone callers.
@@ -244,6 +295,39 @@ public final class ToolBatchExecutor {
             BiConsumer<AgentEvent, Long> eventConsumer,
             IntentLifecycleListener lifecycle,
             Supplier<Optional<Duration>> remainingDeadline) {
+        return execute(
+                runKey,
+                intents,
+                tools,
+                policy,
+                cancellation,
+                authorized,
+                eventConsumer,
+                lifecycle,
+                remainingDeadline,
+                approvalPolicy);
+    }
+
+    /**
+     * Executes a batch with the exact per-run approval policy used during preflight.
+     *
+     * <p>Keeping this policy invocation-scoped prevents one profile's revision or timeout from
+     * changing another profile's replay and fingerprint decisions on the shared executor.
+     */
+    public BatchOutcome execute(
+            RunKey runKey,
+            List<ToolIntent> intents,
+            ToolCatalog tools,
+            ToolExecutionPolicy policy,
+            CancellationToken cancellation,
+            boolean authorized,
+            BiConsumer<AgentEvent, Long> eventConsumer,
+            IntentLifecycleListener lifecycle,
+            Supplier<Optional<Duration>> remainingDeadline,
+            ApprovalPolicy effectiveApprovalPolicy) {
+        ApprovalPolicy approvalPolicy = effectiveApprovalPolicy == null
+                ? this.approvalPolicy
+                : effectiveApprovalPolicy;
         Objects.requireNonNull(runKey, "runKey");
         Objects.requireNonNull(intents, "intents");
         Objects.requireNonNull(tools, "tools");
@@ -261,7 +345,7 @@ public final class ToolBatchExecutor {
         ordered.sort(Comparator.comparingInt(ToolIntent::callIndex));
         List<Plan> plans = new ArrayList<>(ordered.size());
         for (ToolIntent intent : ordered) {
-            plans.add(buildPlan(intent, tools, policy, authorized));
+            plans.add(buildPlan(intent, tools, policy, authorized, approvalPolicy));
         }
         boolean parallel = policy.mode() == ToolExecutionMode.PARALLEL
                 && plans.stream()
@@ -328,7 +412,8 @@ public final class ToolBatchExecutor {
             ToolIntent intent,
             ToolCatalog tools,
             ToolExecutionPolicy policy,
-            boolean authorized) {
+            boolean authorized,
+            ApprovalPolicy approvalPolicy) {
         AgentTool tool = tools.find(intent.toolName()).orElse(null);
         ToolIntentState state = intent.state();
         if (state.isTerminal()) {

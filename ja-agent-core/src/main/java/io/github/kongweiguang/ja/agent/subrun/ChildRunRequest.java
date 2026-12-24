@@ -7,7 +7,8 @@ import io.github.kongweiguang.ja.ai.model.UserMessage;
 import java.util.Objects;
 
 /**
- * Caller request describing one child run's profile, task, context inheritance, and output contract.
+ * Caller request describing one child run's profile, task, context inheritance, output contract,
+ * and optional idempotency identity.
  *
  * @author kongweiguang
  * @param profileId optional pre-registered profile id; blank values normalize to null
@@ -15,6 +16,7 @@ import java.util.Objects;
  * @param backgroundSummary optional trimmed background summary; blank values normalize to null
  * @param inheritContext whether the child starts from a frozen snapshot of parent context
  * @param output optional structured output contract governing the child's terminal value
+ * @param operationKey optional caller idempotency key; null retains one-shot spawn behavior
  * @param <T> decoded terminal output type
  */
 public record ChildRunRequest<T>(
@@ -22,12 +24,24 @@ public record ChildRunRequest<T>(
         UserMessage task,
         String backgroundSummary,
         boolean inheritContext,
-        OutputContract<T> output) {
+        OutputContract<T> output,
+        String operationKey) {
     /** Requires a task and normalizes blank optional strings so empty hints never persist. */
     public ChildRunRequest {
         profileId = normalizeOptional(profileId);
         Objects.requireNonNull(task, "task");
         backgroundSummary = normalizeOptional(backgroundSummary);
+        operationKey = normalizeOptional(operationKey);
+    }
+
+    /** Retains the original five-argument constructor for one-shot child spawns. */
+    public ChildRunRequest(
+            String profileId,
+            UserMessage task,
+            String backgroundSummary,
+            boolean inheritContext,
+            OutputContract<T> output) {
+        this(profileId, task, backgroundSummary, inheritContext, output, null);
     }
 
     /** Creates an inheriting child request from plain task text. */
@@ -86,6 +100,7 @@ public record ChildRunRequest<T>(
         private String backgroundSummary;
         private boolean inheritContext = true;
         private OutputContract<T> output;
+        private String operationKey;
 
         /** Sets the optional pre-registered profile id. */
         public Builder<T> profileId(String value) {
@@ -123,9 +138,16 @@ public record ChildRunRequest<T>(
             return this;
         }
 
+        /** Sets an optional stable idempotency key for retries of this child request. */
+        public Builder<T> operationKey(String value) {
+            this.operationKey = value;
+            return this;
+        }
+
         /** Builds an immutable validated {@link ChildRunRequest}. */
         public ChildRunRequest<T> build() {
-            return new ChildRunRequest<>(profileId, task, backgroundSummary, inheritContext, output);
+            return new ChildRunRequest<>(
+                    profileId, task, backgroundSummary, inheritContext, output, operationKey);
         }
     }
 }

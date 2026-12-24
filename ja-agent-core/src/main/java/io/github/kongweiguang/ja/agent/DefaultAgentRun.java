@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.agent;
 
 import io.github.kongweiguang.ja.agent.execution.PendingQueues;
 import io.github.kongweiguang.ja.agent.execution.internal.RunEngine;
+import io.github.kongweiguang.ja.agent.profile.ResolvedRunProfile;
 
 import io.github.kongweiguang.ja.agent.context.ContextManager;
 import io.github.kongweiguang.ja.agent.context.PromptSection;
@@ -132,6 +133,7 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
     private final ContextManager contextManager;
     private final Integer maxTokens;
     private final Double temperature;
+    private volatile ResolvedRunProfile resolvedProfile;
     private final Function<QueueDrainMode, List<UserMessage>> steeringDrainer;
     private final Function<QueueDrainMode, List<UserMessage>> followUpDrainer;
     private final BiConsumer<DefaultAgentRun<?>, String> abortCallback;
@@ -628,6 +630,17 @@ final class DefaultAgentRun<T> implements AgentRun<T>, RunEngine.RunHandle {
     @Override
     public RunKey runKey() {
         return runKey;
+    }
+
+    /** Returns the pinned definition and effective policies bound to this run. */
+    @Override
+    public ResolvedRunProfile resolvedProfile() {
+        return resolvedProfile;
+    }
+
+    /** Rebinds effective authorization when a suspended run is resumed. */
+    void resolvedProfile(ResolvedRunProfile value) {
+        resolvedProfile = Objects.requireNonNull(value, "resolvedProfile");
     }
 
     /** Returns the current atomic lifecycle state snapshot. */

@@ -164,6 +164,26 @@ public final class ToolBatchPreflight {
         return prepare(runKey, profile, tools, assistant, batchId, cancellation);
     }
 
+    /** Freezes a generated-id batch using the supplied per-run approval policy. */
+    public PreparedToolBatch prepare(
+            RunKey runKey,
+            RunProfileSnapshot profile,
+            ToolCatalog tools,
+            AssistantMessage assistant,
+            CancellationToken cancellation,
+            ApprovalPolicy effectiveApprovalPolicy) {
+        String batchId = "batch-" + UUID.randomUUID();
+        return prepare(
+                runKey,
+                profile,
+                tools,
+                assistant,
+                batchId,
+                null,
+                cancellation,
+                effectiveApprovalPolicy);
+    }
+
     /**
      * Freezes one assistant tool batch under the supplied {@code batchId} without executing any
      * tool code.
@@ -184,6 +204,26 @@ public final class ToolBatchPreflight {
             String batchId,
             CancellationToken cancellation) {
         return prepare(runKey, profile, tools, assistant, batchId, null, cancellation);
+    }
+
+    /** Freezes a named batch using the supplied per-run approval policy. */
+    public PreparedToolBatch prepare(
+            RunKey runKey,
+            RunProfileSnapshot profile,
+            ToolCatalog tools,
+            AssistantMessage assistant,
+            String batchId,
+            CancellationToken cancellation,
+            ApprovalPolicy effectiveApprovalPolicy) {
+        return prepare(
+                runKey,
+                profile,
+                tools,
+                assistant,
+                batchId,
+                null,
+                cancellation,
+                effectiveApprovalPolicy);
     }
 
     /**
@@ -207,6 +247,35 @@ public final class ToolBatchPreflight {
             String batchId,
             Set<String> allowedTurnTools,
             CancellationToken cancellation) {
+        return prepare(
+                runKey,
+                profile,
+                tools,
+                assistant,
+                batchId,
+                allowedTurnTools,
+                cancellation,
+                approvalPolicy);
+    }
+
+    /**
+     * Freezes one batch with a per-run approval policy while retaining the shared evaluator.
+     *
+     * <p>The policy is an invocation argument, not mutable evaluator state, so concurrent runs
+     * cannot leak approval revisions, timeouts, or projectors into one another.
+     */
+    public PreparedToolBatch prepare(
+            RunKey runKey,
+            RunProfileSnapshot profile,
+            ToolCatalog tools,
+            AssistantMessage assistant,
+            String batchId,
+            Set<String> allowedTurnTools,
+            CancellationToken cancellation,
+            ApprovalPolicy effectiveApprovalPolicy) {
+        ApprovalPolicy approvalPolicy = effectiveApprovalPolicy == null
+                ? this.approvalPolicy
+                : effectiveApprovalPolicy;
         Objects.requireNonNull(runKey, "runKey");
         Objects.requireNonNull(profile, "profile");
         Objects.requireNonNull(tools, "tools");
@@ -232,7 +301,8 @@ public final class ToolBatchPreflight {
                     call,
                     suspensionItems.size(),
                     now,
-                    cancellation);
+                    cancellation,
+                    approvalPolicy);
             intents.add(prepared.intent());
             if (prepared.suspensionItem() != null) {
                 suspensionItems.add(prepared.suspensionItem());
@@ -248,7 +318,8 @@ public final class ToolBatchPreflight {
                         suspensionItems,
                         now,
                         null));
-        return new PreparedToolBatch(batchId, intents, suspensionBatch, approvalPolicy.policyRevision());
+        return new PreparedToolBatch(
+                batchId, intents, suspensionBatch, approvalPolicy.policyRevision());
     }
 
     /**
@@ -330,7 +401,8 @@ public final class ToolBatchPreflight {
             ToolCall call,
             int nextSuspensionOrdinal,
             Instant now,
-            CancellationToken cancellation) {
+            CancellationToken cancellation,
+            ApprovalPolicy approvalPolicy) {
         String executionKey = computeExecutionKey(runKey, batchId, callIndex, call.id());
         if (cancellation.isCancelled()) {
             return resolved(
@@ -585,7 +657,8 @@ public final class ToolBatchPreflight {
                     executionKey,
                     nextSuspensionOrdinal,
                     now,
-                    origin);
+                    origin,
+                    approvalPolicy);
         } catch (RuntimeException error) {
             return resolved(
                     runKey,
@@ -617,7 +690,8 @@ public final class ToolBatchPreflight {
             String executionKey,
             int nextSuspensionOrdinal,
             Instant now,
-            ToolOrigin origin) {
+            ToolOrigin origin,
+            ApprovalPolicy approvalPolicy) {
         boolean policyApproval = approvalPolicy.requiresApproval(tool);
         if ((policyApproval || state.askApproval != null)
                 && (state.askInput != null
@@ -731,10 +805,11 @@ public final class ToolBatchPreflight {
             String reason = state.askApproval != null
                     ? state.askApproval.reason()
                     : "Tool '" + tool.definition().name() + "' requires explicit approval";
-            JsonObject summary = state.askApproval != null
-                    && !state.askApproval.argumentSummary().fields().isEmpty()
-                    ? state.askApproval.argumentSummary()
-                    : approvalPolicy.argumentProjector().project(callContext, tool, state.arguments);
+            // Projection is a mandatory redaction floor. Guardrails may explain why approval
+            // is needed, but their raw argument summary must never replace the safe projection.
+            JsonObject summary = approvalPolicy
+                    .argumentProjector()
+                    .project(callContext, tool, state.arguments);
             ApprovalRequest approvalRequest =
                     new ApprovalRequest(call.id(), call.name(), summary, reason);
             ToolIntent intent = preparedIntent(

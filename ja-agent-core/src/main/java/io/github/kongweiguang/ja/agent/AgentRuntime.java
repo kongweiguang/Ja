@@ -18,7 +18,9 @@ import io.github.kongweiguang.ja.agent.extension.ExtensionRegistry;
 import io.github.kongweiguang.ja.agent.governance.CostPolicy;
 import io.github.kongweiguang.ja.agent.governance.ExecutionAdmissionController;
 import io.github.kongweiguang.ja.agent.governance.PendingQueuePolicy;
+import io.github.kongweiguang.ja.agent.profile.ProfileCeiling;
 import io.github.kongweiguang.ja.agent.profile.RunFingerprints;
+import io.github.kongweiguang.ja.agent.profile.RunProfileResolver;
 import io.github.kongweiguang.ja.agent.run.AgentResult;
 import io.github.kongweiguang.ja.agent.run.DrainResult;
 import io.github.kongweiguang.ja.agent.run.RuntimeState;
@@ -221,6 +223,9 @@ public final class AgentRuntime implements AutoCloseable {
     private final List<PromptSection> basePromptSections;
     private final Map<String, RunProfile> profiles;
     private final String defaultProfileId;
+    private final RunProfileResolver profileResolver;
+    private final ProfileCeiling profileCeiling;
+    private final boolean pureDynamicProfiles;
     private final ExtensionRegistry extensionRegistry;
     private final ToolCatalog baseTools;
     private final List<AgentMiddleware> middlewares;
@@ -319,6 +324,11 @@ public final class AgentRuntime implements AutoCloseable {
         model = resolution.defaultModel();
         profiles = resolution.profiles();
         defaultProfileId = resolution.defaultProfileId();
+        pureDynamicProfiles = builder.profileResolver != null;
+        profileResolver = pureDynamicProfiles
+                ? builder.profileResolver
+                : staticProfileResolver(profiles);
+        profileCeiling = builder.profileCeiling;
         credentialResolver = resolution.credentialResolver();
         transportOptions = builder.transportOptions;
         ownsProviderRegistry = builder.providerRegistry == null;
@@ -508,11 +518,12 @@ public final class AgentRuntime implements AutoCloseable {
                     (runKey, cancellation, remainingWait) ->
                             admissionController.acquireTool(runKey, cancellation, remainingWait));
             recoveryValidator = new RecoveryValidator(
-                    this::findProfile,
-                    RunFingerprints::profile,
+                    profileResolver,
+                    profileCeiling,
                     this::findOutputContract,
                     this::isModelRegistered,
-                    null,
+                    this::isToolRegistered,
+                    this::tools,
                     this::findPinnedOutputContract);
             resultResolver = new StoredRunResultResolver(store, this::findOutputContract);
             runReconciler = new RunReconciler(store, resultResolver);
@@ -549,7 +560,10 @@ public final class AgentRuntime implements AutoCloseable {
                             maxTurns,
                             steeringMode,
                             followUpMode,
-                            pendingQueuePolicy),
+                            pendingQueuePolicy,
+                            profileResolver,
+                            profileCeiling,
+                            this::tools),
                     ttftTimeout,
                     operationalMetrics);
             runDispatcher = new RunDispatcher(
@@ -639,6 +653,21 @@ public final class AgentRuntime implements AutoCloseable {
      */
     public static String profileFingerprint(RunProfile profile) {
         return RunFingerprints.profile(profile);
+    }
+
+    /** Adapts the immutable static profile map to the same resolver SPI used by dynamic mode. */
+    private static RunProfileResolver staticProfileResolver(Map<String, RunProfile> profiles) {
+        Map<String, RunProfile> snapshot = Map.copyOf(profiles);
+        return new RunProfileResolver() {
+            @Override
+            public Optional<RunProfile> resolve(SessionKey sessionKey, String profileId) {
+                Objects.requireNonNull(sessionKey, "sessionKey");
+                if (profileId == null || profileId.isBlank()) {
+                    return Optional.empty();
+                }
+                return Optional.ofNullable(snapshot.get(profileId));
+            }
+        };
     }
 
     /** Opens a new session in the default tenant and user partitions. */
@@ -952,7 +981,7 @@ public final class AgentRuntime implements AutoCloseable {
                     "Build a new AgentRuntime instance before starting runs"));
             return new ValidationReport(issues);
         }
-        if (!profiles.containsKey(defaultProfileId)) {
+        if (!pureDynamicProfiles && !profiles.containsKey(defaultProfileId)) {
             issues.add(ValidationIssue.error(
                     "DEFAULT_PROFILE_MISSING",
                     "defaultProfileId",
@@ -1097,12 +1126,21 @@ public final class AgentRuntime implements AutoCloseable {
         return defaultProfileId;
     }
 
-    /** Returns the default registered {@link RunProfile}. */
+    /**
+     * Returns the static default profile, or {@code null} in pure dynamic mode.
+     *
+     * <p>Callers with a {@link SessionKey} must use {@link #resolveProfile(SessionKey, String)}
+     * so dynamic profiles retain tenant and user scope.
+     */
     public RunProfile defaultProfile() {
         return profiles.get(defaultProfileId);
     }
 
-    /** Resolves a registered {@link RunProfile} by identifier. */
+    /**
+     * Resolves a static {@link RunProfile} by identifier without inventing a session scope.
+     *
+     * <p>Pure dynamic mode returns {@link Optional#empty()} here; use the session-scoped method.
+     */
     public Optional<RunProfile> findProfile(String profileId) {
         if (profileId == null || profileId.isBlank()) {
             return Optional.empty();
@@ -1110,7 +1148,155 @@ public final class AgentRuntime implements AutoCloseable {
         return Optional.ofNullable(profiles.get(profileId));
     }
 
-    /** Returns the default model route. */
+    /** Resolves the active profile in the supplied tenant/user/session scope. */
+    public Optional<RunProfile> resolveProfile(SessionKey sessionKey, String profileId) {
+        Objects.requireNonNull(sessionKey, "sessionKey");
+        String effectiveId = profileId == null || profileId.isBlank()
+                ? defaultProfileId
+                : profileId;
+        return profileResolver.resolve(sessionKey, effectiveId);
+    }
+
+    /** Resolves an exact historical version and fingerprint without a default-profile fallback. */
+    public Optional<RunProfile> resolveProfileForRecovery(
+            SessionKey sessionKey, String profileId, String version, String expectedFingerprint) {
+        Objects.requireNonNull(sessionKey, "sessionKey");
+        if (profileId == null || profileId.isBlank()
+                || version == null || version.isBlank()
+                || expectedFingerprint == null || expectedFingerprint.isBlank()) {
+            throw JaException.invalidArgument(
+                    "profileId, version, and expectedFingerprint are required for recovery");
+        }
+        return profileResolver.resolveForRecovery(
+                sessionKey, profileId, version, expectedFingerprint);
+    }
+
+    /** Returns the runtime-wide profile ceiling applied at admission and during live checks. */
+    public ProfileCeiling profileCeiling() {
+        return profileCeiling;
+    }
+
+    /** Returns a redacted summary for an active scoped profile, or empty when absent/revoked. */
+    public Optional<RuntimeDescription.ProfileSummary> describeProfile(
+            SessionKey sessionKey, String profileId) {
+        return resolveProfile(sessionKey, profileId).map(AgentRuntime::summarizeProfile);
+    }
+
+    /**
+     * Validates one scoped dynamic or static profile without making remote model calls.
+     *
+     * <p>Resolver outages and revocation are reported as diagnostics rather than being converted
+     * into an allow-all fallback. Model, tool, MCP-origin, provider, and contract checks all use
+     * the same runtime registries as execution.
+     */
+    public ValidationReport validateProfile(SessionKey sessionKey, String profileId) {
+        Objects.requireNonNull(sessionKey, "sessionKey");
+        String effectiveId = profileId == null || profileId.isBlank()
+                ? defaultProfileId
+                : profileId;
+        List<ValidationIssue> issues = new ArrayList<>();
+        Optional<RunProfile> resolved;
+        try {
+            resolved = resolveProfile(sessionKey, effectiveId);
+        } catch (RuntimeException error) {
+            issues.add(ValidationIssue.error(
+                    "PROFILE_RESOLVER_UNAVAILABLE",
+                    "profileId",
+                    "Profile resolver failed for '" + effectiveId + "': " + safeMessage(error),
+                    "Restore the resolver or retry after its transient failure clears"));
+            return new ValidationReport(issues);
+        }
+        if (resolved.isEmpty()) {
+            issues.add(ValidationIssue.error(
+                    "PROFILE_MISSING",
+                    "profileId",
+                    "Run profile '" + effectiveId + "' is absent or revoked",
+                    "Register or activate the profile in the supplied session scope"));
+            return new ValidationReport(issues);
+        }
+
+        RunProfile profile = resolved.get();
+        String prefix = "profiles." + profile.id();
+        for (int index = 0; index < profile.candidateModels().size(); index++) {
+            ModelRef candidate = profile.candidateModels().get(index);
+            String field = prefix + ".candidateModels[" + index + "]";
+            if (!profileCeiling.permitsModel(candidate)) {
+                issues.add(ValidationIssue.error(
+                        "MODEL_NOT_ALLOWED",
+                        field,
+                        "Model '" + candidate.model() + "' is outside the runtime profile ceiling",
+                        "Remove the model or widen the explicitly authorized ceiling"));
+            }
+            if (index == 0 || !candidate.equals(profile.defaultModel())) {
+                validateModel(candidate, field, issues);
+            }
+        }
+        if (!profile.toolScope().isSubsetOf(profileCeiling.toolScope())) {
+            issues.add(ValidationIssue.error(
+                    "TOOL_NOT_ALLOWED",
+                    prefix + ".toolScope",
+                    "Profile tool scope exceeds the runtime ceiling",
+                    "Narrow the profile tool scope or update the ceiling explicitly"));
+        }
+        if (!profile.mcpServerScope().isSubsetOf(profileCeiling.mcpServerScope())) {
+            issues.add(ValidationIssue.error(
+                    "MCP_SERVER_NOT_ALLOWED",
+                    prefix + ".mcpServerScope",
+                    "Profile MCP server scope exceeds the runtime ceiling",
+                    "Narrow the profile MCP scope or update the ceiling explicitly"));
+        }
+        if (profile.defaultOutputContractId() != null
+                && !outputContracts.containsKey(profile.defaultOutputContractId())) {
+            issues.add(ValidationIssue.error(
+                    "OUTPUT_CONTRACT_NOT_FOUND",
+                    prefix + ".defaultOutputContractId",
+                    "Output contract '" + profile.defaultOutputContractId()
+                            + "' is not registered",
+                    "Register the contract via outputContract(...) or clear the default"));
+        }
+
+        try {
+            ToolCatalog catalog = tools();
+            Set<String> available = new HashSet<>();
+            for (AgentTool tool : catalog.tools()) {
+                String name = tool.definition().name();
+                available.add(name);
+                if (profile.isToolAllowed(name) && !profile.permits(tool)) {
+                    issues.add(ValidationIssue.error(
+                            "TOOL_NOT_ALLOWED",
+                            prefix + ".toolScope",
+                            "Tool '" + name + "' has an origin denied by the profile MCP scope",
+                            "Authorize the originating MCP server or remove the tool"));
+                }
+                if (profileCeiling.toolScope().permits(name)
+                        && !profileCeiling.permits(name, tool.origin())) {
+                    issues.add(ValidationIssue.error(
+                            "MCP_SERVER_NOT_ALLOWED",
+                            prefix + ".mcpServerScope",
+                            "Tool '" + name + "' has an origin denied by the runtime ceiling",
+                            "Authorize the originating MCP server in the ceiling"));
+                }
+            }
+            for (String toolName : profile.allowedTools()) {
+                if (!available.contains(toolName)) {
+                    issues.add(ValidationIssue.error(
+                            "TOOL_NOT_ALLOWED",
+                            prefix + ".allowedTools",
+                            "Allowed tool '" + toolName + "' is not registered",
+                            "Register the tool or remove it from the profile scope"));
+                }
+            }
+        } catch (RuntimeException error) {
+            issues.add(ValidationIssue.error(
+                    "TOOL_CATALOG_INVALID",
+                    "tools",
+                    safeMessage(error),
+                    "Resolve duplicate or reserved tool names across runtime catalogs"));
+        }
+        return new ValidationReport(issues);
+    }
+
+    /** Returns the default model route, or {@code null} when pure dynamic mode omits one. */
     public ModelRef model() {
         return model;
     }
@@ -1648,8 +1834,28 @@ public final class AgentRuntime implements AutoCloseable {
     private DefaultSubRunExecutor.SubRunRuntimeAdapter createSubRunAdapter() {
         return new DefaultSubRunExecutor.SubRunRuntimeAdapter() {
             @Override
+            public Optional<RunProfile> resolveProfile(SessionKey sessionKey, String profileId) {
+                return AgentRuntime.this.resolveProfile(sessionKey, profileId);
+            }
+
+            @Override
             public Optional<RunProfile> resolveProfile(String profileId) {
                 return findProfile(profileId);
+            }
+
+            @Override
+            public ProfileCeiling profileCeiling() {
+                return AgentRuntime.this.profileCeiling;
+            }
+
+            @Override
+            public Optional<RunProfile> resolveProfileForRecovery(
+                    SessionKey sessionKey,
+                    String profileId,
+                    String version,
+                    String expectedFingerprint) {
+                return AgentRuntime.this.resolveProfileForRecovery(
+                        sessionKey, profileId, version, expectedFingerprint);
             }
 
             @Override
@@ -1690,6 +1896,20 @@ public final class AgentRuntime implements AutoCloseable {
                 try {
                     return childSession.startChildRun(
                             admission, taskMessage, effectiveProfile, output, childCancellation);
+                } finally {
+                    childSession.unpinForAdmission();
+                }
+            }
+
+            @Override
+            public <T> CompletionStage<ChildRunResult<T>> resumeChildSessionRun(
+                    RunKey childRun,
+                    OutputContract<T> output,
+                    CancellationTokenSource childCancellation) {
+                AgentSession childSession =
+                        openPinnedSessionForAdmittedChild(childRun.sessionKey());
+                try {
+                    return childSession.resumeChildRun(childRun, output, childCancellation);
                 } finally {
                     childSession.unpinForAdmission();
                 }
@@ -3157,8 +3377,11 @@ public final class AgentRuntime implements AutoCloseable {
                 tokenEstimator,
                 providerRegistry,
                 attachmentPolicy,
-                this::findProfile,
+                profileResolver,
                 defaultProfile(),
+                defaultProfileId,
+                profileCeiling,
+                maxTurns,
                 this::findOutputContract,
                 this::tools,
                 approvalPolicy,
@@ -3243,6 +3466,30 @@ public final class AgentRuntime implements AutoCloseable {
             providerRegistry.resolve(modelRef);
             return true;
         } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    /** Creates the same redacted profile summary for static and session-scoped diagnostics. */
+    private static RuntimeDescription.ProfileSummary summarizeProfile(RunProfile profile) {
+        return new RuntimeDescription.ProfileSummary(
+                profile.id(),
+                profile.displayName(),
+                profile.defaultModel().provider(),
+                profile.defaultModel().model(),
+                profile.candidateModels().stream()
+                        .map(ref -> ref.provider() + ":" + ref.model())
+                        .toList(),
+                profile.allowedTools(),
+                profile.mcpServerIds(),
+                profile.defaultOutputContractId() != null);
+    }
+
+    /** Returns whether the live merged catalog still contains the named tool. */
+    private boolean isToolRegistered(String toolName) {
+        try {
+            return tools().find(toolName).isPresent();
+        } catch (RuntimeException error) {
             return false;
         }
     }
@@ -3339,6 +3586,9 @@ public final class AgentRuntime implements AutoCloseable {
 
     /** Records a redacted capability summary for one model route. */
     private static void recordModelCapabilities(Map<String, String> target, ModelRef modelRef) {
+        if (modelRef == null) {
+            return;
+        }
         String key = formatModelRef(modelRef);
         if (target.containsKey(key)) {
             return;
@@ -3559,6 +3809,8 @@ public final class AgentRuntime implements AutoCloseable {
         private final List<PromptSection> promptSections = new ArrayList<>();
         private final Map<String, RunProfile> profiles = new LinkedHashMap<>();
         private String defaultProfileId;
+        private RunProfileResolver profileResolver;
+        private ProfileCeiling profileCeiling = ProfileCeiling.unrestricted();
         private final ToolCatalog tools = new ToolCatalog();
         private final List<AgentMiddleware> middlewares = new ArrayList<>();
         private final List<ToolGuardrail> guardrails = new ArrayList<>();
@@ -3652,6 +3904,26 @@ public final class AgentRuntime implements AutoCloseable {
                 throw JaException.invalidArgument("Duplicate profile id: " + value.id());
             }
             profiles.put(value.id(), value);
+            return this;
+        }
+
+        /**
+         * Sets the session-scoped dynamic profile resolver.
+         *
+         * <p>Dynamic resolution and static {@link #profile(RunProfile)} registrations are
+         * mutually exclusive and are rejected together at {@link #build()} time. This prevents a
+         * revoked dynamic profile from silently falling back to a static definition. A separate
+         * {@link #model(ModelRef)} remains allowed for compaction summary defaults and other
+         * runtime-level model uses; it does not create a static run profile in dynamic mode.
+         */
+        public Builder profileResolver(RunProfileResolver value) {
+            profileResolver = Objects.requireNonNull(value, "profileResolver");
+            return this;
+        }
+
+        /** Sets the runtime-wide upper bound applied to every static or dynamic run profile. */
+        public Builder profileCeiling(ProfileCeiling value) {
+            profileCeiling = Objects.requireNonNull(value, "profileCeiling");
             return this;
         }
 
@@ -4085,14 +4357,26 @@ public final class AgentRuntime implements AutoCloseable {
             return new AgentRuntime(this, resolution);
         }
 
-        /** Resolves explicit profiles, settings-derived model, and the auto-created default profile. */
+        /**
+         * Resolves static profiles or selects pure dynamic mode without synthesizing a profile.
+         *
+         * <p>Static and dynamic ownership are mutually exclusive. Dynamic mode may retain an
+         * independent model for compaction, but it never requires one and never creates a static
+         * fallback which could resurrect a revoked dynamic profile.
+         */
         private ProfileResolution resolveProfiles() {
+            boolean dynamic = profileResolver != null;
+            if (dynamic && !profiles.isEmpty()) {
+                throw JaException.invalidArgument(
+                        "Static profile(...) registrations cannot be combined with profileResolver(...); "
+                                + "choose one profile owner so revocation cannot fall back to static profiles");
+            }
             ModelRef resolvedModel = model;
             CredentialResolver resolvedCredentials = credentialResolver;
             Map<String, RunProfile> resolvedProfiles = new LinkedHashMap<>(profiles);
             if (resolvedModel == null
                     && settings != null
-                    && (settings.model() != null || resolvedProfiles.isEmpty())) {
+                    && (settings.model() != null || (!dynamic && resolvedProfiles.isEmpty()))) {
                 ModelRouteResolver.PrimaryRouteSpec routeSpec = primaryRouteSpec(settings);
                 resolvedModel = ModelRouteResolver.resolvePrimary(routeSpec);
                 if (!customCredentialResolver && settings.apiKey() != null) {
@@ -4104,6 +4388,14 @@ public final class AgentRuntime implements AutoCloseable {
                             : fallback.resolve(id);
                 }
             }
+            if (dynamic) {
+                String resolvedDefaultId = defaultProfileId == null
+                        ? DEFAULT_PROFILE_ID
+                        : defaultProfileId;
+                return new ProfileResolution(
+                        Map.of(), resolvedDefaultId, resolvedModel, resolvedCredentials);
+            }
+
             String resolvedDefaultId = defaultProfileId;
             if (resolvedDefaultId != null) {
                 RunProfile selected = resolvedProfiles.get(resolvedDefaultId);

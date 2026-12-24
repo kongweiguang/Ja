@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.store.codec;
 
+import io.github.kongweiguang.ja.agent.context.ContextBudget;
+import io.github.kongweiguang.ja.agent.context.ContextPolicy;
 import io.github.kongweiguang.ja.agent.execution.ExecutionPhase;
 import io.github.kongweiguang.ja.agent.execution.OutputProgress;
 import io.github.kongweiguang.ja.agent.output.OutputStrategyMode;
@@ -16,6 +18,7 @@ import io.github.kongweiguang.ja.agent.execution.intent.OutcomeDisposition;
 import io.github.kongweiguang.ja.agent.execution.intent.OutcomeResolutionRequest;
 import io.github.kongweiguang.ja.agent.execution.intent.ToolIntent;
 import io.github.kongweiguang.ja.agent.execution.intent.ToolIntentState;
+import io.github.kongweiguang.ja.agent.profile.AccessScope;
 import io.github.kongweiguang.ja.agent.profile.RunProfileSnapshot;
 import io.github.kongweiguang.ja.agent.run.ExecutionFence;
 import io.github.kongweiguang.ja.agent.run.RunKey;
@@ -33,6 +36,7 @@ import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.subrun.SubRunPolicy;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalAnswer;
+import io.github.kongweiguang.ja.agent.suspension.ApprovalConstraints;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalRequest;
 import io.github.kongweiguang.ja.agent.suspension.ChildOutcomeSummary;
 import io.github.kongweiguang.ja.agent.suspension.ChildWaitRequest;
@@ -51,6 +55,7 @@ import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
+import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.json.JsonArray;
 import io.github.kongweiguang.ja.ai.json.JsonBoolean;
@@ -86,6 +91,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 
 /**
  * Lossless JSON codecs for every Ja 1.0 durable store record.
@@ -590,6 +597,144 @@ public final class StoreRecordCodec {
         }
     }
 
+    /** Encodes an explicit access scope without collapsing ALL, NONE, and ONLY. */
+    public static JsonObject accessScopeToJson(AccessScope scope) {
+        Objects.requireNonNull(scope, "scope");
+        return JsonObject.builder()
+                .put("mode", scope.mode().name())
+                .put("allowedIds", stringArray(new TreeSet<>(scope.allowedIds())))
+                .build();
+    }
+
+    /**
+     * Decodes an access scope strictly, rejecting mode/set combinations that could change meaning.
+     * In particular, an empty ONLY list is malformed on the wire rather than silently becoming ALL.
+     */
+    public static AccessScope accessScopeFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "accessScope");
+        try {
+            AccessScope.Mode mode = parseEnum(
+                    AccessScope.Mode.class, requiredString(object, "mode"), "access scope mode");
+            Set<String> allowedIds = stringSetFromJson(
+                    requireArray(object.get("allowedIds"), "allowedIds"));
+            if (mode == AccessScope.Mode.ONLY && allowedIds.isEmpty()) {
+                throw JaException.protocolError("ONLY access scope requires at least one allowedId");
+            }
+            if (mode != AccessScope.Mode.ONLY && !allowedIds.isEmpty()) {
+                throw JaException.protocolError("ALL/NONE access scope must have empty allowedIds");
+            }
+            return switch (mode) {
+                case ALL -> AccessScope.all();
+                case NONE -> AccessScope.none();
+                case ONLY -> AccessScope.only(allowedIds);
+            };
+        } catch (RuntimeException error) {
+            throw protocolFailure("Invalid access scope", error);
+        }
+    }
+
+    /** Encodes approval constraints with ISO-8601 durations and deterministic collection order. */
+    public static JsonObject approvalConstraintsToJson(ApprovalConstraints constraints) {
+        Objects.requireNonNull(constraints, "constraints");
+        JsonObject.Builder toolTimeouts = JsonObject.builder();
+        for (Map.Entry<String, Duration> entry :
+                new TreeMap<>(constraints.toolTimeouts()).entrySet()) {
+            toolTimeouts.put(entry.getKey(), entry.getValue().toString());
+        }
+        return JsonObject.builder()
+                .put("timeout", nullableDuration(constraints.timeout()))
+                .put("toolTimeouts", toolTimeouts.build())
+                .put("requiredTools", stringArray(new TreeSet<>(constraints.requiredTools())))
+                .put("revision", nullable(constraints.revision()))
+                .build();
+    }
+
+    /** Decodes approval constraints and translates domain validation failures to protocol errors. */
+    public static ApprovalConstraints approvalConstraintsFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "approvalConstraints");
+        try {
+            Map<String, Duration> toolTimeouts = new LinkedHashMap<>();
+            requireObject(object.get("toolTimeouts"), "toolTimeouts")
+                    .fields()
+                    .forEach((toolName, timeout) -> toolTimeouts.put(
+                            toolName,
+                            Duration.parse(requiredStringValue(timeout, "toolTimeouts value"))));
+            Set<String> requiredTools = stringSetFromJson(
+                    requireArray(object.get("requiredTools"), "requiredTools"));
+            return new ApprovalConstraints(
+                    nullableDuration(object, "timeout"),
+                    toolTimeouts,
+                    requiredTools,
+                    nullableString(object, "revision"));
+        } catch (RuntimeException error) {
+            throw protocolFailure("Invalid approval constraints", error);
+        }
+    }
+
+    /** Encodes all context-window budget fields used by compaction and retention decisions. */
+    public static JsonObject contextBudgetToJson(ContextBudget budget) {
+        Objects.requireNonNull(budget, "budget");
+        return JsonObject.builder()
+                .put("contextWindowTokens", budget.contextWindowTokens())
+                .put("outputReserveTokens", budget.outputReserveTokens())
+                .put("autoCompactThreshold", budget.autoCompactThreshold())
+                .put("keepRecentTurns", budget.keepRecentTurns())
+                .build();
+    }
+
+    /** Decodes a context budget with exact integer and finite numeric type checking. */
+    public static ContextBudget contextBudgetFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "contextBudget");
+        try {
+            return new ContextBudget(
+                    requiredInt(object, "contextWindowTokens"),
+                    requiredInt(object, "outputReserveTokens"),
+                    requiredDouble(object, "autoCompactThreshold"),
+                    requiredInt(object, "keepRecentTurns"));
+        } catch (RuntimeException error) {
+            throw protocolFailure("Invalid context budget", error);
+        }
+    }
+
+    /** Encodes all eleven context-policy components, including the nested budget. */
+    public static JsonObject contextPolicyToJson(ContextPolicy policy) {
+        Objects.requireNonNull(policy, "policy");
+        return JsonObject.builder()
+                .put("budget", contextBudgetToJson(policy.budget()))
+                .put("autoEnabled", policy.autoEnabled())
+                .put("safetyMarginTokens", policy.safetyMarginTokens())
+                .put("keepRecentTokens", policy.keepRecentTokens())
+                .put("targetUtilization", policy.targetUtilization())
+                .put("protectedToolTokens", policy.protectedToolTokens())
+                .put("maxSummaryTokens", policy.maxSummaryTokens())
+                .put("maxSummaryCalls", policy.maxSummaryCalls())
+                .put("observationPruningEnabled", policy.observationPruningEnabled())
+                .put("overflowRecoveryEnabled", policy.overflowRecoveryEnabled())
+                .put("maxOverflowRecoveryAttempts", policy.maxOverflowRecoveryAttempts())
+                .build();
+    }
+
+    /** Decodes every context-policy field strictly so persisted compaction behavior cannot drift. */
+    public static ContextPolicy contextPolicyFromJson(JsonValue value) {
+        JsonObject object = requireObject(value, "contextPolicy");
+        try {
+            return new ContextPolicy(
+                    contextBudgetFromJson(object.get("budget")),
+                    requiredBoolean(object, "autoEnabled"),
+                    requiredInt(object, "safetyMarginTokens"),
+                    requiredInt(object, "keepRecentTokens"),
+                    requiredDouble(object, "targetUtilization"),
+                    requiredInt(object, "protectedToolTokens"),
+                    requiredInt(object, "maxSummaryTokens"),
+                    requiredInt(object, "maxSummaryCalls"),
+                    requiredBoolean(object, "observationPruningEnabled"),
+                    requiredBoolean(object, "overflowRecoveryEnabled"),
+                    requiredInt(object, "maxOverflowRecoveryAttempts"));
+        } catch (RuntimeException error) {
+            throw protocolFailure("Invalid context policy", error);
+        }
+    }
+
     /** Encodes a frozen run profile snapshot captured at admission. */
     public static JsonObject runProfileSnapshotToJson(RunProfileSnapshot profile) {
         Objects.requireNonNull(profile, "profile");
@@ -615,16 +760,57 @@ public final class StoreRecordCodec {
                 .put("outputContractId", nullable(profile.outputContractId()))
                 .put("maxTokens", nullableInt(profile.maxTokens()))
                 .put("temperature", nullableDouble(profile.temperature()))
+                .put("toolScope", accessScopeToJson(profile.toolScope()))
+                .put("mcpServerScope", accessScopeToJson(profile.mcpServerScope()))
+                .put("contextPolicy", profile.contextPolicy() == null
+                        ? JsonNull.INSTANCE
+                        : contextPolicyToJson(profile.contextPolicy()))
+                .put("approvalConstraints", approvalConstraintsToJson(profile.approvalConstraints()))
+                .put("maxTurns", nullableInt(profile.maxTurns()))
+                .put("fingerprintVersion", profile.fingerprintVersion())
                 .build();
     }
 
-    /** Decodes and validates a frozen run profile snapshot, tolerating absent sampling overrides. */
+    /**
+     * Decodes current and legacy snapshots, defaulting only absent fields and strictly checking
+     * present ones so malformed data cannot silently broaden tool or MCP permissions.
+     */
     public static RunProfileSnapshot runProfileSnapshotFromJson(JsonValue value) {
         JsonObject object = requireObject(value, "runProfileSnapshot");
         try {
             List<ModelRef> candidates = new ArrayList<>();
             for (JsonValue item : requireArray(object.get("candidateModels"), "candidateModels").values()) {
                 candidates.add(modelRefFromJson(item));
+            }
+            Set<String> allowedTools = stringSetFromJson(
+                    requireArray(object.get("allowedTools"), "allowedTools"));
+            Set<String> mcpServerIds = stringSetFromJson(
+                    requireArray(object.get("mcpServerIds"), "mcpServerIds"));
+            JsonValue toolScopeValue = object.get("toolScope");
+            AccessScope toolScope = isAbsent(toolScopeValue)
+                    ? AccessScope.fromLegacyAllowlist(allowedTools)
+                    : accessScopeFromJson(toolScopeValue);
+            JsonValue mcpScopeValue = object.get("mcpServerScope");
+            AccessScope mcpServerScope = isAbsent(mcpScopeValue)
+                    ? AccessScope.fromLegacyAllowlist(mcpServerIds)
+                    : accessScopeFromJson(mcpScopeValue);
+            JsonValue contextValue = object.get("contextPolicy");
+            ContextPolicy contextPolicy = isAbsent(contextValue)
+                    ? null
+                    : contextPolicyFromJson(contextValue);
+            JsonValue approvalValue = object.get("approvalConstraints");
+            ApprovalConstraints approvalConstraints = isAbsent(approvalValue)
+                    ? ApprovalConstraints.none()
+                    : approvalConstraintsFromJson(approvalValue);
+            Integer maxTurns = nullableInt(object, "maxTurns");
+            if (maxTurns != null && maxTurns <= 0) {
+                throw JaException.protocolError("maxTurns must be positive");
+            }
+            String fingerprintVersion = nullableString(object, "fingerprintVersion");
+            if (fingerprintVersion == null) {
+                fingerprintVersion = "v2";
+            } else if (fingerprintVersion.isBlank()) {
+                throw JaException.protocolError("fingerprintVersion cannot be blank");
             }
             return new RunProfileSnapshot(
                     requiredString(object, "profileId"),
@@ -633,8 +819,8 @@ public final class StoreRecordCodec {
                     sessionKeyFromJson(object.get("sessionKey")),
                     modelRefFromJson(object.get("defaultModel")),
                     candidates,
-                    stringSetFromJson(requireArray(object.get("allowedTools"), "allowedTools")),
-                    stringSetFromJson(requireArray(object.get("mcpServerIds"), "mcpServerIds")),
+                    allowedTools,
+                    mcpServerIds,
                     runBudgetFromJson(object.get("budget")),
                     toolExecutionPolicyFromJson(object.get("toolExecutionPolicy")),
                     loopGuardPolicyFromJson(object.get("loopGuardPolicy")),
@@ -643,11 +829,15 @@ public final class StoreRecordCodec {
                     subRunPolicyFromJson(object.get("subRunPolicy")),
                     nullableString(object, "outputContractId"),
                     nullableInt(object, "maxTokens"),
-                    nullableDouble(object, "temperature"));
-        } catch (JaException error) {
-            throw error;
+                    nullableDouble(object, "temperature"),
+                    toolScope,
+                    mcpServerScope,
+                    contextPolicy,
+                    approvalConstraints,
+                    maxTurns,
+                    fingerprintVersion);
         } catch (RuntimeException error) {
-            throw JaException.protocolError("Invalid run profile snapshot", error);
+            throw protocolFailure("Invalid run profile snapshot", error);
         }
     }
 
@@ -1678,6 +1868,19 @@ public final class StoreRecordCodec {
         return isAbsent(value) ? null : requiredInt(object, name);
     }
 
+    /** Reads a required finite double field for context policy thresholds and utilization. */
+    private static double requiredDouble(JsonObject object, String name) {
+        JsonValue value = object.get(name);
+        if (!(value instanceof JsonNumber number)) {
+            throw JaException.protocolError("Expected numeric field: " + name);
+        }
+        double parsed = number.value().doubleValue();
+        if (!Double.isFinite(parsed)) {
+            throw JaException.protocolError("Numeric field must be finite: " + name);
+        }
+        return parsed;
+    }
+
     /** Reads a nullable finite double field rejecting unexpected JSON types or non-finite values. */
     private static Double nullableDouble(JsonObject object, String name) {
         JsonValue value = object.get(name);
@@ -1701,6 +1904,15 @@ public final class StoreRecordCodec {
             throw JaException.protocolError("Expected boolean field: " + name);
         }
         return bool.value();
+    }
+
+    /** Preserves protocol errors and translates domain validation failures at the persistence boundary. */
+    private static JaException protocolFailure(String message, RuntimeException error) {
+        if (error instanceof JaException jaException
+                && jaException.errorCode() == JaErrorCode.PROTOCOL_ERROR) {
+            return jaException;
+        }
+        return JaException.protocolError(message, error);
     }
 
     /** Reads a required object field. */

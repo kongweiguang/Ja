@@ -11,6 +11,8 @@ import io.github.kongweiguang.ja.agent.execution.TurnSnapshot;
 import io.github.kongweiguang.ja.agent.governance.RunAccounting;
 import io.github.kongweiguang.ja.agent.governance.RunBudget;
 import io.github.kongweiguang.ja.agent.output.OutputContract;
+import io.github.kongweiguang.ja.agent.profile.AccessScope;
+import io.github.kongweiguang.ja.agent.profile.ProfileCeiling;
 import io.github.kongweiguang.ja.agent.profile.RunFingerprints;
 import io.github.kongweiguang.ja.agent.profile.RunProfile;
 import io.github.kongweiguang.ja.agent.profile.RunProfileSnapshot;
@@ -23,6 +25,7 @@ import io.github.kongweiguang.ja.agent.session.attachment.AttachmentResolver;
 import io.github.kongweiguang.ja.agent.store.CancelRequest;
 import io.github.kongweiguang.ja.agent.store.CancelResult;
 import io.github.kongweiguang.ja.agent.store.command.ChildRunAdmission;
+import io.github.kongweiguang.ja.agent.store.command.CommitResult;
 import io.github.kongweiguang.ja.agent.context.CompactionPayload;
 import io.github.kongweiguang.ja.agent.session.EntryType;
 import io.github.kongweiguang.ja.agent.store.JournalEventDraft;
@@ -31,6 +34,7 @@ import io.github.kongweiguang.ja.agent.store.RunExecutionStore;
 import io.github.kongweiguang.ja.agent.session.SessionBusyException;
 import io.github.kongweiguang.ja.agent.session.SessionConflictException;
 import io.github.kongweiguang.ja.agent.session.SessionEntry;
+import io.github.kongweiguang.ja.agent.session.OperationKeys;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.session.SessionNotFoundException;
 import io.github.kongweiguang.ja.agent.session.SessionReadView;
@@ -40,6 +44,7 @@ import io.github.kongweiguang.ja.agent.session.attachment.StoredAttachment;
 import io.github.kongweiguang.ja.agent.store.StoredOperation;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.store.transition.RunTransitionRules;
+import io.github.kongweiguang.ja.agent.suspension.ApprovalConstraints;
 import io.github.kongweiguang.ja.agent.suspension.ChildOutcomeSummary;
 import io.github.kongweiguang.ja.agent.suspension.ChildWaitRequest;
 import io.github.kongweiguang.ja.agent.suspension.ChildWaitResult;
@@ -148,12 +153,41 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
      */
     public interface SubRunRuntimeAdapter {
         /**
-         * Resolves a pre-registered child profile by identifier.
+         * Resolves a child profile in the parent's tenant/user/session scope.
          *
+         * <p>The scoped overload is authoritative for dynamic registries. The legacy id-only
+         * overload remains as a compatibility adapter for existing embedders.
+         *
+         * @param sessionKey parent scope used for tenant-first resolution
          * @param profileId non-blank profile identifier
          * @return registered profile when available
          */
-        Optional<RunProfile> resolveProfile(String profileId);
+        default Optional<RunProfile> resolveProfile(SessionKey sessionKey, String profileId) {
+            Objects.requireNonNull(sessionKey, "sessionKey");
+            return resolveProfile(profileId);
+        }
+
+        /** Legacy id-only profile lookup retained for source compatibility. */
+        default Optional<RunProfile> resolveProfile(String profileId) {
+            return Optional.empty();
+        }
+
+        /** Returns the runtime-wide ceiling applied to the narrowed child snapshot. */
+        default ProfileCeiling profileCeiling() {
+            return ProfileCeiling.unrestricted();
+        }
+
+        /** Resolves a pinned parent definition when upgrading a legacy inherited snapshot to v3. */
+        default Optional<RunProfile> resolveProfileForRecovery(
+                SessionKey sessionKey,
+                String profileId,
+                String version,
+                String expectedFingerprint) {
+            Objects.requireNonNull(sessionKey, "sessionKey");
+            return resolveProfile(sessionKey, profileId)
+                    .filter(profile -> version.equals(profile.version())
+                            && RunFingerprints.matches(profile, expectedFingerprint));
+        }
 
         /**
          * Starts execution of an already-admitted child run under its frozen effective profile.
@@ -172,6 +206,20 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
                 RunProfileSnapshot effectiveProfile,
                 OutputContract<T> output,
                 CancellationTokenSource childCancellation);
+
+        /**
+         * Reattaches to an existing child after an idempotent retry, resuming it when necessary.
+         * Legacy adapters may reject this optional operation rather than risking a duplicate run.
+         */
+        default <T> CompletionStage<ChildRunResult<T>> resumeChildSessionRun(
+                RunKey childRun,
+                OutputContract<T> output,
+                CancellationTokenSource childCancellation) {
+            throw JaException.runAdmissionOutcomeUnknown(
+                    "Child run '" + childRun.runId()
+                            + "' already exists and this runtime adapter cannot reattach to it",
+                    null);
+        }
 
         /**
          * Reads the current durable or live snapshot of a run by full tenant-scoped key.
@@ -354,14 +402,19 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
 
         SubRunPolicy policy = parentProfile.subRunPolicy();
         int childDepth = Math.addExact(parentDepth, 1);
+        // Replay is checked before capacity admission: retrying an existing active child must not
+        // be rejected merely because that child still consumes its own concurrency slot.
+        Optional<ChildRunHandle<T>> replay = findIdempotentReplay(parentRun, request);
+        if (replay.isPresent()) {
+            return replay.get();
+        }
         int activeCount = countDurableActiveChildren(parentRun);
         // Local check provides an early diagnostic; runStore.admitChildRun remains the atomic authority.
         policy.validateSpawn(childDepth, activeCount);
 
-        RunProfile childProfile = resolveTargetProfile(request.profileId());
         SessionKey parentKey = parentRun.sessionKey();
-        SessionKey childKey = new SessionKey(
-                parentKey.tenantId(), parentKey.userId(), "sub-" + UUID.randomUUID());
+        RunProfile childProfile = resolveTargetProfile(parentKey, request.profileId());
+        SessionKey childKey = childKey(parentRun, request);
         RunProfileSnapshot effectiveProfile = buildEffectiveProfile(
                 parentProfile, childProfile, policy, childKey, request.output(), adapter);
 
@@ -411,7 +464,9 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
                 "parentSessionId", parentKey.sessionId(),
                 "parentRunId", parentRun.runId(),
                 "profileId", effectiveProfile.profileId());
-        String requestFingerprint = RunFingerprints.child(parentRun, effectiveProfile, request);
+        // Caller identity is stable across profile hot-updates; legacy replay verifies the old
+        // effective-snapshot fingerprint separately during reconciliation.
+        String requestFingerprint = RunFingerprints.callerChild(parentRun, request);
         List<JournalEventDraft> events = List.of(new JournalEventDraft(
                 "subrun.admitted",
                 null,
@@ -424,7 +479,9 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
                         .put("depth", (long) childDepth)
                         .build()));
 
-        String operationKey = "ja-subrun:" + childRunId;
+        String operationKey = request.operationKey() == null
+                ? "ja-subrun:" + childRunId
+                : OperationKeys.requireValidOperationKey(request.operationKey());
         ChildRunAdmission admission = ChildRunAdmission.prepare(
                 parentRun,
                 policy.maxConcurrentChildren(),
@@ -456,7 +513,7 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
                 ChildRunAdmission::decodeBase64);
 
         ChildAdmissionOutcome admissionOutcome = admitChildRunDurably(
-                admission, parentRun, childRunKey, operationKey, requestFingerprint, fence);
+                admission, parentRun, childRunKey, operationKey, requestFingerprint, fence, request);
         if (admissionOutcome instanceof ChildAdmissionOutcome.CapacityRejected) {
             throw JaException.invalidArgument(
                     "Active child runs reached maxConcurrentChildren "
@@ -471,6 +528,14 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
                     () -> {
                         // Child run is already terminal; cooperative abort is a no-op.
                     });
+        }
+        if (admissionOutcome instanceof ChildAdmissionOutcome.Replayed) {
+            // Another caller won the atomic child-admission race. Reattach to its durable run;
+            // never dispatch the losing, non-persisted run id from this admission attempt.
+            return findIdempotentReplay(parentRun, request)
+                    .orElseThrow(() -> JaException.runAdmissionOutcomeUnknown(
+                            "Child admission replayed but its durable operation could not be reloaded",
+                            null));
         }
 
         CancellationToken liveParentCancel = Optional.ofNullable(
@@ -718,13 +783,150 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
     /**
      * Resolves an optional explicit profile id through the runtime adapter.
      */
-    private RunProfile resolveTargetProfile(String profileId) {
+    private RunProfile resolveTargetProfile(SessionKey parentKey, String profileId) {
         if (profileId == null) {
             return null;
         }
-        return adapter.resolveProfile(profileId)
+        return adapter.resolveProfile(parentKey, profileId)
                 .orElseThrow(() -> JaException.invalidArgument(
                         "Unknown sub-run profile: " + profileId));
+    }
+
+    /** Uses a deterministic child partition only when the caller supplied an idempotency key. */
+    private static SessionKey childKey(RunKey parentRun, ChildRunRequest<?> request) {
+        SessionKey parentKey = parentRun.sessionKey();
+        if (request.operationKey() == null) {
+            return new SessionKey(
+                    parentKey.tenantId(), parentKey.userId(), "sub-" + UUID.randomUUID());
+        }
+        String operationKey = OperationKeys.requireValidOperationKey(request.operationKey());
+        String material = parentKey.tenantId() + "\\n" + parentKey.userId() + "\\n"
+                + parentKey.sessionId() + "\\n" + parentRun.runId() + "\\n" + operationKey;
+        return new SessionKey(
+                parentKey.tenantId(),
+                parentKey.userId(),
+                "sub-" + UUID.nameUUIDFromBytes(
+                        material.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    }
+
+    /** Returns the original child for a compatible retry, or empty for a first-time operation. */
+    private <T> Optional<ChildRunHandle<T>> findIdempotentReplay(
+            RunKey parentRun, ChildRunRequest<T> request) {
+        if (request.operationKey() == null) {
+            return Optional.empty();
+        }
+        Optional<ChildOperationBinding> binding = findChildOperation(parentRun, request);
+        if (binding.isEmpty()) {
+            return Optional.empty();
+        }
+        StoredOperation existingOp = binding.get().operation();
+        StoredRun existingRun = binding.get().run();
+        RunKey existingKey = existingRun.key();
+        SessionKey childKey = existingKey.sessionKey();
+        String operationKey = existingOp.operationKey();
+        if (!parentRun.sessionId().equals(existingRun.parentSessionId())
+                || !parentRun.runId().equals(existingRun.parentRunId())) {
+            throw new SessionConflictException(
+                    childKey.sessionId(),
+                    "Child operation key '" + operationKey
+                            + "' is bound to a different parent run");
+        }
+        String callerFingerprint = RunFingerprints.callerChild(parentRun, request);
+        if (!matchesChildRequest(
+                parentRun, request, callerFingerprint, existingOp, existingRun)) {
+            throw new SessionConflictException(
+                    childKey.sessionId(),
+                    "Operation key '" + operationKey
+                            + "' was already bound with a different request fingerprint");
+        }
+
+        CancellationTokenSource childCancellation = new CancellationTokenSource();
+        CompletionStage<ChildRunResult<T>> stage;
+        if (existingRun.state().isTerminal()) {
+            stage = CompletableFuture.completedFuture(
+                    resolveTerminalChildResult(existingRun, request.output()));
+        } else {
+            stage = Objects.requireNonNull(
+                    adapter.resumeChildSessionRun(
+                            existingKey, request.output(), childCancellation),
+                    "resumeChildSessionRun returned null");
+        }
+        Runnable abortAction = () -> {
+            if (existingRun.state().isTerminal()) {
+                return;
+            }
+            String reason = "Child run cancelled by idempotent retry handle";
+            childCancellation.cancel(reason);
+            try {
+                // Durable cancellation is required even when a restarted runtime has no cached
+                // child facade; a local-only adapter callback would otherwise silently do nothing.
+                runStore.requestCancel(new CancelRequest(
+                        existingKey,
+                        "subrun-handle:" + existingKey.runId(),
+                        "subrun:" + parentRun.runId(),
+                        reason));
+            } catch (RuntimeException error) {
+                LOGGER.warn(
+                        "Failed durable cancel request for replayed child run {}: {}",
+                        existingKey.runId(),
+                        SensitiveDataSanitizer.sanitizeDiagnostic(safeMessage(error), 256));
+            }
+            adapter.cancelLocalRun(existingKey, reason);
+        };
+        return Optional.of(new ChildRunHandle<>(existingKey, stage, abortAction));
+    }
+
+    /** Finds both deterministic new bindings and legacy random-partition child bindings. */
+    private Optional<ChildOperationBinding> findChildOperation(
+            RunKey parentRun, ChildRunRequest<?> request) {
+        String operationKey = OperationKeys.requireValidOperationKey(request.operationKey());
+        SessionKey deterministicKey = childKey(parentRun, request);
+        Optional<StoredOperation> direct = runStore.findOperation(deterministicKey, operationKey);
+        if (direct.isPresent()) {
+            return Optional.of(loadChildOperation(deterministicKey, direct.get()));
+        }
+        List<StoredRun> children = runStore.findChildren(parentRun);
+        if (children != null) {
+            for (StoredRun child : children) {
+                Optional<StoredOperation> legacy = runStore.findOperation(
+                        child.sessionKey(), operationKey);
+                if (legacy.isPresent() && child.runId().equals(legacy.get().runId())) {
+                    return Optional.of(new ChildOperationBinding(legacy.get(), child));
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
+    /** Loads the run referenced by an operation, failing closed if the binding is dangling. */
+    private ChildOperationBinding loadChildOperation(
+            SessionKey childKey, StoredOperation operation) {
+        RunKey runKey = RunKey.of(childKey, operation.runId());
+        StoredRun run = runStore.findRun(runKey)
+                .orElseThrow(() -> JaException.runAdmissionOutcomeUnknown(
+                        "Child operation key '" + operation.operationKey()
+                                + "' is bound to missing run '" + runKey.runId() + "'",
+                        null));
+        return new ChildOperationBinding(operation, run);
+    }
+
+    /** Durable operation and its referenced child run. */
+    private record ChildOperationBinding(StoredOperation operation, StoredRun run) {
+    }
+
+    /** Checks caller-only identity first, then the legacy effective-snapshot fingerprint. */
+    private static boolean matchesChildRequest(
+            RunKey parentRun,
+            ChildRunRequest<?> request,
+            String requestFingerprint,
+            StoredOperation existingOp,
+            StoredRun existingRun) {
+        if (requestFingerprint.equals(existingOp.requestFingerprint())) {
+            return true;
+        }
+        return existingRun != null
+                && existingOp.requestFingerprint().equals(
+                        RunFingerprints.child(parentRun, existingRun.profile(), request));
     }
 
     /**
@@ -782,13 +984,9 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
     }
 
     /**
-     * Builds the child's frozen effective profile snapshot enforcing strict permission intersection.
-     *
-     * <p>Because {@link RunProfileSnapshot#allowedTools()} treats an empty set as unrestricted, any
-     * non-empty input allowlists that intersect to empty fail closed with
-     * {@link JaException#executionRejected(String)} rather than widening permissions. The recorded
-     * fingerprint matches the registered target profile's authoritative {@code "v1"} fingerprint
-     * so recovery validation passes for narrowed child snapshots.
+     * Builds a v3 child snapshot by intersecting every authorization layer, including explicit
+     * deny-all scopes and the runtime ceiling. Empty legacy projections are never reinterpreted
+     * as allow-all when an authoritative scope says {@link AccessScope#none()}.
      */
     private static RunProfileSnapshot buildEffectiveProfile(
             RunProfileSnapshot parentProfile,
@@ -797,48 +995,66 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
             SessionKey childKey,
             OutputContract<?> requestedOutput,
             SubRunRuntimeAdapter adapter) {
-        Set<String> childAllowed = childProfile == null ? Set.of() : childProfile.allowedTools();
-        Set<String> effectiveTools = intersectAllowedTools(
-                parentProfile.allowedTools(), childAllowed, parentPolicy.allowedTools());
-        Set<String> effectiveMcp = childProfile == null
-                ? parentProfile.mcpServerIds()
-                : intersectMcpServers(parentProfile.mcpServerIds(), childProfile.mcpServerIds());
+        ProfileCeiling ceiling = adapter.profileCeiling();
+        AccessScope effectiveTools = parentProfile.toolScope()
+                .intersect(childProfile == null ? AccessScope.all() : childProfile.toolScope())
+                .intersect(AccessScope.fromLegacyAllowlist(parentPolicy.allowedTools()))
+                .intersect(ceiling.toolScope());
+        AccessScope effectiveMcp = parentProfile.mcpServerScope()
+                .intersect(childProfile == null
+                        ? AccessScope.all()
+                        : childProfile.mcpServerScope())
+                .intersect(ceiling.mcpServerScope());
         SubRunPolicy effectiveSubRunPolicy = childProfile == null
                 ? narrowSubRunPolicy(parentPolicy, parentPolicy, effectiveTools)
                 : narrowSubRunPolicy(parentPolicy, childProfile.subRunPolicy(), effectiveTools);
 
         String profileId = childProfile == null ? parentProfile.profileId() : childProfile.id();
-        String version = childProfile == null ? parentProfile.version() : "1.0";
+        String version = childProfile == null ? parentProfile.version() : childProfile.version();
         ModelRef defaultModel = childProfile == null
                 ? parentProfile.defaultModel()
                 : childProfile.defaultModel();
-        List<ModelRef> candidateModels = childProfile == null
+        List<ModelRef> requestedCandidates = childProfile == null
                 ? parentProfile.candidateModels()
                 : childProfile.candidateModels();
-        if (childProfile != null) {
-            if (!parentProfile.isModelAllowed(defaultModel)) {
-                throw JaException.executionRejected(
-                        "Child profile '" + childProfile.id()
-                                + "' defaultModel is outside parent profile '"
-                                + parentProfile.profileId() + "' candidateModels");
-            }
-            List<ModelRef> narrowedCandidates = new ArrayList<>();
-            for (ModelRef candidate : candidateModels) {
-                if (parentProfile.isModelAllowed(candidate)) {
-                    narrowedCandidates.add(candidate);
-                }
-            }
-            if (narrowedCandidates.isEmpty()) {
-                throw JaException.executionRejected(
-                        "Child profile '" + childProfile.id()
-                                + "' candidateModels do not intersect parent profile '"
-                                + parentProfile.profileId() + "' candidateModels");
-            }
-            candidateModels = List.copyOf(narrowedCandidates);
+        if (childProfile != null && !parentProfile.isModelAllowed(defaultModel)) {
+            throw JaException.executionRejected(
+                    "Child profile '" + childProfile.id()
+                            + "' defaultModel is outside parent profile '"
+                            + parentProfile.profileId() + "' candidateModels");
         }
+        List<ModelRef> candidateModels = new ArrayList<>();
+        for (ModelRef candidate : requestedCandidates) {
+            if (parentProfile.isModelAllowed(candidate)
+                    && ceiling.permitsModel(candidate)
+                    && !candidateModels.contains(candidate)) {
+                candidateModels.add(candidate);
+            }
+        }
+        if (!ceiling.permitsModel(defaultModel) || !candidateModels.contains(defaultModel)) {
+            throw JaException.executionRejected(
+                    "Child profile '" + profileId
+                            + "' has no authorized default model after parent and ceiling narrowing");
+        }
+
         RunBudget budget = childProfile == null
                 ? parentProfile.budget()
                 : RunBudget.narrow(parentProfile.budget(), childProfile.defaultBudget());
+        budget = RunBudget.narrow(ceiling.budget(), budget);
+        ApprovalConstraints approvalConstraints = ApprovalConstraints.merge(
+                parentProfile.approvalConstraints(),
+                childProfile == null
+                        ? ApprovalConstraints.none()
+                        : childProfile.approvalConstraints());
+        approvalConstraints = ApprovalConstraints.merge(
+                approvalConstraints, ceiling.approvalConstraints());
+        Integer maxTurns = minNullable(
+                parentProfile.maxTurns(),
+                childProfile == null ? null : childProfile.maxTurns());
+        maxTurns = minNullable(maxTurns, ceiling.maxTurns());
+        var contextPolicy = childProfile != null && childProfile.contextPolicy() != null
+                ? childProfile.contextPolicy()
+                : parentProfile.contextPolicy();
         var toolPolicy = childProfile == null
                 ? parentProfile.toolExecutionPolicy()
                 : childProfile.toolExecutionPolicy();
@@ -852,11 +1068,34 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
                 ? parentProfile.thinkingLevel()
                 : childProfile.thinkingLevel();
         String outputContractId = requestedOutput != null ? requestedOutput.id() : null;
-        // Preserve the registered profile's authoritative fingerprint so RecoveryValidator
-        // accepts narrowed child snapshots while still catching active-profile drift.
+        // Keep the registered definition fingerprint: recovery separately verifies that the
+        // narrowed snapshot remains within that definition and the currently active scope. When
+        // inheriting a legacy parent, upgrade its fingerprint only if the scoped resolver can
+        // supply the pinned definition; otherwise fail closed rather than emitting an
+        // unverifiable v3 fingerprint or silently downgrading the child to v2.
         String fingerprint = childProfile == null
                 ? parentProfile.fingerprint()
                 : adapter.profileFingerprint(childProfile);
+        String fingerprintVersion = "v3";
+        if (childProfile == null && !"v3".equals(parentProfile.fingerprintVersion())) {
+            Optional<RunProfile> pinnedParent = adapter.resolveProfileForRecovery(
+                    parentProfile.sessionKey(),
+                    parentProfile.profileId(),
+                    parentProfile.version(),
+                    parentProfile.fingerprint());
+            if (pinnedParent.isPresent()) {
+                if (!RunFingerprints.matches(pinnedParent.get(), parentProfile)) {
+                    throw JaException.executionRejected(
+                            "Legacy parent snapshot does not preserve the pinned dynamic policy fields");
+                }
+                fingerprint = adapter.profileFingerprint(pinnedParent.get());
+            } else {
+                throw JaException.executionRejected(
+                        "Pinned parent profile '" + parentProfile.profileId()
+                                + "' version '" + parentProfile.version()
+                                + "' is unavailable for a v3 child snapshot");
+            }
+        }
 
         return new RunProfileSnapshot(
                 profileId,
@@ -864,9 +1103,9 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
                 fingerprint,
                 childKey,
                 defaultModel,
-                candidateModels,
-                effectiveTools,
-                effectiveMcp,
+                List.copyOf(candidateModels),
+                projectScope(effectiveTools),
+                projectScope(effectiveMcp),
                 budget,
                 toolPolicy,
                 loopGuard,
@@ -875,81 +1114,47 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
                 effectiveSubRunPolicy,
                 outputContractId,
                 parentProfile.maxTokens(),
-                parentProfile.temperature());
+                parentProfile.temperature(),
+                effectiveTools,
+                effectiveMcp,
+                contextPolicy,
+                approvalConstraints,
+                maxTurns,
+                fingerprintVersion);
     }
 
-    /**
-     * Intersects three allowlists where an empty set means "no restriction added by this layer".
-     * Fails closed if at least one layer restricts tools and their intersection is empty.
-     */
-    private static Set<String> intersectAllowedTools(
-            Set<String> parentTools, Set<String> childTools, Set<String> policyTools) {
-        Set<String> intersection = null;
-        for (Set<String> constraint : List.of(parentTools, childTools, policyTools)) {
-            if (constraint.isEmpty()) {
-                continue;
-            }
-            if (intersection == null) {
-                intersection = new LinkedHashSet<>(constraint);
-            } else {
-                intersection.retainAll(constraint);
-            }
-        }
-        if (intersection == null) {
-            return Set.of();
-        }
-        if (intersection.isEmpty()) {
-            throw JaException.executionRejected(
-                    "Effective child tool permissions are empty after intersecting parent profile, "
-                            + "child profile, and sub-run policy");
-        }
-        return Set.copyOf(intersection);
+    /** Projects an explicit scope without losing ALL versus NONE in the legacy collection. */
+    private static Set<String> projectScope(AccessScope scope) {
+        return scope.mode() == AccessScope.Mode.ONLY ? scope.allowedIds() : Set.of();
     }
 
-    /**
-     * Intersects MCP server allowlists where an empty set means no restriction added by that layer.
-     * Fails closed when both layers restrict servers and their intersection is empty so permissions
-     * can never silently widen back to unrestricted access.
-     */
-    private static Set<String> intersectMcpServers(Set<String> parentServers, Set<String> childServers) {
-        if (parentServers.isEmpty()) {
-            return childServers;
+    /** Returns the smallest non-null turn cap, preserving an entirely uncapped result as null. */
+    private static Integer minNullable(Integer first, Integer second) {
+        if (first == null) {
+            return second;
         }
-        if (childServers.isEmpty()) {
-            return parentServers;
+        if (second == null) {
+            return first;
         }
-        Set<String> intersection = new LinkedHashSet<>(parentServers);
-        intersection.retainAll(childServers);
-        if (intersection.isEmpty()) {
-            throw JaException.executionRejected(
-                    "Effective child MCP server permissions are empty after intersecting parent "
-                            + "and child profiles");
-        }
-        return Set.copyOf(intersection);
+        return Math.min(first, second);
     }
 
-    /**
-     * Monotonically narrows grandchild policy so a child can never expand depth, concurrency,
-     * attachment inheritance, or tool visibility beyond its parent policy.
-     */
+    /** Narrows grandchild policy without allowing a deny-all scope to become inherit-all. */
     private static SubRunPolicy narrowSubRunPolicy(
-            SubRunPolicy parentPolicy, SubRunPolicy childPolicy, Set<String> effectiveTools) {
+            SubRunPolicy parentPolicy, SubRunPolicy childPolicy, AccessScope effectiveTools) {
         int maxDepth = Math.min(parentPolicy.maxDepth(), childPolicy.maxDepth());
         int maxConcurrent = Math.min(
                 parentPolicy.maxConcurrentChildren(), childPolicy.maxConcurrentChildren());
-        if (maxDepth == 0 || maxConcurrent == 0) {
+        AccessScope narrowedTools = AccessScope.fromLegacyAllowlist(parentPolicy.allowedTools())
+                .intersect(AccessScope.fromLegacyAllowlist(childPolicy.allowedTools()))
+                .intersect(effectiveTools);
+        if (maxDepth == 0 || maxConcurrent == 0 || narrowedTools.isNone()) {
             return SubRunPolicy.disabled();
         }
         boolean inheritAttachments =
                 parentPolicy.inheritAttachments() && childPolicy.inheritAttachments();
-        Set<String> narrowedTools;
-        try {
-            narrowedTools = intersectAllowedTools(
-                    parentPolicy.allowedTools(), childPolicy.allowedTools(), effectiveTools);
-        } catch (JaException emptyIntersection) {
-            return SubRunPolicy.disabled();
-        }
-        return new SubRunPolicy(maxDepth, maxConcurrent, inheritAttachments, narrowedTools);
+        return new SubRunPolicy(
+                maxDepth, maxConcurrent, inheritAttachments, projectScope(narrowedTools));
     }
 
     /**
@@ -1440,10 +1645,15 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
             RunKey childRunKey,
             String operationKey,
             String requestFingerprint,
-            ExecutionFence fence) {
+            ExecutionFence fence,
+            ChildRunRequest<?> request) {
         try {
-            if (runStore.admitChildRun(admission).isEmpty()) {
+            Optional<CommitResult> admitted = runStore.admitChildRun(admission);
+            if (admitted.isEmpty()) {
                 return ChildAdmissionOutcome.CAPACITY_REJECTED;
+            }
+            if (admitted.get().idempotentReplay()) {
+                return new ChildAdmissionOutcome.Replayed(admitted.get().run());
             }
             return ChildAdmissionOutcome.ADMITTED_NOW;
         } catch (RuntimeException error) {
@@ -1451,7 +1661,14 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
                 throw error;
             }
             return reconcileAmbiguousAdmission(
-                    admission, parentRun, childRunKey, operationKey, requestFingerprint, fence, error);
+                    admission,
+                    parentRun,
+                    childRunKey,
+                    operationKey,
+                    requestFingerprint,
+                    fence,
+                    request,
+                    error);
         }
     }
 
@@ -1467,17 +1684,31 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
             String operationKey,
             String requestFingerprint,
             ExecutionFence fence,
+            ChildRunRequest<?> request,
             RuntimeException error) {
         Optional<StoredOperation> existingOp;
         Optional<StoredRun> foundOpt;
         try {
             existingOp = runStore.findOperation(admission.snapshot().key(), operationKey);
             foundOpt = lookupRun(childRunKey);
+            if (request.operationKey() != null) {
+                // A legacy retry may use a random child partition and a different generated run
+                // id. Locate its original binding before deciding whether the fingerprint conflicts.
+                Optional<ChildOperationBinding> binding = findChildOperation(parentRun, request);
+                if (binding.isPresent()) {
+                    existingOp = Optional.of(binding.get().operation());
+                    foundOpt = Optional.of(binding.get().run());
+                }
+            }
         } catch (RuntimeException lookupError) {
             throw admissionOutcomeUnknown(childRunKey, operationKey, error, lookupError);
         }
-        if (existingOp.isPresent()
-                && !requestFingerprint.equals(existingOp.get().requestFingerprint())) {
+        if (existingOp.isPresent() && !matchesChildRequest(
+                parentRun,
+                request,
+                requestFingerprint,
+                existingOp.get(),
+                foundOpt.orElse(null))) {
             throw new SessionConflictException(
                     admission.snapshot().key().sessionId(),
                     "Operation key '" + operationKey
@@ -1580,7 +1811,8 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
     private sealed interface ChildAdmissionOutcome
             permits ChildAdmissionOutcome.AdmittedNow,
                     ChildAdmissionOutcome.CapacityRejected,
-                    ChildAdmissionOutcome.AlreadyTerminal {
+                    ChildAdmissionOutcome.AlreadyTerminal,
+                    ChildAdmissionOutcome.Replayed {
         ChildAdmissionOutcome ADMITTED_NOW = new AdmittedNow();
         ChildAdmissionOutcome CAPACITY_REJECTED = new CapacityRejected();
 
@@ -1591,6 +1823,9 @@ public final class DefaultSubRunExecutor implements SubRunExecutor {
         }
 
         record AlreadyTerminal(StoredRun run) implements ChildAdmissionOutcome {
+        }
+
+        record Replayed(StoredRun run) implements ChildAdmissionOutcome {
         }
     }
 

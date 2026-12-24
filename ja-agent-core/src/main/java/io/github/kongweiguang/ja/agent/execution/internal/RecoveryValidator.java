@@ -3,47 +3,63 @@ package io.github.kongweiguang.ja.agent.execution.internal;
 
 import io.github.kongweiguang.ja.agent.execution.RecoveryValidationResult;
 import io.github.kongweiguang.ja.agent.execution.RunCheckpoint;
+import io.github.kongweiguang.ja.agent.governance.CostPolicy;
+import io.github.kongweiguang.ja.agent.governance.MoneyAmount;
+import io.github.kongweiguang.ja.agent.governance.RunBudget;
 import io.github.kongweiguang.ja.agent.output.OutputContract;
+import io.github.kongweiguang.ja.agent.profile.ProfileCeiling;
+import io.github.kongweiguang.ja.agent.profile.RunFingerprints;
 import io.github.kongweiguang.ja.agent.profile.RunProfile;
+import io.github.kongweiguang.ja.agent.profile.RunProfileResolver;
 import io.github.kongweiguang.ja.agent.profile.RunProfileSnapshot;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
+import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionState;
+import io.github.kongweiguang.ja.agent.tool.AgentTool;
+import io.github.kongweiguang.ja.agent.tool.ToolCatalog;
+import io.github.kongweiguang.ja.ai.error.JaException;
+import io.github.kongweiguang.ja.ai.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Single pre-claim recovery validator shared across every resume and background recovery path.
  *
- * <p>Evaluating run state, checkpoint alignment, profile drift, model/tool permissions, and
- * structured-output contract fingerprints before calling {@code claim(...)} prevents wasted
- * ownership leases and eliminates divergence between approval and crash recovery paths.
+ * <p>Pinned definition verification and current authorization are separate steps. A retained
+ * historical version can therefore finish after a compatible hot-update, while deletion,
+ * revocation, or a narrower active profile always fails closed. Retryable resolver failures are
+ * non-terminal so the recovery scanner can try again after the registry recovers.
  *
  * @author kongweiguang
  */
 public final class RecoveryValidator {
-    private final Function<String, Optional<RunProfile>> profileResolver;
+    private static final int MAX_DIAGNOSTIC_CHARS = 512;
+
+    private final RunProfileResolver profileResolver;
+    private final ProfileCeiling profileCeiling;
     private final Function<RunProfile, String> profileFingerprint;
     private final Function<String, Optional<OutputContract<?>>> contractResolver;
     private final Predicate<ModelRef> modelRegistered;
     private final Predicate<String> toolAllowed;
+    private final Supplier<ToolCatalog> toolCatalogSupplier;
     private final BiFunction<RunKey, String, Optional<OutputContract<?>>> pinnedContractResolver;
 
     /**
-     * Creates a validator with all runtime registry and permission predicates explicit.
+     * Creates a backward-compatible validator from the legacy id-only resolver function.
      *
-     * @param profileResolver resolves active server-registered profiles by identifier
-     * @param profileFingerprint optional deterministic fingerprint calculator matching admission
-     * @param contractResolver resolves registered structured-output contracts by identifier
-     * @param modelRegistered returns whether a candidate model route is currently registered
-     * @param toolAllowed optional top-level runtime predicate verifying tool availability/permission
+     * <p>The adapter deliberately returns the active definition to the fingerprint step rather
+     * than hiding drift as a missing profile. New runtime wiring uses the scoped constructor
+     * below and gets exact historical resolution instead.
      */
     public RecoveryValidator(
             Function<String, Optional<RunProfile>> profileResolver,
@@ -51,22 +67,18 @@ public final class RecoveryValidator {
             Function<String, Optional<OutputContract<?>>> contractResolver,
             Predicate<ModelRef> modelRegistered,
             Predicate<String> toolAllowed) {
-        this(profileResolver, profileFingerprint, contractResolver, modelRegistered, toolAllowed, null);
+        this(
+                legacyResolver(profileResolver),
+                ProfileCeiling.unrestricted(),
+                profileFingerprint,
+                contractResolver,
+                modelRegistered,
+                toolAllowed,
+                null,
+                null);
     }
 
-    /**
-     * Creates a validator with a same-runtime fallback for contracts pinned to local run observers.
-     *
-     * <p>The registry remains first choice; the scoped fallback is consulted only when the contract
-     * is absent there, keeping cross-process recovery registry-only.
-     *
-     * @param profileResolver resolves active server-registered profiles by identifier
-     * @param profileFingerprint optional deterministic fingerprint calculator matching admission
-     * @param contractResolver resolves registered structured-output contracts by identifier
-     * @param modelRegistered returns whether a candidate model route is currently registered
-     * @param toolAllowed optional top-level runtime predicate verifying tool availability/permission
-     * @param pinnedContractResolver resolves a matching contract from the local observer for one run
-     */
+    /** Creates a legacy validator with a same-runtime pinned-contract fallback. */
     public RecoveryValidator(
             Function<String, Optional<RunProfile>> profileResolver,
             Function<RunProfile, String> profileFingerprint,
@@ -74,17 +86,18 @@ public final class RecoveryValidator {
             Predicate<ModelRef> modelRegistered,
             Predicate<String> toolAllowed,
             BiFunction<RunKey, String, Optional<OutputContract<?>>> pinnedContractResolver) {
-        this.profileResolver = Objects.requireNonNull(profileResolver, "profileResolver");
-        this.profileFingerprint = profileFingerprint;
-        this.contractResolver = Objects.requireNonNull(contractResolver, "contractResolver");
-        this.modelRegistered = Objects.requireNonNull(modelRegistered, "modelRegistered");
-        this.toolAllowed = toolAllowed == null ? name -> true : toolAllowed;
-        this.pinnedContractResolver = pinnedContractResolver == null
-                ? (runKey, contractId) -> Optional.empty()
-                : pinnedContractResolver;
+        this(
+                legacyResolver(profileResolver),
+                ProfileCeiling.unrestricted(),
+                profileFingerprint,
+                contractResolver,
+                modelRegistered,
+                toolAllowed,
+                null,
+                pinnedContractResolver);
     }
 
-    /** Creates a validator without explicit profile fingerprint or runtime tool predicate overrides. */
+    /** Creates a legacy validator without explicit fingerprint or tool predicate overrides. */
     public RecoveryValidator(
             Function<String, Optional<RunProfile>> profileResolver,
             Function<String, Optional<OutputContract<?>>> contractResolver,
@@ -93,14 +106,100 @@ public final class RecoveryValidator {
     }
 
     /**
-     * Validates recovery eligibility using the stored run's current revision as expected revision.
+     * Creates a scoped validator with authoritative tool-origin lookups and pinned contracts.
      *
-     * @param run durable run record to validate
-     * @param checkpoint latest durable checkpoint for {@code run}, nullable only when {@code ACCEPTED}
-     * @param session current session header snapshot
-     * @param openSuspension open suspension batch for {@code run}, required when {@code SUSPENDED}
-     * @return {@link RecoveryValidationResult.Valid} or a structured rejection with terminal flag
+     * @param profileResolver session-scoped active and historical profile resolver
+     * @param profileCeiling runtime-wide upper bound applied during recovery
+     * @param contractResolver registered structured-output contracts
+     * @param modelRegistered current model-route availability predicate
+     * @param toolAllowed runtime tool availability/permission predicate
+     * @param toolCatalogSupplier live catalog used for authoritative {@code ToolOrigin} checks
+     * @param pinnedContractResolver same-runtime contract fallback scoped by run and contract id
      */
+    public RecoveryValidator(
+            RunProfileResolver profileResolver,
+            ProfileCeiling profileCeiling,
+            Function<String, Optional<OutputContract<?>>> contractResolver,
+            Predicate<ModelRef> modelRegistered,
+            Predicate<String> toolAllowed,
+            Supplier<ToolCatalog> toolCatalogSupplier,
+            BiFunction<RunKey, String, Optional<OutputContract<?>>> pinnedContractResolver) {
+        this(
+                profileResolver,
+                profileCeiling,
+                null,
+                contractResolver,
+                modelRegistered,
+                toolAllowed,
+                toolCatalogSupplier,
+                pinnedContractResolver);
+    }
+
+    /** Creates a scoped validator without a live tool-catalog supplier. */
+    public RecoveryValidator(
+            RunProfileResolver profileResolver,
+            ProfileCeiling profileCeiling,
+            Function<String, Optional<OutputContract<?>>> contractResolver,
+            Predicate<ModelRef> modelRegistered,
+            Predicate<String> toolAllowed,
+            BiFunction<RunKey, String, Optional<OutputContract<?>>> pinnedContractResolver) {
+        this(
+                profileResolver,
+                profileCeiling,
+                null,
+                contractResolver,
+                modelRegistered,
+                toolAllowed,
+                null,
+                pinnedContractResolver);
+    }
+
+    /** Private canonical constructor shared by legacy adapters and scoped runtime wiring. */
+    private RecoveryValidator(
+            RunProfileResolver profileResolver,
+            ProfileCeiling profileCeiling,
+            Function<RunProfile, String> profileFingerprint,
+            Function<String, Optional<OutputContract<?>>> contractResolver,
+            Predicate<ModelRef> modelRegistered,
+            Predicate<String> toolAllowed,
+            Supplier<ToolCatalog> toolCatalogSupplier,
+            BiFunction<RunKey, String, Optional<OutputContract<?>>> pinnedContractResolver) {
+        this.profileResolver = Objects.requireNonNull(profileResolver, "profileResolver");
+        this.profileCeiling = profileCeiling == null
+                ? ProfileCeiling.unrestricted()
+                : profileCeiling;
+        this.profileFingerprint = profileFingerprint;
+        this.contractResolver = Objects.requireNonNull(contractResolver, "contractResolver");
+        this.modelRegistered = Objects.requireNonNull(modelRegistered, "modelRegistered");
+        this.toolAllowed = toolAllowed == null ? name -> true : toolAllowed;
+        this.toolCatalogSupplier = toolCatalogSupplier;
+        this.pinnedContractResolver = pinnedContractResolver == null
+                ? (runKey, contractId) -> Optional.empty()
+                : pinnedContractResolver;
+    }
+
+    /** Adapts the legacy function while leaving fingerprint drift visible to the caller. */
+    private static RunProfileResolver legacyResolver(
+            Function<String, Optional<RunProfile>> resolver) {
+        Objects.requireNonNull(resolver, "profileResolver");
+        return new RunProfileResolver() {
+            @Override
+            public Optional<RunProfile> resolve(SessionKey sessionKey, String profileId) {
+                return resolver.apply(profileId);
+            }
+
+            @Override
+            public Optional<RunProfile> resolveForRecovery(
+                    SessionKey sessionKey,
+                    String profileId,
+                    String version,
+                    String expectedFingerprint) {
+                return resolver.apply(profileId);
+            }
+        };
+    }
+
+    /** Validates recovery eligibility using the stored run's current revision. */
     public RecoveryValidationResult validate(
             StoredRun run,
             RunCheckpoint checkpoint,
@@ -110,16 +209,7 @@ public final class RecoveryValidator {
         return validate(run, checkpoint, session, run.revision(), openSuspension);
     }
 
-    /**
-     * Validates recovery eligibility against an explicit expected revision before ownership claim.
-     *
-     * @param run durable run record to validate
-     * @param checkpoint latest durable checkpoint for {@code run}, nullable only when {@code ACCEPTED}
-     * @param session current session header snapshot
-     * @param expectedRevision optimistic revision expected on both run and checkpoint
-     * @param openSuspension open suspension batch for {@code run}, required when {@code SUSPENDED}
-     * @return {@link RecoveryValidationResult.Valid} or a structured rejection with terminal flag
-     */
+    /** Validates recovery eligibility against an explicit expected revision before claiming. */
     public RecoveryValidationResult validate(
             StoredRun run,
             RunCheckpoint checkpoint,
@@ -130,18 +220,10 @@ public final class RecoveryValidator {
     }
 
     /**
-     * Validates recovery using an optional live-handle contract fallback for same-runtime resumes.
+     * Validates recovery with an optional live-handle contract fallback for same-runtime resumes.
      *
-     * <p>The immutable runtime registry remains authoritative when it has the id; the fallback only
-     * permits a pinned observer's original contract to finish its own in-flight run.
-     *
-     * @param run durable run record to validate
-     * @param checkpoint latest durable checkpoint for {@code run}, nullable only when {@code ACCEPTED}
-     * @param session current session header snapshot
-     * @param expectedRevision optimistic revision expected on both run and checkpoint
-     * @param openSuspension open suspension batch for {@code run}, required when {@code SUSPENDED}
-     * @param effectiveContractResolver resolves the registered contract or pinned observer fallback
-     * @return {@link RecoveryValidationResult.Valid} or a structured rejection with terminal flag
+     * <p>The registry remains authoritative; the fallback only permits the exact pinned observer
+     * contract to finish its own in-flight run.
      */
     public RecoveryValidationResult validate(
             StoredRun run,
@@ -172,7 +254,13 @@ public final class RecoveryValidator {
             return checkpointResult;
         }
         RunProfileSnapshot snapshot = checkpoint != null ? checkpoint.profile() : run.profile();
-        RecoveryValidationResult profileResult = validateProfile(run, snapshot);
+        if (checkpoint != null && !Objects.equals(run.profile(), checkpoint.profile())) {
+            return rejected(
+                    "PROFILE_SNAPSHOT_MISMATCH",
+                    "Stored run and checkpoint contain different frozen profile snapshots",
+                    true);
+        }
+        RecoveryValidationResult profileResult = validateProfile(run, snapshot, checkpoint);
         if (profileResult != null) {
             return profileResult;
         }
@@ -184,7 +272,36 @@ public final class RecoveryValidator {
         return new RecoveryValidationResult.Valid();
     }
 
-    /** Allows {@code ACCEPTED}, {@code RUNNING}, {@code CANCEL_REQUESTED}, and {@code SUSPENDED} with {@code READY}/{@code CANCELLED} batch. */
+    /**
+     * Re-checks pinned and active profile authorization without applying run-state rules.
+     *
+     * <p>This is used before an operator resolution can release an {@code OUTCOME_UNKNOWN} run
+     * back into execution, where the generic validator intentionally rejects the unknown state.
+     */
+    public RecoveryValidationResult validateActiveAuthorization(
+            StoredRun run, RunProfileSnapshot snapshot) {
+        return validateActiveAuthorization(run, snapshot, null);
+    }
+
+    /**
+     * Re-checks authorization with the frozen turn plan, allowing optional unregistered tools while
+     * still rejecting a tool which was visible to the run and has since been removed.
+     */
+    public RecoveryValidationResult validateActiveAuthorization(
+            StoredRun run, RunProfileSnapshot snapshot, RunCheckpoint checkpoint) {
+        Objects.requireNonNull(run, "run");
+        Objects.requireNonNull(snapshot, "snapshot");
+        if (!Objects.equals(run.profile(), snapshot)) {
+            return rejected(
+                    "PROFILE_SNAPSHOT_MISMATCH",
+                    "Stored run and supplied checkpoint contain different frozen profiles",
+                    true);
+        }
+        RecoveryValidationResult result = validateProfile(run, snapshot, checkpoint);
+        return result == null ? new RecoveryValidationResult.Valid() : result;
+    }
+
+    /** Allows recoverable non-terminal states and validates suspended batch readiness. */
     private static RecoveryValidationResult validateState(
             StoredRun run, SuspensionBatch openSuspension) {
         RunState state = run.state();
@@ -212,7 +329,7 @@ public final class RecoveryValidator {
         };
     }
 
-    /** Ensures suspended runs resume only when their open suspension batch is {@code READY} or {@code CANCELLED}. */
+    /** Ensures suspended runs resume only with a READY or CANCELLED open batch. */
     private static RecoveryValidationResult validateSuspendedBatch(SuspensionBatch openSuspension) {
         if (openSuspension == null) {
             return rejected(
@@ -225,13 +342,14 @@ public final class RecoveryValidator {
             return rejected(
                     "SUSPENSION_NOT_READY",
                     "Suspension batch '" + openSuspension.batchId()
-                            + "' is in state " + openSuspension.state() + " and not READY or CANCELLED",
+                            + "' is in state " + openSuspension.state()
+                            + " and not READY or CANCELLED",
                     false);
         }
         return null;
     }
 
-    /** Verifies checkpoint existence, run identity, session tree tip, and optimistic revision. */
+    /** Verifies checkpoint existence, identity, session tip, and optimistic revision. */
     private static RecoveryValidationResult validateCheckpoint(
             StoredRun run,
             RunCheckpoint checkpoint,
@@ -275,38 +393,137 @@ public final class RecoveryValidator {
         return null;
     }
 
-    /** Verifies tenant binding, profile fingerprint drift, candidate model routes, and tool ceilings. */
-    private RecoveryValidationResult validateProfile(StoredRun run, RunProfileSnapshot snapshot) {
+    /** Verifies pinned identity, frozen narrowing, and current active authorization in order. */
+    private RecoveryValidationResult validateProfile(
+            StoredRun run, RunProfileSnapshot snapshot, RunCheckpoint checkpoint) {
         if (!snapshot.sessionKey().equals(run.sessionKey())) {
             return rejected(
                     "PROFILE_TENANT_MISMATCH",
                     "Frozen profile session key does not match run session key",
                     true);
         }
-        Optional<RunProfile> activeOpt = profileResolver.apply(snapshot.profileId());
+
+        Optional<RunProfile> pinnedOpt;
+        try {
+            pinnedOpt = profileResolver.resolveForRecovery(
+                    run.sessionKey(),
+                    snapshot.profileId(),
+                    snapshot.version(),
+                    snapshot.fingerprint());
+        } catch (JaException error) {
+            return resolverUnavailable(snapshot.profileId(), error);
+        } catch (RuntimeException error) {
+            return rejected(
+                    "PROFILE_RESOLVER_UNAVAILABLE",
+                    "Profile resolver failed for '" + snapshot.profileId() + "': "
+                            + safeMessage(error),
+                    true);
+        }
+        if (pinnedOpt.isEmpty()) {
+            return rejected(
+                    "PROFILE_MISSING",
+                    "Pinned run profile '" + snapshot.profileId() + "' version '"
+                            + snapshot.version() + "' is absent or revoked",
+                    true);
+        }
+        RunProfile pinned = pinnedOpt.get();
+        if (!fingerprintMatches(pinned, snapshot)) {
+            return rejected(
+                    "PROFILE_FINGERPRINT_MISMATCH",
+                    "Run profile '" + snapshot.profileId()
+                            + "' fingerprint changed since admission",
+                    true);
+        }
+        RecoveryValidationResult pinnedDrift = validateSnapshotWithinPinned(snapshot, pinned);
+        if (pinnedDrift != null) {
+            return pinnedDrift;
+        }
+
+        Optional<RunProfile> activeOpt;
+        try {
+            activeOpt = profileResolver.resolve(run.sessionKey(), snapshot.profileId());
+        } catch (JaException error) {
+            return resolverUnavailable(snapshot.profileId(), error);
+        } catch (RuntimeException error) {
+            return rejected(
+                    "PROFILE_RESOLVER_UNAVAILABLE",
+                    "Active profile resolver failed for '" + snapshot.profileId() + "': "
+                            + safeMessage(error),
+                    true);
+        }
         if (activeOpt.isEmpty()) {
             return rejected(
                     "PROFILE_MISSING",
-                    "Run profile '" + snapshot.profileId() + "' is not registered",
+                    "Active run profile '" + snapshot.profileId()
+                            + "' is deleted, disabled, or revoked",
                     true);
         }
-        RunProfile activeProfile = activeOpt.get();
-        if (profileFingerprint != null) {
-            String activeFingerprint = profileFingerprint.apply(activeProfile);
-            if (!Objects.equals(snapshot.fingerprint(), activeFingerprint)) {
+        return validateActiveProfile(run, snapshot, activeOpt.get(), checkpoint);
+    }
+
+    /** Uses the legacy fingerprint function when supplied, while retaining v2/v3 compatibility. */
+    private boolean fingerprintMatches(RunProfile pinned, RunProfileSnapshot snapshot) {
+        if (RunFingerprints.matches(pinned, snapshot)) {
+            return true;
+        }
+        return profileFingerprint != null
+                && Objects.equals(snapshot.fingerprint(), profileFingerprint.apply(pinned));
+    }
+
+    /** Rejects any frozen field which exceeds the exact pinned definition. */
+    private static RecoveryValidationResult validateSnapshotWithinPinned(
+            RunProfileSnapshot snapshot, RunProfile pinned) {
+        for (ModelRef candidate : snapshot.candidateModels()) {
+            if (!pinned.candidateModels().contains(candidate)) {
                 return rejected(
-                        "PROFILE_FINGERPRINT_MISMATCH",
-                        "Run profile '" + snapshot.profileId()
-                                + "' fingerprint changed since admission",
+                        "MODEL_NOT_ALLOWED",
+                        "Frozen candidate model '" + candidate.model()
+                                + "' exceeds pinned profile '" + pinned.id() + "'",
                         true);
             }
         }
+        if (!snapshot.toolScope().isSubsetOf(pinned.toolScope())) {
+            return rejected(
+                    "TOOL_PERMISSION_CHANGED",
+                    "Frozen tool scope exceeds pinned profile '" + pinned.id() + "'",
+                    true);
+        }
+        if (!snapshot.mcpServerScope().isSubsetOf(pinned.mcpServerScope())) {
+            return rejected(
+                    "MCP_PERMISSION_CHANGED",
+                    "Frozen MCP server scope exceeds pinned profile '" + pinned.id() + "'",
+                    true);
+        }
+        if (budgetExceeds(snapshot.budget(), pinned.defaultBudget())) {
+            return rejected(
+                    "BUDGET_PERMISSION_CHANGED",
+                    "Frozen budget exceeds or removes a cap from pinned profile '"
+                            + pinned.id() + "'",
+                    true);
+        }
+        if (pinned.maxTurns() != null
+                && (snapshot.maxTurns() == null || snapshot.maxTurns() > pinned.maxTurns())) {
+            return rejected(
+                    "MAX_TURNS_PERMISSION_CHANGED",
+                    "Frozen maxTurns exceeds or removes the pinned profile cap",
+                    true);
+        }
+        return null;
+    }
+
+    /** Checks current model, tool, MCP, and runtime availability against the active profile. */
+    private RecoveryValidationResult validateActiveProfile(
+            StoredRun run,
+            RunProfileSnapshot snapshot,
+            RunProfile activeProfile,
+            RunCheckpoint checkpoint) {
         for (ModelRef candidate : snapshot.candidateModels()) {
-            if (!activeProfile.isModelAllowed(candidate)) {
+            if (!activeProfile.isModelAllowed(candidate)
+                    || !profileCeiling.permitsModel(candidate)) {
                 return rejected(
                         "MODEL_NOT_ALLOWED",
                         "Candidate model '" + candidate.model()
-                                + "' is no longer permitted by profile '" + snapshot.profileId() + "'",
+                                + "' is no longer permitted for recovery",
                         true);
             }
             if (!modelRegistered.test(candidate)) {
@@ -317,37 +534,114 @@ public final class RecoveryValidator {
                         true);
             }
         }
-        if (!activeProfile.allowedTools().isEmpty() && snapshot.allowedTools().isEmpty()) {
+        if (!snapshot.toolScope().isSubsetOf(activeProfile.toolScope())
+                || !snapshot.toolScope().isSubsetOf(profileCeiling.toolScope())) {
             return rejected(
                     "TOOL_PERMISSION_CHANGED",
-                    "Active profile narrowed tool allowlist below the frozen snapshot",
+                    "Active profile or ceiling narrowed tool scope below the frozen snapshot",
                     true);
         }
+        if (!snapshot.mcpServerScope().isSubsetOf(activeProfile.mcpServerScope())
+                || !snapshot.mcpServerScope().isSubsetOf(profileCeiling.mcpServerScope())) {
+            return rejected(
+                    "MCP_PERMISSION_CHANGED",
+                    "Active profile or ceiling narrowed MCP scope below the frozen snapshot",
+                    true);
+        }
+
+        Set<String> plannedTools = checkpoint == null || checkpoint.turn() == null
+                ? null
+                : checkpoint.turn().executableTools();
         for (String toolName : snapshot.allowedTools()) {
-            if (!activeProfile.isToolAllowed(toolName) || !toolAllowed.test(toolName)) {
+            // Optional allowlist entries may be absent from the runtime. A tool which was visible
+            // in the frozen turn plan is different: its later disappearance is a revocation and
+            // must fail closed. Legacy validators without a catalog retain their original check.
+            boolean plannedTool = plannedTools != null && plannedTools.contains(toolName);
+            if (!activeProfile.isToolAllowed(toolName)
+                    || (toolCatalogSupplier == null && !toolAllowed.test(toolName))
+                    || (plannedTool && !toolAllowed.test(toolName))) {
                 return rejected(
                         "TOOL_PERMISSION_CHANGED",
                         "Tool '" + toolName + "' is no longer permitted for recovery",
                         true);
             }
         }
-        if (!activeProfile.mcpServerIds().isEmpty()) {
-            if (snapshot.mcpServerIds().isEmpty()) {
+        if (toolCatalogSupplier != null) {
+            ToolCatalog catalog;
+            try {
+                catalog = toolCatalogSupplier.get();
+            } catch (RuntimeException error) {
                 return rejected(
-                        "MCP_PERMISSION_CHANGED",
-                        "Active profile narrowed MCP server allowlist below the frozen snapshot",
+                        "TOOL_CATALOG_UNAVAILABLE",
+                        "Tool catalog could not be read during recovery: " + safeMessage(error),
                         true);
             }
-            for (String serverId : snapshot.mcpServerIds()) {
-                if (!activeProfile.mcpServerIds().contains(serverId)) {
-                    return rejected(
-                            "MCP_PERMISSION_CHANGED",
-                            "MCP server '" + serverId + "' is no longer permitted for recovery",
-                            true);
+            if (catalog != null) {
+                for (AgentTool tool : catalog.tools()) {
+                    String toolName = tool.definition().name();
+                    if (!snapshot.permits(tool)) {
+                        continue;
+                    }
+                    if (!toolAllowed.test(toolName)
+                            || !activeProfile.permits(tool)
+                            || !profileCeiling.permits(toolName, tool.origin())) {
+                        return rejected(
+                                "TOOL_PERMISSION_CHANGED",
+                                "Tool '" + toolName + "' or its origin is no longer permitted",
+                                true);
+                    }
                 }
             }
         }
         return null;
+    }
+
+    /** Returns a non-terminal rejection only for an explicitly retryable resolver failure. */
+    private static RecoveryValidationResult resolverUnavailable(String profileId, JaException error) {
+        return rejected(
+                "PROFILE_RESOLVER_UNAVAILABLE",
+                "Profile resolver is temporarily unavailable for '" + profileId + "': "
+                        + safeMessage(error),
+                !error.isRetryable());
+    }
+
+    /** Compares every budget dimension, treating a removed non-null cap as loosening. */
+    private static boolean budgetExceeds(RunBudget candidate, RunBudget pinned) {
+        if (candidate == null) {
+            return pinned != null;
+        }
+        if (pinned == null) {
+            return false;
+        }
+        return capExceeds(candidate.maxModelCalls(), pinned.maxModelCalls())
+                || capExceeds(candidate.maxToolCalls(), pinned.maxToolCalls())
+                || capExceeds(candidate.maxInputTokens(), pinned.maxInputTokens())
+                || capExceeds(candidate.maxOutputTokens(), pinned.maxOutputTokens())
+                || capExceeds(candidate.maxTotalTokens(), pinned.maxTotalTokens())
+                || capExceeds(candidate.maxActiveDuration(), pinned.maxActiveDuration())
+                || capExceeds(candidate.deadline(), pinned.deadline())
+                || costExceeds(candidate.maxCost(), pinned.maxCost())
+                || (pinned.effectiveCostPolicy() == CostPolicy.REQUIRE_PRICING
+                        && candidate.effectiveCostPolicy() != CostPolicy.REQUIRE_PRICING);
+    }
+
+    /** Returns whether a nullable candidate cap is broader than its nullable ceiling. */
+    private static <T extends Comparable<T>> boolean capExceeds(T candidate, T ceiling) {
+        if (ceiling == null) {
+            return false;
+        }
+        return candidate == null || candidate.compareTo(ceiling) > 0;
+    }
+
+    /** Compares monetary caps without allowing currency changes or removed limits. */
+    private static boolean costExceeds(MoneyAmount candidate, MoneyAmount ceiling) {
+        if (ceiling == null) {
+            return false;
+        }
+        if (candidate == null || !candidate.currency().equals(ceiling.currency())) {
+            return true;
+        }
+        return candidate.amount().compareTo(ceiling.amount()) > 0;
     }
 
     /** Verifies registered structured-output contract presence and fingerprint when declared. */
@@ -393,5 +687,13 @@ public final class RecoveryValidator {
     private static RecoveryValidationResult.Rejected rejected(
             String code, String reason, boolean terminal) {
         return new RecoveryValidationResult.Rejected(code, reason, terminal);
+    }
+
+    /** Bounds and redacts resolver diagnostics before they enter recovery logs or results. */
+    private static String safeMessage(Throwable error) {
+        String raw = error.getMessage() == null || error.getMessage().isBlank()
+                ? error.getClass().getSimpleName()
+                : error.getMessage();
+        return SensitiveDataSanitizer.sanitizeDiagnostic(raw, MAX_DIAGNOSTIC_CHARS);
     }
 }
