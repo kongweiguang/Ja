@@ -66,24 +66,33 @@ public final class ExtensionRegistry {
     public void register(AgentExtension extension) {
         Objects.requireNonNull(extension, "extension");
         synchronized (lock) {
-            ensureOpen();
-            ExtensionSnapshot snapshot = requireValidSnapshot(extension, null);
-            String extensionId = snapshot.extensionId();
-            if (extensions.containsKey(extensionId)) {
-                throw JaException.invalidArgument("Duplicate extension id: " + extensionId);
+            String extensionId = null;
+            try {
+                ensureOpen();
+                ExtensionSnapshot snapshot = requireValidSnapshot(extension, null);
+                extensionId = snapshot.extensionId();
+                if (extensions.containsKey(extensionId)) {
+                    throw JaException.invalidArgument("Duplicate extension id: " + extensionId);
+                }
+                RegisteredExtension entry = new RegisteredExtension(extension, snapshot);
+                Map<String, RegisteredExtension> candidate = new LinkedHashMap<>(extensions);
+                candidate.put(extensionId, entry);
+                CatalogView nextView = buildCatalogView(candidate);
+                String registeredId = extensionId;
+                AutoCloseable registration = extension.onSnapshotChanged(
+                        () -> onExtensionSnapshotChanged(registeredId));
+                extensions.put(extensionId, entry);
+                if (registration != null) {
+                    snapshotRegistrations.put(extensionId, registration);
+                }
+                latestSnapshots.put(extensionId, snapshot);
+                catalogView.set(nextView);
+            } catch (Throwable error) {
+                if (!isAlreadyRegistered(extension)) {
+                    closeOwnedExtensionOnFailure(extension, extensionId, error);
+                }
+                throw error;
             }
-            RegisteredExtension entry = new RegisteredExtension(extension, snapshot);
-            Map<String, RegisteredExtension> candidate = new LinkedHashMap<>(extensions);
-            candidate.put(extensionId, entry);
-            CatalogView nextView = buildCatalogView(candidate);
-            AutoCloseable registration = extension.onSnapshotChanged(
-                    () -> onExtensionSnapshotChanged(extensionId));
-            extensions.put(extensionId, entry);
-            if (registration != null) {
-                snapshotRegistrations.put(extensionId, registration);
-            }
-            latestSnapshots.put(extensionId, snapshot);
-            catalogView.set(nextView);
         }
     }
 
@@ -409,6 +418,36 @@ public final class ExtensionRegistry {
     private static String extensionKind(AgentExtension extension) {
         String name = extension.name();
         return name == null || name.isBlank() ? "extension" : name;
+    }
+
+    /** Returns whether the exact extension instance is already owned by this registry. */
+    private boolean isAlreadyRegistered(AgentExtension candidate) {
+        for (RegisteredExtension entry : extensions.values()) {
+            if (entry.extension() == candidate) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Closes an {@link ResourceOwnership#OWNED} extension that failed before insertion into the
+     * registry so constructor rollback cleans it up exactly once.
+     */
+    private static void closeOwnedExtensionOnFailure(
+            AgentExtension extension, String extensionId, Throwable failure) {
+        if (extension.ownership() != ResourceOwnership.OWNED) {
+            return;
+        }
+        try {
+            extension.close();
+        } catch (Throwable closeError) {
+            failure.addSuppressed(closeError);
+            LOGGER.warn(
+                    "Failed to close owned extension {} after registration failure: {}",
+                    extensionId != null ? extensionId : extension.getClass().getSimpleName(),
+                    safeMessage(closeError));
+        }
     }
 
     /** Rejects mutations after {@link #closeOwned()} has released owned extensions. */

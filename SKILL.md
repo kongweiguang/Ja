@@ -24,11 +24,11 @@ Use this skill whenever writing, refactoring, or reviewing code built on **Ja** 
 
 1. **NEVER create a new `AgentRuntime` per request.** Build one shared `AgentRuntime` at startup and close it on shutdown; open sessions per request via `runtime.openSession(sessionKey)`.
 2. **NEVER hardcode API keys in `ModelRef` or source code.** `ModelRef` holds a `credentialId` (e.g. `"OPENAI_API_KEY"`, `"DEEPSEEK_API_KEY"`), never a secret. Resolve secrets via `CredentialResolver` (default `Credentials.fromEnvironment()`).
-3. **NEVER mix vendor AI SDKs or Jackson 3.** Do not add `com.openai:*`, `com.anthropic:*`, or `tools.jackson.core:*`. Maven Enforcer bans them transitively.
+3. **NEVER mix vendor AI SDKs or Jackson 3.** Do not add `com.openai:*`, `com.anthropic:*`, or `tools.jackson.core:*`. Maven Enforcer bans them transitively. Ja pins **Jackson 2.19.4** (aligned with Spring Boot 3.5, Solon 4.1, and NetworkNT 1.5.9) behind `JsonCodec` and domain `JsonValue`.
 4. **NEVER store session or tenant state in `ThreadLocal`.** Core execution runs across JDK 21 virtual threads; pass `SessionKey`, `ToolCallContext`, and `CancellationToken` explicitly.
 5. **NEVER abort `AgentRun` on SSE disconnect or timeout.** Closing an SSE emitter only releases that subscriber; call `run.abort(...)` only for explicit business cancellation.
 6. **NEVER trust a client-supplied `sessionId` or `tenantId` alone.** Authorize ownership server-side first, then construct `new SessionKey(tenantId, userId, sessionId)`.
-7. **NEVER skip `-parameters` when compiling `@JaTool` classes.** `Ja` derives JSON Schema property names from compiled Java parameter names.
+7. **NEVER skip `-parameters` when compiling `@JaTool` classes.** `Ja` derives JSON Schema property names from compiled Java parameter names (otherwise `parameter.getName()` erases to `arg0`, `arg1`). `spring-boot-starter-parent` (Spring Boot 3.x) enables it automatically; standalone Maven, Solon, Gradle, and manual IDEA modules must enable it explicitly (or annotate `@JsonProperty("...")`).
 8. **NEVER block on `run.result().join()` before answering a suspended HITL batch.** Listen for `AgentEvent.SuspensionOpened` or query `session.openSuspension(runId)` externally first.
 
 ### ALWAYS
@@ -54,7 +54,12 @@ Use this skill whenever writing, refactoring, or reviewing code built on **Ja** 
 | `child.result().join().summary()` | **`child.result().toCompletableFuture().join().summaryText()`** |
 | `new WorkspaceExtension(provider, policy)` | **`new WorkspaceExtension(provider)`** (reads `provider.policy()`) |
 | `OutputStrategyMode.NATIVE_SCHEMA` | **`OutputStrategyMode.NATIVE_JSON_SCHEMA`** (or `AUTO` / `TOOL_FALLBACK`) |
-| `@JaParam(name = "city", description = "...")` | **`@JaParam(description = "...")`** — no `name` attribute; uses `-parameters` |
+| `@JaParam(name = "city", description = "...")` | **`@JaParam(description = "...")`** — no `name` attribute; uses `-parameters` (or `@JsonProperty("...")`) |
+| `updates.emitText("...")` | **`updates.onUpdate(ToolResult.text("..."))`** (`ToolUpdateSink` only has `onUpdate(ToolResult)`) |
+| Expecting single-object `@JaTool` param to flatten to root JSON | **Nested under parameter name** (`{"request": {...}}`); use flat params or `Tools.define(...)` for flat root JSON |
+| Private-field-only POJO without setters/`@JsonCreator` in `@JaTool` | **Prefer Java `Record`**, or give POJO a no-arg constructor + getters/setters |
+| `disableModelInvocation: true` in `SKILL.md` YAML frontmatter | **`disable-model-invocation: true`** (strict kebab-case boolean) |
+| `ContextContributor` in `ja.agent.context` | **`io.github.kongweiguang.ja.agent.middleware.ContextContributor`** |
 | `new PromptSection(name, content, order)` | **`new PromptSection(name, order, content)`** (`order` comes before `content`) |
 | `run.events().onEvent(event -> ...)` expecting `AgentEvent` | Callback receives **`SequencedEvent<AgentEvent>`**; unwrap with **`sequenced.event()`** |
 | `new OkHttpTransport()` typed as `AutoCloseable` via `HttpTransport` | `HttpTransport` does NOT extend `AutoCloseable`; keep the `OkHttpTransport` reference to close it |
@@ -63,8 +68,13 @@ Use this skill whenever writing, refactoring, or reviewing code built on **Ja** 
 | Single `POST /chat` returning SSE that starts a run | Split **`POST /runs`** (idempotent by `operationKey`, returns `runId`) from **`GET /runs/{runId}/events`** (dual-cursor `Last-Event-ID`, `deliveryMode: REPLAY \| LIVE`) |
 | Overriding 2-arg `ModelProvider.stream(request, cancel)` for custom providers | Override 3-arg **`stream(request, cancel, ModelEventSink)`** so internal model events never drop behind bounded subscriber queues |
 | Retrying with a fresh `operationKey` after `C0409` (`RUN_ADMISSION_OUTCOME_UNKNOWN`) | Never switch `operationKey`; reconcile by looking up the original `operationKey` |
-| Assuming `requestCancel(...)` means terminal `CANCELLED` | Inspect **`CancelResult`** (`state`, `newlyRequested`, `terminal`) and handle `CANCEL_REQUESTED` separately from `CANCELLED` |
+| Assuming `requestCancel(...)` means terminal `CANCELLED` | Inspect **`CancelResult(runKey, state, newlyRequested, terminal)`** — `state()` is the durable lifecycle state (remains `RUNNING` while cancel intent is persisted), `StoredRun.effectiveState()` projects `CANCEL_REQUESTED`, `newlyRequested()` reports fresh intent, and `terminal()` reports terminal state |
 | Relying on `ModelProperties.credentialId` defaulting to a provider key | `credentialId` defaults to `null`; **`ModelRouteResolver`** resolves official origins only and never silently inherits primary credentials across origins/protocols |
+| Treating vendors/gateways as separate protocol types | Only **4 wire protocols** (`openai-completions`, `openai-responses`, `anthropic-messages`, `google-gemini`) plus `mock`; pass `baseUrl` to the symmetric matching factory `ModelRef.openAi` / `openAiResponses` / `anthropic` / `gemini` |
+| Expecting custom origins to inherit official compatibility | Official origins get official credential ID / `standard()` / official capabilities; custom origins get `null` credentialId / `conservative()` across all 4 protocols |
+| `.withProvider("deepseek")` changing routing | `.withProvider(String)` changes only the provider label; `.withEndpoint(URI)` rejects embedded userinfo and clears `credentialId` / recomputes compatibility and capabilities when the normalized origin changes |
+| Assuming starter `name` or `provider` is always required | `ja.agent.model.provider` defaults to `null` (inferred from `api`); `name` defaults to `null` (`gpt-4.1-mini` only for official OpenAI without `base-url`, `mock` for `api: mock`, otherwise required) |
+| Keyless local Ollama/vLLM endpoint leaving `credentialId` null | Call **`.withoutCredential()`** in Java, or set **`ja.agent.model.anonymous: true`** (`ja.agent.compaction.summary.model-anonymous: true`) in starter YAML (never combine with inline `api-key` or explicit `credential-id`) |
 | Passing `JdbcDialect` to `JdbcSkillSchema.ddlScript(...)` | `JdbcAgentSchema.ddlScript(JdbcDialect)` vs **`JdbcSkillSchema.ddlScript(Dialect)`** |
 | Setting `maxCost` on `RunBudget` without pricing | **`RunBudget.effectiveCostPolicy()`** promotes to **`CostPolicy.REQUIRE_PRICING`** and fails fast when pricing is missing |
 | Guessing tool source from name prefixes | Use sealed **`ToolOrigin`** (`Local` / `Extension` / `Mcp`) via **`AgentTool.origin()`** |
@@ -90,7 +100,7 @@ Group ID for all modules: `io.github.kongweiguang`.
 | Solon Starter | `ja-agent-solon-starter` | Solon `4.1.1` SPI plugin auto-config, explicit `Props` binding (Memory/JSONL/JDBC, `temperature`, `http.*`, `sse.max-timeout`, tri-state `autoRecovery`), `ModelRouteResolver`, `@JaTool` scan, `OtelExecutionTraceBridge`, `solon-web-sse` `AgentSseBridge` |
 | Testkit | `ja-agent-testkit` | `test`-scope `ScriptedModelScenario`, `RecordingTool`, `ApprovalScenario`, `ManualClock`, `FaultInjectingStore`, `StoreContract` |
 
-Core libraries (`ja-ai`, `ja-agent-core`) have **zero Spring, Solon, or Micrometer dependencies**.
+Core libraries (`ja-ai`, `ja-agent-core`) use `slf4j-api` for logging and have **zero Spring, Solon, or Micrometer dependencies**.
 
 Always enable `-parameters` in Maven:
 
@@ -134,8 +144,9 @@ import io.github.kongweiguang.ja.agent.store.local.JsonlAgentStore;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import java.nio.file.Path;
 
-ModelRef model = ModelRef.openAiCompatible(
-        "deepseek", "deepseek-chat", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY");
+ModelRef model = ModelRef.openAi(
+        "deepseek-chat", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY")
+        .withProvider("deepseek");
 
 try (AgentRuntime runtime = Ja.agent()
         .model(model)
@@ -188,50 +199,69 @@ try (AutoCloseable sub = run.events().onEvent(sequenced -> {
 }
 ```
 
-### 3. Tools (`@JaTool` & `Tools.define`) & Guardrail
+### 3. Tools (`@JaTool` Scalars, Object `Record` vs POJO, Return Types & `Tools.define`) & Guardrail
+
+- **`@JaTool` object parameters**: Ja does **NOT** flatten a single object parameter — `refundOrder(RefundRequest request)` produces `{"properties":{"request":{...}},"required":["request"],"additionalProperties":false}`. The outer parameter name (`request`) still requires `-parameters` or `@JsonProperty("request")`. Prefer **Java `Record`** (POJOs need a no-arg constructor + getters/setters or `@JsonCreator`). Cyclic types fail fast with `INVALID_ARGUMENT`. Use `Tools.define(...)` for flat top-level JSON schemas.
+- **Auto-injected params** (excluded from Schema): `ToolCallContext`, `CancellationToken`, `ToolUpdateSink` (call **`updates.onUpdate(ToolResult.text("..."))`** — there is no `emitText`).
+- **Return types**: `String`, `ToolResult`, `JsonValue`, `ContentBlock`/`List<ContentBlock>`, POJO/`Record`/collection/scalar (JSON text + `details`), `void`/`null` (empty text), and async `CompletionStage<T>`/`CompletableFuture<T>`.
+- **Batch concurrency**: Runs in parallel on virtual threads only when `ToolExecutionPolicy.mode() == PARALLEL` and all executable tools in the batch have `concurrencySafe = true`; otherwise sequential. Results always commit in original assistant order.
 
 ```java
+import com.fasterxml.jackson.annotation.JsonProperty;
 import io.github.kongweiguang.ja.agent.middleware.GuardrailDecision;
 import io.github.kongweiguang.ja.agent.middleware.ToolGuardrail;
 import io.github.kongweiguang.ja.agent.tool.JaParam;
 import io.github.kongweiguang.ja.agent.tool.JaTool;
+import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.tool.ToolFlags;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
+import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
 import io.github.kongweiguang.ja.agent.tool.Tools;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
 import java.math.BigDecimal;
+import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 
+public record RefundItem(@JaParam(description = "SKU 编码") String skuId, @JaParam(description = "数量") int quantity) {}
+public record RefundRequest(
+        @JaParam(description = "订单编号") String orderId,
+        @JaParam(description = "退款金额（元）") BigDecimal amount,
+        Optional<String> remark,
+        @JsonProperty("refund_items") @JaParam(description = "商品明细") List<RefundItem> items) {}
+
 public class OrderTools {
-    @JaTool(name = "query_order", description = "按订单号查询状态", readOnly = true)
+    @JaTool(name = "query_order", description = "按订单号查询状态", readOnly = true, replayPolicy = ReplayPolicy.SAFE)
     public String queryOrder(
             @JaParam(description = "订单编号，例如 ORD-1024") String orderId,
-            ToolCallContext ctx) { // Injected by Ja; excluded from JSON Schema
-        String tenantId = ctx.sessionKey().tenantId();
-        return "tenant=" + tenantId + ", order=" + orderId + ", status=PAID";
+            ToolCallContext ctx,
+            ToolUpdateSink updates) { // Injected by Ja; excluded from JSON Schema
+        updates.onUpdate(ToolResult.text("正在查询订单 " + orderId));
+        return "tenant=" + ctx.sessionKey().tenantId() + ", order=" + orderId + ", status=PAID";
     }
 
-    @JaTool(name = "refund_order", description = "发起订单退款", requiresApproval = true)
-    public String refundOrder(
-            @JaParam(description = "订单编号") String orderId,
-            @JaParam(description = "退款金额（元）") BigDecimal amount) {
-        return "refunded " + orderId + " amount=" + amount;
+    // LLM passes: {"request": {"orderId": "ORD-1024", "amount": 99.5, "refund_items": [...]}}
+    @JaTool(name = "refund_order", description = "发起订单退款", requiresApproval = true, replayPolicy = ReplayPolicy.NEVER)
+    public String refundOrder(@JaParam(description = "退款请求") RefundRequest request) {
+        return "refunded " + request.orderId() + " amount=" + request.amount();
     }
 }
 
-// Programmatic tool (no reflection):
+// Programmatic tool (no reflection, flat top-level JSON schema):
 var pingTool = Tools.define(
         "ping",
         "返回服务健康状态",
-        JsonObject.builder().put("type", "object").build(),
+        JsonObject.builder().put("type", "object").put("additionalProperties", false).build(),
         ToolFlags.builder().readOnly(true).concurrencySafe(true).build(),
         (ctx, args, cancel, updates) -> CompletableFuture.completedFuture(ToolResult.text("pong")));
 
-// Guardrail evaluated before every tool execution:
+// Single-pass non-short-circuiting guardrail (later Deny beats earlier AskApproval; Transform re-validates):
 ToolGuardrail guardrail = (ctx, tool, args) -> {
     if ("refund_order".equals(tool.definition().name())) {
-        return new GuardrailDecision.AskApproval("退款操作需要人工复核", JsonObject.empty());
+        JsonObject nested = args.getObject("request");
+        JsonObject payload = nested != null ? nested : args;
+        return new GuardrailDecision.AskApproval("退款操作需要人工复核", payload);
     }
     return new GuardrailDecision.Allow();
 };
@@ -350,15 +380,17 @@ String childSummary = child.result().toCompletableFuture().join().summaryText();
 
 Dependency: `io.github.kongweiguang:ja-agent-spring-boot-starter:1.0.0` (+ `spring-boot-starter-web` for SSE).
 
+Starter properties are protocol-first: `ja.agent.model.base-url` is an optional base, versioned base, or complete endpoint; `provider` defaults to `null` and is inferred from `api`; `name` defaults to `null` (`gpt-4.1-mini` is zero-config only for official OpenAI without `base-url`, `mock` for `api: mock`, otherwise required). Dedicated compaction summary routes use `ja.agent.compaction.summary.model-base-url` (`String`) alongside `model-provider` / `model-name` / `model-api` / `model-credential-id` / `model-anonymous`. Both starters default `ja.agent.observability.allowed-providers` to `["openai", "anthropic", "google", "mock"]`. For keyless local endpoints (Ollama/vLLM), call `.withoutCredential()` on the `ModelRef` in Java or set `ja.agent.model.anonymous: true` (`ja.agent.compaction.summary.model-anonymous: true`) in YAML.
+
 ```yaml
 ja:
   agent:
     model:
-      provider: deepseek
+      provider: deepseek # optional label; defaults to null and is inferred from api
       name: deepseek-chat
       api: openai-completions
-      endpoint: https://api.deepseek.com/v1/chat/completions
-      credential-id: DEEPSEEK_API_KEY # default is null (ModelRouteResolver handles official origins)
+      base-url: https://api.deepseek.com/v1
+      credential-id: DEEPSEEK_API_KEY # custom origin defaults to null; ModelRouteResolver handles official origins only
       temperature: 0.2
     store:
       type: jdbc # MEMORY (default) | JSONL | JDBC (requires ja-agent-store-jdbc + DataSource)
@@ -408,8 +440,9 @@ public class RunController {
                 .body(new CreateRunResponse(run.sessionId(), run.runId(), run.state().name()));
     }
 
-    // 2. Subscribe or reconnect with dual-cursor Last-Event-ID (journalCursor:streamEpoch:liveSequence).
-    // Wire frames carry deliveryMode: REPLAY | LIVE.
+    // 2. Subscribe or reconnect with Last-Event-ID: either the dual cursor
+    // (journalCursor:streamEpoch:liveSequence) or a plain non-negative journal sequence
+    // (accepted by EventDelivery.parseCursor). Wire frames carry deliveryMode: REPLAY | LIVE.
     @GetMapping(path = "/runs/{runId}/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter streamRun(
             @PathVariable String runId,
@@ -472,7 +505,10 @@ JdbcAgentSchema.install(dataSource);
 String agentDdl = JdbcAgentSchema.ddlScript(JdbcDialect.POSTGRESQL);
 JdbcAgentStore store = new JdbcAgentStore(dataSource);
 
-// Durable cancellation & lease renewal (RenewResult: RENEWED | CANCEL_REQUESTED | FENCE_LOST)
+// Durable cancellation returns CancelResult(runKey, state, newlyRequested, terminal):
+// state() stays RUNNING while cancel intent is persisted; StoredRun.effectiveState() projects CANCEL_REQUESTED;
+// newlyRequested() reports fresh intent; terminal() reports whether the run reached a terminal state.
+// Lease renewal returns RenewResult (RENEWED | CANCEL_REQUESTED | FENCE_LOST).
 CancelResult cancel = store.requestCancel(new CancelRequest(runKey, "cancel-op-1", "operator", "user cancel"));
 
 // Profile-default typed run & graceful two-phase drain (RUNNING -> DRAINING -> CLOSING -> CLOSED)
@@ -487,7 +523,10 @@ RunBudget budget = RunBudget.builder().costPolicy(CostPolicy.REQUIRE_PRICING).bu
 // MCP (Streamable HTTP; redirects disabled by default; optional McpEndpointPolicy SSRF guard)
 McpExtension mcp = new McpExtension(new McpServerConfig("docs", URI.create("https://mcp.example.com/mcp")));
 
-// Skills (lazy SKILL.md directory + read_skill tool + refresh hook)
+// Skills (lazy SKILL.md directory <= 16,384 chars + read_skill tool with prunable=false)
+// Frontmatter: standalone --- delimiters; name required ASCII lowercase kebab-case [a-z0-9]+(?:-[a-z0-9]+)* (<=64);
+//   description required (<=1,024 chars); tags optional string[]; disable-model-invocation optional boolean (kebab-case);
+//   max 1 MiB UTF-8, strict UTF-8, no YAML aliases, depth<=20, tokens<=2048, fields<=128, array<=256, scalar<=16 KiB.
 SkillsExtension skills = new SkillsExtension(new FileSystemSkillSource("fs", Path.of("skills")));
 
 // JDBC Skills (ja_schema_version + single table ja_skill)
@@ -518,26 +557,33 @@ ObservabilityMiddleware observability = JaObservability.create(
 import io.github.kongweiguang.ja.agent.AgentRuntime;
 import io.github.kongweiguang.ja.agent.Ja;
 import io.github.kongweiguang.ja.agent.run.RunState;
+import io.github.kongweiguang.ja.agent.testkit.ScriptedModelScenario;
+import io.github.kongweiguang.ja.ai.http.OkHttpTransport;
 import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
-import io.github.kongweiguang.ja.ai.provider.MockModelProvider;
 import io.github.kongweiguang.ja.ai.spi.Credentials;
 import io.github.kongweiguang.ja.ai.spi.ProviderRegistry;
 import io.github.kongweiguang.ja.ai.spi.RetryPolicy;
 
-MockModelProvider provider = new MockModelProvider()
-        .enqueueToolCall("c1", "query_order", JsonObject.builder().put("orderId", "ORD-1024").build())
-        .enqueueText("Order ORD-1024 is paid.");
+// ScriptedModelScenario (ja-agent-testkit, <scope>test</scope>) queues complete turns.
+// Note: MockModelProvider drains all queued steps into a single stream turn.
+ScriptedModelScenario scenario = new ScriptedModelScenario()
+        .respondToolCall("c1", "query_order", JsonObject.builder().put("orderId", "ORD-1024").build())
+        .respondText("Order ORD-1024 is paid.");
 
-try (AgentRuntime runtime = Ja.agent()
-        .model(ModelRef.mock("test-model"))
-        .providerRegistry(ProviderRegistry.createDefault(
-                transport, new JacksonJsonCodec(), Credentials.fromEnvironment(), RetryPolicy.none())
-                .register(provider))
-        .toolsFromObject(new OrderTools())
-        .build()) {
+try (OkHttpTransport transport = new OkHttpTransport();
+     AgentRuntime runtime = Ja.agent()
+             .model(ModelRef.mock("test-model"))
+             .providerRegistry(ProviderRegistry.createDefault(
+                     transport, new JacksonJsonCodec(), Credentials.fromEnvironment(), RetryPolicy.none())
+                     .register(scenario))
+             .toolsFromObject(new OrderTools())
+             .build()) {
     var result = runtime.openSession().prompt("查订单 ORD-1024").result().toCompletableFuture().join();
+    scenario.assertRequestCount(2);
     assertThat(result.state()).isEqualTo(RunState.COMPLETED);
+    assertThat(result.finalMessage()).isNotNull();
+    assertThat(result.finalMessage().text()).isEqualTo("Order ORD-1024 is paid.");
 }
 ```

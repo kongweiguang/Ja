@@ -63,6 +63,11 @@ public class AgentSseBridge implements AutoCloseable {
         this.maxTimeout = requirePositive(maxTimeout, "maxTimeout");
     }
 
+    /** Returns the core delivery engine backing every connection created by this bridge. */
+    public EventDelivery delivery() {
+        return eventDelivery;
+    }
+
     /** Returns the configured heartbeat interval passed to every subscription. */
     public Duration heartbeatInterval() {
         return heartbeatInterval;
@@ -71,6 +76,11 @@ public class AgentSseBridge implements AutoCloseable {
     /** Returns the upper bound applied to every caller-requested stream timeout. */
     public Duration maxTimeout() {
         return maxTimeout;
+    }
+
+    /** Returns the live-channel stream epoch stamped by the underlying delivery engine. */
+    public long streamEpoch() {
+        return eventDelivery.streamEpoch();
     }
 
     /**

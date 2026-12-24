@@ -45,6 +45,19 @@ public record JsonNumber(BigDecimal value) implements JsonValue {
         return value.intValueExact();
     }
 
+    /**
+     * Returns a canonical {@link BigDecimal} with signed zero normalized and trailing zeros removed
+     * without introducing negative scales for whole numbers.
+     */
+    @Override
+    public Object toJava() {
+        if (value.compareTo(BigDecimal.ZERO) == 0) {
+            return BigDecimal.ZERO;
+        }
+        BigDecimal stripped = value.stripTrailingZeros();
+        return stripped.scale() < 0 ? stripped.setScale(0) : stripped;
+    }
+
     /** Compares JSON numbers by numeric value rather than insignificant decimal scale. */
     @Override
     public boolean equals(Object other) {

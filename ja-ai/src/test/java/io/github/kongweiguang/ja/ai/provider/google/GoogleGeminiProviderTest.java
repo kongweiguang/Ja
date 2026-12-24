@@ -155,6 +155,7 @@ class GoogleGeminiProviderTest {
         assertFalse(path.contains("?alt=sse?alt=sse"), "Must not duplicate alt=sse");
 
         JsonObject body = CODEC.parseObject(recorded.getBody().readUtf8());
+        assertFalse(body.containsKey("stream_options"));
         JsonArray systemParts = body.getObject("systemInstruction").getArray("parts");
         assertEquals(2, systemParts.size());
         assertEquals("Stable instructions", ((JsonObject) systemParts.get(0)).getString("text"));

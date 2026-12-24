@@ -144,9 +144,6 @@ public final class OpenAiResponsesProvider extends AbstractStreamingProvider {
         if (toolChoice != null) {
             body.put("tool_choice", toolChoice);
         }
-        if (compatibility.supportsStreamUsage()) {
-            body.put("stream_options", JsonObject.builder().put("include_usage", true).build());
-        }
         if (compatibility.supportsReasoningEffort()
                 && request.thinkingLevel() != ThinkingLevel.OFF) {
             body.put("reasoning", JsonObject.builder()
@@ -171,14 +168,13 @@ public final class OpenAiResponsesProvider extends AbstractStreamingProvider {
         ProviderRequestSupport.applyExtraBody(body, compatibility, codec());
 
         Map<String, String> headers = new LinkedHashMap<>();
-        if (credential != null && !credential.isBlank()) {
+        if (!request.model().isAnonymous() && credential != null && !credential.isBlank()) {
             headers.put("Authorization", "Bearer " + credential);
         }
         headers.put("Content-Type", "application/json");
         headers.put("Accept", "text/event-stream");
-        headers.putAll(ProviderRequestSupport.headers(request, compatibility));
         return HttpRequestSpec.post(
-                request.model().endpoint(), headers, codec().toJson(body.build()));
+                request.model().endpoint(), assembleHeaders(request, headers), codec().toJson(body.build()));
     }
 
     /** Creates fresh item-correlated parser state for each HTTP attempt. */

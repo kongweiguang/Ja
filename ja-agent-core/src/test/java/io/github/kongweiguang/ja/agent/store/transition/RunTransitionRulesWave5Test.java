@@ -128,6 +128,10 @@ class RunTransitionRulesWave5Test {
         assertThrows(
                 SessionConflictException.class,
                 () -> RunTransitionRules.verifyParentForChildAdmission(
+                        run(RunState.OUTCOME_UNKNOWN, null, null, null), T0));
+        assertThrows(
+                SessionConflictException.class,
+                () -> RunTransitionRules.verifyParentForChildAdmission(
                         run(RunState.CANCEL_REQUESTED, null, null, null), T0));
         assertThrows(
                 SessionConflictException.class,

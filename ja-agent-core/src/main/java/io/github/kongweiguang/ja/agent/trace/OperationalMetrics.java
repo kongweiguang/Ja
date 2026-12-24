@@ -88,6 +88,30 @@ public interface OperationalMetrics {
         recordAdmissionWait(waitDuration);
     }
 
+    /**
+     * Records a completed manual compaction attempt with low-cardinality outcome tags.
+     *
+     * @param provider model provider label, non-null
+     * @param trigger compaction trigger name, non-null
+     * @param status terminal compaction status name, non-null
+     * @param summarySource summarization strategy label, non-null
+     * @param tokensSaved net token reduction achieved when applied, non-negative
+     * @param durationMs elapsed duration in milliseconds, non-negative
+     * @param summaryInputTokens input tokens consumed by summarization
+     * @param summaryOutputTokens output tokens consumed by summarization
+     */
+    default void recordCompactionEnded(
+            String provider,
+            String trigger,
+            String status,
+            String summarySource,
+            long tokensSaved,
+            long durationMs,
+            long summaryInputTokens,
+            long summaryOutputTokens) {
+        // Intentional no-op default.
+    }
+
     /** Binds a live gauge supplier reporting active SSE stream subscriptions. */
     default void bindActiveSseSubscriptions(IntSupplier countSupplier) {
         // Intentional no-op default.

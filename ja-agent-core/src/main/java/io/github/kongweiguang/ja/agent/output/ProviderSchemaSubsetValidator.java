@@ -206,8 +206,27 @@ public final class ProviderSchemaSubsetValidator {
                         violations);
             }
         }
+        Set<String> declaredRequired = Set.of();
+        boolean checkAllRequired = false;
         if (schema.containsKey("required")) {
-            validateRequired(schema.get("required"), properties, path, violations);
+            JsonValue requiredValue = schema.get("required");
+            declaredRequired = validateRequired(requiredValue, properties, path, violations);
+            checkAllRequired = requiredValue instanceof JsonArray;
+        } else if (properties != null && properties.size() > 0) {
+            checkAllRequired = true;
+        }
+        // OpenAI strict=true rejects object schemas unless every declared property is required.
+        if (checkAllRequired && properties != null && properties.size() > 0) {
+            List<String> missing = new ArrayList<>();
+            for (String propertyName : properties.fields().keySet()) {
+                if (!declaredRequired.contains(propertyName)) {
+                    missing.add(propertyName);
+                }
+            }
+            if (!missing.isEmpty()) {
+                violations.add(path + ".required: strict object schema must list all properties in"
+                        + " required; missing: " + String.join(", ", missing));
+            }
         }
     }
 
@@ -268,11 +287,11 @@ public final class ProviderSchemaSubsetValidator {
     }
 
     /** Requires required lists to contain unique strings naming declared properties. */
-    private static void validateRequired(
+    private static Set<String> validateRequired(
             JsonValue value, JsonObject properties, String path, List<String> violations) {
         if (!(value instanceof JsonArray array)) {
             violations.add(path + ".required: must be an array of property names");
-            return;
+            return Set.of();
         }
         Set<String> seen = new LinkedHashSet<>();
         for (JsonValue item : array.values()) {
@@ -294,6 +313,7 @@ public final class ProviderSchemaSubsetValidator {
                         + "' is not defined in properties");
             }
         }
+        return seen;
     }
 
     /** Validates enum declarations are non-empty primitive arrays accepted by strict providers. */

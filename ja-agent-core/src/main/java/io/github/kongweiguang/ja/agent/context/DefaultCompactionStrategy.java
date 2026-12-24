@@ -60,6 +60,16 @@ public final class DefaultCompactionStrategy implements CompactionStrategy {
     }
 
     /**
+     * Returns the configured {@link SummaryGenerator} so startup validation can inspect any
+     * model-backed summary route without reflection.
+     *
+     * @return configured summary generator
+     */
+    public SummaryGenerator summaryGenerator() {
+        return summaryGenerator;
+    }
+
+    /**
      * Plans a safe cut, summarizes removed history and any split-turn prefix, verifies strict net
      * token reduction using exact rendered wrapper overhead, and emits versioned boundary metadata.
      */

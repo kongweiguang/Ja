@@ -327,7 +327,8 @@ public final class AgentSession implements AutoCloseable {
             OperationalMetrics operationalMetrics,
             ToLongFunction<RunKey> liveSequenceAllocator,
             Consumer<RunKey> liveSequenceReleaser,
-            DefaultAgentRun.LiveEventPublisher liveEnvelopePublisher) {
+            DefaultAgentRun.LiveEventPublisher liveEnvelopePublisher,
+            Consumer<RunKey> cancelScheduledDeadlines) {
         /** Validates required collaborators and snapshots the middleware list defensively. */
         SessionDependencies {
             Objects.requireNonNull(sessionStore, "sessionStore");
@@ -394,6 +395,11 @@ public final class AgentSession implements AutoCloseable {
                         // Optional live-sequence cleanup omitted.
                     }
                     : liveSequenceReleaser;
+            cancelScheduledDeadlines = cancelScheduledDeadlines == null
+                    ? ignored -> {
+                        // Optional HITL deadline cancellation omitted.
+                    }
+                    : cancelScheduledDeadlines;
         }
     }
 
@@ -739,6 +745,63 @@ public final class AgentSession implements AutoCloseable {
         Objects.requireNonNull(batchId, "batchId");
         Objects.requireNonNull(submission, "submission");
         return deps.suspensionService().submit(RunKey.of(key, runId), batchId, submission);
+    }
+
+    /**
+     * Requests durable cancellation for {@code runId} in this session and signals any locally
+     * executing run handle so in-flight model or tool calls unwind cooperatively.
+     *
+     * @param runId run identifier belonging to this session
+     * @param request durable cancellation request whose run key must match this session and run
+     * @return authoritative cancellation result reported by the store
+     */
+    public CancelResult cancel(String runId, CancelRequest request) {
+        if (runId == null || runId.isBlank()) {
+            throw JaException.invalidArgument("runId cannot be blank");
+        }
+        Objects.requireNonNull(request, "request");
+        RunKey expectedKey = RunKey.of(key, runId);
+        if (!expectedKey.equals(request.runKey())) {
+            throw JaException.invalidArgument(
+                    "CancelRequest runKey must match session '" + sessionId()
+                            + "' and run '" + runId + "'");
+        }
+        String safeReason = SensitiveDataSanitizer.sanitizeDiagnostic(
+                normalizeAbortReason(request.reason()), MAX_DIAGNOSTIC_CHARS);
+        CancelRequest sanitized = new CancelRequest(
+                expectedKey, request.operationKey(), request.actor(), safeReason);
+        CancelResult result = deps.runStore().requestCancel(sanitized);
+        if (result.terminal() || result.state() == RunState.SUSPENDED) {
+            deps.cancelScheduledDeadlines().accept(expectedKey);
+        }
+        if (!result.terminal()) {
+            cancelLocallyActiveRun(expectedKey, safeReason);
+        }
+        return result;
+    }
+
+    /**
+     * Requests durable and cooperative cancellation for a child run owned by {@code parentRunId}
+     * inside this session.
+     *
+     * @param parentRunId parent run identifier belonging to this session
+     * @param childRunId target child run identifier matching {@code request.runKey().runId()}
+     * @param request durable cancellation request targeting the child run
+     * @return authoritative cancellation result reported by the execution store
+     */
+    public CancelResult cancelChild(String parentRunId, String childRunId, CancelRequest request) {
+        if (parentRunId == null || parentRunId.isBlank()) {
+            throw JaException.invalidArgument("parentRunId cannot be blank");
+        }
+        if (childRunId == null || childRunId.isBlank()) {
+            throw JaException.invalidArgument("childRunId cannot be blank");
+        }
+        Objects.requireNonNull(request, "request");
+        if (!childRunId.equals(request.runKey().runId())) {
+            throw JaException.invalidArgument(
+                    "CancelRequest runKey must match childRunId '" + childRunId + "'");
+        }
+        return deps.subRunExecutor().cancelChild(RunKey.of(key, parentRunId), request);
     }
 
     /**
@@ -4069,6 +4132,54 @@ public final class AgentSession implements AutoCloseable {
                         "context.compaction_ended",
                         compactionEntryId,
                         eventPayload.build()))));
+        recordCompactionEndedSafely(active, request, payload, outcome, effectiveStatus);
+    }
+
+    /** Reports manual compaction outcome metrics with non-null tags without failing finalization. */
+    private void recordCompactionEndedSafely(
+            StoredRun active,
+            CompactionRequest request,
+            CompactionPayload payload,
+            CompactionOutcome outcome,
+            CompactionStatus effectiveStatus) {
+        try {
+            String provider = active.profile().defaultModel().provider();
+            if (provider == null || provider.isBlank()) {
+                provider = "unknown";
+            }
+            String trigger = request.trigger() != null ? request.trigger().name() : "UNKNOWN";
+            String status = effectiveStatus != null ? effectiveStatus.name() : "UNKNOWN";
+            String summarySource = payload != null
+                    && payload.details() != null
+                    && payload.details().strategy() != null
+                    && !payload.details().strategy().isBlank()
+                    ? payload.details().strategy()
+                    : "none";
+            long tokensSaved = payload != null
+                    ? Math.max(0L, payload.tokensBefore() - payload.tokensAfter())
+                    : 0L;
+            long durationMs = outcome != null && outcome.duration() != null
+                    ? Math.max(0L, outcome.duration().toMillis())
+                    : 0L;
+            Usage usage = outcome != null && outcome.summaryUsage() != null
+                    ? outcome.summaryUsage()
+                    : Usage.ZERO;
+            deps.operationalMetrics().recordCompactionEnded(
+                    provider,
+                    trigger,
+                    status,
+                    summarySource,
+                    tokensSaved,
+                    durationMs,
+                    Math.max(0L, usage.inputTokens()),
+                    Math.max(0L, usage.outputTokens()));
+        } catch (RuntimeException error) {
+            LOGGER.debug(
+                    "Operational metrics compaction hook failed for session {}: {}",
+                    sessionId(),
+                    SensitiveDataSanitizer.sanitizeDiagnostic(
+                            extractMessage(error), MAX_DIAGNOSTIC_CHARS));
+        }
     }
 
     /** Deferred ambiguous command consumption or boundary closure pending durable reconciliation. */
@@ -4596,6 +4707,9 @@ public final class AgentSession implements AutoCloseable {
         if (toRelease != null) {
             toRelease.close();
             drainPendingSignalsAfterPermitRelease();
+        }
+        if (terminal != null) {
+            deps.cancelScheduledDeadlines().accept(run.runKey());
         }
         if (terminal != null && remainingObservers != null) {
             for (DefaultAgentRun<?> observer : remainingObservers) {

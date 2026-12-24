@@ -9,6 +9,7 @@ import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
 import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
+import java.util.Optional;
 
 /**
  * Open strategy port for model protocols; new providers require no registry modification.
@@ -22,6 +23,22 @@ public interface ModelProvider {
     /** Returns whether this provider accepts the supplied model route. */
     default boolean supports(ModelRef model) {
         return api().equals(model.api());
+    }
+
+    /** Returns whether dispatching {@code model} requires a resolved credential. */
+    default boolean requiresCredential(ModelRef model) {
+        return false;
+    }
+
+    /**
+     * Reports whether this concrete provider can resolve a non-blank credential for {@code model}
+     * without exposing secret values.
+     *
+     * <p>Returns {@link Optional#empty()} when credential ownership is managed externally by the
+     * caller/runtime rather than inside this provider implementation.
+     */
+    default Optional<Boolean> hasCredential(ModelRef model) {
+        return Optional.empty();
     }
 
     /**

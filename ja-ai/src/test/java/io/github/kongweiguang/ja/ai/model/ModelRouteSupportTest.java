@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import java.net.URI;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -1060,6 +1061,12 @@ class ModelRouteSupportTest {
                 () -> ModelRouteSupport.resolveEndpoint(
                         ModelApi.GOOGLE_GEMINI,
                         "gemini-2.5-flash",
+                        "https://proxy.example.com/v1beta/models/{model}/models/{modelId}:streamGenerateContent"));
+        assertThrows(
+                JaException.class,
+                () -> ModelRouteSupport.resolveEndpoint(
+                        ModelApi.GOOGLE_GEMINI,
+                        "gemini-2.5-flash",
                         "https://proxy.example.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?%61lt=json"));
 
         assertEquals(
@@ -1105,6 +1112,59 @@ class ModelRouteSupportTest {
                         "flash"));
         assertEquals(JaErrorCode.INVALID_ARGUMENT, opaque.errorCode());
         assertTrue(opaque.getMessage().contains("Cannot retarget opaque Gemini endpoint"));
+
+        assertEquals(
+                JaErrorCode.INVALID_ARGUMENT,
+                assertThrows(
+                        JaException.class,
+                        () -> ModelRouteSupport.retargetGeminiEndpoint(
+                                URI.create("ftp://localhost:8080/v1beta/models/pro:streamGenerateContent"),
+                                "flash"))
+                        .errorCode());
+        assertEquals(
+                JaErrorCode.INVALID_ARGUMENT,
+                assertThrows(
+                        JaException.class,
+                        () -> ModelRouteSupport.retargetGeminiEndpoint(
+                                URI.create("https://proxy.example.com:70000/v1beta/models/pro:streamGenerateContent"),
+                                "flash"))
+                        .errorCode());
+        assertEquals(
+                JaErrorCode.INVALID_ARGUMENT,
+                assertThrows(
+                        JaException.class,
+                        () -> ModelRouteSupport.validateEndpoint(
+                                ModelApi.OPENAI_COMPLETIONS, URI.create("/relative")))
+                        .errorCode());
+        assertEquals(
+                JaErrorCode.INVALID_ARGUMENT,
+                assertThrows(
+                        JaException.class,
+                        () -> ModelRef.openAi("gpt-4.1").withEndpoint(URI.create("ftp://example.com/v1")))
+                        .errorCode());
+        assertEquals(
+                JaErrorCode.INVALID_ARGUMENT,
+                assertThrows(
+                        JaException.class,
+                        () -> ModelRef.openAi("gpt-4.1").withEndpoint(URI.create("https://example.com:0/v1")))
+                        .errorCode());
+        assertEquals(
+                JaErrorCode.INVALID_ARGUMENT,
+                assertThrows(
+                        JaException.class,
+                        () -> ModelRef.openAi("gpt-4.1").withEndpoint(URI.create("https:///no-host/v1")))
+                        .errorCode());
+        ModelRef customExtension = new ModelRef(
+                "custom",
+                "m",
+                "custom-rpc",
+                URI.create("rpc://service-a/model"),
+                null,
+                CompatibilityProfile.conservative(),
+                ModelCapabilities.conservative());
+        assertEquals(
+                URI.create("rpc://service-b/model"),
+                customExtension.withEndpoint(URI.create("rpc://service-b/model")).endpoint());
     }
 
     /** Verifies trust-origin comparison includes raw userinfo and null safety. */
@@ -1154,16 +1214,63 @@ class ModelRouteSupportTest {
                 "gpt-4.1", "https://proxy.example.com/v1?token=supersecret");
         assertFalse(secretQuery.toString().contains("supersecret"));
         assertTrue(secretQuery.toString().contains("?<redacted>"));
-        ModelRef userInfoEndpoint = new ModelRef(
+        String userInfoRedacted = ModelRouteSupport.redactEndpoint(
+                URI.create("https://user:secret-pass@proxy.example.com/v1/chat/completions?key=secret"));
+        assertEquals(
+                "https://proxy.example.com/v1/chat/completions?<redacted>",
+                userInfoRedacted);
+        assertFalse(userInfoRedacted.contains("secret-pass"));
+        assertFalse(userInfoRedacted.contains("key=secret"));
+    }
+
+    /** Verifies canonical ModelRef construction validates endpoints across built-in and custom APIs. */
+    @Test
+    void canonicalConstructorValidatesEndpoint() {
+        List<URI> invalidBuiltInEndpoints = List.of(
+                URI.create("https://user:secret-pass@proxy.example.com/v1/chat/completions"),
+                URI.create("/v1/chat/completions"),
+                URI.create("ftp://proxy.example.com/v1/chat/completions"),
+                URI.create("https:///no-host/v1/chat/completions"),
+                URI.create("https://proxy.example.com:0/v1/chat/completions"),
+                URI.create("https://proxy.example.com:70000/v1/chat/completions"));
+        for (URI invalid : invalidBuiltInEndpoints) {
+            JaException error = assertThrows(
+                    JaException.class,
+                    () -> new ModelRef(
+                            "custom",
+                            "model",
+                            ModelApi.OPENAI_COMPLETIONS,
+                            invalid,
+                            "CUSTOM_KEY",
+                            CompatibilityProfile.conservative(),
+                            ModelCapabilities.conservative()),
+                    () -> "Expected rejection for endpoint: " + invalid);
+            assertEquals(JaErrorCode.INVALID_ARGUMENT, error.errorCode());
+            assertFalse(error.getMessage().contains("secret-pass"));
+        }
+
+        JaException customUserInfo = assertThrows(
+                JaException.class,
+                () -> new ModelRef(
+                        "custom",
+                        "model",
+                        "custom-rpc",
+                        URI.create("rpc://user:secret-pass@service-a/model"),
+                        null,
+                        CompatibilityProfile.conservative(),
+                        ModelCapabilities.conservative()));
+        assertEquals(JaErrorCode.INVALID_ARGUMENT, customUserInfo.errorCode());
+        assertFalse(customUserInfo.getMessage().contains("secret-pass"));
+
+        ModelRef customExtension = new ModelRef(
                 "custom",
                 "model",
-                ModelApi.OPENAI_COMPLETIONS,
-                URI.create("https://user:secret-pass@proxy.example.com/v1/chat/completions?key=secret"),
-                "CUSTOM_KEY",
+                "custom-rpc",
+                URI.create("rpc://service-a/model"),
+                null,
                 CompatibilityProfile.conservative(),
                 ModelCapabilities.conservative());
-        assertFalse(userInfoEndpoint.toString().contains("secret-pass"));
-        assertFalse(userInfoEndpoint.toString().contains("key=secret"));
+        assertEquals(URI.create("rpc://service-a/model"), customExtension.endpoint());
     }
 
     /** Verifies blank base URLs, blank credentials, and blank routing fields fail fast. */

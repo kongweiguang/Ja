@@ -30,6 +30,7 @@ import io.github.kongweiguang.ja.agent.execution.intent.ToolIntent;
 import io.github.kongweiguang.ja.agent.execution.intent.ToolIntentState;
 import io.github.kongweiguang.ja.agent.delivery.LiveEventChannel;
 import io.github.kongweiguang.ja.agent.delivery.LiveRunEvent;
+import io.github.kongweiguang.ja.agent.delivery.ModelRouteResolver;
 import io.github.kongweiguang.ja.agent.delivery.RuntimeSettings;
 import io.github.kongweiguang.ja.agent.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.execution.internal.ExecutionSegment;
@@ -5989,7 +5990,7 @@ class RuntimeLifecycleHardeningTest {
                 ModelApi.OPENAI_COMPLETIONS,
                 "https://proxy.example.com/v1",
                 "sk-custom",
-                "JA_SETTINGS_API_KEY");
+                ModelRouteResolver.EXPLICIT_API_KEY_CREDENTIAL_ID);
         assertSettingsCredential(
                 ModelApi.OPENAI_COMPLETIONS,
                 null,

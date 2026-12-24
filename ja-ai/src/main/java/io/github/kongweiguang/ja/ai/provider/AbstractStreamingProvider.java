@@ -6,6 +6,8 @@ import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.model.CompletionRequest;
+import io.github.kongweiguang.ja.ai.model.ModelApi;
+import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.spi.CredentialResolver;
 import io.github.kongweiguang.ja.ai.spi.HttpRequestSpec;
 import io.github.kongweiguang.ja.ai.spi.HttpTransport;
@@ -26,6 +28,7 @@ import java.io.IOException;
 import java.net.SocketTimeoutException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletionException;
@@ -88,6 +91,43 @@ public abstract class AbstractStreamingProvider implements ModelProvider {
     /** Returns the codec for protocol request and argument mapping. */
     protected final JsonCodec codec() {
         return codec;
+    }
+
+    /** Returns whether dispatching {@code model} requires a resolved credential. */
+    @Override
+    public boolean requiresCredential(ModelRef model) {
+        return model != null && !ModelApi.MOCK.equals(model.api()) && !model.isAnonymous();
+    }
+
+    /**
+     * Checks credential availability against this provider's own {@link CredentialResolver} so
+     * validation of standalone providers agrees with runtime dispatch.
+     */
+    @Override
+    public Optional<Boolean> hasCredential(ModelRef model) {
+        if (model == null || model.isAnonymous()) {
+            return Optional.of(Boolean.TRUE);
+        }
+        String credentialId = model.credentialId();
+        if (credentialId == null || credentialId.isBlank()) {
+            return Optional.of(Boolean.FALSE);
+        }
+        Optional<String> secret = credentialResolver.resolve(credentialId);
+        return Optional.of(secret != null && secret.isPresent() && !secret.get().isBlank());
+    }
+
+    /** Enforces the authentication-free contract for anonymous routes before HTTP dispatch. */
+    protected final void validateAnonymousRoute(CompletionRequest request) {
+        ProviderRequestSupport.validateAnonymousRoute(request);
+    }
+
+    /**
+     * Assembles final request headers (protocol defaults, compatibility extras, request overrides)
+     * after enforcing anonymous route authentication rules.
+     */
+    protected final Map<String, String> assembleHeaders(
+            CompletionRequest request, Map<String, String> protocolHeaders) {
+        return ProviderRequestSupport.assembleHeaders(request, protocolHeaders);
     }
 
     /**

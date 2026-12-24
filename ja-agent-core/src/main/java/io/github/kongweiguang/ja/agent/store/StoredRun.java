@@ -167,6 +167,17 @@ public record StoredRun(
         return cancellation != null || state == RunState.CANCEL_REQUESTED;
     }
 
+    /**
+     * Returns the externally observable lifecycle state, surfacing
+     * {@link RunState#CANCEL_REQUESTED} whenever a non-terminal run carries a durable cancellation
+     * intent without mutating the underlying persisted state.
+     *
+     * @return effective lifecycle state
+     */
+    public RunState effectiveState() {
+        return !state.isTerminal() && isCancelRequested() ? RunState.CANCEL_REQUESTED : state;
+    }
+
     /** Allows null while rejecting blank optional identifiers. */
     private static String optionalText(String value, String name) {
         if (value == null) {

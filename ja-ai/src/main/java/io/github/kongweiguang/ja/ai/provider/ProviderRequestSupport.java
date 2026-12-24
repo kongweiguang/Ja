@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.ai.provider;
 
 import io.github.kongweiguang.ja.ai.media.AttachmentPolicy;
 import io.github.kongweiguang.ja.ai.error.JaException;
+import io.github.kongweiguang.ja.ai.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.json.JsonArray;
 import io.github.kongweiguang.ja.ai.json.JsonNull;
 import io.github.kongweiguang.ja.ai.json.JsonNumber;
@@ -20,6 +21,7 @@ import io.github.kongweiguang.ja.ai.model.MediaModality;
 import io.github.kongweiguang.ja.ai.model.Message;
 import io.github.kongweiguang.ja.ai.model.ModelCapabilities;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
+import io.github.kongweiguang.ja.ai.model.ModelRouteSupport;
 import io.github.kongweiguang.ja.ai.model.PromptCachePolicy;
 import io.github.kongweiguang.ja.ai.model.SystemMessage;
 import io.github.kongweiguang.ja.ai.model.TextContent;
@@ -35,6 +37,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -66,6 +69,24 @@ final class ProviderRequestSupport {
             "response_format",
             "stream");
 
+    private static final Set<String> AUTH_HEADERS = Set.of(
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "set-cookie",
+            "x-api-key",
+            "x-goog-api-key",
+            "api-key",
+            "x-auth-token",
+            "auth-token");
+
+    private static final Set<String> CREDENTIAL_QUERY_PARAMS = Set.of(
+            "key",
+            "api-key",
+            "apikey",
+            "access-token",
+            "token");
+
     /** Prevents instantiation of this static support class. */
     private ProviderRequestSupport() {
     }
@@ -92,6 +113,7 @@ final class ProviderRequestSupport {
      */
     static void validateRequestConstraints(
             CompletionRequest request, ModelCapabilities capabilities, String providerApi) {
+        validateAnonymousRoute(request);
         if (request.responseFormat() != null && !capabilities.nativeJsonSchema()) {
             throw JaException.invalidArgument(
                     "Model " + request.model().model()
@@ -321,9 +343,96 @@ final class ProviderRequestSupport {
         return policy == null ? PromptCachePolicy.off() : policy;
     }
 
+    /**
+     * Enforces the authentication-free contract for anonymous routes across headers and endpoint
+     * query parameters without echoing caller-supplied secret values.
+     */
+    static void validateAnonymousRoute(CompletionRequest request) {
+        ModelRef model = request.model();
+        if (!model.isAnonymous()) {
+            return;
+        }
+        rejectAuthHeaders(model.compatibility().extraHeaders());
+        rejectAuthHeaders(request.headers());
+        String rawQuery = model.endpoint().getRawQuery();
+        if (rawQuery == null || rawQuery.isEmpty()) {
+            return;
+        }
+        for (String param : rawQuery.split("&", -1)) {
+            if (param.isEmpty()) {
+                continue;
+            }
+            int equalsIndex = param.indexOf('=');
+            String rawName = equalsIndex < 0 ? param : param.substring(0, equalsIndex);
+            String decodedName = ModelRouteSupport.percentDecodeOnce(rawName)
+                    .toLowerCase(Locale.ROOT);
+            if (isCredentialQueryParam(decodedName)) {
+                throw JaException.invalidArgument(
+                        "Anonymous model route must not include credential query parameter: "
+                                + decodedName);
+            }
+        }
+    }
+
+    /** Rejects any credential-bearing header name on an anonymous route regardless of letter case. */
+    private static void rejectAuthHeaders(Map<String, String> headers) {
+        for (String name : headers.keySet()) {
+            if (isCredentialHeader(name)) {
+                throw JaException.invalidArgument(
+                        "Anonymous model route must not send authentication header: "
+                                + name.toLowerCase(Locale.ROOT));
+            }
+        }
+    }
+
+    /** Returns whether a header name matches explicit auth headers or the shared secret-key predicate. */
+    private static boolean isCredentialHeader(String name) {
+        if (name == null) {
+            return false;
+        }
+        return AUTH_HEADERS.contains(normalizeCredentialName(name))
+                || SensitiveDataSanitizer.isSensitiveKeyName(name);
+    }
+
+    /**
+     * Returns whether a decoded query parameter name carries a credential on an anonymous route,
+     * aligning query classification with header classification and {@link SensitiveDataSanitizer}.
+     */
+    private static boolean isCredentialQueryParam(String name) {
+        if (name == null) {
+            return false;
+        }
+        String normalized = normalizeCredentialName(name);
+        return CREDENTIAL_QUERY_PARAMS.contains(normalized)
+                || AUTH_HEADERS.contains(normalized)
+                || SensitiveDataSanitizer.isSensitiveKeyName(name);
+    }
+
+    /** Normalizes header and query names so hyphen and underscore variants classify identically. */
+    private static String normalizeCredentialName(String name) {
+        return name.toLowerCase(Locale.ROOT).replace('_', '-');
+    }
+
+    /**
+     * Merges protocol, compatibility, and per-request headers in ascending override order after
+     * enforcing anonymous route authentication rules.
+     */
+    static Map<String, String> assembleHeaders(
+            CompletionRequest request, Map<String, String> protocolHeaders) {
+        validateAnonymousRoute(request);
+        Map<String, String> headers = new LinkedHashMap<>();
+        if (protocolHeaders != null) {
+            headers.putAll(protocolHeaders);
+        }
+        headers.putAll(request.model().compatibility().extraHeaders());
+        headers.putAll(request.headers());
+        return headers;
+    }
+
     /** Merges compatibility and per-request headers in ascending override order. */
     static Map<String, String> headers(
             CompletionRequest request, CompatibilityProfile compatibility) {
+        validateAnonymousRoute(request);
         Map<String, String> headers = new LinkedHashMap<>();
         headers.putAll(compatibility.extraHeaders());
         headers.putAll(request.headers());

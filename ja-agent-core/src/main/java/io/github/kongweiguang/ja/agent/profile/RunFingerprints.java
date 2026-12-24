@@ -13,16 +13,22 @@ import io.github.kongweiguang.ja.agent.subrun.ChildRunRequest;
 import io.github.kongweiguang.ja.agent.subrun.SubRunPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
 import io.github.kongweiguang.ja.ai.error.JaException;
+import io.github.kongweiguang.ja.ai.json.JsonValue;
 import io.github.kongweiguang.ja.ai.model.AttachmentContent;
+import io.github.kongweiguang.ja.ai.model.AttachmentLimits;
+import io.github.kongweiguang.ja.ai.model.CompatibilityProfile;
 import io.github.kongweiguang.ja.ai.model.ContentBlock;
 import io.github.kongweiguang.ja.ai.model.DocumentContent;
 import io.github.kongweiguang.ja.ai.model.ImageContent;
+import io.github.kongweiguang.ja.ai.model.MediaModality;
+import io.github.kongweiguang.ja.ai.model.ModelCapabilities;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.model.PromptCachePolicy;
 import io.github.kongweiguang.ja.ai.model.TextContent;
 import io.github.kongweiguang.ja.ai.model.ThinkingContent;
 import io.github.kongweiguang.ja.ai.model.ToolCall;
 import io.github.kongweiguang.ja.ai.model.UserMessage;
+import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -171,6 +177,137 @@ public final class RunFingerprints {
         writeString(digest, label + ".model", model.model());
         writeString(digest, label + ".endpoint", model.endpoint().toString());
         writeString(digest, label + ".credentialId", model.credentialId());
+        writeCompatibility(digest, label + ".compatibility", model.compatibility());
+        writeCapabilities(digest, label + ".capabilities", model.capabilities());
+    }
+
+    /**
+     * Hashes compatibility flags, sorted {@code extraHeaders} entries (key and value digested via
+     * SHA-256 so plaintext values never leak), and canonicalized {@code extraBodyParams} so
+     * fingerprints align with {@code RecoveryValidator}'s {@code ModelRef.equals()}.
+     */
+    private static void writeCompatibility(
+            MessageDigest digest, String label, CompatibilityProfile compatibility) {
+        if (compatibility == null) {
+            writeNull(digest, label);
+            return;
+        }
+        writePresent(digest, label);
+        writeBoolean(digest, label + ".useDeveloperRole", compatibility.useDeveloperRole());
+        writeBoolean(digest, label + ".supportsStreamUsage", compatibility.supportsStreamUsage());
+        writeBoolean(
+                digest, label + ".supportsReasoningEffort", compatibility.supportsReasoningEffort());
+        writeString(digest, label + ".reasoningContentField", compatibility.reasoningContentField());
+        writeSortedMap(digest, label + ".extraHeaders", compatibility.extraHeaders());
+        writeCanonicalMap(digest, label + ".extraBodyParams", compatibility.extraBodyParams());
+    }
+
+    /** Hashes model capability flags, modalities, MIME allow-list, and attachment limits. */
+    private static void writeCapabilities(
+            MessageDigest digest, String label, ModelCapabilities capabilities) {
+        if (capabilities == null) {
+            writeNull(digest, label);
+            return;
+        }
+        writePresent(digest, label);
+        writeBoolean(digest, label + ".tools", capabilities.tools());
+        writeBoolean(digest, label + ".nativeJsonSchema", capabilities.nativeJsonSchema());
+        writeBoolean(
+                digest,
+                label + ".nativeJsonSchemaWithTools",
+                capabilities.nativeJsonSchemaWithTools());
+        writeBoolean(digest, label + ".namedToolChoice", capabilities.namedToolChoice());
+        List<String> modalities = capabilities.inputModalities().stream()
+                .map(MediaModality::name)
+                .sorted()
+                .toList();
+        writeSortedStrings(digest, label + ".inputModalities", modalities);
+        writeSortedStrings(digest, label + ".allowedMimeTypes", capabilities.allowedMimeTypes());
+        AttachmentLimits limits = capabilities.attachmentLimits();
+        if (limits == null) {
+            writeNull(digest, label + ".attachmentLimits");
+        } else {
+            writePresent(digest, label + ".attachmentLimits");
+            writeLong(digest, label + ".attachmentLimits.maxFileBytes", limits.maxFileBytes());
+            writeLong(digest, label + ".attachmentLimits.maxRequestBytes", limits.maxRequestBytes());
+            writeInt(
+                    digest,
+                    label + ".attachmentLimits.maxAttachmentsPerMessage",
+                    limits.maxAttachmentsPerMessage());
+            writeInt(
+                    digest,
+                    label + ".attachmentLimits.maxAttachmentsPerRequest",
+                    limits.maxAttachmentsPerRequest());
+            writeSortedStrings(
+                    digest, label + ".attachmentLimits.allowedMimeTypes", limits.allowedMimeTypes());
+        }
+    }
+
+    /** Encodes a string-keyed map with sorted keys and canonical scalar/nested values. */
+    private static void writeCanonicalMap(
+            MessageDigest digest, String label, Map<?, ?> map) {
+        if (map == null) {
+            writeNull(digest, label);
+            return;
+        }
+        TreeMap<String, Object> sorted = new TreeMap<>();
+        map.forEach((key, value) -> sorted.put(String.valueOf(key), value));
+        writeInt(digest, label + ".size", sorted.size());
+        for (Map.Entry<String, Object> entry : sorted.entrySet()) {
+            writeString(digest, label + ".k", entry.getKey());
+            writeCanonicalValue(digest, label + ".v", entry.getValue());
+        }
+    }
+
+    /** Canonicalizes arbitrary JSON-compatible values so numeric wrappers hash identically. */
+    private static void writeCanonicalValue(MessageDigest digest, String label, Object value) {
+        if (value instanceof JsonValue jsonValue) {
+            writeCanonicalValue(digest, label, jsonValue.toJava());
+            return;
+        }
+        if (value == null) {
+            writeNull(digest, label);
+            return;
+        }
+        if (value instanceof String text) {
+            writeString(digest, label + ".s", text);
+            return;
+        }
+        if (value instanceof Boolean bool) {
+            writeBoolean(digest, label + ".b", bool);
+            return;
+        }
+        if (value instanceof Number number) {
+            BigDecimal decimal = number instanceof BigDecimal bd
+                    ? bd
+                    : (number instanceof Integer
+                            || number instanceof Long
+                            || number instanceof Short
+                            || number instanceof Byte
+                            ? BigDecimal.valueOf(number.longValue())
+                            : new BigDecimal(number.toString()));
+            String canonical = decimal.compareTo(BigDecimal.ZERO) == 0
+                    ? "0"
+                    : decimal.stripTrailingZeros().toPlainString();
+            writeString(digest, label + ".n", canonical);
+            return;
+        }
+        if (value instanceof Map<?, ?> map) {
+            writeString(digest, label + ".t", "map");
+            writeCanonicalMap(digest, label, map);
+            return;
+        }
+        if (value instanceof Collection<?> collection) {
+            writeString(digest, label + ".t", "list");
+            writeInt(digest, label + ".size", collection.size());
+            int index = 0;
+            for (Object item : collection) {
+                writeCanonicalValue(digest, label + "[" + index + "]", item);
+                index++;
+            }
+            return;
+        }
+        writeString(digest, label + ".o", String.valueOf(value));
     }
 
     private static void writeModels(MessageDigest digest, String label, List<ModelRef> models) {

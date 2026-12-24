@@ -126,6 +126,17 @@ public record JsonObject(Map<String, JsonValue> fields) implements JsonValue {
         return fields.size();
     }
 
+    /**
+     * Returns an unmodifiable insertion-ordered map preserving JSON nulls as Java {@code null}
+     * values and converting nested elements recursively.
+     */
+    @Override
+    public Object toJava() {
+        LinkedHashMap<String, Object> copy = new LinkedHashMap<>();
+        fields.forEach((key, value) -> copy.put(key, value.toJava()));
+        return Collections.unmodifiableMap(copy);
+    }
+
     /** Creates a consistent wrong-type client error. */
     private JaException wrongType(String key, String expected) {
         return JaException.invalidArgument("JSON field '" + key + "' must be " + expected);

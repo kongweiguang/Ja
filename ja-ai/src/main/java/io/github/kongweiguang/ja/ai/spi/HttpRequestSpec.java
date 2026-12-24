@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.ai.spi;
 
+import io.github.kongweiguang.ja.ai.model.ModelRouteSupport;
 import java.net.URI;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -33,5 +34,17 @@ public record HttpRequestSpec(URI uri, String method, Map<String, String> header
     /** Creates a JSON-style POST request; the transport owns the actual media type. */
     public static HttpRequestSpec post(URI uri, Map<String, String> headers, String body) {
         return new HttpRequestSpec(uri, "POST", headers, body);
+    }
+
+    /** Renders request metadata with URI secrets, header values, and body content redacted. */
+    @Override
+    public String toString() {
+        LinkedHashMap<String, String> redactedHeaders = new LinkedHashMap<>();
+        headers.keySet().forEach(name -> redactedHeaders.put(name, "<redacted>"));
+        return "HttpRequestSpec[uri=" + ModelRouteSupport.redactEndpoint(uri)
+                + ", method=" + method
+                + ", headers=" + redactedHeaders
+                + ", bodyLength=" + (body == null ? "null" : body.length())
+                + "]";
     }
 }

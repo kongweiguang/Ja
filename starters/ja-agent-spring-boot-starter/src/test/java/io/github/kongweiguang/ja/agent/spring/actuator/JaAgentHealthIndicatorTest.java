@@ -10,6 +10,7 @@ import io.github.kongweiguang.ja.agent.spring.autoconfigure.JaAgentJdbcStoreAuto
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import java.time.Duration;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.sql.DataSource;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Test;
@@ -55,6 +56,39 @@ class JaAgentHealthIndicatorTest {
         assertThat(closed.getStatus()).isEqualTo(Status.OUT_OF_SERVICE);
         assertThat(closed.getDetails())
                 .containsEntry("runtimeState", RuntimeState.CLOSED.name());
+    }
+
+    /** Reflects hot-swapped runtime instances instead of remaining stuck on a closed reference. */
+    @Test
+    void supplierConstructorReflectsSwappedRuntimeState() {
+        AgentRuntime first = AgentRuntime.builder()
+                .model(ModelRef.mock("health-model-1"))
+                .build();
+        AgentRuntime second = AgentRuntime.builder()
+                .model(ModelRef.mock("health-model-2"))
+                .build();
+        AtomicReference<AgentRuntime> holder = new AtomicReference<>(first);
+        JaAgentHealthIndicator indicator = new JaAgentHealthIndicator(holder::get, "MEMORY", false);
+        try {
+            assertThat(indicator.health().getStatus()).isEqualTo(Status.UP);
+
+            first.close();
+            assertThat(indicator.health().getStatus()).isEqualTo(Status.OUT_OF_SERVICE);
+
+            holder.set(second);
+            Health swapped = indicator.health();
+            assertThat(swapped.getStatus()).isEqualTo(Status.UP);
+            assertThat(swapped.getDetails())
+                    .containsEntry("runtimeState", RuntimeState.RUNNING.name());
+
+            holder.set(null);
+            Health missing = indicator.health();
+            assertThat(missing.getStatus()).isEqualTo(Status.DOWN);
+            assertThat(missing.getDetails()).containsEntry("runtimeState", "UNAVAILABLE");
+        } finally {
+            first.close();
+            second.close();
+        }
     }
 
     /** Auto-configures the indicator with lightweight JDBC store and schema status when JDBC is active. */

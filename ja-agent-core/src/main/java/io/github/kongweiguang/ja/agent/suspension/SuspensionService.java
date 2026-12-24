@@ -46,6 +46,7 @@ public final class SuspensionService {
     private final Consumer<RunKey> resumeCallback;
     private final BiConsumer<RunKey, AgentEvent> eventPublisher;
     private final BiFunction<RunKey, ChildWaitRequest, ChildWaitResult> childWaitTimeoutEvaluator;
+    private final Consumer<String> onItemResolved;
 
     /**
      * Creates a suspension service wired directly to {@link SuspensionStore#findDue} which returns
@@ -110,6 +111,40 @@ public final class SuspensionService {
             Consumer<RunKey> resumeCallback,
             BiConsumer<RunKey, AgentEvent> eventPublisher,
             BiFunction<RunKey, ChildWaitRequest, ChildWaitResult> childWaitTimeoutEvaluator) {
+        this(
+                suspensionStore,
+                schemaValidator,
+                clock,
+                resumeCallback,
+                eventPublisher,
+                childWaitTimeoutEvaluator,
+                timerKey -> {
+                    // No-op when caller does not track per-item deadline timers.
+                });
+    }
+
+    /**
+     * Creates a suspension service publishing {@link AgentEvent.SuspensionItemResolved},
+     * evaluating overdue {@link ChildWaitRequest} items through {@code childWaitTimeoutEvaluator},
+     * and invoking {@code onItemResolved} with the canonical item timer key whenever an item
+     * reaches a resolved state so callers cancel stale deadline timers immediately.
+     *
+     * @param suspensionStore durable suspension storage port
+     * @param schemaValidator JSON Schema validator used for {@link InputSubmission} payloads
+     * @param clock authoritative runtime clock
+     * @param resumeCallback invoked when a batch transitions from {@code OPEN} to {@code READY}
+     * @param eventPublisher receives live lifecycle events for owning runs
+     * @param childWaitTimeoutEvaluator computes partial child outcomes when a {@code CHILD_WAIT} expires
+     * @param onItemResolved invoked with {@link #itemDeadlineKey(RunKey, String)} on non-replay item resolution
+     */
+    public SuspensionService(
+            SuspensionStore suspensionStore,
+            JsonSchemaValidator schemaValidator,
+            Clock clock,
+            Consumer<RunKey> resumeCallback,
+            BiConsumer<RunKey, AgentEvent> eventPublisher,
+            BiFunction<RunKey, ChildWaitRequest, ChildWaitResult> childWaitTimeoutEvaluator,
+            Consumer<String> onItemResolved) {
         this.suspensionStore = Objects.requireNonNull(suspensionStore, "suspensionStore");
         this.schemaValidator = Objects.requireNonNull(schemaValidator, "schemaValidator");
         this.clock = Objects.requireNonNull(clock, "clock");
@@ -117,6 +152,13 @@ public final class SuspensionService {
         this.eventPublisher = Objects.requireNonNull(eventPublisher, "eventPublisher");
         this.childWaitTimeoutEvaluator =
                 Objects.requireNonNull(childWaitTimeoutEvaluator, "childWaitTimeoutEvaluator");
+        this.onItemResolved = Objects.requireNonNull(onItemResolved, "onItemResolved");
+    }
+
+    /** Returns the canonical timer key shared between deadline registration and resolution hooks. */
+    public static String itemDeadlineKey(RunKey runKey, String itemId) {
+        return runKey.tenantId() + ":" + runKey.userId() + ":"
+                + runKey.sessionId() + ":" + runKey.runId() + ":" + itemId;
     }
 
     /**
@@ -349,6 +391,17 @@ public final class SuspensionService {
     private void publishItemResolvedIfNew(RunKey runKey, SuspensionSubmitResult result) {
         if (result.idempotentReplay()) {
             return;
+        }
+        if (result.item().state().isResolved()) {
+            try {
+                onItemResolved.accept(itemDeadlineKey(runKey, result.item().itemId()));
+            } catch (RuntimeException error) {
+                LOGGER.warn(
+                        "Item-resolved timer callback failed for run {} item {}: {}",
+                        runKey.runId(),
+                        result.item().itemId(),
+                        safeMessage(error));
+            }
         }
         try {
             AgentEvent.SuspensionItemResolved event = new AgentEvent.SuspensionItemResolved(

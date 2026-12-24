@@ -373,6 +373,81 @@ class CompactionObservabilityTest {
         assertNull(meterRegistry.find(MicrometerAgentMetrics.COMPACTIONS_SUMMARY_TOKENS).counter());
     }
 
+    /** Verifies the OperationalMetrics SPI overload records applied manual compaction safely. */
+    @Test
+    void recordsManualCompactionViaOperationalMetricsSpiWithSafeTags() {
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        MicrometerAgentMetrics metrics = new MicrometerAgentMetrics(meterRegistry);
+
+        metrics.recordCompactionEnded(
+                "secret-provider-id",
+                "manual",
+                "applied",
+                "model_summary",
+                4_200L,
+                185L,
+                320L,
+                80L);
+
+        assertEquals(
+                1.0,
+                meterRegistry.get(MicrometerAgentMetrics.COMPACTIONS_TOTAL)
+                        .tags("trigger", "manual", "strategy", "model", "outcome", "applied")
+                        .counter()
+                        .count());
+        assertEquals(
+                4_200.0,
+                meterRegistry.get(MicrometerAgentMetrics.COMPACTIONS_TOKENS_SAVED)
+                        .tags("trigger", "manual", "strategy", "model")
+                        .counter()
+                        .count());
+        Timer duration = meterRegistry.get(MicrometerAgentMetrics.COMPACTIONS_DURATION)
+                .tags("trigger", "manual", "strategy", "model")
+                .timer();
+        assertEquals(1L, duration.count());
+        assertEquals(185.0, duration.totalTime(TimeUnit.MILLISECONDS), 0.01);
+        assertEquals(320.0, summaryToken(meterRegistry, "manual", "model", "input"));
+        assertEquals(80.0, summaryToken(meterRegistry, "manual", "model", "output"));
+        assertEquals(400.0, summaryToken(meterRegistry, "manual", "model", "total"));
+
+        for (Meter meter : meterRegistry.getMeters()) {
+            for (Tag tag : meter.getId().getTags()) {
+                assertFalse(tag.getValue().contains("secret-provider-id"));
+            }
+        }
+    }
+
+    /** Verifies null, blank, unrecognized, and negative SPI compaction inputs normalize safely. */
+    @Test
+    void normalizesBlankUnknownAndNegativeOperationalMetricsCompactionInputs() {
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        MicrometerAgentMetrics metrics = new MicrometerAgentMetrics(meterRegistry);
+
+        metrics.recordCompactionEnded(null, null, "  ", null, -50L, -10L, -5L, 0L);
+        metrics.recordCompactionEnded(
+                "openai", "custom-trigger-xyz", "mystery_status", "tenant-custom-99", 999L, 12L, 0L, 0L);
+
+        assertEquals(
+                1.0,
+                meterRegistry.get(MicrometerAgentMetrics.COMPACTIONS_TOTAL)
+                        .tags("trigger", "unknown", "strategy", "unknown", "outcome", "unknown")
+                        .counter()
+                        .count());
+        assertEquals(
+                1.0,
+                meterRegistry.get(MicrometerAgentMetrics.COMPACTIONS_TOTAL)
+                        .tags("trigger", "other", "strategy", "other", "outcome", "other")
+                        .counter()
+                        .count());
+        assertNull(meterRegistry.find(MicrometerAgentMetrics.COMPACTIONS_TOKENS_SAVED).counter());
+        assertNull(meterRegistry.find(MicrometerAgentMetrics.COMPACTIONS_SUMMARY_TOKENS).counter());
+        Timer duration = meterRegistry.get(MicrometerAgentMetrics.COMPACTIONS_DURATION)
+                .tags("trigger", "unknown", "strategy", "unknown")
+                .timer();
+        assertEquals(1L, duration.count());
+        assertEquals(0.0, duration.totalTime(TimeUnit.MILLISECONDS), 0.001);
+    }
+
     private static ObservabilityMiddleware newMiddleware(
             SimpleMeterRegistry meterRegistry, ObservationRegistry observationRegistry) {
         JaObservabilityOptions options = JaObservabilityOptions.builder()

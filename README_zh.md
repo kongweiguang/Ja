@@ -234,7 +234,7 @@ dependencies {
 
 - **JDK 21+**：使用 `--release 21` 编译，**无需开启 `--enable-preview`**。
 - **托管依赖基线**：OkHttp `4.12.0`、Jackson `2.19.4`、NetworkNT JSON Schema `1.5.9`、SLF4J `2.0.17`、Spring Boot `3.5.14`（仅 Spring Boot Starter）、Solon `4.1.1`（仅 Solon Starter，`solon-web-sse` 为可选）与 Micrometer（仅可观测性模块）。
-- **日志绑定**：核心库仅依赖 `slf4j-api`，应用按需引入日志实现（如 `logback-classic`）。
+- **日志绑定**：日志方面核心库仅依赖 `slf4j-api`，应用按需引入日志实现（如 `logback-classic`）；`ja-agent-core` 另依赖 `jackson-datatype-jdk8` 以支持 `Optional<T>`。
 
 ## 快速开始
 
@@ -256,7 +256,17 @@ try (AgentRuntime runtime = Ja.agent().model(ModelRef.mock("quickstart")).build(
 }
 ```
 
-接入真实大模型时，只需将 `ModelRef.mock("quickstart")` 替换为 `ModelRef.openAi("gpt-4.1-mini")`（读取 `OPENAI_API_KEY`）、`ModelRef.openAiResponses(...)`、`ModelRef.anthropic("claude-sonnet-4-5")`（读取 `ANTHROPIC_API_KEY`）或 `ModelRef.gemini(...)`。四个协议工厂均提供对称重载：`(model)`、`(model, String|URI baseUrl)` 与 `(model, String|URI baseUrl, String credentialId)`。厂商与网关不是独立协议，传入对应 `baseUrl` 复用匹配协议工厂即可，例如 `ModelRef.openAi("deepseek-chat", baseUrl, "DEEPSEEK_API_KEY").withProvider("deepseek")`。`.withProvider(String)` 只修改提供方标签；`.withEndpoint(URI)` 在 Origin 或 userinfo 变化时清空 `credentialId` 并重新计算兼容档位与能力。`ModelRouteSupport.resolveEndpoint(api, model, baseOrEndpoint)` 会按协议确定性补全裸 Origin 与版本化 base（`/v1/chat/completions` 或 `/chat/completions`、`/v1/responses` 或 `/responses`、`/v1/messages` 或 `/messages`，以及 Gemini 的 `/v1beta/models/{model}:streamGenerateContent?alt=sse`），完整 endpoint 幂等，后缀冲突则快速失败。官方 Origin 使用官方凭据 ID、`standard()` 兼容档位与官方能力；自定义 Origin 在全部四种协议上均使用 `null` 凭据 ID、`conservative()` 兼容档位与 `conservative()` 能力。一次性短调用可直接使用 `Ja.quickChat(model, prompt)`。
+接入真实大模型时，只需将 `ModelRef.mock("quickstart")` 替换为 `ModelRef.openAi("gpt-4.1-mini")`（读取 `OPENAI_API_KEY`）、`ModelRef.openAiResponses(...)`、`ModelRef.anthropic("claude-sonnet-4-5")`（读取 `ANTHROPIC_API_KEY`）或 `ModelRef.gemini(...)`。四个协议工厂均提供对称重载：`(model)`、`(model, String|URI baseUrl)` 与 `(model, String|URI baseUrl, String credentialId)`。厂商与网关不是独立协议，传入对应 `baseUrl` 复用匹配协议工厂即可，例如 `ModelRef.openAi("deepseek-chat", baseUrl, "DEEPSEEK_API_KEY").withProvider("deepseek")`。`.withProvider(String)` 只修改提供方标签；`.withEndpoint(URI)` 显式拒绝内嵌 userinfo，并在规范化 Origin 变化时清空 `credentialId`、重新计算兼容档位与能力。`ModelRouteSupport.resolveEndpoint(api, model, baseOrEndpoint)` 会按协议确定性补全裸 Origin 与版本化 base（`/v1/chat/completions` 或 `/chat/completions`、`/v1/responses` 或 `/responses`、`/v1/messages` 或 `/messages`，以及 Gemini 的 `/v1beta/models/{model}:streamGenerateContent?alt=sse`），完整 endpoint 幂等，后缀冲突则快速失败。官方 Origin 使用官方凭据 ID、`standard()` 兼容档位与官方能力；自定义 Origin 在全部四种协议上均使用 `null` 凭据 ID、`conservative()` 兼容档位与 `conservative()` 能力。一次性短调用可直接使用 `Ja.quickChat(model, prompt)`。
+
+#### 模型路由迁移说明（1.0.0）
+
+| 旧用法 / 已移除项 | Ja 1.0.0 替代方案 |
+| --- | --- |
+| 将厂商或网关作为独立协议类型 | 仅保留 **4 种内置线协议**（`openai-completions`、`openai-responses`、`anthropic-messages`、`google-gemini`）加 `mock`；传入 `baseUrl` 复用匹配协议工厂 |
+| 已移除的 `ModelRef.openAiCompatible(...)` 重载 | 改用 `ModelRef.openAi(model, baseUrl[, credentialId])`，按需链式调用 `.withProvider(...)`、`.withCapabilities(...)`、`.withCompatibility(...)` |
+| 已移除的 Starter 配置键 `ja.agent.model.endpoint`、`ja.agent.compaction.summary.model-endpoint`、`ja.agent.compaction.summary.modelEndpoint`（启动快速失败） | 改用 `ja.agent.model.base-url` 与 `ja.agent.compaction.summary.model-base-url` |
+| 在 `ModelRef.withEndpoint(URI)` 中内嵌 userinfo | 直接以 `INVALID_ARGUMENT` 拒绝；改为通过 `CredentialResolver` 解析 `credentialId` |
+| 无密钥本地 Ollama / vLLM 路由仅将 `credentialId` 留空 | Java 显式调用 `.withoutCredential()`（`ModelRef.ANONYMOUS_CREDENTIAL_ID = "ja:anonymous"`），Spring Boot / Solon YAML 设置 `ja.agent.model.anonymous: true`（或 `ja.agent.compaction.summary.model-anonymous: true`） |
 
 ### 2. Spring Boot Starter（`@JaTool` + 创建与 SSE 重连分离）
 
@@ -632,7 +642,9 @@ RunBudget budget = RunBudget.builder().costPolicy(CostPolicy.REQUIRE_PRICING).bu
 // 使用 Profile 默认合同类型安全启动
 var profileRun = session.startWithProfileDefaults(ProfileRunRequest.of("default", userMessage));
 
-// 持久化取消区分意图已落盘（CANCEL_REQUESTED）与终态已确认（CANCELLED）
+// 持久化取消返回 CancelResult(runKey, state, newlyRequested, terminal)：
+// state() 为持久化生命周期状态（取消意图落盘期间仍为 RUNNING）；StoredRun.effectiveState() 投影为 CANCEL_REQUESTED；
+// newlyRequested() 表示是否首次记录取消意图；terminal() 表示运行是否已进入终态。
 CancelResult cancel = store.requestCancel(new CancelRequest(runKey, "cancel-op-1", "operator", "user requested"));
 
 // 两阶段优雅排空：RuntimeState 依次经过 RUNNING -> DRAINING -> CLOSING -> CLOSED

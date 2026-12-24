@@ -4,6 +4,7 @@ package io.github.kongweiguang.ja.agent.tool.internal;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.JavaType;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.datatype.jdk8.Jdk8Module;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
@@ -30,6 +31,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -47,7 +49,9 @@ public final class ReflectiveToolRegistrar implements ToolObjectScanner {
     /** Creates the service-loaded registrar with Jackson 2 Record and Java Time support. */
     public ReflectiveToolRegistrar() {
         schemaGenerator = new JavaTypeSchemaGenerator();
-        objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
+        objectMapper = new ObjectMapper()
+                .registerModule(new Jdk8Module())
+                .registerModule(new JavaTimeModule());
         codec = new JacksonJsonCodec(objectMapper);
     }
 
@@ -120,7 +124,7 @@ public final class ReflectiveToolRegistrar implements ToolObjectScanner {
                 if (type.isPrimitive()) {
                     throw JaException.invalidArgument("Missing primitive parameter: " + name);
                 }
-                bound[index] = null;
+                bound[index] = type == Optional.class ? Optional.empty() : null;
                 continue;
             }
             bound[index] = convert(value, parameter.getParameterizedType(), name);

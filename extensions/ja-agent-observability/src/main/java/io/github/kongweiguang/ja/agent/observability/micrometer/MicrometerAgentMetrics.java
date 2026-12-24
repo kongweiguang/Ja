@@ -603,13 +603,75 @@ public final class MicrometerAgentMetrics implements OperationalMetrics {
             long tokensAfter,
             Duration duration,
             Usage summaryUsage) {
+        recordCompactionOutcome(
+                trigger,
+                strategy,
+                status == CompactionStatus.APPLIED,
+                tags.compactionStatus(status),
+                Math.max(0L, tokensBefore - tokensAfter),
+                duration,
+                summaryUsage);
+    }
+
+    /**
+     * Records a completed manual compaction attempt through the framework-neutral
+     * {@link OperationalMetrics} SPI while preserving existing low-cardinality compaction tags.
+     *
+     * <p>The {@code provider} argument is intentionally not attached to compaction meters so
+     * existing metric series keep their established {@code trigger}/{@code strategy}/{@code outcome}
+     * cardinality.
+     */
+    @Override
+    public void recordCompactionEnded(
+            String provider,
+            String trigger,
+            String status,
+            String summarySource,
+            long tokensSaved,
+            long durationMs,
+            long summaryInputTokens,
+            long summaryOutputTokens) {
+        CompactionStatus parsedStatus = parseCompactionStatus(status);
+        String normalizedOutcome;
+        if (parsedStatus != null) {
+            normalizedOutcome = tags.compactionStatus(parsedStatus);
+        } else if (status == null || status.isBlank()) {
+            normalizedOutcome = LowCardinalityTags.UNKNOWN;
+        } else {
+            normalizedOutcome = LowCardinalityTags.OTHER;
+        }
+        long input = Math.max(0L, summaryInputTokens);
+        long output = Math.max(0L, summaryOutputTokens);
+        long total = Long.MAX_VALUE - input < output ? Long.MAX_VALUE : input + output;
+        Usage summaryUsage = (input > 0L || output > 0L)
+                ? new Usage(input, output, 0L, 0L, 0L, total)
+                : null;
+        Duration duration = durationMs < 0L ? Duration.ZERO : Duration.ofMillis(durationMs);
+        recordCompactionOutcome(
+                trigger,
+                summarySource,
+                parsedStatus == CompactionStatus.APPLIED,
+                normalizedOutcome,
+                Math.max(0L, tokensSaved),
+                duration,
+                summaryUsage);
+    }
+
+    /** Shared guarded emitter for compaction counters, token savings, duration, and summary tokens. */
+    private void recordCompactionOutcome(
+            String trigger,
+            String strategy,
+            boolean applied,
+            String normalizedOutcome,
+            long tokensSaved,
+            Duration duration,
+            Usage summaryUsage) {
         try {
             if (!metricsEnabled) {
                 return;
             }
             String normalizedTrigger = tags.compactionTrigger(trigger);
             String normalizedStrategy = tags.compactionStrategy(strategy);
-            String normalizedOutcome = tags.compactionStatus(status);
             Counter.builder(COMPACTIONS_TOTAL)
                     .tags(
                             "trigger",
@@ -621,13 +683,12 @@ public final class MicrometerAgentMetrics implements OperationalMetrics {
                     .description("Context compaction attempts by trigger, strategy, and outcome")
                     .register(registry)
                     .increment();
-            if (status == CompactionStatus.APPLIED) {
-                long saved = Math.max(0L, tokensBefore - tokensAfter);
+            if (applied) {
                 Counter.builder(COMPACTIONS_TOKENS_SAVED)
                         .tags("trigger", normalizedTrigger, "strategy", normalizedStrategy)
                         .description("Estimated tokens saved by applied context compactions")
                         .register(registry)
-                        .increment((double) saved);
+                        .increment((double) Math.max(0L, tokensSaved));
             }
             if (duration != null) {
                 timerBuilder(COMPACTIONS_DURATION)
@@ -662,6 +723,20 @@ public final class MicrometerAgentMetrics implements OperationalMetrics {
         } catch (Throwable failure) {
             LOGGER.debug("Failed to record Ja compaction outcome metrics", failure);
         }
+    }
+
+    /** Parses a compaction status label without throwing on unrecognized or blank inputs. */
+    private static CompactionStatus parseCompactionStatus(String status) {
+        if (status == null || status.isBlank()) {
+            return null;
+        }
+        return switch (status.trim().toUpperCase(Locale.ROOT)) {
+            case "APPLIED" -> CompactionStatus.APPLIED;
+            case "SKIPPED" -> CompactionStatus.SKIPPED;
+            case "FAILED" -> CompactionStatus.FAILED;
+            case "CANCELLED", "CANCELED" -> CompactionStatus.CANCELLED;
+            default -> null;
+        };
     }
 
     /** Records one committed compaction boundary without mixing summary tokens into turn billing. */

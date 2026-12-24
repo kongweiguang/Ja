@@ -186,15 +186,14 @@ public final class AnthropicMessagesProvider extends AbstractStreamingProvider {
         ProviderRequestSupport.applyExtraBody(body, compatibility, codec());
 
         Map<String, String> headers = new LinkedHashMap<>();
-        if (credential != null && !credential.isBlank()) {
+        if (!request.model().isAnonymous() && credential != null && !credential.isBlank()) {
             headers.put("x-api-key", credential);
         }
         headers.put("anthropic-version", ANTHROPIC_VERSION);
         headers.put("Content-Type", "application/json");
         headers.put("Accept", "text/event-stream");
-        headers.putAll(ProviderRequestSupport.headers(request, compatibility));
         return HttpRequestSpec.post(
-                request.model().endpoint(), headers, codec().toJson(body.build()));
+                request.model().endpoint(), assembleHeaders(request, headers), codec().toJson(body.build()));
     }
 
     /** Creates fresh indexed content-block state for one attempt. */

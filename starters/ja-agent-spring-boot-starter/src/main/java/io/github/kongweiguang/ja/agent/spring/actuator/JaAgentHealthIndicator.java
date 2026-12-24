@@ -8,6 +8,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Objects;
+import java.util.function.Supplier;
 import javax.sql.DataSource;
 import org.springframework.boot.actuate.health.Health;
 import org.springframework.boot.actuate.health.HealthIndicator;
@@ -28,7 +29,7 @@ public class JaAgentHealthIndicator implements HealthIndicator {
     private static final String SCHEMA_VERSION_QUERY =
             "SELECT schema_version FROM ja_schema_version WHERE component = 'agent-store'";
 
-    private final AgentRuntime runtime;
+    private final Supplier<AgentRuntime> runtimeSupplier;
     private final String storeType;
     private final boolean autoRecovery;
     private final DataSource dataSource;
@@ -44,15 +45,53 @@ public class JaAgentHealthIndicator implements HealthIndicator {
      */
     public JaAgentHealthIndicator(
             AgentRuntime runtime, String storeType, boolean autoRecovery, DataSource dataSource) {
-        this.runtime = Objects.requireNonNull(runtime, "runtime");
+        this(requireRuntimeSupplier(runtime), storeType, autoRecovery, dataSource);
+    }
+
+    /**
+     * Creates a health indicator backed by a live {@link AgentRuntime} supplier so hot-swapping
+     * runtimes always report the active instance's health instead of a closed startup reference.
+     */
+    public JaAgentHealthIndicator(
+            Supplier<AgentRuntime> runtimeSupplier, String storeType, boolean autoRecovery) {
+        this(runtimeSupplier, storeType, autoRecovery, null);
+    }
+
+    /**
+     * Creates a health indicator backed by a live {@link AgentRuntime} supplier and an optional
+     * JDBC {@link DataSource} probe.
+     */
+    public JaAgentHealthIndicator(
+            Supplier<AgentRuntime> runtimeSupplier,
+            String storeType,
+            boolean autoRecovery,
+            DataSource dataSource) {
+        this.runtimeSupplier = Objects.requireNonNull(runtimeSupplier, "runtimeSupplier");
         this.storeType = storeType == null || storeType.isBlank() ? "UNKNOWN" : storeType;
         this.autoRecovery = autoRecovery;
         this.dataSource = dataSource;
     }
 
+    /** Validates a direct runtime reference eagerly while delegating to the supplier path. */
+    private static Supplier<AgentRuntime> requireRuntimeSupplier(AgentRuntime runtime) {
+        AgentRuntime required = Objects.requireNonNull(runtime, "runtime");
+        return () -> required;
+    }
+
     /** Computes current runtime health strictly from local state and optional JDBC probe. */
     @Override
     public Health health() {
+        AgentRuntime runtime = runtimeSupplier.get();
+        if (runtime == null) {
+            Health.Builder builder = Health.down()
+                    .withDetail("runtimeState", "UNAVAILABLE")
+                    .withDetail("storeType", storeType)
+                    .withDetail("autoRecovery", autoRecovery);
+            if ("JDBC".equalsIgnoreCase(storeType) && dataSource != null) {
+                probeJdbc(builder, null);
+            }
+            return builder.build();
+        }
         RuntimeState state = runtime.state();
         Health.Builder builder = state == RuntimeState.RUNNING
                 ? Health.up()
@@ -94,7 +133,7 @@ public class JaAgentHealthIndicator implements HealthIndicator {
                     return;
                 }
                 builder.withDetail("schema", "OK");
-                if (state != RuntimeState.RUNNING) {
+                if (state != null && state != RuntimeState.RUNNING) {
                     builder.outOfService();
                 }
             }

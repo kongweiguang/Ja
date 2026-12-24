@@ -14,4 +14,10 @@ public record JsonNull() implements JsonValue {
     public static JsonNull of() {
         return INSTANCE;
     }
+
+    /** Returns Java {@code null} for JSON null. */
+    @Override
+    public Object toJava() {
+        return null;
+    }
 }

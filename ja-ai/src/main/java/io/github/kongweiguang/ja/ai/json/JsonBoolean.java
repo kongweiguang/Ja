@@ -17,4 +17,10 @@ public record JsonBoolean(boolean value) implements JsonValue {
     public static JsonBoolean of(boolean value) {
         return value ? TRUE : FALSE;
     }
+
+    /** Returns the underlying boolean scalar. */
+    @Override
+    public Object toJava() {
+        return value;
+    }
 }

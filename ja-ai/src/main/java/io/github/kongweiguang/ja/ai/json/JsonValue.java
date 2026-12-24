@@ -33,4 +33,15 @@ public sealed interface JsonValue permits JsonNull, JsonBoolean, JsonNumber, Jso
     static JsonBoolean of(boolean value) {
         return JsonBoolean.of(value);
     }
+
+    /**
+     * Converts this JSON value to a pure-JDK representation with canonicalized numbers.
+     *
+     * <p>Objects become unmodifiable insertion-ordered maps, arrays become unmodifiable lists,
+     * JSON nulls become Java {@code null}, and numbers normalize trailing zeros and signed zero so
+     * durable round trips compare equal.
+     *
+     * @return pure-JDK value, or {@code null} for {@link JsonNull}
+     */
+    Object toJava();
 }

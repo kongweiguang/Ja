@@ -57,6 +57,7 @@ public record ModelRef(
         if (credentialId != null && credentialId.isBlank()) {
             throw JaException.invalidArgument("credentialId must not be blank");
         }
+        ModelRouteSupport.validateEndpoint(api, endpoint);
     }
 
     /**
@@ -457,10 +458,7 @@ public record ModelRef(
      * @throws JaException when {@code endpoint} embeds userinfo
      */
     public ModelRef withEndpoint(URI endpoint) {
-        Objects.requireNonNull(endpoint, "endpoint");
-        if (endpoint.getRawUserInfo() != null) {
-            throw JaException.invalidArgument("Model endpoint must not contain embedded userinfo");
-        }
+        ModelRouteSupport.validateEndpoint(api, endpoint);
         if (ModelRouteSupport.sameTrustOrigin(this.endpoint, endpoint)) {
             return new ModelRef(
                     provider, model, api, endpoint, credentialId, compatibility, capabilities);

@@ -193,15 +193,26 @@ public final class JaAgentAutoConfiguration {
     /**
      * Creates a first-present-wins resolver binding any explicit {@code model.apiKey} strictly to
      * its resolved credential id so it never wildcard-matches unrelated providers.
+     *
+     * <p>Anonymous routes never bind inline keys onto {@link ModelRef#ANONYMOUS_CREDENTIAL_ID} and
+     * validate contradictory auth combinations fail-fast via
+     * {@link ModelRouteResolver#explicitCredentialId}.
      */
     private static CredentialResolver createCredentialResolver(JaAgentProperties properties) {
         JaAgentProperties.ModelProperties model = properties.getModel();
         String apiKey = model.getApiKey();
         CredentialResolver environment = Credentials.fromEnvironment();
+        if (model.isAnonymous()) {
+            ModelRouteResolver.explicitCredentialId(model);
+            return environment;
+        }
         if (apiKey == null || apiKey.isBlank()) {
             return environment;
         }
         String credentialId = ModelRouteResolver.explicitCredentialId(model);
+        if (ModelRef.ANONYMOUS_CREDENTIAL_ID.equals(credentialId)) {
+            return environment;
+        }
         return Credentials.composite(Credentials.fixed(credentialId, apiKey), environment);
     }
 

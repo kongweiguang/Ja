@@ -9,8 +9,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
+import io.github.kongweiguang.ja.ai.json.JsonArray;
+import io.github.kongweiguang.ja.ai.json.JsonBoolean;
+import io.github.kongweiguang.ja.ai.json.JsonNull;
+import io.github.kongweiguang.ja.ai.json.JsonNumber;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
+import io.github.kongweiguang.ja.ai.json.JsonString;
 import io.github.kongweiguang.ja.ai.spi.Credentials;
+import io.github.kongweiguang.ja.ai.spi.HttpRequestSpec;
+import java.math.BigDecimal;
 import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
@@ -174,5 +181,113 @@ class DomainModelTest {
                 Credentials.ofMap(Map.of()), second).resolve("id"));
         assertEquals(Optional.empty(), first.resolve("missing"));
         assertEquals(Optional.empty(), Credentials.fixed("secret").resolve(null));
+    }
+
+    /** Verifies CompatibilityProfile and HttpRequestSpec redact secrets in diagnostic toString output. */
+    @Test
+    void redactsSecretsInCompatibilityProfileAndHttpRequestSpecToString() {
+        CompatibilityProfile profile = CompatibilityProfile.builder()
+                .extraHeader("Authorization", "Bearer super-secret-header")
+                .extraBodyParam("api_secret", "super-secret-body")
+                .build();
+        String profileText = profile.toString();
+        assertFalse(profileText.contains("super-secret-header"));
+        assertFalse(profileText.contains("super-secret-body"));
+        assertTrue(profileText.contains("Authorization=<redacted>"));
+        assertTrue(profileText.contains("api_secret"));
+
+        String body = "{\"prompt\":\"super-secret-prompt\"}";
+        HttpRequestSpec spec = HttpRequestSpec.post(
+                URI.create("https://user:pass@proxy.example.com/v1?key=super-secret-query"),
+                Map.of("Authorization", "Bearer super-secret-token"),
+                body);
+        String specText = spec.toString();
+        assertFalse(specText.contains("user"));
+        assertFalse(specText.contains("pass"));
+        assertFalse(specText.contains("super-secret-query"));
+        assertFalse(specText.contains("super-secret-token"));
+        assertFalse(specText.contains("super-secret-prompt"));
+        assertTrue(specText.contains("https://proxy.example.com/v1?<redacted>"));
+        assertTrue(specText.contains("Authorization=<redacted>"));
+        assertTrue(specText.contains("bodyLength=" + body.length()));
+
+        HttpRequestSpec nullBody = HttpRequestSpec.post(
+                URI.create("https://proxy.example.com/v1?alt=sse"),
+                Map.of(),
+                null);
+        assertTrue(nullBody.toString().contains("alt=sse"));
+        assertTrue(nullBody.toString().contains("bodyLength=null"));
+    }
+
+    /** Verifies extraBodyParams canonicalization preserves equality/hashCode across numeric and JSON forms. */
+    @Test
+    void canonicalizesCompatibilityProfileExtraBodyParams() {
+        Map<String, Object> nestedInt = new LinkedHashMap<>();
+        nestedInt.put("n", 42);
+        nestedInt.put("zero", 0);
+        nestedInt.put("hundred", 100);
+        nestedInt.put("missing", null);
+        List<Object> listInt = new ArrayList<>();
+        listInt.add(42);
+        listInt.add(null);
+        CompatibilityProfile fromJava = CompatibilityProfile.builder()
+                .extraBodyParam("seed", 42)
+                .extraBodyParam("nested", nestedInt)
+                .extraBodyParam("list", listInt)
+                .build();
+
+        Map<String, Object> nestedDecimal = new LinkedHashMap<>();
+        nestedDecimal.put("n", new BigDecimal("42.00"));
+        nestedDecimal.put("zero", -0.0);
+        nestedDecimal.put("hundred", new BigDecimal("100.0"));
+        nestedDecimal.put("missing", null);
+        List<Object> listLong = new ArrayList<>();
+        listLong.add(42L);
+        listLong.add(null);
+        CompatibilityProfile fromDecimal = CompatibilityProfile.builder()
+                .extraBodyParam("seed", 42.0)
+                .extraBodyParam("nested", nestedDecimal)
+                .extraBodyParam("list", listLong)
+                .build();
+
+        CompatibilityProfile fromJson = CompatibilityProfile.builder()
+                .extraBodyParam("seed", JsonNumber.of("42.0"))
+                .extraBodyParam("nested", JsonObject.builder()
+                        .put("n", new JsonNumber(42L))
+                        .put("zero", JsonNumber.of("0.00"))
+                        .put("hundred", JsonNumber.of("1E+2"))
+                        .putNull("missing")
+                        .build())
+                .extraBodyParam("list", JsonArray.of(new JsonNumber(42.0), JsonNull.INSTANCE))
+                .build();
+
+        CompatibilityProfile fromFloat = CompatibilityProfile.builder()
+                .extraBodyParam("seed", 42.0f)
+                .extraBodyParam("nested", Map.of(
+                        "n", 42L,
+                        "zero", 0.0f,
+                        "hundred", 100.0,
+                        "missing", JsonNull.INSTANCE))
+                .extraBodyParam("list", JsonArray.of(new JsonNumber(new BigDecimal("42")), JsonNull.INSTANCE))
+                .build();
+
+        assertEquals(fromJava, fromDecimal);
+        assertEquals(fromJava.hashCode(), fromDecimal.hashCode());
+        assertEquals(fromJava, fromJson);
+        assertEquals(fromJava.hashCode(), fromJson.hashCode());
+        assertEquals(fromJava, fromFloat);
+        assertEquals(fromJava.hashCode(), fromFloat.hashCode());
+        assertEquals(new BigDecimal("42"), fromJava.extraBodyParams().get("seed"));
+        assertEquals("100", ((Map<?, ?>) fromJson.extraBodyParams().get("nested")).get("hundred").toString());
+        assertEquals(JaErrorCode.INVALID_ARGUMENT, assertThrows(
+                JaException.class,
+                () -> CompatibilityProfile.builder().extraBodyParam("bad", Double.NaN).build())
+                .errorCode());
+        assertEquals(JaErrorCode.INVALID_ARGUMENT, assertThrows(
+                JaException.class,
+                () -> CompatibilityProfile.builder().extraBodyParam("bad", Float.POSITIVE_INFINITY).build())
+                .errorCode());
+        assertEquals(JsonBoolean.TRUE.toJava(), Boolean.TRUE);
+        assertEquals(JsonString.of("ok").toJava(), "ok");
     }
 }

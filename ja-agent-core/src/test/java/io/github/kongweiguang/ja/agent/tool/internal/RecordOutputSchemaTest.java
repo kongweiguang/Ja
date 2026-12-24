@@ -94,7 +94,7 @@ class RecordOutputSchemaTest {
                 List.of("LOW", "MEDIUM", "HIGH"),
                 stringValues(tags.getObject("items").getArray("enum")));
 
-        assertEquals("string", properties.getObject("note").getString("type"));
+        assertEquals(List.of("string", "null"), stringValues(properties.getObject("note").getArray("type")));
         assertEquals("number", properties.getObject("total").getString("type"));
         assertEquals("integer", properties.getObject("revision").getString("type"));
         assertEquals("string", properties.getObject("createdAt").getString("type"));
@@ -113,7 +113,9 @@ class RecordOutputSchemaTest {
     void optionalComponentsAreNotRequiredWithoutExplicitAnnotation() {
         JsonObject schema = generator.generateForStructuredOutput(OptionalRecord.class);
         assertEquals(List.of("name"), requiredNames(schema));
-        assertEquals("string", schema.getObject("properties").getObject("note").getString("type"));
+        assertEquals(
+                List.of("string", "null"),
+                stringValues(schema.getObject("properties").getObject("note").getArray("type")));
 
         JsonObject explicit = generator.generateForStructuredOutput(ExplicitOptionalRecord.class);
         assertEquals(List.of("note"), requiredNames(explicit));

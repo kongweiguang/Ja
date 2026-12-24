@@ -224,7 +224,7 @@ public final class JavaTypeSchemaGenerator {
         }
         Type[] arguments = type.getActualTypeArguments();
         if (Optional.class.isAssignableFrom(clazz) && arguments.length == 1) {
-            return schemaForType(context, arguments[0], description);
+            return nullableSchema(schemaForType(context, arguments[0], description), description);
         }
         if (Collection.class.isAssignableFrom(clazz) && arguments.length == 1) {
             return described(JsonObject.builder()
@@ -239,6 +239,34 @@ public final class JavaTypeSchemaGenerator {
                     .build(), description);
         }
         return schemaForClass(context, clazz, description);
+    }
+
+    /** Wraps an inner schema so JSON {@code null} is accepted alongside the present value. */
+    private static JsonObject nullableSchema(JsonObject inner, String description) {
+        JsonValue typeValue = inner.get("type");
+        if (typeValue instanceof JsonString singleType
+                && !"null".equals(singleType.value())
+                && !inner.containsKey("enum")
+                && !inner.containsKey("const")
+                && !inner.containsKey("$ref")
+                && !inner.containsKey("anyOf")
+                && !inner.containsKey("oneOf")
+                && !inner.containsKey("allOf")) {
+            JsonObject.Builder builder = JsonObject.builder();
+            inner.fields().forEach((key, value) -> {
+                if ("type".equals(key)) {
+                    builder.put("type", JsonArray.of(singleType, new JsonString("null")));
+                } else {
+                    builder.put(key, value);
+                }
+            });
+            return described(builder.build(), description);
+        }
+        return described(JsonObject.builder()
+                .put("anyOf", JsonArray.of(
+                        inner,
+                        JsonObject.builder().put("type", "null").build()))
+                .build(), description);
     }
 
     /** Generates nested object properties directly from Record component metadata. */

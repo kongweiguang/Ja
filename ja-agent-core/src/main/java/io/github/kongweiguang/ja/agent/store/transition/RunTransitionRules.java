@@ -473,6 +473,12 @@ public final class RunTransitionRules {
                     "Cannot admit child run for cancelled/failed parent run '"
                             + parent.runId() + "' (state=" + parent.state() + ")");
         }
+        if (parent.state() == RunState.OUTCOME_UNKNOWN) {
+            throw new SessionConflictException(
+                    parent.sessionId(),
+                    "Cannot admit child run for parent run '"
+                            + parent.runId() + "' while tool outcome is unknown");
+        }
         if (parent.state() == RunState.CANCEL_REQUESTED || parent.isCancelRequested()) {
             throw new SessionConflictException(
                     parent.sessionId(),

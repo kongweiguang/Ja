@@ -45,13 +45,16 @@ final class ModelRouteResolver {
     /** Projects bound model properties into the shared primary route specification. */
     private static PrimaryRouteSpec primarySpec(JaAgentProperties.ModelProperties model) {
         Objects.requireNonNull(model, "model");
+        String apiKey = model.getApiKey();
+        boolean hasInlineApiKey = apiKey != null && !apiKey.isBlank();
         return new PrimaryRouteSpec(
                 model.getApi(),
                 model.getProvider(),
                 model.getName(),
                 model.getBaseUrl(),
                 model.getCredentialId(),
-                model.getApiKey());
+                hasInlineApiKey,
+                model.isAnonymous());
     }
 
     /** Projects bound summary properties into the shared summary route specification. */
@@ -63,6 +66,7 @@ final class ModelRouteResolver {
                 summary.getModelProvider(),
                 summary.getModelName(),
                 summary.getModelBaseUrl(),
-                summary.getModelCredentialId());
+                summary.getModelCredentialId(),
+                summary.isModelAnonymous());
     }
 }

@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.ai.json;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
@@ -36,5 +38,15 @@ public record JsonArray(List<JsonValue> values) implements JsonValue {
     /** Returns an element by zero-based index. */
     public JsonValue get(int index) {
         return values.get(index);
+    }
+
+    /** Returns an unmodifiable list whose elements are recursively converted via {@link #toJava()}. */
+    @Override
+    public Object toJava() {
+        List<Object> copy = new ArrayList<>(values.size());
+        for (JsonValue value : values) {
+            copy.add(value.toJava());
+        }
+        return Collections.unmodifiableList(copy);
     }
 }

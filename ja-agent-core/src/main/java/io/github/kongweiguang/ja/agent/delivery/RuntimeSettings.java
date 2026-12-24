@@ -10,6 +10,7 @@ import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.http.OkHttpTransportOptions;
 import io.github.kongweiguang.ja.ai.model.ModelApi;
+import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.model.ModelRouteSupport;
 import io.github.kongweiguang.ja.ai.model.PromptCachePolicy;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
@@ -46,6 +47,9 @@ import java.util.Objects;
  * @param temperature optional default sampling temperature (finite and {@code >= 0.0} when set)
  * @param httpOptions non-null OkHttp transport tuning and timeout configuration
  * @param ttftTimeout optional time-to-first-effective-output timeout (strictly positive when set)
+ * @param provider optional provider label override
+ * @param credentialId optional explicit credential lookup id
+ * @param anonymous whether the primary route intentionally sends no credential
  */
 public record RuntimeSettings(
         String model,
@@ -70,7 +74,66 @@ public record RuntimeSettings(
         Duration sseMaxTimeout,
         Double temperature,
         OkHttpTransportOptions httpOptions,
-        Duration ttftTimeout) {
+        Duration ttftTimeout,
+        String provider,
+        String credentialId,
+        boolean anonymous) {
+    /**
+     * Backward-compatible constructor defaulting {@code provider}, {@code credentialId} to
+     * {@code null} and {@code anonymous} to {@code false}.
+     */
+    public RuntimeSettings(
+            String model,
+            String baseUrl,
+            String apiKey,
+            String apiProtocol,
+            String systemPrompt,
+            ThinkingLevel thinkingLevel,
+            int maxTokens,
+            int maxTurns,
+            ContextBudget contextBudget,
+            ContextPolicy contextPolicy,
+            RunBudget runBudget,
+            ToolExecutionPolicy toolExecutionPolicy,
+            LoopGuardPolicy loopGuardPolicy,
+            PromptCachePolicy promptCachePolicy,
+            ExecutionAdmissionPolicy admissionPolicy,
+            Duration shutdownTimeout,
+            Duration executingClaimLease,
+            int sseBufferSize,
+            Duration sseHeartbeatInterval,
+            Duration sseMaxTimeout,
+            Double temperature,
+            OkHttpTransportOptions httpOptions,
+            Duration ttftTimeout) {
+        this(
+                model,
+                baseUrl,
+                apiKey,
+                apiProtocol,
+                systemPrompt,
+                thinkingLevel,
+                maxTokens,
+                maxTurns,
+                contextBudget,
+                contextPolicy,
+                runBudget,
+                toolExecutionPolicy,
+                loopGuardPolicy,
+                promptCachePolicy,
+                admissionPolicy,
+                shutdownTimeout,
+                executingClaimLease,
+                sseBufferSize,
+                sseHeartbeatInterval,
+                sseMaxTimeout,
+                temperature,
+                httpOptions,
+                ttftTimeout,
+                null,
+                null,
+                false);
+    }
     /**
      * Backward-compatible constructor defaulting {@code ttftTimeout} to {@code null}.
      */
@@ -208,6 +271,19 @@ public record RuntimeSettings(
         if (ttftTimeout != null && (ttftTimeout.isZero() || ttftTimeout.isNegative())) {
             throw JaException.invalidArgument("ttftTimeout must be positive");
         }
+        provider = normalizeOptional(provider);
+        credentialId = normalizeOptional(credentialId);
+        if (anonymous || ModelRef.ANONYMOUS_CREDENTIAL_ID.equals(credentialId)) {
+            if (apiKey != null) {
+                throw JaException.invalidArgument(
+                        "anonymous route cannot be combined with an inline apiKey");
+            }
+            if (credentialId != null && !ModelRef.ANONYMOUS_CREDENTIAL_ID.equals(credentialId)) {
+                throw JaException.invalidArgument(
+                        "anonymous route cannot be combined with explicit credentialId '"
+                                + credentialId + "'");
+            }
+        }
     }
 
     /** Returns validated defaults suitable for local tests and thin starter fallbacks. */
@@ -245,7 +321,10 @@ public record RuntimeSettings(
                 .sseMaxTimeout(sseMaxTimeout)
                 .temperature(temperature)
                 .httpOptions(httpOptions)
-                .ttftTimeout(ttftTimeout);
+                .ttftTimeout(ttftTimeout)
+                .provider(provider)
+                .credentialId(credentialId)
+                .anonymous(anonymous);
     }
 
     /** Redacts {@link #apiKey()} so diagnostic logs never expose credentials. */
@@ -258,6 +337,9 @@ public record RuntimeSettings(
                         : ModelRouteSupport.redactEndpoint(baseUrl))
                 + ", apiKey=" + (apiKey == null ? "null" : "***")
                 + ", apiProtocol=" + apiProtocol
+                + ", provider=" + provider
+                + ", credentialId=" + credentialId
+                + ", anonymous=" + anonymous
                 + ", thinkingLevel=" + thinkingLevel
                 + ", maxTokens=" + maxTokens
                 + ", maxTurns=" + maxTurns
@@ -325,6 +407,9 @@ public record RuntimeSettings(
         private Double temperature;
         private OkHttpTransportOptions httpOptions = OkHttpTransportOptions.defaults();
         private Duration ttftTimeout;
+        private String provider;
+        private String credentialId;
+        private boolean anonymous;
 
         /** Sets the optional default model identifier. */
         public Builder model(String value) {
@@ -464,6 +549,24 @@ public record RuntimeSettings(
             return this;
         }
 
+        /** Sets the optional provider label override. */
+        public Builder provider(String value) {
+            provider = value;
+            return this;
+        }
+
+        /** Sets the optional explicit credential lookup id. */
+        public Builder credentialId(String value) {
+            credentialId = value;
+            return this;
+        }
+
+        /** Sets whether the primary route intentionally sends no credential. */
+        public Builder anonymous(boolean value) {
+            anonymous = value;
+            return this;
+        }
+
         /** Builds an immutable validated {@link RuntimeSettings} snapshot. */
         public RuntimeSettings build() {
             ContextPolicy resolvedPolicy = contextPolicy != null
@@ -492,7 +595,10 @@ public record RuntimeSettings(
                     sseMaxTimeout,
                     temperature,
                     httpOptions,
-                    ttftTimeout);
+                    ttftTimeout,
+                    provider,
+                    credentialId,
+                    anonymous);
         }
     }
 }

@@ -100,8 +100,11 @@ public class JaAgentProperties {
         ContextPolicy contextPolicy = compaction.toContextPolicy(contextBudget);
         int resolvedMaxTokens = model.getMaxTokens() == null ? DEFAULT_MAX_TOKENS : model.getMaxTokens();
         return RuntimeSettings.builder()
+                .provider(model.getProvider())
                 .model(model.getName())
                 .baseUrl(model.getBaseUrl())
+                .credentialId(model.getCredentialId())
+                .anonymous(model.isAnonymous())
                 .apiKey(model.getApiKey())
                 .apiProtocol(model.getApi())
                 .systemPrompt(systemPrompt)
@@ -363,6 +366,7 @@ public class JaAgentProperties {
         private String api = "openai-completions";
         private String baseUrl;
         private String credentialId;
+        private boolean anonymous;
         private String apiKey;
         private ThinkingLevel thinkingLevel = ThinkingLevel.OFF;
         private Double temperature;
@@ -417,6 +421,16 @@ public class JaAgentProperties {
         /** Sets the credential lookup id. */
         public void setCredentialId(String credentialId) {
             this.credentialId = credentialId;
+        }
+
+        /** Returns whether this route intentionally sends no credential. */
+        public boolean isAnonymous() {
+            return anonymous;
+        }
+
+        /** Sets whether this route intentionally sends no credential. */
+        public void setAnonymous(boolean anonymous) {
+            this.anonymous = anonymous;
         }
 
         /** Returns the optional local-development API key without exposing it to JSON serialization. */
@@ -480,6 +494,7 @@ public class JaAgentProperties {
                             ? null
                             : ModelRouteSupport.redactEndpoint(baseUrl))
                     + ", credentialId=" + credentialId
+                    + ", anonymous=" + anonymous
                     + ", apiKey=" + (apiKey == null || apiKey.isBlank() ? "<empty>" : "<redacted>")
                     + ", thinkingLevel=" + thinkingLevel
                     + ", temperature=" + temperature
@@ -1386,6 +1401,7 @@ public class JaAgentProperties {
             private String modelApi;
             private String modelBaseUrl;
             private String modelCredentialId;
+            private boolean modelAnonymous;
 
             /** Returns the summarization mode. */
             public SummaryMode getMode() {
@@ -1465,6 +1481,16 @@ public class JaAgentProperties {
             /** Sets the optional dedicated summary credential lookup id. */
             public void setModelCredentialId(String modelCredentialId) {
                 this.modelCredentialId = modelCredentialId;
+            }
+
+            /** Returns whether the dedicated summary route intentionally sends no credential. */
+            public boolean isModelAnonymous() {
+                return modelAnonymous;
+            }
+
+            /** Sets whether the dedicated summary route intentionally sends no credential. */
+            public void setModelAnonymous(boolean modelAnonymous) {
+                this.modelAnonymous = modelAnonymous;
             }
         }
 

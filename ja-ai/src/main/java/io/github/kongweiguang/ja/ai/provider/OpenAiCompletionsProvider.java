@@ -173,14 +173,13 @@ public final class OpenAiCompletionsProvider extends AbstractStreamingProvider {
         ProviderRequestSupport.applyExtraBody(body, compatibility, codec());
 
         Map<String, String> headers = new LinkedHashMap<>();
-        if (credential != null && !credential.isBlank()) {
+        if (!request.model().isAnonymous() && credential != null && !credential.isBlank()) {
             headers.put("Authorization", "Bearer " + credential);
         }
         headers.put("Content-Type", "application/json");
         headers.put("Accept", "text/event-stream");
-        headers.putAll(ProviderRequestSupport.headers(request, compatibility));
         return HttpRequestSpec.post(
-                request.model().endpoint(), headers, codec().toJson(body.build()));
+                request.model().endpoint(), assembleHeaders(request, headers), codec().toJson(body.build()));
     }
 
     /** Creates fresh per-attempt SSE assembly state. */

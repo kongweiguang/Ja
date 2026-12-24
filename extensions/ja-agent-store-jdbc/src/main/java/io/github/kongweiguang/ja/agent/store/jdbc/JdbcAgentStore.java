@@ -27,6 +27,7 @@ import io.github.kongweiguang.ja.agent.store.JournalEventDraft;
 import io.github.kongweiguang.ja.agent.store.RecoveryCursor;
 import io.github.kongweiguang.ja.agent.store.RenewResult;
 import io.github.kongweiguang.ja.agent.store.RetentionBatchResult;
+import io.github.kongweiguang.ja.agent.store.RunStateSummary;
 import io.github.kongweiguang.ja.agent.store.RunStatus;
 import io.github.kongweiguang.ja.agent.store.codec.MessageCodec;
 import io.github.kongweiguang.ja.agent.session.OperationKeys;
@@ -575,6 +576,19 @@ public final class JdbcAgentStore implements AgentStore {
                 dataSource,
                 "find run statuses",
                 connection -> runDao.findRunStatuses(connection, keys));
+    }
+
+    /**
+     * Summarizes effective run state counts via a single SQL aggregation over {@code ja_run} and
+     * aggregates persisted {@code estimatedCost} values by normalized currency within one
+     * read-only snapshot transaction so counts and costs reflect the same database view.
+     */
+    @Override
+    public RunStateSummary summarizeRunStates() {
+        return JdbcTransactions.readSnapshot(
+                dataSource,
+                "summarize run states",
+                runDao::summarizeRunStates);
     }
 
     /** Executes one atomic {@link RunCommit} transaction across all affected store tables. */

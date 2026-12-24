@@ -15,6 +15,7 @@ import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.tool.ToolCatalog;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
+import io.github.kongweiguang.ja.ai.json.JsonNull;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.json.JsonString;
 import io.github.kongweiguang.ja.ai.json.JsonValue;
@@ -22,6 +23,7 @@ import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.CancellationTokenSource;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
@@ -107,6 +109,57 @@ class ReflectiveToolAndSchemaTest {
         assertEquals(0, bean.invocations.get());
     }
 
+    /** Verifies direct and record-nested Optional parameters bind empty on missing/null and populated values. */
+    @Test
+    void bindsDirectAndNestedOptionalParameters() throws Exception {
+        OptionalTools bean = new OptionalTools();
+        AgentTool tool = new ToolCatalog().registerObject(bean).get("describe");
+        SessionKey sessionKey = new SessionKey("tenant-a", "user-1", "session-opt");
+        RunKey runKey = RunKey.of(sessionKey, "run-opt");
+        CancellationTokenSource cancellation = new CancellationTokenSource();
+        ToolCallContext ctx = new ToolCallContext(
+                sessionKey, runKey, "call-opt", "ek-opt", 1, cancellation, update -> {
+                });
+
+        ToolResult missing = tool.execute(
+                ctx,
+                JsonObject.builder()
+                        .put("request", JsonObject.builder().put("name", "item").build())
+                        .build(),
+                cancellation,
+                update -> {
+                }).toCompletableFuture().get(5, TimeUnit.SECONDS);
+        assertEquals("item:none:none", missing.text());
+
+        ToolResult explicitNull = tool.execute(
+                ctx,
+                JsonObject.builder()
+                        .put("request", JsonObject.builder()
+                                .put("name", "item")
+                                .put("note", JsonNull.INSTANCE)
+                                .build())
+                        .put("tag", JsonNull.INSTANCE)
+                        .build(),
+                cancellation,
+                update -> {
+                }).toCompletableFuture().get(5, TimeUnit.SECONDS);
+        assertEquals("item:none:none", explicitNull.text());
+
+        ToolResult present = tool.execute(
+                ctx,
+                JsonObject.builder()
+                        .put("request", JsonObject.builder()
+                                .put("name", "item")
+                                .put("note", "hello")
+                                .build())
+                        .put("tag", "v1")
+                        .build(),
+                cancellation,
+                update -> {
+                }).toCompletableFuture().get(5, TimeUnit.SECONDS);
+        assertEquals("item:hello:v1", present.text());
+    }
+
     /** Builds nested Record arguments with numeric values represented as JSON strings only when requested. */
     private static JsonObject sumArguments(String left, String right) {
         JsonObject request = JsonObject.builder()
@@ -150,6 +203,19 @@ class ReflectiveToolAndSchemaTest {
             this.cancellation = cancellation;
             updates.onUpdate(ToolResult.text("progress"));
             return request.left() + request.right();
+        }
+    }
+
+    /** Record DTO carrying an Optional component. */
+    public record OptionalRequest(String name, Optional<String> note) {
+    }
+
+    /** Tool bean exercising direct and nested Optional parameters. */
+    public static final class OptionalTools {
+        /** Formats required name with optional note and direct optional tag. */
+        @JaTool(name = "describe", description = "Describes an item")
+        public String describe(OptionalRequest request, Optional<String> tag) {
+            return request.name() + ":" + request.note().orElse("none") + ":" + tag.orElse("none");
         }
     }
 }

@@ -83,33 +83,38 @@ public class JaAgentProperties {
         if (rootProps == null) {
             return new JaAgentProperties();
         }
-        rejectObsoleteRoutingProperty(
-                rootProps,
-                "ja.agent.model.endpoint",
-                "ja.agent.model.base-url");
-        rejectObsoleteRoutingProperty(
-                rootProps,
-                "ja.agent.compaction.summary.model-endpoint",
-                "ja.agent.compaction.summary.model-base-url");
-        rejectObsoleteRoutingProperty(
-                rootProps,
-                "ja.agent.compaction.summary.modelEndpoint",
-                "ja.agent.compaction.summary.model-base-url");
+        rejectObsoleteRoutingProperties(rootProps, "ja.agent.");
         return bindPrefix(rootProps.getProp("ja.agent"));
     }
 
-    /** Fails fast with migration guidance when a removed routing property is configured. */
-    private static void rejectObsoleteRoutingProperty(
-            Props props, String key, String replacement) {
-        if (!props.containsKey(key)) {
-            return;
+    /** Fails fast with migration guidance when any removed routing property is configured. */
+    private static void rejectObsoleteRoutingProperties(Props props, String prefix) {
+        String[] relativeKeys = {
+                "model.endpoint",
+                "compaction.summary.model-endpoint",
+                "compaction.summary.modelEndpoint"
+        };
+        for (String relativeKey : relativeKeys) {
+            if (props.keySet().contains(prefix + relativeKey)) {
+                throw obsoleteRoutingProperty("ja.agent." + relativeKey);
+            }
         }
-        String value = props.getProperty(key);
-        if (value != null && !value.isBlank()) {
-            throw new IllegalArgumentException(
-                    "Property '" + key + "' was removed in Ja 1.0; use '"
-                            + replacement + "' instead");
+        for (String relativeKey : relativeKeys) {
+            String lookupKey = prefix + relativeKey;
+            if (props.containsKey(lookupKey) || props.get(lookupKey) != null) {
+                throw obsoleteRoutingProperty("ja.agent." + relativeKey);
+            }
         }
+    }
+
+    /** Creates the migration error naming the obsolete key and its replacement. */
+    private static IllegalArgumentException obsoleteRoutingProperty(String reportedKey) {
+        String replacement = reportedKey.startsWith("ja.agent.compaction.summary.")
+                ? "ja.agent.compaction.summary.model-base-url"
+                : "ja.agent.model.base-url";
+        return new IllegalArgumentException(
+                "Property '" + reportedKey + "' was removed in Ja 1.0; use '"
+                        + replacement + "' instead");
     }
 
     /**
@@ -123,6 +128,7 @@ public class JaAgentProperties {
         if (jaProps == null || jaProps.isEmpty()) {
             return properties;
         }
+        rejectObsoleteRoutingProperties(jaProps, "");
         properties.setEnabled(readBoolean(jaProps, properties.isEnabled(), "enabled"));
         properties.setSystemPrompt(readString(jaProps, properties.getSystemPrompt(),
                 "systemPrompt", "system-prompt"));
@@ -181,8 +187,11 @@ public class JaAgentProperties {
                 ? model.getMaxTokens()
                 : DEFAULT_MAX_TOKENS;
         return RuntimeSettings.builder()
+                .provider(model.getProvider())
                 .model(model.getName())
                 .baseUrl(model.getBaseUrl())
+                .credentialId(model.getCredentialId())
+                .anonymous(model.isAnonymous())
                 .apiKey(model.getApiKey())
                 .apiProtocol(model.getApi())
                 .systemPrompt(systemPrompt)
@@ -265,6 +274,7 @@ public class JaAgentProperties {
         }
         target.setCredentialId(readString(props, target.getCredentialId(),
                 "credentialId", "credential-id"));
+        target.setAnonymous(readBoolean(props, target.isAnonymous(), "anonymous"));
         String apiKey = readRaw(props, "apiKey", "api-key");
         if (apiKey != null) {
             target.setApiKey(apiKey);
@@ -352,6 +362,8 @@ public class JaAgentProperties {
         }
         target.setModelCredentialId(readString(props, target.getModelCredentialId(),
                 "modelCredentialId", "model-credential-id"));
+        target.setModelAnonymous(readBoolean(props, target.isModelAnonymous(),
+                "modelAnonymous", "model-anonymous"));
     }
 
     /** Binds {@code ja.agent.compaction.overflow-recovery.*} settings. */
@@ -1027,6 +1039,7 @@ public class JaAgentProperties {
         private String api = "openai-completions";
         private String baseUrl;
         private String credentialId;
+        private boolean anonymous;
         private String apiKey;
         private ThinkingLevel thinkingLevel = ThinkingLevel.OFF;
         private Double temperature;
@@ -1081,6 +1094,16 @@ public class JaAgentProperties {
         /** Sets the credential lookup id. */
         public void setCredentialId(String credentialId) {
             this.credentialId = credentialId;
+        }
+
+        /** Returns whether this route intentionally sends no credential. */
+        public boolean isAnonymous() {
+            return anonymous;
+        }
+
+        /** Sets whether this route intentionally sends no credential. */
+        public void setAnonymous(boolean anonymous) {
+            this.anonymous = anonymous;
         }
 
         /** Returns the optional local-development API key without exposing it to JSON serialization. */
@@ -1144,6 +1167,7 @@ public class JaAgentProperties {
                             ? null
                             : ModelRouteSupport.redactEndpoint(baseUrl))
                     + ", credentialId=" + credentialId
+                    + ", anonymous=" + anonymous
                     + ", apiKey=" + (apiKey == null || apiKey.isBlank() ? "<empty>" : "<redacted>")
                     + ", thinkingLevel=" + thinkingLevel
                     + ", temperature=" + temperature
@@ -2011,6 +2035,7 @@ public class JaAgentProperties {
             private String modelApi;
             private String modelBaseUrl;
             private String modelCredentialId;
+            private boolean modelAnonymous;
 
             /** Returns the summarization mode. */
             public SummaryMode getMode() {
@@ -2090,6 +2115,16 @@ public class JaAgentProperties {
             /** Sets the optional dedicated summary credential lookup id. */
             public void setModelCredentialId(String modelCredentialId) {
                 this.modelCredentialId = modelCredentialId;
+            }
+
+            /** Returns whether the dedicated summary route intentionally sends no credential. */
+            public boolean isModelAnonymous() {
+                return modelAnonymous;
+            }
+
+            /** Sets whether the dedicated summary route intentionally sends no credential. */
+            public void setModelAnonymous(boolean modelAnonymous) {
+                this.modelAnonymous = modelAnonymous;
             }
         }
 

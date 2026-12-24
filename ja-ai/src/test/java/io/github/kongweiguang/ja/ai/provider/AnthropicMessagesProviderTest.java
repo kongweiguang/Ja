@@ -137,6 +137,7 @@ class AnthropicMessagesProviderTest {
         assertEquals("2023-06-01", recorded.getHeader("anthropic-version"));
         assertEquals("/v1/messages", recorded.getPath());
         var body = CODEC.parseObject(recorded.getBody().readUtf8());
+        assertFalse(body.containsKey("stream_options"));
         assertEquals("Be concise", body.getString("system"));
         assertEquals("object", body.getArray("tools").get(0) instanceof io.github.kongweiguang.ja.ai.json.JsonObject tool
                 ? tool.getObject("input_schema").getString("type")

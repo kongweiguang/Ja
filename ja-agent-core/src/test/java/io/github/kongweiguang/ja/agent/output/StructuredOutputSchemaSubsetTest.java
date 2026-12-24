@@ -25,6 +25,7 @@ import io.github.kongweiguang.ja.ai.model.ToolDefinition;
 import io.github.kongweiguang.ja.ai.model.UserMessage;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 
@@ -41,17 +42,21 @@ class StructuredOutputSchemaSubsetTest {
     /** Verifies closed nested objects, arrays, enums, and local refs are accepted. */
     @Test
     void acceptsClosedNestedObjectsArraysEnumsAndLocalRefs() {
-        JsonObject itemDefinition = closed(JsonObject.builder()
-                .put("name", stringType())
-                .build());
+        JsonObject itemDefinition = closedWithRequired(
+                JsonObject.builder()
+                        .put("name", stringType())
+                        .build(),
+                JsonArray.of(new JsonString("name")));
         JsonObject schema = JsonObject.builder()
                 .put("$schema", "https://json-schema.org/draft/2020-12/schema")
                 .put("type", "object")
                 .put("$defs", JsonObject.builder().put("item", itemDefinition).build())
                 .put("properties", JsonObject.builder()
-                        .put("child", closed(JsonObject.builder()
-                                .put("flag", JsonObject.builder().put("type", "boolean").build())
-                                .build()))
+                        .put("child", closedWithRequired(
+                                JsonObject.builder()
+                                        .put("flag", JsonObject.builder().put("type", "boolean").build())
+                                        .build(),
+                                JsonArray.of(new JsonString("flag"))))
                         .put("items", JsonObject.builder()
                                 .put("type", "array")
                                 .put("items", JsonObject.builder()
@@ -72,7 +77,11 @@ class StructuredOutputSchemaSubsetTest {
                                 .build())
                         .build())
                 .put("required", JsonArray.of(
-                        new JsonString("child"), new JsonString("items"), new JsonString("status")))
+                        new JsonString("child"),
+                        new JsonString("items"),
+                        new JsonString("status"),
+                        new JsonString("direct"),
+                        new JsonString("nullable")))
                 .put("additionalProperties", false)
                 .build();
 
@@ -264,9 +273,35 @@ class StructuredOutputSchemaSubsetTest {
                                 .put("$ref", "#/$defs/item")
                                 .build())
                         .build())
+                .put("required", JsonArray.of(new JsonString("item")))
                 .put("additionalProperties", false)
                 .build();
         assertTrue(subsetValidator.validate(localRef).isEmpty());
+    }
+
+    /** Optional record fields fail strict required-completeness so AUTO selects TOOL_FALLBACK. */
+    @Test
+    void optionalRecordPropertyFallsBackInAutoAndRejectsExplicitNative() {
+        OutputContract<IncidentReport> contract =
+                OutputContracts.forRecord("incident", IncidentReport.class);
+        List<String> violations = subsetValidator.validate(contract);
+        assertFalse(violations.isEmpty());
+        assertTrue(violations.stream().anyMatch(
+                message -> message.contains(".required:") && message.contains("note")));
+
+        ModelCapabilities nativeAndTools = ModelCapabilities.openAiOfficialDefaults();
+        assertEquals(
+                OutputStrategyMode.TOOL_FALLBACK,
+                coordinator.selectStrategy(contract, nativeAndTools, false).mode());
+
+        JaException rejected = assertThrows(
+                JaException.class,
+                () -> coordinator.selectStrategy(
+                        contract.withStrategy(OutputStrategyMode.NATIVE_JSON_SCHEMA),
+                        nativeAndTools,
+                        false));
+        assertEquals(JaErrorCode.INVALID_ARGUMENT, rejected.errorCode());
+        assertTrue(rejected.getMessage().contains("note"));
     }
 
     /** Verifies generated strict contracts pass while map contracts fall back and explicit modes fail fast. */
@@ -426,5 +461,9 @@ class StructuredOutputSchemaSubsetTest {
 
     /** Record containing a map whose open additional-properties schema must fall back. */
     record MapReport(Map<String, String> attributes) {
+    }
+
+    /** Record containing an optional property incompatible with strict all-required schemas. */
+    record IncidentReport(String title, Optional<String> note) {
     }
 }

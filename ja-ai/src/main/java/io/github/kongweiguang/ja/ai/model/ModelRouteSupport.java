@@ -331,6 +331,46 @@ public final class ModelRouteSupport {
     }
 
     /**
+     * Validates that {@code endpoint} is non-null without embedded userinfo and, for built-in HTTP
+     * protocols (or when {@code api} is {@code null}), enforces an absolute {@code http}/{@code
+     * https} scheme, non-blank host, and explicit TCP port in {@code 1..65535}.
+     *
+     * @param api protocol identifier, or {@code null} to always enforce HTTP(S) rules
+     * @param endpoint endpoint URI to validate
+     * @return validated endpoint URI
+     * @throws NullPointerException when {@code endpoint} is {@code null}
+     * @throws JaException when the endpoint violates scheme, host, port, or userinfo constraints
+     */
+    public static URI validateEndpoint(String api, URI endpoint) {
+        Objects.requireNonNull(endpoint, "endpoint");
+        if (endpoint.getRawUserInfo() != null) {
+            throw JaException.invalidArgument("Model endpoint must not contain embedded userinfo");
+        }
+        if (api == null || isBuiltInHttpProtocol(api)) {
+            String scheme = endpoint.getScheme();
+            String host = endpoint.getHost();
+            if (scheme == null
+                    || host == null
+                    || host.isBlank()
+                    || !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))) {
+                throw JaException.invalidArgument(
+                        "Model endpoint must be an absolute http(s) URI: " + redactEndpoint(endpoint));
+            }
+            validateExplicitPort(endpoint);
+        }
+        return endpoint;
+    }
+
+    /** Returns whether {@code api} is one of the four built-in HTTP streaming protocols. */
+    private static boolean isBuiltInHttpProtocol(String api) {
+        return switch (api) {
+            case ModelApi.OPENAI_COMPLETIONS, ModelApi.OPENAI_RESPONSES,
+                    ModelApi.ANTHROPIC_MESSAGES, ModelApi.GOOGLE_GEMINI -> true;
+            default -> false;
+        };
+    }
+
+    /**
      * Retargets an already resolved Gemini streaming endpoint to another model without re-expanding
      * its path. Concrete {@code /models/<model>:streamGenerateContent} paths keep their prefix and
      * query normalization; opaque custom action paths cannot be retargeted safely.
@@ -338,12 +378,7 @@ public final class ModelRouteSupport {
     public static URI retargetGeminiEndpoint(URI primaryEndpoint, String targetModel) {
         Objects.requireNonNull(primaryEndpoint, "primaryEndpoint");
         String normalizedTarget = normalizeGeminiModelName(targetModel);
-        if (primaryEndpoint.getScheme() == null || primaryEndpoint.getRawAuthority() == null
-                || primaryEndpoint.getRawUserInfo() != null) {
-            throw JaException.invalidArgument(
-                    "Gemini endpoint must be an absolute http(s) URI without userinfo: "
-                            + redactEndpoint(primaryEndpoint));
-        }
+        validateEndpoint(ModelApi.GOOGLE_GEMINI, primaryEndpoint);
         String rawPath = primaryEndpoint.getRawPath();
         if (rawPath == null) {
             rawPath = "";
@@ -553,6 +588,10 @@ public final class ModelRouteSupport {
             throw JaException.invalidArgument(
                     "Gemini model placeholders are only allowed in the endpoint path");
         }
+        if (rawPlaceholders != 1) {
+            throw JaException.invalidArgument(
+                    "Gemini model template must contain exactly one {model} or {modelId} placeholder");
+        }
         String normalizedPath = normalizeRawPath(pathPart);
         if (!GEMINI_PLACEHOLDER_PATH.matcher(normalizedPath).find()) {
             throw JaException.invalidArgument(
@@ -723,7 +762,7 @@ public final class ModelRouteSupport {
     }
 
     /** Decodes percent-encoded UTF-8 octets exactly once, leaving malformed escapes literal. */
-    private static String percentDecodeOnce(String value) {
+    public static String percentDecodeOnce(String value) {
         if (value.indexOf('%') < 0) {
             return value;
         }
@@ -778,17 +817,7 @@ public final class ModelRouteSupport {
             throw JaException.invalidArgument(
                     "Invalid model endpoint: " + redactEndpoint(raw));
         }
-        if (uri.getRawUserInfo() != null) {
-            throw JaException.invalidArgument("Model endpoint must not contain embedded userinfo");
-        }
-        String scheme = uri.getScheme();
-        if (scheme == null || uri.getHost() == null
-                || !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))) {
-            throw JaException.invalidArgument(
-                    "Model endpoint must be an absolute http(s) URI: " + redactEndpoint(uri));
-        }
-        validateExplicitPort(uri);
-        return uri;
+        return validateEndpoint(null, uri);
     }
 
     /** Validates any explicitly declared port against the TCP port range {@code 1..65535}. */

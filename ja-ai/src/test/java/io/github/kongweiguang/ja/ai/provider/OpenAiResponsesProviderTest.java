@@ -108,8 +108,29 @@ class OpenAiResponsesProviderTest {
         assertEquals("Bearer test-key", recorded.getHeader("Authorization"));
         var body = CODEC.parseObject(recorded.getBody().readUtf8());
         assertEquals(true, body.getBoolean("stream"));
+        assertFalse(body.containsKey("stream_options"));
         assertEquals("Be concise", body.getString("instructions"));
         assertTrue(body.getArray("input").size() > 0);
+        collector.close();
+    }
+
+    /** Verifies Responses omits stream_options even when supportsStreamUsage is explicitly enabled. */
+    @Test
+    void omitsStreamOptionsEvenWhenSupportsStreamUsageIsEnabled() throws Exception {
+        enqueueSse(""
+                + sse("{\"type\":\"response.output_text.delta\",\"item_id\":\"msg-1\",\"delta\":\"ok\"}")
+                + sse("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp-no-stream-opts\"}}"));
+        ModelRef model = responses(server).withCompatibility(CompatibilityProfile.standard());
+        assertTrue(model.compatibility().supportsStreamUsage());
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(model), CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        collector.awaitTerminal();
+
+        JsonObject body = CODEC.parseObject(takeRequest(server).getBody().readUtf8());
+        assertFalse(body.containsKey("stream_options"));
         collector.close();
     }
 

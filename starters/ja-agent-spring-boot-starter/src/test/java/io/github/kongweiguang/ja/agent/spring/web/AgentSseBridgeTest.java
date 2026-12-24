@@ -58,6 +58,8 @@ class AgentSseBridgeTest {
                 RUN_KEY, 2L, "turn.started", "e2", JsonObject.builder().put("turnIndex", 1).build(), NOW));
 
         try (TestSseBridge bridge = new TestSseBridge(delivery, Duration.ofSeconds(15L))) {
+            assertThat(bridge.delivery()).isSameAs(delivery);
+            assertThat(bridge.streamEpoch()).isEqualTo(STREAM_EPOCH);
             RecordingEmitter emitter = bridge.emitter();
             bridge.bridge(RUN_KEY, "1:" + STREAM_EPOCH + ":0", Duration.ofSeconds(5L));
             emitter.awaitFrames(1);
@@ -89,6 +91,8 @@ class AgentSseBridgeTest {
                 journal, channel, new AgentEventWireCodec(new JacksonJsonCodec()), 64, STREAM_EPOCH);
 
         try (TestSseBridge bridge = new TestSseBridge(delivery, Duration.ofSeconds(15L))) {
+            assertThat(bridge.delivery()).isSameAs(delivery);
+            assertThat(bridge.streamEpoch()).isEqualTo(STREAM_EPOCH);
             RecordingEmitter emitter = bridge.emitter();
             bridge.bridge(RUN_KEY, new DeliveryCursor(0L, 99L, 5L), Duration.ofSeconds(5L));
             emitter.awaitFrames(1);
@@ -126,6 +130,8 @@ class AgentSseBridgeTest {
                 journal, channel, new AgentEventWireCodec(new JacksonJsonCodec()), 64, STREAM_EPOCH);
 
         try (TestSseBridge bridge = new TestSseBridge(delivery, Duration.ofSeconds(15L))) {
+            assertThat(bridge.delivery()).isSameAs(delivery);
+            assertThat(bridge.streamEpoch()).isEqualTo(STREAM_EPOCH);
             RecordingEmitter emitter = bridge.emitter();
             bridge.bridge(RUN_KEY, (String) null, Duration.ofSeconds(5L));
             channel.publish(RUN_KEY, new LiveRunEvent(
@@ -190,6 +196,8 @@ class AgentSseBridgeTest {
                 journal, channel, new AgentEventWireCodec(new JacksonJsonCodec()), 64, STREAM_EPOCH);
 
         try (TestSseBridge bridge = new TestSseBridge(delivery, Duration.ofSeconds(15L))) {
+            assertThat(bridge.delivery()).isSameAs(delivery);
+            assertThat(bridge.streamEpoch()).isEqualTo(STREAM_EPOCH);
             RecordingEmitter emitter = bridge.emitter();
             emitter.failNextSends();
             bridge.bridge(RUN_KEY, (String) null, Duration.ofSeconds(5L));

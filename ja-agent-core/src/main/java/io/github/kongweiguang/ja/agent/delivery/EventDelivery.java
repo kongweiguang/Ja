@@ -16,6 +16,7 @@ import io.github.kongweiguang.ja.ai.stream.SequencedEvent;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -70,6 +71,9 @@ public final class EventDelivery implements AutoCloseable {
             "run.failed",
             "run.cancelled");
 
+    private static final int MAX_TRACKED_LIVE_SEQUENCES = 4096;
+    private static final int LIVE_PUBLISH_STRIPES = 64;
+
     private final RunEventJournal journal;
     private final RunExecutionStore runStore;
     private final LiveEventChannel liveChannel;
@@ -78,6 +82,23 @@ public final class EventDelivery implements AutoCloseable {
     private final long streamEpoch;
     private final JournalCatchUpCoordinator catchUpCoordinator;
     private final AtomicInteger activeSubscriptions = new AtomicInteger();
+    private final Object liveSequenceLock = new Object();
+    private final Object[] livePublishStripes = createLockStripes(LIVE_PUBLISH_STRIPES);
+    private long evictedSequenceHighWater;
+    private final LinkedHashMap<RunKey, AtomicLong> liveSequencesByRunKey =
+            new LinkedHashMap<>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<RunKey, AtomicLong> eldest) {
+                    if (size() > MAX_TRACKED_LIVE_SEQUENCES) {
+                        long evicted = eldest.getValue().get();
+                        if (evicted > evictedSequenceHighWater) {
+                            evictedSequenceHighWater = evicted;
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+            };
 
     /**
      * Creates a delivery engine using {@link EventDeliveryOptions#defaults()} and a positive
@@ -189,7 +210,9 @@ public final class EventDelivery implements AutoCloseable {
     }
 
     /**
-     * Parses a {@code Last-Event-ID} header of the form {@code journalCursor:streamEpoch:liveSequence}.
+     * Parses a {@code Last-Event-ID} header accepting either the full dual cursor
+     * {@code journalCursor:streamEpoch:liveSequence} or a plain non-negative journal sequence
+     * (mapped to {@code new DeliveryCursor(journalCursor, 0L, 0L)}).
      *
      * <p>Malformed, blank, or negative headers degrade safely to {@link DeliveryCursor#START} so a
      * corrupted client header never breaks reconnection.
@@ -201,7 +224,19 @@ public final class EventDelivery implements AutoCloseable {
         if (lastEventId == null || lastEventId.isBlank()) {
             return DeliveryCursor.START;
         }
-        String[] parts = lastEventId.strip().split(":", -1);
+        String trimmed = lastEventId.strip();
+        if (trimmed.indexOf(':') < 0) {
+            try {
+                long journalCursor = Long.parseLong(trimmed);
+                if (journalCursor < 0L) {
+                    return DeliveryCursor.START;
+                }
+                return new DeliveryCursor(journalCursor, 0L, 0L);
+            } catch (NumberFormatException ignored) {
+                return DeliveryCursor.START;
+            }
+        }
+        String[] parts = trimmed.split(":", -1);
         if (parts.length != 3) {
             return DeliveryCursor.START;
         }
@@ -228,6 +263,88 @@ public final class EventDelivery implements AutoCloseable {
      */
     public long streamEpoch() {
         return streamEpoch;
+    }
+
+    /** Returns the durable milestone journal backing replay and catch-up. */
+    public RunEventJournal journal() {
+        return journal;
+    }
+
+    /** Returns the optional authoritative execution store used for status checks. */
+    public RunExecutionStore runStore() {
+        return runStore;
+    }
+
+    /** Returns the transient live event channel backing real-time delivery. */
+    public LiveEventChannel liveEventChannel() {
+        return liveChannel;
+    }
+
+    /**
+     * Returns the next strictly monotonic live sequence for {@code runKey} across every runtime
+     * generation sharing this delivery instance, preserving the evicted high-water mark so
+     * hot-swapped runtimes never reset sequences behind reconnecting cursors.
+     */
+    public long nextLiveSequence(RunKey runKey) {
+        Objects.requireNonNull(runKey, "runKey");
+        synchronized (liveSequenceLock) {
+            AtomicLong counter = liveSequencesByRunKey.get(runKey);
+            if (counter == null) {
+                counter = new AtomicLong(evictedSequenceHighWater);
+                liveSequencesByRunKey.put(runKey, counter);
+            }
+            return counter.incrementAndGet();
+        }
+    }
+
+    /**
+     * Releases the per-run live sequence counter while advancing the high-water mark so future
+     * events on the same epoch stay strictly greater than any previously emitted sequence.
+     */
+    public void releaseLiveSequence(RunKey runKey) {
+        if (runKey == null) {
+            return;
+        }
+        synchronized (liveSequenceLock) {
+            AtomicLong removed = liveSequencesByRunKey.remove(runKey);
+            if (removed != null) {
+                long seq = removed.get();
+                if (seq > evictedSequenceHighWater) {
+                    evictedSequenceHighWater = seq;
+                }
+            }
+        }
+    }
+
+    /**
+     * Allocates the next monotonic live sequence and publishes {@code event} atomically under a
+     * delivery-owned per-run stripe so overlapping runtime generations sharing this delivery
+     * instance never reorder live frames on the same stream epoch.
+     */
+    public long publishLive(RunKey runKey, Long journalCursor, AgentEvent event) {
+        Objects.requireNonNull(runKey, "runKey");
+        Objects.requireNonNull(event, "event");
+        synchronized (livePublishStripe(runKey)) {
+            long sequence = nextLiveSequence(runKey);
+            LiveRunEvent envelope =
+                    new LiveRunEvent(runKey, streamEpoch, sequence, journalCursor, event);
+            liveChannel.publish(runKey, envelope);
+            return sequence;
+        }
+    }
+
+    /** Allocates a fixed array of per-run lock stripes to serialize live publication. */
+    private static Object[] createLockStripes(int count) {
+        Object[] stripes = new Object[count];
+        for (int i = 0; i < count; i++) {
+            stripes[i] = new Object();
+        }
+        return stripes;
+    }
+
+    /** Maps a run key deterministically onto one delivery-owned live-publish lock stripe. */
+    private Object livePublishStripe(RunKey runKey) {
+        return livePublishStripes[(runKey.hashCode() & 0x7fffffff) % livePublishStripes.length];
     }
 
     /** Returns the number of currently active streaming subscriptions managed by this instance. */
@@ -278,6 +395,15 @@ public final class EventDelivery implements AutoCloseable {
     /** Shuts down the shared {@link JournalCatchUpCoordinator} scheduler cleanly. */
     @Override
     public void close() {
+        synchronized (liveSequenceLock) {
+            for (AtomicLong counter : liveSequencesByRunKey.values()) {
+                long seq = counter.get();
+                if (seq > evictedSequenceHighWater) {
+                    evictedSequenceHighWater = seq;
+                }
+            }
+            liveSequencesByRunKey.clear();
+        }
         catchUpCoordinator.close();
     }
 

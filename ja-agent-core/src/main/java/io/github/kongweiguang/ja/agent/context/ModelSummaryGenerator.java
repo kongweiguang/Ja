@@ -136,6 +136,11 @@ public final class ModelSummaryGenerator implements SummaryGenerator {
         this.maxSummaryCalls = maxSummaryCalls;
     }
 
+    /** Returns the concrete {@link ModelProvider} used for outbound summarization calls. */
+    public ModelProvider provider() {
+        return provider;
+    }
+
     /** Returns the concrete {@link ModelRef} used for outbound summarization calls. */
     public ModelRef model() {
         return model;

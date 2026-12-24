@@ -58,6 +58,7 @@ import java.util.function.Consumer;
 import java.util.function.IntSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.InitializingBean;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.core.env.ConfigurableEnvironment;
 import org.springframework.core.env.EnumerablePropertySource;
@@ -109,8 +110,21 @@ public class JaAgentAutoConfiguration {
     }
 
     /**
+     * Fails fast on removed Ja 0.x routing properties whenever {@code ja.agent.enabled=true},
+     * including applications that register a custom {@link AgentRuntime} bean.
+     */
+    @Bean
+    public InitializingBean obsoleteRoutingPropertyGuard(Environment environment) {
+        return () -> rejectObsoleteRoutingProperties(environment);
+    }
+
+    /**
      * Creates a first-present-wins resolver binding any explicit {@code model.apiKey} strictly to
      * its resolved credential id so it never wildcard-matches unrelated providers.
+     *
+     * <p>Anonymous routes never bind inline keys onto {@link ModelRef#ANONYMOUS_CREDENTIAL_ID} and
+     * validate contradictory auth combinations fail-fast via
+     * {@link ModelRouteResolver#explicitCredentialId}.
      */
     @Bean
     @ConditionalOnMissingBean(CredentialResolver.class)
@@ -118,10 +132,17 @@ public class JaAgentAutoConfiguration {
         JaAgentProperties.ModelProperties model = properties.getModel();
         String apiKey = model.getApiKey();
         CredentialResolver environment = Credentials.fromEnvironment();
+        if (model.isAnonymous()) {
+            ModelRouteResolver.explicitCredentialId(model);
+            return environment;
+        }
         if (apiKey == null || apiKey.isBlank()) {
             return environment;
         }
         String credentialId = ModelRouteResolver.explicitCredentialId(model);
+        if (ModelRef.ANONYMOUS_CREDENTIAL_ID.equals(credentialId)) {
+            return environment;
+        }
         return Credentials.composite(Credentials.fixed(credentialId, apiKey), environment);
     }
 
@@ -354,39 +375,34 @@ public class JaAgentAutoConfiguration {
                 policy.maxSummaryCalls());
     }
 
-    /** Fails fast with migration guidance when a removed routing property is configured. */
+    /** Fails fast with migration guidance when a removed routing property is present. */
     private static void rejectObsoleteRoutingProperties(Environment environment) {
         for (String key : OBSOLETE_ROUTING_PROPERTIES) {
-            String value = exactRoutingValue(environment, key);
-            if (value != null && !value.isBlank()) {
+            if (containsExactProperty(environment, key)) {
                 throw obsoleteRoutingProperty(key);
             }
         }
         for (String key : OBSOLETE_ROUTING_PROPERTIES) {
-            String value = environment.getProperty(key);
-            if (value != null && !value.isBlank()) {
+            if (environment.containsProperty(key)) {
                 throw obsoleteRoutingProperty(key);
             }
         }
     }
 
-    /** Reads an exact stored key so camelCase reports its own spelling before relaxed lookup. */
-    private static String exactRoutingValue(Environment environment, String key) {
+    /** Checks exact stored property names so camelCase reports its own spelling before relaxed lookup. */
+    private static boolean containsExactProperty(Environment environment, String key) {
         if (environment instanceof ConfigurableEnvironment configurable) {
             for (PropertySource<?> source : configurable.getPropertySources()) {
                 if (source instanceof EnumerablePropertySource<?> enumerable) {
                     for (String name : enumerable.getPropertyNames()) {
                         if (key.equals(name)) {
-                            Object value = enumerable.getProperty(key);
-                            if (value != null) {
-                                return value.toString();
-                            }
+                            return true;
                         }
                     }
                 }
             }
         }
-        return null;
+        return false;
     }
 
     /** Creates the migration error naming the obsolete key and its replacement. */

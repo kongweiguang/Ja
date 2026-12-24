@@ -19,7 +19,8 @@ import org.junit.jupiter.api.Test;
 
 /**
  * Verifies the shared {@link ModelRouteResolver} keeps protocol defaults, origin-aware
- * credentials, Gemini retargeting, and inline key isolation consistent across starters.
+ * credentials, anonymous routing, redaction, Gemini retargeting, and inline key isolation
+ * consistent across starters.
  *
  * @author kongweiguang
  */
@@ -33,7 +34,8 @@ class ModelRouteResolverTest {
                 " gpt-4.1 ",
                 " https://api.openai.com/v1 ",
                 "  ",
-                "sk-route-secret");
+                true,
+                false);
         ModelRef inlineModel = ModelRouteResolver.resolvePrimary(inlineSpec);
 
         assertEquals(ModelApi.OPENAI_COMPLETIONS, inlineModel.api());
@@ -55,7 +57,8 @@ class ModelRouteResolverTest {
                         "gpt-4.1",
                         "https://api.openai.com/v1",
                         " EXPLICIT_ROUTE_KEY ",
-                        "sk-ignored-inline");
+                        true,
+                        false);
         ModelRef explicitIdModel = ModelRouteResolver.resolvePrimary(explicitIdSpec);
         assertEquals("EXPLICIT_ROUTE_KEY", explicitIdModel.credentialId());
         assertEquals("EXPLICIT_ROUTE_KEY",
@@ -63,17 +66,98 @@ class ModelRouteResolverTest {
 
         ModelRouteResolver.PrimaryRouteSpec officialWithoutInline =
                 new ModelRouteResolver.PrimaryRouteSpec(
-                        ModelApi.OPENAI_COMPLETIONS, null, "gpt-4.1", null, null, null);
+                        ModelApi.OPENAI_COMPLETIONS, null, "gpt-4.1", null, null, false, false);
         assertEquals(ModelRouteSupport.OPENAI_CREDENTIAL_ID,
                 ModelRouteResolver.resolvePrimary(officialWithoutInline).credentialId());
         assertEquals(ModelRouteSupport.OPENAI_CREDENTIAL_ID,
                 ModelRouteResolver.explicitCredentialId(officialWithoutInline));
 
+        ModelRouteResolver.PrimaryRouteSpec anonymousSpec =
+                new ModelRouteResolver.PrimaryRouteSpec(
+                        ModelApi.OPENAI_COMPLETIONS,
+                        "vllm",
+                        "qwen3",
+                        "http://localhost:8000/v1",
+                        null,
+                        false,
+                        true);
+        ModelRef anonymousModel = ModelRouteResolver.resolvePrimary(anonymousSpec);
+        assertTrue(anonymousModel.isAnonymous());
+        assertEquals(ModelRef.ANONYMOUS_CREDENTIAL_ID, anonymousModel.credentialId());
+        assertEquals(ModelRef.ANONYMOUS_CREDENTIAL_ID,
+                ModelRouteResolver.explicitCredentialId(anonymousSpec));
+
         IllegalArgumentException blankApi = assertThrows(
                 IllegalArgumentException.class,
                 () -> ModelRouteResolver.resolvePrimary(new ModelRouteResolver.PrimaryRouteSpec(
-                        "   ", null, "gpt-4.1", null, null, null)));
+                        "   ", null, "gpt-4.1", null, null, false, false)));
         assertEquals("ja.agent.model.api must not be blank", blankApi.getMessage());
+    }
+
+    /** Rejects contradictory anonymous and credential combinations fail-fast. */
+    @Test
+    void rejectsContradictoryAnonymousAuthCombinations() {
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ModelRouteResolver.PrimaryRouteSpec(
+                        ModelApi.OPENAI_COMPLETIONS,
+                        null,
+                        "qwen3",
+                        "http://localhost:8000/v1",
+                        null,
+                        true,
+                        true));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ModelRouteResolver.PrimaryRouteSpec(
+                        ModelApi.OPENAI_COMPLETIONS,
+                        null,
+                        "qwen3",
+                        "http://localhost:8000/v1",
+                        "MY_API_KEY",
+                        false,
+                        true));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ModelRouteResolver.PrimaryRouteSpec(
+                        ModelApi.OPENAI_COMPLETIONS,
+                        null,
+                        "qwen3",
+                        "http://localhost:8000/v1",
+                        ModelRef.ANONYMOUS_CREDENTIAL_ID,
+                        true,
+                        false));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ModelRouteResolver.SummaryRouteSpec(
+                        null, null, "qwen3", null, "MY_API_KEY", true));
+    }
+
+    /** Redacts {@code baseUrl} inside both route specification {@code toString()} outputs. */
+    @Test
+    void routeSpecToStringRedactsBaseUrl() {
+        ModelRouteResolver.PrimaryRouteSpec primarySpec = new ModelRouteResolver.PrimaryRouteSpec(
+                "vendor-custom",
+                "vendor",
+                "custom-model",
+                "https://user:top-secret@gateway.example/v1?api_key=abc123",
+                null,
+                false,
+                false);
+        String primaryText = primarySpec.toString();
+        assertFalse(primaryText.contains("top-secret"));
+        assertFalse(primaryText.contains("abc123"));
+
+        ModelRouteResolver.SummaryRouteSpec summarySpec = new ModelRouteResolver.SummaryRouteSpec(
+                "vendor-custom",
+                "vendor",
+                "custom-summary",
+                "https://user:top-secret@gateway.example/v1?api_key=abc123",
+                null,
+                false);
+        String summaryText = summarySpec.toString();
+        assertFalse(summaryText.contains("top-secret"));
+        assertFalse(summaryText.contains("abc123"));
     }
 
     /** Retargets Gemini summary overrides from a custom prefix without injecting extra versions. */
@@ -86,7 +170,8 @@ class ModelRouteResolverTest {
                         "gemini-2.5-pro",
                         "https://gateway.example/custom",
                         null,
-                        null));
+                        false,
+                        false));
         assertEquals(
                 URI.create("https://gateway.example/custom/v1beta/models/"
                         + "gemini-2.5-pro:streamGenerateContent?alt=sse"),
@@ -95,7 +180,7 @@ class ModelRouteResolverTest {
 
         ModelRef summary = ModelRouteResolver.resolveSummary(
                 new ModelRouteResolver.SummaryRouteSpec(
-                        null, null, "models/gemini-2.5-flash", null, null),
+                        null, null, "models/gemini-2.5-flash", null, null, false),
                 primary);
 
         assertEquals("gemini-2.5-flash", summary.model());
@@ -109,9 +194,9 @@ class ModelRouteResolverTest {
         assertFalse(summary.endpoint().toString().contains("/v1beta/v1beta"));
     }
 
-    /** Fails fast when a Gemini summary retargets an opaque custom action endpoint. */
+    /** Reuses unchanged opaque Gemini endpoints while still failing fast on model changes. */
     @Test
-    void geminiSummaryOpaqueActionFailsFastOnModelChange() {
+    void geminiSummaryOpaqueActionReusesSameModelAndFailsOnModelChange() {
         ModelRef primary = new ModelRef(
                 "google",
                 "gemini-2.5-pro",
@@ -121,32 +206,60 @@ class ModelRouteResolverTest {
                 CompatibilityProfile.conservative(),
                 ModelCapabilities.conservative());
 
+        ModelRef unchanged = ModelRouteResolver.resolveSummary(
+                new ModelRouteResolver.SummaryRouteSpec(
+                        null, null, "models/gemini-2.5-pro", null, null, false),
+                primary);
+        assertEquals(primary.endpoint(), unchanged.endpoint());
+        assertEquals("gemini-2.5-pro", unchanged.model());
+
         JaException failure = assertThrows(
                 JaException.class,
                 () -> ModelRouteResolver.resolveSummary(
                         new ModelRouteResolver.SummaryRouteSpec(
-                                null, null, "gemini-2.5-flash", null, null),
+                                null, null, "gemini-2.5-flash", null, null, false),
                         primary));
 
         assertEquals(JaErrorCode.INVALID_ARGUMENT, failure.errorCode());
         assertTrue(failure.getMessage().contains("Cannot retarget opaque Gemini endpoint"));
     }
 
-    /** Treats raw userinfo differences as trust-origin changes during summary resolution. */
+    /** Normalizes both primary and summary Gemini model names before checking opaque endpoint reuse. */
     @Test
-    void summarySameOriginWithChangedUserinfoDoesNotInheritCredential() {
+    void geminiSummaryNormalizedPrimaryMatchesUnprefixedSummaryOnOpaqueEndpoint() {
+        ModelRef primary = new ModelRef(
+                "google",
+                "models/gemini-2.5-pro",
+                ModelApi.GOOGLE_GEMINI,
+                URI.create("https://gateway.example/v1beta/opaque:streamGenerateContent"),
+                null,
+                CompatibilityProfile.conservative(),
+                ModelCapabilities.conservative());
+
+        ModelRef summary = ModelRouteResolver.resolveSummary(
+                new ModelRouteResolver.SummaryRouteSpec(
+                        null, null, "gemini-2.5-pro", null, null, false),
+                primary);
+
+        assertEquals(primary.endpoint(), summary.endpoint());
+        assertEquals("gemini-2.5-pro", summary.model());
+    }
+
+    /** Verifies summary routes do not inherit credentials across origin changes and respect anonymous mode. */
+    @Test
+    void summaryDoesNotInheritCredentialsAcrossOriginOrProtocolChanges() {
         ModelRef primary = new ModelRef(
                 "openai",
                 "gpt-4.1",
                 ModelApi.OPENAI_COMPLETIONS,
-                URI.create("https://user@api.openai.com/v1/chat/completions"),
+                URI.create("https://proxy.example.com/v1/chat/completions"),
                 "USER_SCOPED_KEY",
-                CompatibilityProfile.standard(),
-                ModelCapabilities.openAiOfficialDefaults());
+                CompatibilityProfile.conservative(),
+                ModelCapabilities.conservative());
 
         ModelRef summary = ModelRouteResolver.resolveSummary(
                 new ModelRouteResolver.SummaryRouteSpec(
-                        null, null, "gpt-4.1-mini", "https://api.openai.com/v1", null),
+                        null, null, "gpt-4.1-mini", "https://api.openai.com/v1", null, false),
                 primary);
 
         assertEquals(URI.create("https://api.openai.com/v1/chat/completions"),
@@ -154,14 +267,42 @@ class ModelRouteResolverTest {
         assertEquals(ModelRouteSupport.OPENAI_CREDENTIAL_ID, summary.credentialId());
         assertEquals(CompatibilityProfile.standard(), summary.compatibility());
         assertEquals(ModelCapabilities.openAiOfficialDefaults(), summary.capabilities());
+
+        ModelRef anonymousSummary = ModelRouteResolver.resolveSummary(
+                new ModelRouteResolver.SummaryRouteSpec(
+                        null, null, "gpt-4.1-mini", null, null, true),
+                primary);
+        assertTrue(anonymousSummary.isAnonymous());
+        assertEquals(ModelRef.ANONYMOUS_CREDENTIAL_ID, anonymousSummary.credentialId());
+
+        ModelRef anonPrimary = ModelRef.openAi("qwen3", "http://localhost:8000/v1")
+                .withoutCredential();
+        ModelRef crossOriginSummary = ModelRouteResolver.resolveSummary(
+                new ModelRouteResolver.SummaryRouteSpec(
+                        null, null, "gpt-4.1-mini", "https://api.openai.com/v1", null, false),
+                anonPrimary);
+        assertEquals(ModelRouteSupport.OPENAI_CREDENTIAL_ID, crossOriginSummary.credentialId());
+        assertFalse(crossOriginSummary.isAnonymous());
+
+        ModelRef crossProtocolSummary = ModelRouteResolver.resolveSummary(
+                new ModelRouteResolver.SummaryRouteSpec(
+                        ModelApi.ANTHROPIC_MESSAGES,
+                        null,
+                        "claude-sonnet-4-20250514",
+                        null,
+                        null,
+                        false),
+                anonPrimary);
+        assertEquals(ModelRouteSupport.ANTHROPIC_CREDENTIAL_ID, crossProtocolSummary.credentialId());
+        assertFalse(crossProtocolSummary.isAnonymous());
     }
 
-    /** Resolves custom extension protocols while rejecting embedded URI credentials. */
+    /** Resolves custom extension protocols while rejecting embedded credentials and malformed URIs without cause. */
     @Test
-    void customApiRejectsEmbeddedUserinfoAndDefaultsToLocalEndpoint() {
+    void customApiRejectsEmbeddedUserinfoAndMalformedUriWithoutCause() {
         ModelRef local = ModelRouteResolver.resolvePrimary(
                 new ModelRouteResolver.PrimaryRouteSpec(
-                        "vendor-custom", null, "custom-model", null, null, null));
+                        "vendor-custom", null, "custom-model", null, null, false, false));
         assertEquals("custom", local.provider());
         assertEquals(URI.create("http://localhost/ja-agent"), local.endpoint());
         assertNull(local.credentialId());
@@ -175,9 +316,23 @@ class ModelRouteResolverTest {
                         "custom-model",
                         "https://gateway.example/custom",
                         "VENDOR_KEY",
-                        null));
+                        false,
+                        false));
         assertEquals(URI.create("https://gateway.example/custom"), customEndpoint.endpoint());
         assertEquals("VENDOR_KEY", customEndpoint.credentialId());
+
+        IllegalArgumentException malformed = assertThrows(
+                IllegalArgumentException.class,
+                () -> ModelRouteResolver.resolvePrimary(new ModelRouteResolver.PrimaryRouteSpec(
+                        "vendor-custom",
+                        null,
+                        "custom-model",
+                        "https://user:secret-token@bad host/path",
+                        null,
+                        false,
+                        false)));
+        assertNull(malformed.getCause());
+        assertFalse(malformed.getMessage().contains("secret-token"));
 
         IllegalArgumentException primaryUserInfo = assertThrows(
                 IllegalArgumentException.class,
@@ -187,7 +342,8 @@ class ModelRouteResolverTest {
                         "custom-model",
                         "https://user:secret@gateway.example/custom",
                         null,
-                        null)));
+                        false,
+                        false)));
         assertTrue(primaryUserInfo.getMessage().contains("userinfo"));
         assertFalse(primaryUserInfo.getMessage().contains("secret"));
 
@@ -200,7 +356,8 @@ class ModelRouteResolverTest {
                                 null,
                                 "custom-model",
                                 "https://user:secret@gateway.example/custom",
-                                null),
+                                null,
+                                false),
                         summaryPrimary));
         assertTrue(summaryUserInfo.getMessage().contains("userinfo"));
         assertFalse(summaryUserInfo.getMessage().contains("secret"));

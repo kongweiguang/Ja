@@ -135,6 +135,35 @@ class JsonValueCodecTest {
                 .errorCode());
     }
 
+    /** Verifies toJava converts all sealed JsonValue subtypes into immutable canonical JDK graphs. */
+    @Test
+    @SuppressWarnings("unchecked")
+    void convertsAllJsonValueSubtypesToCanonicalJava() {
+        assertNull(JsonNull.INSTANCE.toJava());
+        assertEquals(Boolean.TRUE, JsonBoolean.TRUE.toJava());
+        assertEquals("text", JsonString.of("text").toJava());
+        assertEquals(new BigDecimal("42"), new JsonNumber(new BigDecimal("42.00")).toJava());
+        assertEquals(BigDecimal.ZERO, new JsonNumber(new BigDecimal("-0.00")).toJava());
+        assertEquals(new BigDecimal("100"), new JsonNumber(new BigDecimal("1E+2")).toJava());
+
+        JsonObject object = JsonObject.builder()
+                .put("n", new JsonNumber(new BigDecimal("1.50")))
+                .putNull("empty")
+                .put("arr", JsonArray.of(new JsonNumber(42L), JsonNull.INSTANCE, JsonBoolean.FALSE))
+                .build();
+        Map<String, Object> javaMap = (Map<String, Object>) object.toJava();
+        assertEquals(List.of("n", "empty", "arr"), List.copyOf(javaMap.keySet()));
+        assertEquals(new BigDecimal("1.5"), javaMap.get("n"));
+        assertTrue(javaMap.containsKey("empty"));
+        assertNull(javaMap.get("empty"));
+        List<Object> javaList = (List<Object>) javaMap.get("arr");
+        assertEquals(new BigDecimal("42"), javaList.get(0));
+        assertNull(javaList.get(1));
+        assertEquals(Boolean.FALSE, javaList.get(2));
+        assertThrows(UnsupportedOperationException.class, () -> javaMap.put("x", "y"));
+        assertThrows(UnsupportedOperationException.class, () -> javaList.add("x"));
+    }
+
     /** DTO fixture for generic codec verification. */
     public record TestDto(String name, int value) {
     }

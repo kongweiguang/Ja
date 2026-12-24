@@ -19,4 +19,10 @@ public record JsonString(String value) implements JsonValue {
     public static JsonString of(String value) {
         return new JsonString(value);
     }
+
+    /** Returns the underlying string value. */
+    @Override
+    public Object toJava() {
+        return value;
+    }
 }

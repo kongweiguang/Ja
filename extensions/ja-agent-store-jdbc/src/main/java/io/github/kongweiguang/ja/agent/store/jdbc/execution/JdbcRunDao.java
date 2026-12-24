@@ -2,18 +2,22 @@
 package io.github.kongweiguang.ja.agent.store.jdbc.execution;
 
 import io.github.kongweiguang.ja.agent.execution.ExecutionPhase;
+import io.github.kongweiguang.ja.agent.governance.MoneyAmount;
+import io.github.kongweiguang.ja.agent.governance.RunAccounting;
 import io.github.kongweiguang.ja.agent.run.ExecutionFence;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.store.CancellationIntent;
 import io.github.kongweiguang.ja.agent.store.RecoveryCursor;
+import io.github.kongweiguang.ja.agent.store.RunStateSummary;
 import io.github.kongweiguang.ja.agent.store.RunStatus;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.store.jdbc.JdbcCodec;
 import io.github.kongweiguang.ja.agent.store.jdbc.JdbcValues;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
+import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -25,9 +29,11 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.TreeMap;
 
 /**
  * JDBC DAO for durable {@code ja_run} lifecycle rows and {@code ja_operation} idempotency bindings.
@@ -125,6 +131,32 @@ public final class JdbcRunDao {
                     + "AND parent_session_id = ? AND parent_run_id = ? "
                     + "AND run_state IN ('ACCEPTED', 'RUNNING', 'SUSPENDED', "
                     + "'OUTCOME_UNKNOWN', 'CANCEL_REQUESTED')";
+
+    /**
+     * Single aggregation matching {@code StoredRun.effectiveState()}: non-terminal runs with a
+     * durable {@code cancellation_json} surface as {@code CANCEL_REQUESTED} and therefore count as
+     * active rather than waiting or unknown-outcome.
+     */
+    private static final String SUMMARIZE_RUN_STATES =
+            "SELECT "
+                    + "COALESCE(SUM(CASE WHEN run_state NOT IN ('COMPLETED', 'CANCELLED', 'FAILED') "
+                    + "AND (cancellation_json IS NOT NULL "
+                    + "OR run_state NOT IN ('SUSPENDED', 'OUTCOME_UNKNOWN')) "
+                    + "THEN 1 ELSE 0 END), 0) AS active_runs, "
+                    + "COALESCE(SUM(CASE WHEN run_state = 'SUSPENDED' AND cancellation_json IS NULL "
+                    + "THEN 1 ELSE 0 END), 0) AS waiting_runs, "
+                    + "COALESCE(SUM(CASE WHEN run_state = 'OUTCOME_UNKNOWN' AND cancellation_json IS NULL "
+                    + "THEN 1 ELSE 0 END), 0) AS unknown_outcome_runs "
+                    + "FROM ja_run";
+
+    /**
+     * Reads {@code accounting_json} rows that may carry a non-null {@code estimatedCost}; cost is
+     * stored inside JSON rather than a dedicated numeric column in the v1 {@code ja_run} schema.
+     */
+    private static final String SELECT_ESTIMATED_COST_ACCOUNTING =
+            "SELECT accounting_json FROM ja_run WHERE accounting_json LIKE '%estimatedCost%' "
+                    + "AND accounting_json NOT LIKE '%\"estimatedCost\":null%' "
+                    + "AND accounting_json NOT LIKE '%\"estimatedCost\": null%'";
 
     private static final String EXISTS_NON_TERMINAL_RUN =
             "SELECT 1 FROM ja_run WHERE tenant_id = ? AND user_id = ? AND session_id = ? "
@@ -470,6 +502,44 @@ public final class JdbcRunDao {
                 return rows.next() ? rows.getInt(1) : 0;
             }
         }
+    }
+
+    /**
+     * Aggregates effective run state counts in a single SQL query over {@code ja_run} and groups
+     * persisted {@code estimatedCost} amounts by normalized uppercase currency code so distinct
+     * currencies are never summed together.
+     */
+    public RunStateSummary summarizeRunStates(Connection connection) throws SQLException {
+        int active = 0;
+        int waiting = 0;
+        int unknown = 0;
+        try (PreparedStatement statement = connection.prepareStatement(SUMMARIZE_RUN_STATES);
+                ResultSet rows = statement.executeQuery()) {
+            if (rows.next()) {
+                active = Math.toIntExact(rows.getLong("active_runs"));
+                waiting = Math.toIntExact(rows.getLong("waiting_runs"));
+                unknown = Math.toIntExact(rows.getLong("unknown_outcome_runs"));
+            }
+        }
+        Map<String, BigDecimal> costByCurrency = new TreeMap<>();
+        try (PreparedStatement statement = connection.prepareStatement(SELECT_ESTIMATED_COST_ACCOUNTING);
+                ResultSet rows = statement.executeQuery()) {
+            while (rows.next()) {
+                String json = JdbcValues.readLargeText(rows, "accounting_json");
+                if (json == null) {
+                    continue;
+                }
+                RunAccounting accounting = codec.decodeRunAccounting(json);
+                MoneyAmount estimated = accounting.estimatedCost();
+                if (estimated != null && estimated.amount() != null && estimated.currency() != null) {
+                    String currency = estimated.currency().trim().toUpperCase(Locale.ROOT);
+                    if (!currency.isEmpty()) {
+                        costByCurrency.merge(currency, estimated.amount(), BigDecimal::add);
+                    }
+                }
+            }
+        }
+        return new RunStateSummary(active, waiting, unknown, costByCurrency);
     }
 
     /** Returns {@code true} if the session owns any non-terminal run (including suspended or unknown). */

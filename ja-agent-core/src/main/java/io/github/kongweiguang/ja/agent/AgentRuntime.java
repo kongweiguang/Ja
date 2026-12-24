@@ -6,7 +6,6 @@ import io.github.kongweiguang.ja.agent.delivery.EventDelivery;
 import io.github.kongweiguang.ja.agent.delivery.EventDeliveryOptions;
 import io.github.kongweiguang.ja.agent.delivery.InMemoryLiveEventChannel;
 import io.github.kongweiguang.ja.agent.delivery.LiveEventChannel;
-import io.github.kongweiguang.ja.agent.delivery.LiveRunEvent;
 import io.github.kongweiguang.ja.agent.execution.internal.RecoveryValidator;
 import io.github.kongweiguang.ja.agent.execution.internal.RunDispatcher;
 import io.github.kongweiguang.ja.agent.execution.internal.RunEngine;
@@ -41,6 +40,7 @@ import io.github.kongweiguang.ja.agent.context.ContextBudget;
 import io.github.kongweiguang.ja.agent.context.ContextPolicy;
 import io.github.kongweiguang.ja.agent.context.DefaultCompactionStrategy;
 import io.github.kongweiguang.ja.agent.context.DefaultTokenEstimator;
+import io.github.kongweiguang.ja.agent.context.ModelSummaryGenerator;
 import io.github.kongweiguang.ja.agent.context.PromptSection;
 import io.github.kongweiguang.ja.agent.context.TokenEstimator;
 import io.github.kongweiguang.ja.agent.delivery.RuntimeSettings;
@@ -117,6 +117,7 @@ import io.github.kongweiguang.ja.ai.model.UserMessage;
 import io.github.kongweiguang.ja.ai.spi.CredentialResolver;
 import io.github.kongweiguang.ja.ai.spi.Credentials;
 import io.github.kongweiguang.ja.ai.spi.FallbackModelRouter;
+import io.github.kongweiguang.ja.ai.spi.ModelProvider;
 import io.github.kongweiguang.ja.ai.spi.ModelRouter;
 import io.github.kongweiguang.ja.ai.spi.ProviderRegistry;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
@@ -197,7 +198,6 @@ public final class AgentRuntime implements AutoCloseable {
     private static final String CHILD_WAIT_OP_PREFIX = "child-wait:";
     private static final Set<String> WAIT_SUBTASKS_FIELDS =
             Set.of("childRunIds", "requireAll", "timeoutSeconds");
-    private static final String SETTINGS_CREDENTIAL_ID = "JA_SETTINGS_API_KEY";
     private static final Set<String> BUILTIN_TOOL_NAMES = Set.of(
             AskUserTool.TOOL_NAME,
             DelegateSubtaskTool.TOOL_NAME,
@@ -240,6 +240,7 @@ public final class AgentRuntime implements AutoCloseable {
     private final Duration maxSubscriptionLifetime;
     private final AgentEventWireCodec wireCodec;
     private final EventDelivery eventDelivery;
+    private final boolean ownsEventDelivery;
     private final ContextBudget contextBudget;
     private final ContextPolicy contextPolicy;
     private final TokenEstimator tokenEstimator;
@@ -305,26 +306,7 @@ public final class AgentRuntime implements AutoCloseable {
     private final ConcurrentHashMap<AgentSession, Long> sessionAccessOrder =
             new ConcurrentHashMap<>();
     private final AtomicLong accessSequence = new AtomicLong();
-    private static final int LIVE_PUBLISH_STRIPES = 64;
-    private final Object[] livePublishStripes = createLockStripes(LIVE_PUBLISH_STRIPES);
     private final Object sessionLifecycleLock = new Object();
-    private static final int MAX_TRACKED_LIVE_SEQUENCES = 4096;
-    private final Object liveSequenceLock = new Object();
-    private long evictedSequenceHighWater;
-    private final LinkedHashMap<RunKey, AtomicLong> liveSequencesByRunKey =
-            new LinkedHashMap<>(256, 0.75f, true) {
-                @Override
-                protected boolean removeEldestEntry(Map.Entry<RunKey, AtomicLong> eldest) {
-                    if (size() > MAX_TRACKED_LIVE_SEQUENCES) {
-                        long evicted = eldest.getValue().get();
-                        if (evicted > evictedSequenceHighWater) {
-                            evictedSequenceHighWater = evicted;
-                        }
-                        return true;
-                    }
-                    return false;
-                }
-            };
     private final Object evictionLock = new Object();
     private final AtomicReference<RuntimeState> runtimeState =
             new AtomicReference<>(RuntimeState.RUNNING);
@@ -340,220 +322,309 @@ public final class AgentRuntime implements AutoCloseable {
         credentialResolver = resolution.credentialResolver();
         transportOptions = builder.transportOptions;
         ownsProviderRegistry = builder.providerRegistry == null;
-        providerRegistry = ownsProviderRegistry
-                ? ProviderRegistry.createDefault(credentialResolver, transportOptions)
-                : builder.providerRegistry;
-        systemPrompt = builder.systemPrompt;
-        basePromptSections = sortedPromptSections(builder.promptSections);
-        middlewares = sortedMiddlewares(builder.middlewares);
-        guardrails = List.copyOf(builder.guardrails);
-        contextContributors = List.copyOf(builder.contextContributors);
-        turnPlanner = builder.turnPlanner;
-        modelRouter = builder.modelRouter == null
-                ? FallbackModelRouter.defaults()
-                : builder.modelRouter;
-        costEstimator = builder.costEstimator == null
-                ? CostEstimator.none()
-                : builder.costEstimator;
-        costPolicy = builder.costPolicy;
-        traceBridge = builder.traceBridge == null
-                ? ExecutionTraceBridge.noop()
-                : builder.traceBridge;
-        operationalMetrics = builder.operationalMetrics == null
-                ? OperationalMetrics.noop()
-                : builder.operationalMetrics;
-        ttftTimeout = builder.ttftTimeout;
-        // Resolve clock before store fallback so default InMemoryAgentStore stays lease-aligned.
-        store = builder.store != null ? builder.store : new InMemoryAgentStore(builder.clock);
-        liveEventChannel = builder.liveEventChannel == null
-                ? new InMemoryLiveEventChannel()
-                : builder.liveEventChannel;
-        streamEpoch = builder.streamEpoch != null
-                ? builder.streamEpoch
-                : Math.max(1L, System.currentTimeMillis());
-        journalPollInterval = builder.journalPollInterval;
-        maxSubscriptionLifetime = builder.maxSubscriptionLifetime != null
-                ? builder.maxSubscriptionLifetime
-                : (settings != null ? settings.sseMaxTimeout() : DEFAULT_MAX_SUBSCRIPTION_LIFETIME);
-        wireCodec = new AgentEventWireCodec(new JacksonJsonCodec());
-        int bufferSize = settings != null
-                ? settings.sseBufferSize()
-                : EventDelivery.DEFAULT_SUBSCRIBER_BUFFER_SIZE;
-        Duration heartbeatInterval = settings != null
-                ? settings.sseHeartbeatInterval()
-                : DEFAULT_SSE_HEARTBEAT_INTERVAL;
-        EventDeliveryOptions deliveryOptions = new EventDeliveryOptions(
-                bufferSize,
-                EventDelivery.DEFAULT_REPLAY_PAGE_SIZE,
-                journalPollInterval,
-                heartbeatInterval,
-                maxSubscriptionLifetime);
-        eventDelivery = new EventDelivery(
-                store, store, liveEventChannel, wireCodec, deliveryOptions, streamEpoch);
-        contextBudget = builder.contextBudget;
-        contextPolicy = builder.contextPolicy == null
-                ? ContextPolicy.fromBudget(builder.contextBudget)
-                : builder.contextPolicy;
-        tokenEstimator = builder.tokenEstimator;
-        maxTokens = builder.maxTokens;
-        temperature = builder.temperature;
-        compactionStrategy = builder.compactionStrategy;
-        defaultBudget = builder.defaultBudget;
-        toolExecutionPolicy = builder.toolExecutionPolicy;
-        loopGuardPolicy = builder.loopGuardPolicy;
-        promptCachePolicy = builder.promptCachePolicy;
-        admissionPolicy = builder.admissionPolicy;
-        admissionController = new ExecutionAdmissionController(admissionPolicy, operationalMetrics);
-        pendingQueuePolicy = builder.pendingQueuePolicy;
-        steeringMode = builder.steeringMode;
-        followUpMode = builder.followUpMode;
-        maxTurns = builder.maxTurns;
-        toolOutputProjector = builder.toolOutputProjector;
-        thinkingLevel = builder.thinkingLevel;
-        schemaValidator = builder.schemaValidator;
-        approvalPolicy = builder.approvalPolicy;
-        clock = builder.clock;
-        attachmentLimits = builder.attachmentLimits;
-        attachmentPolicy = new AttachmentPolicy(attachmentLimits);
-        outputContracts = Map.copyOf(builder.outputContracts);
-        subRunPolicy = builder.subRunPolicy;
-        askUserToolEnabled = builder.enableAskUserTool;
-        subtaskToolEnabled = builder.enableSubtaskTool;
-        autoRecovery = builder.autoRecovery;
-        recoveryInterval = builder.recoveryInterval;
-        maxCachedSessions = builder.maxCachedSessions;
-        shutdownTimeout = builder.shutdownTimeout;
-        instanceId = builder.instanceId != null
+        ProviderRegistry createdProviderRegistry = null;
+        EventDelivery createdEventDelivery = null;
+        ExtensionRegistry createdExtensionRegistry = null;
+        ExecutorService createdExecutor = null;
+        ExecutorService createdToolExecutor = null;
+        ScheduledThreadPoolExecutor createdDeadlineScheduler = null;
+        ScheduledExecutorService createdReconcileScheduler = null;
+        ScheduledThreadPoolExecutor createdCompactionDeadlineScheduler = null;
+        RunRecoveryScanner createdRecoveryScanner = null;
+        String resolvedInstanceId = builder.instanceId != null
                 ? builder.instanceId
                 : "rt-" + UUID.randomUUID();
-        executingClaimLease = builder.executingClaimLease;
+        boolean registeredInstance = false;
+        try {
+            providerRegistry = ownsProviderRegistry
+                    ? ProviderRegistry.createDefault(credentialResolver, transportOptions)
+                    : builder.providerRegistry;
+            if (ownsProviderRegistry) {
+                createdProviderRegistry = providerRegistry;
+            }
+            systemPrompt = builder.systemPrompt;
+            basePromptSections = sortedPromptSections(builder.promptSections);
+            middlewares = sortedMiddlewares(builder.middlewares);
+            guardrails = List.copyOf(builder.guardrails);
+            contextContributors = List.copyOf(builder.contextContributors);
+            turnPlanner = builder.turnPlanner;
+            modelRouter = builder.modelRouter == null
+                    ? FallbackModelRouter.defaults()
+                    : builder.modelRouter;
+            costEstimator = builder.costEstimator == null
+                    ? CostEstimator.none()
+                    : builder.costEstimator;
+            costPolicy = builder.costPolicy;
+            traceBridge = builder.traceBridge == null
+                    ? ExecutionTraceBridge.noop()
+                    : builder.traceBridge;
+            operationalMetrics = builder.operationalMetrics == null
+                    ? OperationalMetrics.noop()
+                    : builder.operationalMetrics;
+            ttftTimeout = builder.ttftTimeout;
+            // Resolve clock before store fallback so default InMemoryAgentStore stays lease-aligned.
+            store = builder.store != null ? builder.store : new InMemoryAgentStore(builder.clock);
+            if (builder.eventDelivery != null) {
+                if (builder.eventDelivery.runStore() != store
+                        || builder.eventDelivery.journal() != store) {
+                    throw new IllegalArgumentException(
+                            "Borrowed eventDelivery must share the runtime store for both runStore and journal");
+                }
+                if (builder.liveEventChannel != null
+                        && builder.liveEventChannel != builder.eventDelivery.liveEventChannel()) {
+                    throw new IllegalArgumentException(
+                            "Borrowed eventDelivery must share the runtime liveEventChannel");
+                }
+                if (builder.streamEpoch != null
+                        && builder.streamEpoch != builder.eventDelivery.streamEpoch()) {
+                    throw JaException.invalidArgument(
+                            "streamEpoch (" + builder.streamEpoch
+                                    + ") does not match borrowed eventDelivery.streamEpoch() ("
+                                    + builder.eventDelivery.streamEpoch() + ")");
+                }
+                liveEventChannel = builder.eventDelivery.liveEventChannel();
+                streamEpoch = builder.eventDelivery.streamEpoch();
+            } else {
+                liveEventChannel = builder.liveEventChannel == null
+                        ? new InMemoryLiveEventChannel()
+                        : builder.liveEventChannel;
+                streamEpoch = builder.streamEpoch != null
+                        ? builder.streamEpoch
+                        : Math.max(1L, System.currentTimeMillis());
+            }
+            journalPollInterval = builder.journalPollInterval;
+            maxSubscriptionLifetime = builder.maxSubscriptionLifetime != null
+                    ? builder.maxSubscriptionLifetime
+                    : (settings != null ? settings.sseMaxTimeout() : DEFAULT_MAX_SUBSCRIPTION_LIFETIME);
+            wireCodec = new AgentEventWireCodec(new JacksonJsonCodec());
+            int bufferSize = settings != null
+                    ? settings.sseBufferSize()
+                    : EventDelivery.DEFAULT_SUBSCRIBER_BUFFER_SIZE;
+            Duration heartbeatInterval = settings != null
+                    ? settings.sseHeartbeatInterval()
+                    : DEFAULT_SSE_HEARTBEAT_INTERVAL;
+            EventDeliveryOptions deliveryOptions = new EventDeliveryOptions(
+                    bufferSize,
+                    EventDelivery.DEFAULT_REPLAY_PAGE_SIZE,
+                    journalPollInterval,
+                    heartbeatInterval,
+                    maxSubscriptionLifetime);
+            ownsEventDelivery = builder.eventDelivery == null;
+            if (ownsEventDelivery) {
+                eventDelivery = new EventDelivery(
+                        store, store, liveEventChannel, wireCodec, deliveryOptions, streamEpoch);
+                createdEventDelivery = eventDelivery;
+            } else {
+                eventDelivery = builder.eventDelivery;
+            }
+            contextBudget = builder.contextBudget;
+            contextPolicy = builder.contextPolicy == null
+                    ? ContextPolicy.fromBudget(builder.contextBudget)
+                    : builder.contextPolicy;
+            tokenEstimator = builder.tokenEstimator;
+            maxTokens = builder.maxTokens;
+            temperature = builder.temperature;
+            compactionStrategy = builder.compactionStrategy;
+            defaultBudget = builder.defaultBudget;
+            toolExecutionPolicy = builder.toolExecutionPolicy;
+            loopGuardPolicy = builder.loopGuardPolicy;
+            promptCachePolicy = builder.promptCachePolicy;
+            admissionPolicy = builder.admissionPolicy;
+            admissionController = new ExecutionAdmissionController(admissionPolicy, operationalMetrics);
+            pendingQueuePolicy = builder.pendingQueuePolicy;
+            steeringMode = builder.steeringMode;
+            followUpMode = builder.followUpMode;
+            maxTurns = builder.maxTurns;
+            toolOutputProjector = builder.toolOutputProjector;
+            thinkingLevel = builder.thinkingLevel;
+            schemaValidator = builder.schemaValidator;
+            approvalPolicy = builder.approvalPolicy;
+            clock = builder.clock;
+            attachmentLimits = builder.attachmentLimits;
+            attachmentPolicy = new AttachmentPolicy(attachmentLimits);
+            outputContracts = Map.copyOf(builder.outputContracts);
+            subRunPolicy = builder.subRunPolicy;
+            askUserToolEnabled = builder.enableAskUserTool;
+            subtaskToolEnabled = builder.enableSubtaskTool;
+            autoRecovery = builder.autoRecovery;
+            recoveryInterval = builder.recoveryInterval;
+            maxCachedSessions = builder.maxCachedSessions;
+            shutdownTimeout = builder.shutdownTimeout;
+            instanceId = resolvedInstanceId;
+            executingClaimLease = builder.executingClaimLease;
 
-        extensionRegistry = new ExtensionRegistry();
-        for (AgentExtension extension : builder.extensions) {
-            extensionRegistry.register(extension);
-        }
+            extensionRegistry = new ExtensionRegistry();
+            createdExtensionRegistry = extensionRegistry;
+            for (AgentExtension extension : builder.extensions) {
+                extensionRegistry.register(extension);
+            }
 
-        executor = Executors.newThreadPerTaskExecutor(
-                Thread.ofVirtual().name("ja-run-", 0L).factory());
-        toolExecutor = Executors.newThreadPerTaskExecutor(
-                Thread.ofVirtual().name("ja-tool-invoke-", 0L).factory());
-        deadlineScheduler = Executors.newSingleThreadScheduledExecutor(
-                Thread.ofVirtual().name("ja-deadline-", 0L).factory());
-        reconcileScheduler = Executors.newSingleThreadScheduledExecutor(
-                Thread.ofVirtual().name("ja-reconcile-", 0L).factory());
-        compactionDeadlineScheduler = new ScheduledThreadPoolExecutor(
-                1,
-                Thread.ofPlatform().daemon(true).name("ja-compaction-deadline-", 0L).factory());
-        compactionDeadlineScheduler.setRemoveOnCancelPolicy(true);
-        subRunExecutor = new DefaultSubRunExecutor(
-                store,
-                store,
-                createSubRunAdapter(),
-                clock,
-                instanceId,
-                executingClaimLease);
-        baseTools = buildFrozenBaseTools(builder, this);
-        // Validate initial base + extension catalogs and prompt sections before publishing instance id.
-        extensionRegistry.currentToolCatalog(baseTools);
-        extensionRegistry.currentPromptSections(basePromptSections);
+            executor = Executors.newThreadPerTaskExecutor(
+                    Thread.ofVirtual().name("ja-run-", 0L).factory());
+            createdExecutor = executor;
+            toolExecutor = Executors.newThreadPerTaskExecutor(
+                    Thread.ofVirtual().name("ja-tool-invoke-", 0L).factory());
+            createdToolExecutor = toolExecutor;
+            ScheduledThreadPoolExecutor deadlinePool = new ScheduledThreadPoolExecutor(
+                    1,
+                    Thread.ofPlatform().daemon(true).name("ja-deadline-", 0L).factory());
+            deadlinePool.setRemoveOnCancelPolicy(true);
+            deadlineScheduler = deadlinePool;
+            createdDeadlineScheduler = deadlinePool;
+            reconcileScheduler = Executors.newSingleThreadScheduledExecutor(
+                    Thread.ofVirtual().name("ja-reconcile-", 0L).factory());
+            createdReconcileScheduler = reconcileScheduler;
+            compactionDeadlineScheduler = new ScheduledThreadPoolExecutor(
+                    1,
+                    Thread.ofPlatform().daemon(true).name("ja-compaction-deadline-", 0L).factory());
+            compactionDeadlineScheduler.setRemoveOnCancelPolicy(true);
+            createdCompactionDeadlineScheduler = compactionDeadlineScheduler;
+            subRunExecutor = new DefaultSubRunExecutor(
+                    store,
+                    store,
+                    createSubRunAdapter(),
+                    clock,
+                    instanceId,
+                    executingClaimLease);
+            baseTools = buildFrozenBaseTools(builder, this);
+            // Validate initial base + extension catalogs and prompt sections before publishing instance id.
+            extensionRegistry.currentToolCatalog(baseTools);
+            extensionRegistry.currentPromptSections(basePromptSections);
 
-        toolBatchPreflight = ToolBatchPreflight.withScopedChildWait(
-                schemaValidator,
-                approvalPolicy,
-                guardrails,
-                middlewares,
-                clock,
-                this::resolveChildWait);
-        toolBatchExecutor = new ToolBatchExecutor(
-                toolOutputProjector,
-                approvalPolicy,
-                middlewares,
-                traceBridge,
-                admissionController::acquireTool,
-                clock,
-                (runKey, cancellation, remainingWait) ->
-                        admissionController.acquireTool(runKey, cancellation, remainingWait));
-        recoveryValidator = new RecoveryValidator(
-                this::findProfile,
-                RunFingerprints::profile,
-                this::findOutputContract,
-                this::isModelRegistered,
-                null,
-                this::findPinnedOutputContract);
-        resultResolver = new StoredRunResultResolver(store, this::findOutputContract);
-        runReconciler = new RunReconciler(store, resultResolver);
-        suspensionService = new SuspensionService(
-                store,
-                schemaValidator,
-                clock,
-                this::onSuspensionReady,
-                this::publishRunEvent,
-                subRunExecutor::evaluateChildWaitForTimeout);
-        ContextManager runContextManager = new ContextManager(tokenEstimator);
-        runEngine = new RunEngine(
-                new RunEngine.Dependencies(
-                        store,
-                        store,
-                        store,
-                        providerRegistry,
-                        modelRouter,
-                        newRequestPlanner(runContextManager, null),
-                        runContextManager,
-                        compactionStrategy,
-                        contextPolicy,
-                        toolBatchPreflight,
-                        toolBatchExecutor,
-                        new io.github.kongweiguang.ja.agent.output.StructuredOutputCoordinator(),
-                        middlewares,
-                        approvalPolicy,
-                        costEstimator,
-                        admissionController,
-                        traceBridge,
-                        clock,
-                        executingClaimLease,
-                        maxTurns,
-                        steeringMode,
-                        followUpMode,
-                        pendingQueuePolicy),
-                ttftTimeout,
-                operationalMetrics);
-        runDispatcher = new RunDispatcher(
-                store,
-                store,
-                runEngine,
-                admissionController,
-                traceBridge,
-                executor,
-                clock,
-                this::onRunPermitReleased);
-        recoveryScanner = new RunRecoveryScanner(
-                store,
-                store,
-                store,
-                suspensionService,
-                recoveryValidator,
-                instanceId,
-                executingClaimLease,
-                recoveryInterval,
-                shutdownTimeout,
-                128,
-                clock,
-                admissionController,
-                this::dispatchAdvance,
-                this::logRecoveryRejection,
-                operationalMetrics,
-                inFlightAdmissions::incrementAndGet,
-                inFlightAdmissions::decrementAndGet);
-        operationalMetrics.bindActiveSseSubscriptions(eventDelivery::activeSubscriptionCount);
-        // Tracks recovery candidates skipped during the most recent scan.
-        operationalMetrics.bindRecoveryBacklog(recoveryScanner::lastBacklogCount);
+            toolBatchPreflight = ToolBatchPreflight.withScopedChildWait(
+                    schemaValidator,
+                    approvalPolicy,
+                    guardrails,
+                    middlewares,
+                    clock,
+                    this::resolveChildWait);
+            toolBatchExecutor = new ToolBatchExecutor(
+                    toolOutputProjector,
+                    approvalPolicy,
+                    middlewares,
+                    traceBridge,
+                    admissionController::acquireTool,
+                    clock,
+                    (runKey, cancellation, remainingWait) ->
+                            admissionController.acquireTool(runKey, cancellation, remainingWait));
+            recoveryValidator = new RecoveryValidator(
+                    this::findProfile,
+                    RunFingerprints::profile,
+                    this::findOutputContract,
+                    this::isModelRegistered,
+                    null,
+                    this::findPinnedOutputContract);
+            resultResolver = new StoredRunResultResolver(store, this::findOutputContract);
+            runReconciler = new RunReconciler(store, resultResolver);
+            suspensionService = new SuspensionService(
+                    store,
+                    schemaValidator,
+                    clock,
+                    this::onSuspensionReady,
+                    this::publishRunEvent,
+                    subRunExecutor::evaluateChildWaitForTimeout,
+                    this::cancelScheduledDeadline);
+            ContextManager runContextManager = new ContextManager(tokenEstimator);
+            runEngine = new RunEngine(
+                    new RunEngine.Dependencies(
+                            store,
+                            store,
+                            store,
+                            providerRegistry,
+                            modelRouter,
+                            newRequestPlanner(runContextManager, null),
+                            runContextManager,
+                            compactionStrategy,
+                            contextPolicy,
+                            toolBatchPreflight,
+                            toolBatchExecutor,
+                            new io.github.kongweiguang.ja.agent.output.StructuredOutputCoordinator(),
+                            middlewares,
+                            approvalPolicy,
+                            costEstimator,
+                            admissionController,
+                            traceBridge,
+                            clock,
+                            executingClaimLease,
+                            maxTurns,
+                            steeringMode,
+                            followUpMode,
+                            pendingQueuePolicy),
+                    ttftTimeout,
+                    operationalMetrics);
+            runDispatcher = new RunDispatcher(
+                    store,
+                    store,
+                    runEngine,
+                    admissionController,
+                    traceBridge,
+                    executor,
+                    clock,
+                    this::onRunPermitReleased);
+            recoveryScanner = new RunRecoveryScanner(
+                    store,
+                    store,
+                    store,
+                    suspensionService,
+                    recoveryValidator,
+                    instanceId,
+                    executingClaimLease,
+                    recoveryInterval,
+                    shutdownTimeout,
+                    128,
+                    clock,
+                    admissionController,
+                    this::dispatchAdvance,
+                    this::logRecoveryRejection,
+                    operationalMetrics,
+                    inFlightAdmissions::incrementAndGet,
+                    inFlightAdmissions::decrementAndGet);
+            createdRecoveryScanner = recoveryScanner;
+            operationalMetrics.bindActiveSseSubscriptions(eventDelivery::activeSubscriptionCount);
+            // Tracks recovery candidates skipped during the most recent scan.
+            operationalMetrics.bindRecoveryBacklog(recoveryScanner::lastBacklogCount);
 
-        OPEN_INSTANCES.add(instanceId);
-        CLOSED_INSTANCES.remove(instanceId);
-        startReconcileLoop();
-        reconcileOpenChildWaits();
-        if (autoRecovery) {
-            recoveryScanner.start();
+            OPEN_INSTANCES.add(instanceId);
+            CLOSED_INSTANCES.remove(instanceId);
+            registeredInstance = true;
+            startReconcileLoop();
+            reconcileOpenChildWaits();
+            if (autoRecovery) {
+                recoveryScanner.start();
+            }
+        } catch (Throwable error) {
+            if (registeredInstance) {
+                OPEN_INSTANCES.remove(resolvedInstanceId);
+            }
+            if (createdRecoveryScanner != null) {
+                RunRecoveryScanner scannerToClose = createdRecoveryScanner;
+                closeQuietly("recoveryScanner", () -> scannerToClose.close(Duration.ZERO));
+            }
+            if (createdCompactionDeadlineScheduler != null) {
+                createdCompactionDeadlineScheduler.shutdownNow();
+            }
+            if (createdReconcileScheduler != null) {
+                createdReconcileScheduler.shutdownNow();
+            }
+            if (createdDeadlineScheduler != null) {
+                createdDeadlineScheduler.shutdownNow();
+            }
+            if (createdToolExecutor != null) {
+                createdToolExecutor.shutdownNow();
+            }
+            if (createdExecutor != null) {
+                createdExecutor.shutdownNow();
+            }
+            if (createdExtensionRegistry != null) {
+                closeQuietly("extensionRegistry", createdExtensionRegistry::closeOwned);
+            }
+            if (createdEventDelivery != null) {
+                closeQuietly("eventDelivery", createdEventDelivery::close);
+            }
+            if (createdProviderRegistry != null) {
+                closeQuietly("providerRegistry", createdProviderRegistry::close);
+            }
+            throw error;
         }
     }
 
@@ -912,6 +983,14 @@ public final class AgentRuntime implements AutoCloseable {
         }
         for (RunProfile profile : profiles.values()) {
             validateProfile(profile, availableTools, issues);
+        }
+        if (compactionStrategy instanceof DefaultCompactionStrategy defaultCompaction
+                && defaultCompaction.summaryGenerator() instanceof ModelSummaryGenerator modelSummary) {
+            validateModelWithProvider(
+                    modelSummary.model(),
+                    modelSummary.provider(),
+                    "compaction.summaryModel",
+                    issues);
         }
         if (shutdownTimeout.isZero()) {
             issues.add(ValidationIssue.warning(
@@ -1485,7 +1564,9 @@ public final class AgentRuntime implements AutoCloseable {
             pendingResumeKeys.clear();
             pendingResumeQueue.clear();
             cancelPendingChildDispatches();
-            closeQuietly("recoveryScanner", recoveryScanner::close);
+            long scannerElapsed = Math.max(0L, System.nanoTime() - startNanos);
+            long scannerRemaining = Math.max(0L, budgetNanos - scannerElapsed);
+            closeQuietly("recoveryScanner", () -> recoveryScanner.close(Duration.ofNanos(scannerRemaining)));
             List<AgentSession> openSessions;
             synchronized (sessionLifecycleLock) {
                 openSessions = List.copyOf(sessions.values());
@@ -1504,15 +1585,6 @@ public final class AgentRuntime implements AutoCloseable {
                             safeMessage(error));
                 }
             }
-            synchronized (liveSequenceLock) {
-                for (AtomicLong counter : liveSequencesByRunKey.values()) {
-                    long seq = counter.get();
-                    if (seq > evictedSequenceHighWater) {
-                        evictedSequenceHighWater = seq;
-                    }
-                }
-                liveSequencesByRunKey.clear();
-            }
             scheduledDeadlines.values().forEach(future -> future.cancel(false));
             scheduledDeadlines.clear();
             deadlineScheduler.shutdownNow();
@@ -1526,7 +1598,9 @@ public final class AgentRuntime implements AutoCloseable {
                     "ja-compaction-deadline", compactionDeadlineScheduler, startNanos, budgetNanos);
             awaitExecutorTermination("ja-run", executor, startNanos, budgetNanos);
             awaitExecutorTermination("ja-tool-invoke", toolExecutor, startNanos, budgetNanos);
-            closeQuietly("eventDelivery", eventDelivery::close);
+            if (ownsEventDelivery) {
+                closeQuietly("eventDelivery", eventDelivery::close);
+            }
             closeQuietly("extensionRegistry", extensionRegistry::closeOwned);
             if (ownsProviderRegistry) {
                 closeQuietly("providerRegistry", providerRegistry::close);
@@ -1815,11 +1889,44 @@ public final class AgentRuntime implements AutoCloseable {
         }
     }
 
+    /** Cancels and removes all scheduled deadline timers associated with {@code runKey}. */
+    void cancelScheduledDeadlinesForRun(RunKey runKey) {
+        String itemPrefix = runKey.tenantId() + ":" + runKey.userId() + ":"
+                + runKey.sessionId() + ":" + runKey.runId() + ":";
+        String regKey = genericDeadlineRegistrationKey(runKey);
+        cancelScheduledDeadline(regKey);
+        scheduledDeadlines.forEach((timerKey, future) -> {
+            if (timerKey.startsWith(itemPrefix) && scheduledDeadlines.remove(timerKey, future)) {
+                future.cancel(false);
+            }
+        });
+    }
+
+    /** Cancels and removes a single scheduled deadline timer when present. */
+    private void cancelScheduledDeadline(String timerKey) {
+        ScheduledFuture<?> future = scheduledDeadlines.remove(timerKey);
+        if (future != null) {
+            future.cancel(false);
+        }
+    }
+
+    /** Cancels only the exact future armed by a stale registration without touching newer batches. */
+    private void cancelScheduledDeadline(String timerKey, ScheduledFuture<?> expectedFuture) {
+        if (expectedFuture != null && scheduledDeadlines.remove(timerKey, expectedFuture)) {
+            expectedFuture.cancel(false);
+        }
+    }
+
+    /** Returns whether a local deadline timer is currently registered for {@code (runKey, itemId)}. */
+    boolean hasScheduledDeadline(RunKey runKey, String itemId) {
+        return scheduledDeadlines.containsKey(childWaitDeadlineKey(runKey, itemId));
+    }
+
     /**
      * Arms lightweight local deadline timers for pending non-child-wait items so in-instance
      * approvals and input prompts still expire on time when {@code autoRecovery(false)}.
      */
-    private void scheduleInInstanceSuspensionDeadlines(RunKey runKey, int errorAttempt) {
+    void scheduleInInstanceSuspensionDeadlines(RunKey runKey, int errorAttempt) {
         scheduledDeadlines.remove(genericDeadlineRegistrationKey(runKey));
         if (isNotAccepting()) {
             return;
@@ -1827,6 +1934,7 @@ public final class AgentRuntime implements AutoCloseable {
         try {
             Optional<SuspensionBatch> openOpt = store.findOpen(runKey);
             if (openOpt.isEmpty() || openOpt.get().state() != SuspensionState.OPEN) {
+                cancelScheduledDeadlinesForRun(runKey);
                 return;
             }
             Instant now = clock.instant();
@@ -1850,6 +1958,7 @@ public final class AgentRuntime implements AutoCloseable {
                 }
                 now = clock.instant();
             }
+            Map<String, ScheduledFuture<?>> armedFutures = new LinkedHashMap<>();
             for (SuspensionItem item : openOpt.get().items()) {
                 if (item.state() != ItemState.PENDING
                         || item.request() instanceof ChildWaitRequest) {
@@ -1861,8 +1970,38 @@ public final class AgentRuntime implements AutoCloseable {
                 }
                 String timerKey = childWaitDeadlineKey(runKey, item.itemId());
                 long delayMillis = Math.max(0L, Duration.between(now, deadline).toMillis());
-                armGenericSuspensionDeadlineTask(
+                ScheduledFuture<?> armed = armGenericSuspensionDeadlineTask(
                         timerKey, runKey, item.itemId(), deadline, delayMillis, 0);
+                if (armed != null) {
+                    armedFutures.put(item.itemId(), armed);
+                }
+            }
+            if (!armedFutures.isEmpty()) {
+                // Revalidate only the exact futures armed by this registration so a stale pass
+                // can never cancel a newer suspension batch's timers for the same run.
+                if (isNotAccepting()) {
+                    armedFutures.forEach((itemId, future) ->
+                            cancelScheduledDeadline(childWaitDeadlineKey(runKey, itemId), future));
+                    return;
+                }
+                Optional<SuspensionBatch> verifiedOpt = store.findOpen(runKey);
+                if (verifiedOpt.isEmpty() || verifiedOpt.get().state() != SuspensionState.OPEN) {
+                    armedFutures.forEach((itemId, future) ->
+                            cancelScheduledDeadline(childWaitDeadlineKey(runKey, itemId), future));
+                    return;
+                }
+                Set<String> stillPending = new HashSet<>();
+                for (SuspensionItem item : verifiedOpt.get().items()) {
+                    if (item.state() == ItemState.PENDING
+                            && !(item.request() instanceof ChildWaitRequest)) {
+                        stillPending.add(item.itemId());
+                    }
+                }
+                armedFutures.forEach((itemId, future) -> {
+                    if (!stillPending.contains(itemId)) {
+                        cancelScheduledDeadline(childWaitDeadlineKey(runKey, itemId), future);
+                    }
+                });
             }
         } catch (SessionNotFoundException notFound) {
             LOGGER.debug(
@@ -1875,14 +2014,14 @@ public final class AgentRuntime implements AutoCloseable {
     }
 
     /** Registers or refreshes one scheduled generic suspension deadline task under a stable timer key. */
-    private void armGenericSuspensionDeadlineTask(
+    private ScheduledFuture<?> armGenericSuspensionDeadlineTask(
             String timerKey,
             RunKey runKey,
             String itemId,
             Instant deadline,
             long delayMillis,
             int errorAttempt) {
-        scheduledDeadlines.compute(timerKey, (ignored, existing) -> {
+        return scheduledDeadlines.compute(timerKey, (ignored, existing) -> {
             if (isNotAccepting() || (existing != null && !existing.isDone())) {
                 return existing;
             }
@@ -2489,6 +2628,7 @@ public final class AgentRuntime implements AutoCloseable {
         for (int attempt = 0; attempt < MAX_CHILD_WAIT_RETRIES; attempt++) {
             Optional<SuspensionBatch> openOpt = store.findOpen(parentRun);
             if (openOpt.isEmpty() || openOpt.get().state() != SuspensionState.OPEN) {
+                cancelScheduledDeadlinesForRun(parentRun);
                 return;
             }
             SuspensionBatch batch = openOpt.get();
@@ -2528,8 +2668,10 @@ public final class AgentRuntime implements AutoCloseable {
                 try {
                     SuspensionSubmitResult result = suspensionService.submitChildWaitResult(
                             parentRun, batch.batchId(), submission);
+                    cancelScheduledDeadline(childWaitDeadlineKey(parentRun, item.itemId()));
                     batch = result.batch();
                     if (result.becameReady() || batch.state() != SuspensionState.OPEN) {
+                        cancelScheduledDeadlinesForRun(parentRun);
                         return;
                     }
                 } catch (SessionConflictException conflict) {
@@ -2617,8 +2759,7 @@ public final class AgentRuntime implements AutoCloseable {
 
     /** Builds the deduplication key for a {@code CHILD_WAIT} item's scheduled deadline timer. */
     private static String childWaitDeadlineKey(RunKey parentRun, String itemId) {
-        return parentRun.tenantId() + ":" + parentRun.userId() + ":"
-                + parentRun.sessionId() + ":" + parentRun.runId() + ":" + itemId;
+        return SuspensionService.itemDeadlineKey(parentRun, itemId);
     }
 
     /** Schedules a lightweight one-shot deadline wakeup for an unsatisfied {@code CHILD_WAIT} item. */
@@ -2854,16 +2995,15 @@ public final class AgentRuntime implements AutoCloseable {
         }
     }
 
-    /** Allocates the next live sequence and publishes atomically per run-key stripe. */
-    private void publishLiveEnvelope(RunKey runKey, Long journalCursor, AgentEvent event) {
+    /**
+     * Delegates live sequence allocation and publication atomically to the authoritative
+     * {@link EventDelivery} owner so overlapping runtime generations never reorder live frames.
+     */
+    void publishLiveEnvelope(RunKey runKey, Long journalCursor, AgentEvent event) {
         if (liveEventChannel == null) {
             return;
         }
-        synchronized (livePublishStripe(runKey)) {
-            LiveRunEvent envelope = new LiveRunEvent(
-                    runKey, streamEpoch, nextLiveSequence(runKey), journalCursor, event);
-            liveEventChannel.publish(runKey, envelope);
-        }
+        eventDelivery.publishLive(runKey, journalCursor, event);
     }
 
     /** Returns whether {@code runKey} is already terminal or absent for fallback sequence cleanup. */
@@ -2877,50 +3017,9 @@ public final class AgentRuntime implements AutoCloseable {
         }
     }
 
-    /** Allocates a fixed array of per-run lock stripes to serialize live sequence delivery. */
-    private static Object[] createLockStripes(int count) {
-        Object[] stripes = new Object[count];
-        for (int i = 0; i < count; i++) {
-            stripes[i] = new Object();
-        }
-        return stripes;
-    }
-
-    /** Maps a run key deterministically onto one live-publish lock stripe. */
-    private Object livePublishStripe(RunKey runKey) {
-        return livePublishStripes[(runKey.hashCode() & 0x7fffffff) % livePublishStripes.length];
-    }
-
-    /**
-     * Returns the next strictly monotonic live sequence for {@code runKey} in this runtime epoch,
-     * refreshing LRU recency on every emit and seeding past any evicted high-water mark.
-     */
-    private long nextLiveSequence(RunKey runKey) {
-        Objects.requireNonNull(runKey, "runKey");
-        synchronized (liveSequenceLock) {
-            AtomicLong counter = liveSequencesByRunKey.get(runKey);
-            if (counter == null) {
-                counter = new AtomicLong(evictedSequenceHighWater);
-                liveSequencesByRunKey.put(runKey, counter);
-            }
-            return counter.incrementAndGet();
-        }
-    }
-
-    /** Releases the per-run live sequence counter once all local handles for {@code runKey} settle. */
+    /** Releases the per-run live sequence counter while advancing {@link EventDelivery}'s high water. */
     private void releaseLiveSequence(RunKey runKey) {
-        if (runKey == null) {
-            return;
-        }
-        synchronized (liveSequenceLock) {
-            AtomicLong removed = liveSequencesByRunKey.remove(runKey);
-            if (removed != null) {
-                long seq = removed.get();
-                if (seq > evictedSequenceHighWater) {
-                    evictedSequenceHighWater = seq;
-                }
-            }
-        }
+        eventDelivery.releaseLiveSequence(runKey);
     }
 
     /** Resolves parent profile and depth for built-in delegation tools. */
@@ -2956,6 +3055,7 @@ public final class AgentRuntime implements AutoCloseable {
 
     /** Routes a {@code READY} suspension wakeup with eviction pinning and transient retry. */
     private void onSuspensionReady(RunKey runKey) {
+        cancelScheduledDeadlinesForRun(runKey);
         if (isNotAccepting()) {
             return;
         }
@@ -3098,9 +3198,10 @@ public final class AgentRuntime implements AutoCloseable {
                 toolOutputProjector,
                 compactionDeadlineScheduler,
                 operationalMetrics,
-                this::nextLiveSequence,
+                eventDelivery::nextLiveSequence,
                 this::releaseLiveSequence,
-                this::publishLiveEnvelope);
+                this::publishLiveEnvelope,
+                this::cancelScheduledDeadlinesForRun);
     }
 
     /** Logs pre-claim recovery rejections with sanitized diagnostics. */
@@ -3180,8 +3281,9 @@ public final class AgentRuntime implements AutoCloseable {
 
     /** Validates provider resolution and local credential availability for one model reference. */
     private void validateModel(ModelRef modelRef, String field, List<ValidationIssue> issues) {
+        ModelProvider provider = null;
         try {
-            providerRegistry.resolve(modelRef);
+            provider = providerRegistry.resolve(modelRef);
         } catch (RuntimeException error) {
             issues.add(ValidationIssue.error(
                     "PROVIDER_NOT_FOUND",
@@ -3189,18 +3291,49 @@ public final class AgentRuntime implements AutoCloseable {
                     "No provider registered for api '" + modelRef.api() + "'",
                     "Register a matching ModelProvider in providerRegistry"));
         }
-        if (!ModelApi.MOCK.equals(modelRef.api())
-                && !modelRef.isAnonymous()
-                && modelRef.credentialId() != null
-                && !modelRef.credentialId().isBlank()) {
-            Optional<String> secret = credentialResolver.resolve(modelRef.credentialId());
-            if (secret.isEmpty() || secret.get().isBlank()) {
-                issues.add(ValidationIssue.warning(
-                        "CREDENTIAL_MISSING",
-                        field + ".credentialId",
-                        "Credential '" + modelRef.credentialId() + "' is not resolved locally",
-                        "Provide the credential via environment or CredentialResolver"));
-            }
+        validateModelWithProvider(modelRef, provider, field, issues);
+    }
+
+    /**
+     * Validates local credential availability against a concrete {@link ModelProvider} without
+     * re-querying {@link ProviderRegistry}, allowing standalone providers (such as
+     * {@link ModelSummaryGenerator}) to report accurate credential requirements.
+     */
+    private void validateModelWithProvider(
+            ModelRef modelRef,
+            ModelProvider provider,
+            String field,
+            List<ValidationIssue> issues) {
+        boolean requiresCredential = provider != null
+                ? provider.requiresCredential(modelRef)
+                : (!ModelApi.MOCK.equals(modelRef.api()) && !modelRef.isAnonymous());
+        if (!requiresCredential) {
+            return;
+        }
+        String credentialId = modelRef.credentialId();
+        if (credentialId == null || credentialId.isBlank()) {
+            issues.add(ValidationIssue.warning(
+                    "CREDENTIAL_ID_MISSING",
+                    field + ".credentialId",
+                    "Credential id is missing for built-in authenticated route",
+                    "Configure a credentialId or call withoutCredential() for keyless endpoints"));
+            return;
+        }
+        Optional<Boolean> providerAvailability =
+                provider != null ? provider.hasCredential(modelRef) : Optional.empty();
+        boolean credentialAvailable;
+        if (providerAvailability.isPresent()) {
+            credentialAvailable = Boolean.TRUE.equals(providerAvailability.get());
+        } else {
+            Optional<String> secret = credentialResolver.resolve(credentialId);
+            credentialAvailable = secret != null && secret.isPresent() && !secret.get().isBlank();
+        }
+        if (!credentialAvailable) {
+            issues.add(ValidationIssue.warning(
+                    "CREDENTIAL_MISSING",
+                    field + ".credentialId",
+                    "Credential '" + credentialId + "' is not resolved locally",
+                    "Provide the credential via environment or CredentialResolver"));
         }
     }
 
@@ -3441,6 +3574,7 @@ public final class AgentRuntime implements AutoCloseable {
         private final Set<String> extensionIds = new HashSet<>();
         private AgentStore store;
         private LiveEventChannel liveEventChannel;
+        private EventDelivery eventDelivery;
         private Long streamEpoch;
         private Duration journalPollInterval = DEFAULT_JOURNAL_POLL_INTERVAL;
         private Duration maxSubscriptionLifetime;
@@ -3717,6 +3851,24 @@ public final class AgentRuntime implements AutoCloseable {
             return this;
         }
 
+        /**
+         * Supplies an externally owned (borrowed) {@link EventDelivery} instance.
+         *
+         * <p>The runtime requires the borrowed delivery to share the exact same store instance for
+         * both {@link EventDelivery#runStore()} and {@link EventDelivery#journal()}, inherits
+         * {@link EventDelivery#liveEventChannel()} when unset (rejecting mismatches), binds active
+         * SSE subscription metrics to it, inherits its {@link EventDelivery#streamEpoch()}, and
+         * delegates monotonic per-run live sequence allocation to it without closing it during
+         * {@link AgentRuntime#close()}.
+         *
+         * @param value non-null borrowed delivery engine
+         * @return this builder
+         */
+        public Builder eventDelivery(EventDelivery value) {
+            eventDelivery = Objects.requireNonNull(value, "eventDelivery");
+            return this;
+        }
+
         /** Sets the default cumulative run budget. */
         public Builder budget(RunBudget value) {
             defaultBudget = Objects.requireNonNull(value, "budget");
@@ -3937,18 +4089,21 @@ public final class AgentRuntime implements AutoCloseable {
         private ProfileResolution resolveProfiles() {
             ModelRef resolvedModel = model;
             CredentialResolver resolvedCredentials = credentialResolver;
-            if (resolvedModel == null && settings != null && settings.model() != null) {
-                resolvedModel = modelFromSettings(settings);
+            Map<String, RunProfile> resolvedProfiles = new LinkedHashMap<>(profiles);
+            if (resolvedModel == null
+                    && settings != null
+                    && (settings.model() != null || resolvedProfiles.isEmpty())) {
+                ModelRouteResolver.PrimaryRouteSpec routeSpec = primaryRouteSpec(settings);
+                resolvedModel = ModelRouteResolver.resolvePrimary(routeSpec);
                 if (!customCredentialResolver && settings.apiKey() != null) {
                     String apiKey = settings.apiKey();
+                    String boundCredentialId = ModelRouteResolver.explicitCredentialId(routeSpec);
                     CredentialResolver fallback = credentialResolver;
-                    resolvedCredentials = id -> SETTINGS_CREDENTIAL_ID.equals(id)
+                    resolvedCredentials = id -> Objects.equals(boundCredentialId, id)
                             ? Optional.of(apiKey)
                             : fallback.resolve(id);
                 }
             }
-
-            Map<String, RunProfile> resolvedProfiles = new LinkedHashMap<>(profiles);
             String resolvedDefaultId = defaultProfileId;
             if (resolvedDefaultId != null) {
                 RunProfile selected = resolvedProfiles.get(resolvedDefaultId);
@@ -4007,22 +4162,18 @@ public final class AgentRuntime implements AutoCloseable {
         }
 
         /**
-         * Derives a {@link ModelRef} from {@link RuntimeSettings} through the shared protocol-first
-         * route resolver without embedding raw secrets.
-         *
-         * <p>Official vendor credential keys are inherited only when the resolved endpoint matches
-         * the canonical official HTTPS origin; an inline settings key binds to the private settings
-         * credential id so the runtime's own credential resolver can supply it locally.
+         * Builds the canonical {@link ModelRouteResolver.PrimaryRouteSpec} from
+         * {@link RuntimeSettings} without retaining plaintext secrets inside the spec.
          */
-        private static ModelRef modelFromSettings(RuntimeSettings value) {
-            String explicitApiKey = value.apiKey();
-            return ModelRouteResolver.resolvePrimary(new ModelRouteResolver.PrimaryRouteSpec(
+        private static ModelRouteResolver.PrimaryRouteSpec primaryRouteSpec(RuntimeSettings value) {
+            return new ModelRouteResolver.PrimaryRouteSpec(
                     value.apiProtocol(),
-                    null,
+                    value.provider(),
                     value.model(),
                     value.baseUrl(),
-                    explicitApiKey == null ? null : SETTINGS_CREDENTIAL_ID,
-                    explicitApiKey));
+                    value.credentialId(),
+                    value.apiKey() != null,
+                    value.anonymous());
         }
 
         /** Rejects user tools colliding with the synthetic structured-output protocol tool. */

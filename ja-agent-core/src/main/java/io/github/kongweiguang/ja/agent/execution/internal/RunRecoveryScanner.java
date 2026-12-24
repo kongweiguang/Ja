@@ -255,7 +255,7 @@ public final class RunRecoveryScanner implements AutoCloseable {
         this.ownerId = requireNonBlank(ownerId, "ownerId");
         this.leaseDuration = requirePositive(leaseDuration, "leaseDuration");
         this.scanInterval = requirePositive(scanInterval, "scanInterval");
-        this.shutdownTimeout = requirePositive(shutdownTimeout, "shutdownTimeout");
+        this.shutdownTimeout = requireNonNegative(shutdownTimeout, "shutdownTimeout");
         if (pageSize <= 0) {
             throw JaException.invalidArgument("pageSize must be positive");
         }
@@ -366,14 +366,31 @@ public final class RunRecoveryScanner implements AutoCloseable {
     /** Stops scheduling and awaits active scan termination up to the configured deadline. */
     @Override
     public void close() {
+        close(shutdownTimeout);
+    }
+
+    /**
+     * Stops scheduling and awaits active scan termination within {@code remainingTimeout}.
+     *
+     * <p>When {@code remainingTimeout} is zero, interrupts and releases immediately without
+     * blocking so callers enforcing a shared monotonic shutdown budget never overshoot.
+     *
+     * @param remainingTimeout non-negative remaining shutdown budget
+     */
+    public void close(Duration remainingTimeout) {
+        requireNonNegative(remainingTimeout, "remainingTimeout");
         if (!closed.compareAndSet(false, true)) {
             return;
         }
         paused.set(true);
+        if (remainingTimeout.isZero()) {
+            scheduler.shutdownNow();
+            return;
+        }
         scheduler.shutdown();
         try {
-            if (!scheduler.awaitTermination(
-                    Math.max(1L, shutdownTimeout.toMillis()), TimeUnit.MILLISECONDS)) {
+            long waitNanos = toNanosSaturating(remainingTimeout);
+            if (!scheduler.awaitTermination(waitNanos, TimeUnit.NANOSECONDS)) {
                 scheduler.shutdownNow();
             }
         } catch (InterruptedException error) {
@@ -527,6 +544,24 @@ public final class RunRecoveryScanner implements AutoCloseable {
             throw JaException.invalidArgument(name + " must be positive");
         }
         return value;
+    }
+
+    /** Validates non-negative durations, allowing {@link Duration#ZERO} for immediate shutdown. */
+    private static Duration requireNonNegative(Duration value, String name) {
+        Objects.requireNonNull(value, name);
+        if (value.isNegative()) {
+            throw JaException.invalidArgument(name + " cannot be negative");
+        }
+        return value;
+    }
+
+    /** Converts a duration to nanoseconds without overflowing {@code long}. */
+    private static long toNanosSaturating(Duration duration) {
+        try {
+            return duration.toNanos();
+        } catch (ArithmeticException ignored) {
+            return Long.MAX_VALUE;
+        }
     }
 
     /** Returns a redacted diagnostic string for warning logs. */

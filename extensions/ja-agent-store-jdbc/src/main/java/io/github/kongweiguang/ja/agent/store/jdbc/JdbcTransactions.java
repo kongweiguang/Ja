@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.agent.store.jdbc;
 
 import io.github.kongweiguang.ja.agent.session.SessionStorageException;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Instant;
@@ -80,6 +81,124 @@ final class JdbcTransactions {
         } catch (SQLException error) {
             throw storage(action, error);
         }
+    }
+
+    /**
+     * Runs multi-statement read work inside one explicit read-only snapshot transaction so all
+     * queries observe a consistent database view.
+     *
+     * <p>Raises isolation to {@link Connection#TRANSACTION_REPEATABLE_READ} when the driver reports
+     * support and the connection currently uses a weaker level, then restores {@code autoCommit},
+     * {@code readOnly}, and {@code transactionIsolation} before returning the connection to the
+     * pool.
+     */
+    static <T> T readSnapshot(DataSource dataSource, String action, Work<T> work) {
+        Objects.requireNonNull(dataSource, "dataSource");
+        Objects.requireNonNull(work, "work");
+        try (Connection connection = dataSource.getConnection()) {
+            boolean originalAutoCommit = connection.getAutoCommit();
+            boolean originalReadOnly = connection.isReadOnly();
+            int originalIsolation = connection.getTransactionIsolation();
+            boolean isolationChanged = false;
+            boolean readOnlyChanged = false;
+            Throwable failure = null;
+            boolean committed = false;
+            try {
+                connection.setAutoCommit(false);
+                if (!originalReadOnly) {
+                    connection.setReadOnly(true);
+                    readOnlyChanged = true;
+                }
+                if (shouldRaiseToRepeatableRead(connection, originalIsolation)) {
+                    connection.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+                    isolationChanged = true;
+                }
+                T result = work.run(connection);
+                connection.commit();
+                committed = true;
+                return result;
+            } catch (SQLException error) {
+                failure = error;
+                rollback(connection, error);
+                throw error;
+            } catch (RuntimeException | Error error) {
+                failure = error;
+                rollback(connection, error);
+                throw error;
+            } finally {
+                SQLException restoreFailure = null;
+                restoreFailure = restoreSetting(
+                        () -> connection.setAutoCommit(originalAutoCommit),
+                        action,
+                        "autoCommit",
+                        failure,
+                        committed,
+                        restoreFailure);
+                if (readOnlyChanged) {
+                    restoreFailure = restoreSetting(
+                            () -> connection.setReadOnly(originalReadOnly),
+                            action,
+                            "readOnly",
+                            failure,
+                            committed,
+                            restoreFailure);
+                }
+                if (isolationChanged) {
+                    restoreFailure = restoreSetting(
+                            () -> connection.setTransactionIsolation(originalIsolation),
+                            action,
+                            "transactionIsolation",
+                            failure,
+                            committed,
+                            restoreFailure);
+                }
+                if (restoreFailure != null) {
+                    throw restoreFailure;
+                }
+            }
+        } catch (SQLException error) {
+            throw storage(action, error);
+        }
+    }
+
+    /** Reports whether raising isolation to {@code REPEATABLE READ} is both needed and supported. */
+    private static boolean shouldRaiseToRepeatableRead(Connection connection, int originalIsolation)
+            throws SQLException {
+        if (originalIsolation == Connection.TRANSACTION_NONE
+                || originalIsolation >= Connection.TRANSACTION_REPEATABLE_READ) {
+            return false;
+        }
+        DatabaseMetaData metaData = connection.getMetaData();
+        return metaData != null
+                && metaData.supportsTransactionIsolationLevel(Connection.TRANSACTION_REPEATABLE_READ);
+    }
+
+    /** Restores one connection attribute without masking an active failure or skipping other restores. */
+    private static SQLException restoreSetting(
+            SqlAction action,
+            String operation,
+            String settingName,
+            Throwable failure,
+            boolean committed,
+            SQLException firstRestoreFailure) {
+        try {
+            action.run();
+        } catch (SQLException restoreError) {
+            if (failure != null) {
+                failure.addSuppressed(restoreError);
+            } else if (committed) {
+                System.getLogger(JdbcTransactions.class.getName()).log(
+                        System.Logger.Level.DEBUG,
+                        "Committed JDBC snapshot transaction for " + operation
+                                + " but failed restoring " + settingName,
+                        restoreError);
+            } else if (firstRestoreFailure == null) {
+                return restoreError;
+            } else {
+                firstRestoreFailure.addSuppressed(restoreError);
+            }
+        }
+        return firstRestoreFailure;
     }
 
     /**
@@ -167,6 +286,13 @@ final class JdbcTransactions {
         } catch (SQLException rollbackError) {
             failure.addSuppressed(rollbackError);
         }
+    }
+
+    /** Void JDBC action used when restoring connection attributes in {@code finally}. */
+    @FunctionalInterface
+    private interface SqlAction {
+        /** Performs a single JDBC state-restoration call. */
+        void run() throws SQLException;
     }
 
     /** SQL callback permitting driver exceptions to propagate to the transaction boundary. */

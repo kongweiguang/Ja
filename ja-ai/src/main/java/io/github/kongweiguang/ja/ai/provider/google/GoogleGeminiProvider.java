@@ -153,6 +153,7 @@ public final class GoogleGeminiProvider extends AbstractStreamingProvider {
     /** Rejects unsupported structured-output and attachment requests before credentials or HTTP traffic. */
     @Override
     protected void validateRequest(CompletionRequest request) {
+        validateAnonymousRoute(request);
         ModelCapabilities effective = capabilities(request.model());
         if (request.responseFormat() != null && !effective.nativeJsonSchema()) {
             throw JaException.invalidArgument(
@@ -212,16 +213,15 @@ public final class GoogleGeminiProvider extends AbstractStreamingProvider {
         applyExtraBody(body, compatibility);
 
         Map<String, String> headers = new LinkedHashMap<>();
-        if (credential != null && !credential.isBlank()) {
+        if (!request.model().isAnonymous() && credential != null && !credential.isBlank()) {
             headers.put(API_KEY_HEADER, credential);
         }
         headers.put("Content-Type", "application/json");
         headers.put("Accept", "text/event-stream");
-        headers.putAll(compatibility.extraHeaders());
-        headers.putAll(request.headers());
 
         URI endpoint = ModelRouteSupport.ensureGeminiStreamQuery(request.model().endpoint());
-        return HttpRequestSpec.post(endpoint, headers, codec().toJson(body.build()));
+        return HttpRequestSpec.post(
+                endpoint, assembleHeaders(request, headers), codec().toJson(body.build()));
     }
 
     /** Creates fresh SSE parser state for one attempt sharing the logical message accumulator. */

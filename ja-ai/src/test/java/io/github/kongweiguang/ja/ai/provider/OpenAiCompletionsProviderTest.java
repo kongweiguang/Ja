@@ -1110,6 +1110,27 @@ class OpenAiCompletionsProviderTest {
         JsonObject body = CODEC.parseObject(takeRequest(server).getBody().readUtf8());
         assertEquals("tenant-a:override", body.getString("prompt_cache_key"));
         assertEquals("in_memory", body.getString("prompt_cache_retention"));
+        assertEquals(true, body.getObject("stream_options").getBoolean("include_usage"));
+        collector.close();
+    }
+
+    /** Verifies Chat Completions omits stream_options when supportsStreamUsage is false. */
+    @Test
+    void omitsStreamOptionsWhenSupportsStreamUsageIsDisabled() throws Exception {
+        enqueueSse(200, ""
+                + sse("{\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}")
+                + "data: [DONE]\n\n");
+        ModelRef model = completions(server).withCompatibility(CompatibilityProfile.conservative());
+        assertFalse(model.compatibility().supportsStreamUsage());
+        EventStream<AssistantMessageEvent, AssistantMessage> stream = provider.stream(
+                request(model), CancellationToken.none());
+        Collector collector = new Collector().attach(stream);
+
+        stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        collector.awaitTerminal();
+
+        JsonObject body = CODEC.parseObject(takeRequest(server).getBody().readUtf8());
+        assertFalse(body.containsKey("stream_options"));
         collector.close();
     }
 }

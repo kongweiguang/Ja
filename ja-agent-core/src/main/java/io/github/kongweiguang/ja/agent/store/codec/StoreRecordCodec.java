@@ -1351,7 +1351,7 @@ public final class StoreRecordCodec {
         Map<String, Object> body = new LinkedHashMap<>();
         requireObject(object.get("extraBodyParams"), "extraBodyParams")
                 .fields()
-                .forEach((key, item) -> body.put(key, fromJsonValue(item)));
+                .forEach((key, item) -> body.put(key, item == null ? null : item.toJava()));
         return new CompatibilityProfile(
                 requiredBoolean(object, "useDeveloperRole"),
                 requiredBoolean(object, "supportsStreamUsage"),
@@ -1546,35 +1546,6 @@ public final class StoreRecordCodec {
         }
         throw JaException.protocolError(
                 "Unsupported extraBodyParams value type: " + value.getClass().getName());
-    }
-
-    /** Converts a {@link JsonValue} tree back into standard Java scalars, lists, and ordered maps. */
-    private static Object fromJsonValue(JsonValue value) {
-        if (value == null || value instanceof JsonNull) {
-            return null;
-        }
-        if (value instanceof JsonString string) {
-            return string.value();
-        }
-        if (value instanceof JsonBoolean bool) {
-            return bool.value();
-        }
-        if (value instanceof JsonNumber number) {
-            return number.value();
-        }
-        if (value instanceof JsonArray array) {
-            List<Object> items = new ArrayList<>(array.values().size());
-            for (JsonValue item : array.values()) {
-                items.add(fromJsonValue(item));
-            }
-            return items;
-        }
-        if (value instanceof JsonObject object) {
-            Map<String, Object> map = new LinkedHashMap<>();
-            object.fields().forEach((key, item) -> map.put(key, fromJsonValue(item)));
-            return map;
-        }
-        throw JaException.protocolError("Unsupported JSON value type: " + value.getClass().getName());
     }
 
     /** Encodes a string collection into a deterministic JSON array. */

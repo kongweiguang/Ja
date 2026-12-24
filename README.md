@@ -259,8 +259,9 @@ dependencies {
 - **Managed stack** — OkHttp `4.12.0`, Jackson `2.19.4`, NetworkNT JSON Schema `1.5.9`, SLF4J
   `2.0.17`, Spring Boot `3.5.14` (Spring Boot starter only), Solon `4.1.1` (Solon starter only,
   with optional `solon-web-sse`), and Micrometer (observability module only).
-- **SLF4J binding** — core libraries depend only on `slf4j-api`; supply your preferred logging
-  binding (for example `logback-classic`) in the application.
+- **SLF4J binding** — for logging, core libraries depend only on `slf4j-api`; supply your preferred logging
+  binding (for example `logback-classic`) in the application (`ja-agent-core` also depends on
+  `jackson-datatype-jdk8` for `Optional<T>` support).
 
 ## Quick Start
 
@@ -290,8 +291,9 @@ For a real model route, swap `ModelRef.mock("quickstart")` with `ModelRef.openAi
 overloads `(model)`, `(model, String|URI baseUrl)`, and `(model, String|URI baseUrl, String credentialId)`.
 Vendors and gateways reuse the matching protocol by passing their base URL, for example
 `ModelRef.openAi("deepseek-chat", baseUrl, "DEEPSEEK_API_KEY").withProvider("deepseek")`.
-`.withProvider(String)` changes only the provider label, while `.withEndpoint(URI)` clears
-`credentialId` and recomputes compatibility/capabilities when the origin or userinfo changes.
+`.withProvider(String)` changes only the provider label, while `.withEndpoint(URI)` explicitly
+rejects embedded userinfo and clears `credentialId` / recomputes compatibility and capabilities
+when the normalized origin changes.
 `ModelRouteSupport.resolveEndpoint(api, model, baseOrEndpoint)` expands bare origins and versioned
 bases deterministically (`/v1/chat/completions` or `/chat/completions`, `/v1/responses` or `/responses`,
 `/v1/messages` or `/messages`, and Gemini's `/v1beta/models/{model}:streamGenerateContent?alt=sse`),
@@ -299,6 +301,16 @@ keeps complete endpoints idempotent, and fails fast on conflicting suffixes. Off
 official credential IDs, `standard()` compatibility, and official capabilities; custom origins get
 `null` credential IDs, `conservative()` compatibility, and `conservative()` capabilities across all
 four protocols. `Ja.quickChat(model, prompt)` is available for one-shot calls.
+
+#### Model Routing Migration (1.0.0)
+
+| Previous / Deprecated | Ja 1.0.0 Replacement |
+| --- | --- |
+| Treating vendors/gateways as separate protocol types | Use only the **4 built-in wire protocols** (`openai-completions`, `openai-responses`, `anthropic-messages`, `google-gemini`) plus `mock`; pass `baseUrl` to the matching protocol factory |
+| `ModelRef.openAiCompatible(...)` overloads (removed) | `ModelRef.openAi(model, baseUrl[, credentialId])`, optionally chained with `.withProvider(...)`, `.withCapabilities(...)`, and `.withCompatibility(...)` |
+| `ja.agent.model.endpoint`, `ja.agent.compaction.summary.model-endpoint`, `ja.agent.compaction.summary.modelEndpoint` (removed; fail fast on startup) | `ja.agent.model.base-url` and `ja.agent.compaction.summary.model-base-url` |
+| Embedded userinfo in `ModelRef.withEndpoint(URI)` | Rejected with `INVALID_ARGUMENT`; pass a `credentialId` resolved via `CredentialResolver` |
+| Leaving `credentialId` `null` for keyless local Ollama/vLLM endpoints | Explicitly call `.withoutCredential()` in Java (`ModelRef.ANONYMOUS_CREDENTIAL_ID = "ja:anonymous"`), or set `ja.agent.model.anonymous: true` (`ja.agent.compaction.summary.model-anonymous: true`) in Spring Boot / Solon YAML |
 
 ### 2. Spring Boot Starter (`@JaTool` + Separate Create & Reconnectable SSE)
 
@@ -687,7 +699,9 @@ RunBudget budget = RunBudget.builder().costPolicy(CostPolicy.REQUIRE_PRICING).bu
 // Profile-default typed execution
 var profileRun = session.startWithProfileDefaults(ProfileRunRequest.of("default", userMessage));
 
-// Durable cancellation distinguishes accepted intent (CANCEL_REQUESTED) from terminal state (CANCELLED)
+// Durable cancellation returns CancelResult(runKey, state, newlyRequested, terminal):
+// state() stays RUNNING while cancel intent is persisted; StoredRun.effectiveState() projects CANCEL_REQUESTED;
+// newlyRequested() reports fresh intent; terminal() reports whether the run reached a terminal state.
 CancelResult cancel = store.requestCancel(new CancelRequest(runKey, "cancel-op-1", "operator", "user requested"));
 
 // Two-phase graceful drain transitions RuntimeState: RUNNING -> DRAINING -> CLOSING -> CLOSED

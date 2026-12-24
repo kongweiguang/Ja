@@ -18,6 +18,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -77,6 +78,23 @@ class StructuredOutputValidatorTest {
                 Instant.parse("2026-01-02T03:04:05Z"),
                 LocalDate.of(2026, 1, 2),
                 Duration.ofMinutes(90)), valid.value());
+    }
+
+    /** Verifies Optional fields decode absent, null, and populated values strictly. */
+    @Test
+    void decodesOptionalFieldsForAbsentNullAndPresentValues() {
+        OutputContract<OptionalNote> contract =
+                OutputContracts.forRecord("optional-note", OptionalNote.class);
+
+        assertEquals(
+                new OptionalNote("t1", Optional.empty()),
+                valid(validator.validate(contract, "{\"title\":\"t1\"}")).value());
+        assertEquals(
+                new OptionalNote("t2", Optional.empty()),
+                valid(validator.validate(contract, "{\"title\":\"t2\",\"note\":null}")).value());
+        assertEquals(
+                new OptionalNote("t3", Optional.of("details")),
+                valid(validator.validate(contract, "{\"title\":\"t3\",\"note\":\"details\"}")).value());
     }
 
     /** Verifies duplicate keys are rejected before binding and raw candidate values are never echoed. */
@@ -302,5 +320,9 @@ class StructuredOutputValidatorTest {
 
     /** Record fixture covering Java time binding through the configured time module. */
     record Timed(Instant createdAt, LocalDate day, Duration elapsed) {
+    }
+
+    /** Record fixture covering Optional binding across absent, null, and populated values. */
+    record OptionalNote(String title, Optional<String> note) {
     }
 }

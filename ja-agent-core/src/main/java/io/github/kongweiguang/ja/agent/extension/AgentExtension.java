@@ -49,4 +49,42 @@ public interface AgentExtension extends AutoCloseable {
     default void close() {
         // Default no-op: stateless or externally managed extensions hold no owned resources.
     }
+
+    /**
+     * Wraps an existing extension with {@link ResourceOwnership#BORROWED} ownership and a no-op
+     * {@link #close()} so a runtime can consume shared host-managed extensions without closing
+     * them on shutdown.
+     *
+     * @param delegate non-null extension instance owned externally
+     * @return borrowed view preserving name, snapshot, and snapshot-change notifications
+     */
+    static AgentExtension borrowed(AgentExtension delegate) {
+        Objects.requireNonNull(delegate, "delegate");
+        return new AgentExtension() {
+            @Override
+            public String name() {
+                return delegate.name();
+            }
+
+            @Override
+            public ResourceOwnership ownership() {
+                return ResourceOwnership.BORROWED;
+            }
+
+            @Override
+            public ExtensionSnapshot snapshot() {
+                return delegate.snapshot();
+            }
+
+            @Override
+            public AutoCloseable onSnapshotChanged(Runnable listener) {
+                return delegate.onSnapshotChanged(listener);
+            }
+
+            @Override
+            public void close() {
+                // Intentionally no-op: lifecycle remains owned by the caller.
+            }
+        };
+    }
 }
