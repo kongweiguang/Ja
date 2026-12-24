@@ -263,6 +263,11 @@ public final class RequestPlanner {
 
         TurnContext turnContext = input.turnContext();
         RunProfileSnapshot profile = input.profile();
+        // A frozen per-run policy overrides the planner default for every measurement and
+        // reservation in this invocation; legacy null snapshots retain the runtime default.
+        ContextPolicy contextPolicy = profile.contextPolicy() != null
+                ? profile.contextPolicy()
+                : this.contextPolicy;
         TurnPlan turnPlan = resolveTurnPlan(turnContext, profile);
         ModelRef effectiveModel = selectEffectiveModel(turnPlan, profile);
 
@@ -324,7 +329,7 @@ public final class RequestPlanner {
                 input.responseFormat(),
                 responseSchemaTokens);
 
-        BudgetReservation reservation = reserveBudget(input, effectiveModel, usage);
+        BudgetReservation reservation = reserveBudget(input, effectiveModel, usage, contextPolicy);
         PromptCachePolicy effectiveCachePolicy = scopeCachePolicy(turnPlan.cachePolicy(), profile);
 
         CompletionRequest request = CompletionRequest.builder()
@@ -380,9 +385,9 @@ public final class RequestPlanner {
                             + profile.profileId()
                             + "' candidateModels");
         }
-        if (!profile.allowedTools().isEmpty() && !plan.visibleTools().isEmpty()) {
+        if (!plan.visibleTools().isEmpty()) {
             for (String toolName : plan.visibleTools()) {
-                if (!profile.allowedTools().contains(toolName)) {
+                if (!profile.toolScope().permits(toolName)) {
                     throw JaException.executionRejected(
                             "TurnPlan visible tool '"
                                     + toolName
@@ -710,7 +715,10 @@ public final class RequestPlanner {
 
     /** Reserves model budget capacity using the concrete routed model when configured. */
     private BudgetReservation reserveBudget(
-            TurnPlanningInput input, ModelRef effectiveModel, ContextUsage usage) {
+            TurnPlanningInput input,
+            ModelRef effectiveModel,
+            ContextUsage usage,
+            ContextPolicy contextPolicy) {
         if (budgetReserver == null) {
             return null;
         }

@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.profile;
 
+import io.github.kongweiguang.ja.agent.context.ContextBudget;
+import io.github.kongweiguang.ja.agent.context.ContextPolicy;
 import io.github.kongweiguang.ja.agent.context.PromptSection;
 import io.github.kongweiguang.ja.agent.execution.OutputProgress;
 import io.github.kongweiguang.ja.agent.governance.LoopGuardPolicy;
@@ -9,8 +11,10 @@ import io.github.kongweiguang.ja.agent.governance.RunBudget;
 import io.github.kongweiguang.ja.agent.output.OutputContract;
 import io.github.kongweiguang.ja.agent.output.StructuredOutputJson;
 import io.github.kongweiguang.ja.agent.run.RunKey;
+import io.github.kongweiguang.ja.agent.run.RunOptions;
 import io.github.kongweiguang.ja.agent.subrun.ChildRunRequest;
 import io.github.kongweiguang.ja.agent.subrun.SubRunPolicy;
+import io.github.kongweiguang.ja.agent.suspension.ApprovalConstraints;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.json.JsonValue;
@@ -53,24 +57,54 @@ import java.util.TreeMap;
  * @author kongweiguang
  */
 public final class RunFingerprints {
-    private static final String PROFILE_DOMAIN = "ja-fp:profile:v2";
+    private static final String PROFILE_V2_DOMAIN = "ja-fp:profile:v2";
+    private static final String PROFILE_V3_DOMAIN = "ja-fp:profile:v3";
     private static final String REQUEST_DOMAIN = "ja-fp:request:v2";
     private static final String CHILD_DOMAIN = "ja-fp:child:v2";
+    private static final String CALLER_REQUEST_DOMAIN = "ja-fp:caller-request:v1";
+    private static final String CALLER_CHILD_DOMAIN = "ja-fp:caller-child:v1";
 
     private RunFingerprints() {
     }
 
     /**
-     * Computes the deterministic fingerprint of a registered {@link RunProfile} covering candidate
-     * ordering, tool/MCP ceilings, policies, budget, default output contract, and prompt framing.
+     * Computes the legacy v2 profile fingerprint with its original domain, labels, and field order.
      *
-     * <p>Human-readable labels ({@code displayName}, {@code description}) are excluded so cosmetic
-     * metadata edits do not invalidate existing run recovery bindings.
+     * <p>This method is intentionally byte-for-byte compatible with the pre-dynamic-profile
+     * algorithm; new fields are deliberately excluded so old recovery bindings remain verifiable.
+     */
+    public static String profileV2(RunProfile profile) {
+        Objects.requireNonNull(profile, "profile");
+        MessageDigest digest = sha256();
+        writeString(digest, "domain", PROFILE_V2_DOMAIN);
+        writeProfileV2Fields(digest, profile);
+        return hex(digest);
+    }
+
+    /**
+     * Computes the v3 profile fingerprint covering every v2 field plus dynamic profile ceilings.
+     *
+     * <p>Human-readable labels ({@code displayName}, {@code description}) remain excluded so
+     * cosmetic metadata edits do not invalidate recovery bindings. All collections are sorted and
+     * all nullable values have explicit markers, making the digest stable across insertion order.
      */
     public static String profile(RunProfile profile) {
         Objects.requireNonNull(profile, "profile");
         MessageDigest digest = sha256();
-        writeString(digest, "domain", PROFILE_DOMAIN);
+        writeString(digest, "domain", PROFILE_V3_DOMAIN);
+        writeProfileV2Fields(digest, profile);
+        writeString(digest, "version", profile.version());
+        writeAccessScope(digest, "toolScope", profile.toolScope());
+        writeAccessScope(digest, "mcpServerScope", profile.mcpServerScope());
+        writeContextPolicy(digest, "contextPolicy", profile.contextPolicy());
+        writeApprovalConstraints(
+                digest, "approvalConstraints", profile.approvalConstraints());
+        writeNullableInt(digest, "maxTurns", profile.maxTurns());
+        return hex(digest);
+    }
+
+    /** Writes exactly the fields and labels used by the legacy v2 profile algorithm. */
+    private static void writeProfileV2Fields(MessageDigest digest, RunProfile profile) {
         writeString(digest, "id", profile.id());
         writeModelRef(digest, "defaultModel", profile.defaultModel());
         writeModels(digest, "candidateModels", profile.candidateModels());
@@ -85,6 +119,123 @@ public final class RunFingerprints {
         writeString(digest, "defaultOutputContractId", profile.defaultOutputContractId());
         writeString(digest, "systemPrompt", profile.systemPrompt());
         writePromptSections(digest, "promptSections", profile.promptSections());
+    }
+
+    /** Returns whether either the current v3 or legacy v2 profile fingerprint matches. */
+    public static boolean matches(RunProfile profile, String expectedFingerprint) {
+        Objects.requireNonNull(profile, "profile");
+        return expectedFingerprint != null
+                && (profile(profile).equals(expectedFingerprint)
+                        || profileV2(profile).equals(expectedFingerprint));
+    }
+
+    /**
+     * Matches a snapshot according to its declared fingerprint version, rejecting unknown versions,
+     * version drift, and dynamic fields which a legacy v2 snapshot cannot represent safely.
+     */
+    public static boolean matches(RunProfile profile, RunProfileSnapshot snapshot) {
+        Objects.requireNonNull(profile, "profile");
+        Objects.requireNonNull(snapshot, "snapshot");
+        if (!profile.version().equals(snapshot.version())) {
+            return false;
+        }
+        if ("v2".equals(snapshot.fingerprintVersion())) {
+            // v2 cannot represent deny-all or any of the newer policy fields. Accepting a v2
+            // fingerprint for such a profile would silently discard the very revocation or
+            // constraint which recovery is supposed to enforce.
+            if (hasDynamicFieldsOutsideV2(profile) || hasDynamicFieldsOutsideV2(snapshot)) {
+                return false;
+            }
+            return profileV2(profile).equals(snapshot.fingerprint());
+        }
+        if ("v3".equals(snapshot.fingerprintVersion())) {
+            return profile(profile).equals(snapshot.fingerprint());
+        }
+        return false;
+    }
+
+    /** Returns whether a profile or snapshot contains semantics which legacy v2 cannot encode. */
+    private static boolean hasDynamicFieldsOutsideV2(RunProfile profile) {
+        return profile.contextPolicy() != null
+                || !profile.approvalConstraints().isEmpty()
+                || profile.maxTurns() != null
+                || profile.toolScope().isNone()
+                || profile.mcpServerScope().isNone();
+    }
+
+    /** Returns whether a snapshot contains semantics which legacy v2 cannot encode. */
+    private static boolean hasDynamicFieldsOutsideV2(RunProfileSnapshot snapshot) {
+        return snapshot.contextPolicy() != null
+                || !snapshot.approvalConstraints().isEmpty()
+                || snapshot.maxTurns() != null
+                || snapshot.toolScope().isNone()
+                || snapshot.mcpServerScope().isNone();
+    }
+
+    /**
+     * Computes a caller-only request fingerprint independent of subsequent profile hot-updates.
+     *
+     * <p>Null options/output/metadata normalize to their empty counterparts. The digest covers
+     * every caller-supplied execution option, output identity, message content, and sorted metadata
+     * while deliberately excluding the registered profile and wall-clock message timestamps.
+     */
+    public static String callerRequest(
+            String requestedProfileId,
+            RunOptions options,
+            OutputProgress output,
+            UserMessage message,
+            Map<String, String> metadata) {
+        Objects.requireNonNull(message, "message");
+        RunOptions effectiveOptions = options == null ? RunOptions.empty() : options;
+        OutputProgress effectiveOutput = output == null ? OutputProgress.none() : output;
+        Map<String, String> effectiveMetadata = metadata == null ? Map.of() : metadata;
+
+        MessageDigest digest = sha256();
+        writeString(digest, "domain", CALLER_REQUEST_DOMAIN);
+        writeString(digest, "requestedProfileId", requestedProfileId);
+        writeNullableModelRef(digest, "options.model", effectiveOptions.model());
+        writeEnum(digest, "options.thinkingLevel", effectiveOptions.thinkingLevel());
+        writeNullableDouble(digest, "options.temperature", effectiveOptions.temperature());
+        writeNullableInt(digest, "options.maxTokens", effectiveOptions.maxTokens());
+        writeNullableBudget(digest, "options.budget", effectiveOptions.budget());
+        writeNullableSortedStrings(
+                digest, "options.toolAllowlist", effectiveOptions.toolAllowlist());
+        writeNullableCachePolicy(digest, "options.cachePolicy", effectiveOptions.cachePolicy());
+        writeNullableSortedMap(digest, "options.metadata", effectiveOptions.metadata());
+        writeString(digest, "output.contractId", effectiveOutput.contractId());
+        writeString(digest, "output.contractFingerprint", effectiveOutput.contractFingerprint());
+        writeUserMessage(digest, "message", message);
+        writeSortedMap(digest, "metadata", effectiveMetadata);
+        return hex(digest);
+    }
+
+    /**
+     * Computes a caller-only child request fingerprint independent of profile content changes.
+     *
+     * <p>All execution-affecting fields on {@link ChildRunRequest} are covered, including parent
+     * identity, context inheritance, background summary, output contract identity, and task content
+     * blocks. The caller's {@code operationKey} is deliberately excluded: it names the idempotency
+     * binding and must not change when the same logical request is retried.
+     */
+    public static String callerChild(RunKey parent, ChildRunRequest<?> request) {
+        Objects.requireNonNull(parent, "parent");
+        Objects.requireNonNull(request, "request");
+        MessageDigest digest = sha256();
+        writeString(digest, "domain", CALLER_CHILD_DOMAIN);
+        writeString(digest, "parent.tenantId", parent.tenantId());
+        writeString(digest, "parent.userId", parent.userId());
+        writeString(digest, "parent.sessionId", parent.sessionId());
+        writeString(digest, "parent.runId", parent.runId());
+        writeString(digest, "request.profileId", request.profileId());
+        writeBoolean(digest, "request.inheritContext", request.inheritContext());
+        writeString(digest, "request.backgroundSummary", request.backgroundSummary());
+        OutputContract<?> contract = request.output();
+        writeString(digest, "request.output.id", contract == null ? null : contract.id());
+        writeString(
+                digest,
+                "request.output.fingerprint",
+                contract == null ? null : contract.fingerprint());
+        writeUserMessage(digest, "request.task", request.task());
         return hex(digest);
     }
 
@@ -149,8 +300,33 @@ public final class RunFingerprints {
         return hex(digest);
     }
 
-    /** Encodes every effective field of a frozen profile snapshot in canonical order. */
+    /**
+     * Encodes a frozen snapshot, retaining the old request/child byte path for legacy-equivalent
+     * snapshots and appending every dynamic field for snapshots that actually use v3 semantics.
+     *
+     * <p>Wave B1 cannot change {@code AgentSession}'s legacy constructor call yet. Treating a
+     * snapshot whose scopes are exactly its legacy allowlist projections, and whose other new
+     * fields are empty, as legacy-compatible keeps duplicate-request idempotency stable during
+     * that transition. Explicit NONE, context, approval, turn, or unknown-version state always
+     * takes the complete v3 path instead of being silently discarded.
+     */
     private static void writeSnapshot(
+            MessageDigest digest, String label, RunProfileSnapshot snapshot) {
+        writeSnapshotLegacyFields(digest, label, snapshot);
+        if (isLegacyCompatibleSnapshot(snapshot)) {
+            return;
+        }
+        writeAccessScope(digest, label + ".toolScope", snapshot.toolScope());
+        writeAccessScope(digest, label + ".mcpServerScope", snapshot.mcpServerScope());
+        writeContextPolicy(digest, label + ".contextPolicy", snapshot.contextPolicy());
+        writeApprovalConstraints(
+                digest, label + ".approvalConstraints", snapshot.approvalConstraints());
+        writeNullableInt(digest, label + ".maxTurns", snapshot.maxTurns());
+        writeString(digest, label + ".fingerprintVersion", snapshot.fingerprintVersion());
+    }
+
+    /** Writes the original seventeen snapshot fields in their original order. */
+    private static void writeSnapshotLegacyFields(
             MessageDigest digest, String label, RunProfileSnapshot snapshot) {
         writeString(digest, label + ".profileId", snapshot.profileId());
         writeString(digest, label + ".version", snapshot.version());
@@ -169,6 +345,141 @@ public final class RunFingerprints {
         writeString(digest, label + ".outputContractId", snapshot.outputContractId());
         writeNullableInt(digest, label + ".maxTokens", snapshot.maxTokens());
         writeNullableDouble(digest, label + ".temperature", snapshot.temperature());
+    }
+
+    /** Returns whether all dynamic fields are exactly representable by the legacy snapshot shape. */
+    private static boolean isLegacyCompatibleSnapshot(RunProfileSnapshot snapshot) {
+        return ("v2".equals(snapshot.fingerprintVersion())
+                        || "v3".equals(snapshot.fingerprintVersion()))
+                && snapshot.toolScope().equals(
+                        AccessScope.fromLegacyAllowlist(snapshot.allowedTools()))
+                && snapshot.mcpServerScope().equals(
+                        AccessScope.fromLegacyAllowlist(snapshot.mcpServerIds()))
+                && snapshot.contextPolicy() == null
+                && snapshot.approvalConstraints().isEmpty()
+                && snapshot.maxTurns() == null;
+    }
+
+    /** Writes an explicit scope mode and its sorted ids, retaining ALL/NONE/ONLY distinctions. */
+    private static void writeAccessScope(
+            MessageDigest digest, String label, AccessScope scope) {
+        Objects.requireNonNull(scope, label);
+        writeString(digest, label + ".mode", scope.mode().name());
+        writeSortedStrings(digest, label + ".allowedIds", scope.allowedIds());
+    }
+
+    /** Writes every context policy and nested context budget field with an explicit null marker. */
+    private static void writeContextPolicy(
+            MessageDigest digest, String label, ContextPolicy policy) {
+        if (policy == null) {
+            writeNull(digest, label);
+            return;
+        }
+        writePresent(digest, label);
+        writeContextBudget(digest, label + ".budget", policy.budget());
+        writeBoolean(digest, label + ".autoEnabled", policy.autoEnabled());
+        writeInt(digest, label + ".safetyMarginTokens", policy.safetyMarginTokens());
+        writeInt(digest, label + ".keepRecentTokens", policy.keepRecentTokens());
+        writeNullableDouble(digest, label + ".targetUtilization", policy.targetUtilization());
+        writeInt(digest, label + ".protectedToolTokens", policy.protectedToolTokens());
+        writeInt(digest, label + ".maxSummaryTokens", policy.maxSummaryTokens());
+        writeInt(digest, label + ".maxSummaryCalls", policy.maxSummaryCalls());
+        writeBoolean(
+                digest, label + ".observationPruningEnabled", policy.observationPruningEnabled());
+        writeBoolean(
+                digest, label + ".overflowRecoveryEnabled", policy.overflowRecoveryEnabled());
+        writeInt(
+                digest,
+                label + ".maxOverflowRecoveryAttempts",
+                policy.maxOverflowRecoveryAttempts());
+    }
+
+    /** Writes all four context-window budget fields used by compaction decisions. */
+    private static void writeContextBudget(
+            MessageDigest digest, String label, ContextBudget budget) {
+        Objects.requireNonNull(budget, label);
+        writeInt(digest, label + ".contextWindowTokens", budget.contextWindowTokens());
+        writeInt(digest, label + ".outputReserveTokens", budget.outputReserveTokens());
+        writeNullableDouble(
+                digest, label + ".autoCompactThreshold", budget.autoCompactThreshold());
+        writeInt(digest, label + ".keepRecentTurns", budget.keepRecentTurns());
+    }
+
+    /** Writes approval defaults, sorted overrides/tools, and the optional caller revision. */
+    private static void writeApprovalConstraints(
+            MessageDigest digest, String label, ApprovalConstraints constraints) {
+        if (constraints == null) {
+            writeNull(digest, label);
+            return;
+        }
+        writePresent(digest, label);
+        writeDuration(digest, label + ".timeout", constraints.timeout());
+        writeInt(digest, label + ".toolTimeouts.size", constraints.toolTimeouts().size());
+        int index = 0;
+        for (Map.Entry<String, Duration> entry :
+                new TreeMap<>(constraints.toolTimeouts()).entrySet()) {
+            String prefix = label + ".toolTimeouts[" + index + "]";
+            writeString(digest, prefix + ".tool", entry.getKey());
+            writeDuration(digest, prefix + ".timeout", entry.getValue());
+            index++;
+        }
+        writeSortedStrings(digest, label + ".requiredTools", constraints.requiredTools());
+        writeString(digest, label + ".revision", constraints.revision());
+    }
+
+    /** Writes a nullable model with a presence marker so null and a real route stay distinct. */
+    private static void writeNullableModelRef(
+            MessageDigest digest, String label, ModelRef model) {
+        if (model == null) {
+            writeNull(digest, label);
+            return;
+        }
+        writePresent(digest, label);
+        writeModelRef(digest, label, model);
+    }
+
+    /** Writes a nullable budget without confusing an absent override with an unlimited budget. */
+    private static void writeNullableBudget(
+            MessageDigest digest, String label, RunBudget budget) {
+        if (budget == null) {
+            writeNull(digest, label);
+            return;
+        }
+        writePresent(digest, label);
+        writeBudget(digest, label, budget);
+    }
+
+    /** Writes a nullable cache policy with an explicit presence marker. */
+    private static void writeNullableCachePolicy(
+            MessageDigest digest, String label, PromptCachePolicy policy) {
+        if (policy == null) {
+            writeNull(digest, label);
+            return;
+        }
+        writePresent(digest, label);
+        writeCachePolicy(digest, label, policy);
+    }
+
+    /** Writes a nullable string collection while preserving null versus empty override semantics. */
+    private static void writeNullableSortedStrings(
+            MessageDigest digest, String label, Collection<String> values) {
+        if (values == null) {
+            writeNull(digest, label);
+            return;
+        }
+        writePresent(digest, label);
+        writeSortedStrings(digest, label, values);
+    }
+
+    /** Writes a nullable string map while preserving null versus empty metadata semantics. */
+    private static void writeNullableSortedMap(
+            MessageDigest digest, String label, Map<String, String> values) {
+        if (values == null) {
+            writeNull(digest, label);
+            return;
+        }
+        writePresent(digest, label);
+        writeSortedMap(digest, label, values);
     }
 
     private static void writeModelRef(MessageDigest digest, String label, ModelRef model) {

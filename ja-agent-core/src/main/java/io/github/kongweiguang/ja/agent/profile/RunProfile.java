@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.agent.profile;
 
+import io.github.kongweiguang.ja.agent.context.ContextPolicy;
 import io.github.kongweiguang.ja.agent.context.PromptSection;
 import io.github.kongweiguang.ja.agent.governance.LoopGuardPolicy;
 import io.github.kongweiguang.ja.agent.governance.RunBudget;
 import io.github.kongweiguang.ja.agent.subrun.SubRunPolicy;
+import io.github.kongweiguang.ja.agent.suspension.ApprovalConstraints;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
@@ -23,10 +25,12 @@ import java.util.Set;
  * Server-registered immutable run profile defining model candidates, prompt framing, tool and MCP
  * ceilings, budget defaults, and governance policies for a class of agent runs.
  *
- * <p>Empty {@code allowedTools} means every tool permitted by the runtime catalog and tenant
- * scope is eligible; a non-empty set acts as an explicit allowlist. {@code candidateModels} always
- * contains {@code defaultModel}, prepended automatically when omitted so fallback and validation
- * logic share one invariant.
+ * <p>The legacy {@code allowedTools} and {@code mcpServerIds} collections remain as projections
+ * for source and persistence compatibility. Their empty-means-all convention is converted to an
+ * explicit {@link AccessScope}; new code should treat {@link #toolScope()} and
+ * {@link #mcpServerScope()} as authoritative so {@code NONE} cannot escalate to {@code ALL}.
+ * {@code candidateModels} always contains {@code defaultModel}, prepended automatically when
+ * omitted so fallback and validation logic share one invariant.
  *
  * @author kongweiguang
  * @param id non-blank stable profile identifier
@@ -36,8 +40,8 @@ import java.util.Set;
  * @param candidateModels immutable ordered list of allowed models, always containing {@code defaultModel}
  * @param systemPrompt base system prompt text; normalized to {@code ""} when null
  * @param promptSections immutable deterministically ordered prompt sections
- * @param allowedTools immutable tool allowlist; empty means all runtime-authorized tools
- * @param mcpServerIds immutable set of MCP server ids visible to runs using this profile
+ * @param allowedTools legacy tool projection; derived from {@code toolScope} when explicit
+ * @param mcpServerIds legacy MCP projection; derived from {@code mcpServerScope} when explicit
  * @param defaultBudget default run budget ceiling
  * @param toolExecutionPolicy default tool execution timeout, concurrency, and replay policy
  * @param loopGuardPolicy default loop-detection and recovery policy
@@ -45,6 +49,12 @@ import java.util.Set;
  * @param thinkingLevel default provider-neutral reasoning effort
  * @param subRunPolicy default policy governing child runs
  * @param defaultOutputContractId optional default structured output contract id; blank normalizes to null
+ * @param version non-blank profile version; null defaults to {@code "1.0"}
+ * @param toolScope authoritative tool scope; null derives it from the legacy allowlist
+ * @param mcpServerScope authoritative MCP-server scope; null derives it from the legacy allowlist
+ * @param contextPolicy optional context policy; null inherits the runtime default
+ * @param approvalConstraints approval tightening constraints; null normalizes to none
+ * @param maxTurns optional positive turn ceiling
  */
 public record RunProfile(
         String id,
@@ -62,13 +72,24 @@ public record RunProfile(
         PromptCachePolicy cachePolicy,
         ThinkingLevel thinkingLevel,
         SubRunPolicy subRunPolicy,
-        String defaultOutputContractId) {
+        String defaultOutputContractId,
+        String version,
+        AccessScope toolScope,
+        AccessScope mcpServerScope,
+        ContextPolicy contextPolicy,
+        ApprovalConstraints approvalConstraints,
+        Integer maxTurns) {
     private static final Comparator<PromptSection> PROMPT_SECTION_ORDER =
             Comparator.comparingInt(PromptSection::order).thenComparing(PromptSection::name);
 
     /**
      * Validates required fields, enforces defensive immutability, sorts prompt sections for
-     * deterministic prompt-cache prefixes, and ensures {@code defaultModel} is always a candidate.
+     * deterministic prompt-cache prefixes, and reconciles legacy allowlists with explicit scopes.
+     *
+     * <p>A non-empty legacy collection must equal the ids projected by an explicit {@code ONLY}
+     * scope; non-empty legacy values contradict {@code ALL} or {@code NONE} and are rejected.
+     * An empty legacy collection is allowed with any explicit scope and derives the projected ids
+     * from that scope, which keeps codec and builder migrations unambiguous.
      */
     public RunProfile {
         id = requireNonBlank(id, "id");
@@ -78,8 +99,18 @@ public record RunProfile(
         candidateModels = normalizeCandidateModels(defaultModel, candidateModels);
         systemPrompt = systemPrompt == null ? "" : systemPrompt;
         promptSections = normalizePromptSections(promptSections);
-        allowedTools = copyNonBlankSet(allowedTools, "allowedTools");
-        mcpServerIds = copyNonBlankSet(mcpServerIds, "mcpServerIds");
+        Set<String> legacyAllowedTools = copyNonBlankSet(allowedTools, "allowedTools");
+        Set<String> legacyMcpServerIds = copyNonBlankSet(mcpServerIds, "mcpServerIds");
+        toolScope = toolScope == null
+                ? AccessScope.fromLegacyAllowlist(legacyAllowedTools)
+                : toolScope;
+        mcpServerScope = mcpServerScope == null
+                ? AccessScope.fromLegacyAllowlist(legacyMcpServerIds)
+                : mcpServerScope;
+        allowedTools = reconcileAllowlist(
+                legacyAllowedTools, toolScope, "allowedTools", "toolScope");
+        mcpServerIds = reconcileAllowlist(
+                legacyMcpServerIds, mcpServerScope, "mcpServerIds", "mcpServerScope");
         Objects.requireNonNull(defaultBudget, "defaultBudget");
         Objects.requireNonNull(toolExecutionPolicy, "toolExecutionPolicy");
         Objects.requireNonNull(loopGuardPolicy, "loopGuardPolicy");
@@ -87,6 +118,56 @@ public record RunProfile(
         Objects.requireNonNull(thinkingLevel, "thinkingLevel");
         Objects.requireNonNull(subRunPolicy, "subRunPolicy");
         defaultOutputContractId = normalizeOptional(defaultOutputContractId);
+        version = version == null ? "1.0" : requireNonBlank(version, "version");
+        approvalConstraints = approvalConstraints == null
+                ? ApprovalConstraints.none()
+                : approvalConstraints;
+        maxTurns = requirePositiveMaxTurns(maxTurns);
+    }
+
+    /**
+     * Retains the original sixteen-argument constructor and its legacy empty-means-all behavior.
+     */
+    public RunProfile(
+            String id,
+            String displayName,
+            String description,
+            ModelRef defaultModel,
+            List<ModelRef> candidateModels,
+            String systemPrompt,
+            List<PromptSection> promptSections,
+            Set<String> allowedTools,
+            Set<String> mcpServerIds,
+            RunBudget defaultBudget,
+            ToolExecutionPolicy toolExecutionPolicy,
+            LoopGuardPolicy loopGuardPolicy,
+            PromptCachePolicy cachePolicy,
+            ThinkingLevel thinkingLevel,
+            SubRunPolicy subRunPolicy,
+            String defaultOutputContractId) {
+        this(
+                id,
+                displayName,
+                description,
+                defaultModel,
+                candidateModels,
+                systemPrompt,
+                promptSections,
+                allowedTools,
+                mcpServerIds,
+                defaultBudget,
+                toolExecutionPolicy,
+                loopGuardPolicy,
+                cachePolicy,
+                thinkingLevel,
+                subRunPolicy,
+                defaultOutputContractId,
+                "1.0",
+                null,
+                null,
+                null,
+                ApprovalConstraints.none(),
+                null);
     }
 
     /** Creates a profile populated with framework default budgets and policies. */
@@ -106,44 +187,46 @@ public record RunProfile(
     }
 
     /**
-     * Returns whether the named tool is permitted by this profile's allowlist.
+     * Returns whether the named tool is permitted by the explicit tool scope.
      *
-     * <p>An empty allowlist defers authorization to runtime, tenant, and tool-catalog ceilings.
+     * <p>Unlike the legacy collection check, an empty projection no longer implies allow-all:
+     * {@link AccessScope#none()} always denies and {@link AccessScope#all()} always permits.
      */
     public boolean isToolAllowed(String toolName) {
         Objects.requireNonNull(toolName, "toolName");
-        return allowedTools.isEmpty() || allowedTools.contains(toolName);
+        return toolScope.permits(toolName);
     }
 
     /**
      * Returns whether a tool with the given name and authoritative origin is permitted by this
-     * profile's {@link #allowedTools()} and {@link #mcpServerIds()} ceilings.
+     * profile's tool and MCP-server scopes.
      *
-     * <p>Non-MCP origins are governed strictly by {@link #allowedTools()} and are never blocked by
-     * {@link #mcpServerIds()}; MCP origins must match an allowed server id when non-empty.
+     * <p>Non-MCP origins are governed strictly by {@link #toolScope()} and are never blocked by
+     * {@link #mcpServerScope()}; MCP origins must match the server scope.
      */
     public boolean permits(String toolName, ToolOrigin origin) {
         Objects.requireNonNull(toolName, "toolName");
         Objects.requireNonNull(origin, "origin");
-        return isToolAllowed(toolName) && RunProfileSnapshot.isOriginAllowed(mcpServerIds, origin);
+        return isToolAllowed(toolName)
+                && RunProfileSnapshot.isOriginAllowed(mcpServerScope, origin);
     }
 
-    /** Returns whether the given tool is permitted using its declared name and authoritative origin. */
+    /** Returns whether a tool is permitted using its declared name and authoritative origin. */
     public boolean permits(AgentTool tool) {
         Objects.requireNonNull(tool, "tool");
         return permits(tool.definition().name(), tool.origin());
     }
 
     /**
-     * Returns whether a tool following standard MCP naming conventions is permitted by this
-     * profile's {@link #mcpServerIds()} ceiling.
+     * Returns whether a tool following standard MCP naming conventions is permitted by the
+     * explicit MCP-server scope.
      *
      * @deprecated Authoritative authorization must use {@link #permits(String, ToolOrigin)} or
      *     {@link #permits(AgentTool)} so custom MCP tool names cannot bypass server ceilings.
      */
     @Deprecated(forRemoval = false)
     public boolean isMcpToolAllowed(String toolName) {
-        return RunProfileSnapshot.isMcpToolAllowed(mcpServerIds, toolName);
+        return RunProfileSnapshot.isMcpToolAllowed(mcpServerScope, toolName);
     }
 
     /**
@@ -193,6 +276,35 @@ public record RunProfile(
         return Set.copyOf(copy);
     }
 
+    /**
+     * Reconciles a legacy collection with an explicit scope, rejecting contradictory non-empty
+     * input instead of silently choosing a more permissive interpretation.
+     */
+    static Set<String> reconcileAllowlist(
+            Set<String> legacyValues,
+            AccessScope scope,
+            String legacyName,
+            String scopeName) {
+        Objects.requireNonNull(legacyValues, legacyName);
+        Objects.requireNonNull(scope, scopeName);
+        Set<String> projected = scope.mode() == AccessScope.Mode.ONLY
+                ? scope.allowedIds()
+                : Set.of();
+        if (!legacyValues.isEmpty() && !legacyValues.equals(projected)) {
+            throw JaException.invalidArgument(
+                    legacyName + " contradicts explicit " + scopeName);
+        }
+        return projected;
+    }
+
+    /** Validates an optional positive turn ceiling for profiles and snapshots. */
+    static Integer requirePositiveMaxTurns(Integer maxTurns) {
+        if (maxTurns != null && maxTurns <= 0) {
+            throw JaException.invalidArgument("maxTurns must be positive");
+        }
+        return maxTurns;
+    }
+
     /** Rejects null or blank strings with the module's invalid-argument exception. */
     static String requireNonBlank(String value, String name) {
         if (value == null || value.isBlank()) {
@@ -211,6 +323,10 @@ public record RunProfile(
 
     /**
      * Mutable builder for {@link RunProfile} with safe framework defaults for optional policies.
+     *
+     * <p>Calling {@code toolScope} or {@code mcpServerScope} clears the corresponding legacy
+     * collection and makes the explicit scope authoritative. A later conflicting non-empty legacy
+     * collection is rejected at build time rather than silently widening or narrowing the scope.
      *
      * @author kongweiguang
      */
@@ -231,6 +347,12 @@ public record RunProfile(
         private ThinkingLevel thinkingLevel = ThinkingLevel.OFF;
         private SubRunPolicy subRunPolicy = SubRunPolicy.defaults();
         private String defaultOutputContractId;
+        private String version = "1.0";
+        private AccessScope toolScope;
+        private AccessScope mcpServerScope;
+        private ContextPolicy contextPolicy;
+        private ApprovalConstraints approvalConstraints = ApprovalConstraints.none();
+        private Integer maxTurns;
 
         /** Initializes a builder with required profile identity and default model. */
         private Builder(String id, ModelRef defaultModel) {
@@ -297,7 +419,10 @@ public record RunProfile(
             return this;
         }
 
-        /** Replaces the allowed tool name set; empty allows all authorized tools. */
+        /**
+         * Replaces the legacy allowed tool set; without an explicit scope, empty means all.
+         * If an explicit scope was set first, contradictory non-empty values fail at build time.
+         */
         public Builder allowedTools(Set<String> allowedTools) {
             this.allowedTools.clear();
             if (allowedTools != null) {
@@ -306,12 +431,52 @@ public record RunProfile(
             return this;
         }
 
-        /** Replaces the allowed MCP server id set. */
+        /** Replaces the legacy MCP server id set; without an explicit scope, empty means all. */
         public Builder mcpServerIds(Set<String> mcpServerIds) {
             this.mcpServerIds.clear();
             if (mcpServerIds != null) {
                 this.mcpServerIds.addAll(mcpServerIds);
             }
+            return this;
+        }
+
+        /** Sets the explicit tool scope and clears the legacy projection before building. */
+        public Builder toolScope(AccessScope toolScope) {
+            this.toolScope = Objects.requireNonNull(toolScope, "toolScope");
+            this.allowedTools.clear();
+            return this;
+        }
+
+        /** Sets the explicit MCP-server scope and clears the legacy projection before building. */
+        public Builder mcpServerScope(AccessScope mcpServerScope) {
+            this.mcpServerScope = Objects.requireNonNull(mcpServerScope, "mcpServerScope");
+            this.mcpServerIds.clear();
+            return this;
+        }
+
+        /** Sets the profile version; null restores the default {@code "1.0"}. */
+        public Builder version(String version) {
+            this.version = version;
+            return this;
+        }
+
+        /** Sets the optional context policy; null inherits the runtime default. */
+        public Builder contextPolicy(ContextPolicy contextPolicy) {
+            this.contextPolicy = contextPolicy;
+            return this;
+        }
+
+        /** Sets approval tightening constraints; null restores the empty constraints. */
+        public Builder approvalConstraints(ApprovalConstraints approvalConstraints) {
+            this.approvalConstraints = approvalConstraints == null
+                    ? ApprovalConstraints.none()
+                    : approvalConstraints;
+            return this;
+        }
+
+        /** Sets or clears the optional positive turn ceiling. */
+        public Builder maxTurns(Integer maxTurns) {
+            this.maxTurns = maxTurns;
             return this;
         }
 
@@ -376,7 +541,13 @@ public record RunProfile(
                     cachePolicy,
                     thinkingLevel,
                     subRunPolicy,
-                    defaultOutputContractId);
+                    defaultOutputContractId,
+                    version,
+                    toolScope,
+                    mcpServerScope,
+                    contextPolicy,
+                    approvalConstraints,
+                    maxTurns);
         }
     }
 }

@@ -14,12 +14,17 @@ import io.github.kongweiguang.ja.agent.execution.internal.StoredRunResultResolve
 import io.github.kongweiguang.ja.agent.execution.internal.ToolBatchPreflight;
 import io.github.kongweiguang.ja.agent.governance.PendingQueuePolicy;
 import io.github.kongweiguang.ja.agent.internal.SessionLifecycle;
+import io.github.kongweiguang.ja.agent.profile.AccessScope;
+import io.github.kongweiguang.ja.agent.profile.ProfileCeiling;
+import io.github.kongweiguang.ja.agent.profile.ResolvedRunProfile;
 import io.github.kongweiguang.ja.agent.profile.RunFingerprints;
+import io.github.kongweiguang.ja.agent.profile.RunProfileResolver;
 import io.github.kongweiguang.ja.agent.run.ProfileRunRequest;
 import io.github.kongweiguang.ja.agent.store.CancelRequest;
 import io.github.kongweiguang.ja.agent.store.CancelResult;
 import io.github.kongweiguang.ja.agent.store.RunStatus;
 import io.github.kongweiguang.ja.agent.subrun.SubRunExecutor;
+import io.github.kongweiguang.ja.agent.suspension.ApprovalConstraints;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalPolicy;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionService;
 import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
@@ -191,7 +196,6 @@ public final class AgentSession implements AutoCloseable {
     private static final int MAX_CACHED_TERMINAL_RUNS = 64;
     private static final int MAX_DIAGNOSTIC_CHARS = 256;
     private static final int MAX_ABORT_CAS_ATTEMPTS = 3;
-    private static final String PROFILE_VERSION = "1.0";
     private static final String COMPACT_OPERATION_PREFIX = "ja-compact:";
     private static final String MANUAL_COMPACTION_KIND = "manual_compaction";
     private static final Duration COMPACTION_REPLAY_WAIT_CAP = Duration.ofSeconds(30L);
@@ -294,8 +298,11 @@ public final class AgentSession implements AutoCloseable {
             TokenEstimator tokenEstimator,
             ProviderRegistry providerRegistry,
             AttachmentPolicy attachmentPolicy,
-            Function<String, Optional<RunProfile>> profileResolver,
+            RunProfileResolver profileResolver,
             RunProfile defaultProfile,
+            String defaultProfileId,
+            ProfileCeiling profileCeiling,
+            int maxTurns,
             Function<String, Optional<OutputContract<?>>> contractResolver,
             Supplier<ToolCatalog> toolCatalogSupplier,
             ApprovalPolicy approvalPolicy,
@@ -348,7 +355,15 @@ public final class AgentSession implements AutoCloseable {
             Objects.requireNonNull(providerRegistry, "providerRegistry");
             Objects.requireNonNull(attachmentPolicy, "attachmentPolicy");
             Objects.requireNonNull(profileResolver, "profileResolver");
-            Objects.requireNonNull(defaultProfile, "defaultProfile");
+            defaultProfileId = defaultProfileId == null || defaultProfileId.isBlank()
+                    ? "default"
+                    : defaultProfileId;
+            profileCeiling = profileCeiling == null
+                    ? ProfileCeiling.unrestricted()
+                    : profileCeiling;
+            if (maxTurns <= 0) {
+                throw JaException.invalidArgument("maxTurns must be positive");
+            }
             Objects.requireNonNull(contractResolver, "contractResolver");
             Objects.requireNonNull(toolCatalogSupplier, "toolCatalogSupplier");
             Objects.requireNonNull(approvalPolicy, "approvalPolicy");
@@ -435,9 +450,15 @@ public final class AgentSession implements AutoCloseable {
     public <T> AgentRun<T> start(RunRequest<T> request) {
         Objects.requireNonNull(request, "request");
         String operationKey = OperationKeys.requireValidOperationKey(request.operationKey());
-        RunProfile profile = resolveProfile(request.profileId());
+        // Defer profile resolution until after the caller-only idempotency check. A retry with a
+        // changed or revoked profile id must report the operation conflict, not a lookup fallback.
         return startResolved(
-                request.message(), operationKey, profile, request.options(), request.output());
+                request.message(),
+                operationKey,
+                null,
+                request.profileId(),
+                request.options(),
+                request.output());
     }
 
     /**
@@ -454,7 +475,12 @@ public final class AgentSession implements AutoCloseable {
         RunProfile profile = resolveProfile(request.profileId());
         OutputContract<?> defaultContract = resolveProfileDefaultContract(profile);
         return startResolved(
-                request.message(), operationKey, profile, request.options(), defaultContract);
+                request.message(),
+                operationKey,
+                profile,
+                request.profileId(),
+                request.options(),
+                defaultContract);
     }
 
     /** Resolves a profile's declared default output contract id, failing fast when unregistered. */
@@ -475,34 +501,63 @@ public final class AgentSession implements AutoCloseable {
             UserMessage message,
             String operationKey,
             RunProfile profile,
+            String requestedProfileId,
             RunOptions options,
             OutputContract<T> output) {
         RunOptions effectiveOptions = options == null ? RunOptions.empty() : options;
-        RunProfileSnapshot profileSnapshot = freezeEffectiveProfile(profile, effectiveOptions, output);
         // Centralize effective output contract selection so (id == null) == (fingerprint == null).
         String contractId = output == null ? null : output.id();
         String contractFingerprint = output == null ? null : output.fingerprint();
         OutputProgress outputProgress = contractId == null
                 ? OutputProgress.none()
                 : new OutputProgress(contractId, contractFingerprint, 0, null, output.maxCorrectionAttempts());
-        String requestFingerprint = RunFingerprints.request(
-                profileSnapshot, outputProgress, message, effectiveOptions.metadata());
+        String callerFingerprint = RunFingerprints.callerRequest(
+                requestedProfileId,
+                effectiveOptions,
+                outputProgress,
+                message,
+                effectiveOptions.metadata());
 
+        // Check caller identity before freezing the currently active definition. A compatible
+        // hot-update must not make an exact retry fail merely because v2 has different defaults.
         Optional<StoredOperation> existingOp = deps.runStore().findOperation(key, operationKey);
         if (existingOp.isPresent()) {
             StoredOperation bound = existingOp.get();
-            if (!bound.requestFingerprint().equals(requestFingerprint)) {
+            Optional<StoredRun> existingRun =
+                    deps.runStore().findRun(RunKey.of(key, bound.runId()));
+            boolean matches = bound.requestFingerprint().equals(callerFingerprint);
+            if (!matches && existingRun.isPresent()) {
+                String legacyFingerprint = RunFingerprints.request(
+                        existingRun.get().profile(),
+                        outputProgress,
+                        message,
+                        effectiveOptions.metadata());
+                matches = bound.requestFingerprint().equals(legacyFingerprint);
+            }
+            if (!matches) {
                 throw new SessionConflictException(
                         key.sessionId(),
                         "Operation key '" + operationKey
                                 + "' was already bound with a different request fingerprint");
             }
-            Optional<StoredRun> existingRun =
-                    deps.runStore().findRun(RunKey.of(key, bound.runId()));
             if (existingRun.isPresent()) {
                 return resolveReplayRun(existingRun.get(), output);
             }
         }
+
+        if (profile == null) {
+            profile = resolveProfile(requestedProfileId);
+        }
+        String requestFingerprint = callerFingerprint;
+        RunProfileSnapshot profileSnapshot = freezeEffectiveProfile(profile, effectiveOptions, output);
+        ResolvedRunProfile resolvedProfile = ResolvedRunProfile.from(
+                profile,
+                profileSnapshot,
+                deps.approvalPolicy(),
+                deps.contextPolicy(),
+                deps.maxTurns(),
+                deps.profileCeiling(),
+                profile);
 
         // Increment the in-flight admission barrier BEFORE checking acceptsNewWork() so drain()
         // observes every admission attempt that could race with shutdown.
@@ -617,6 +672,7 @@ public final class AgentSession implements AutoCloseable {
                         profile,
                         profileSnapshot.maxTokens(),
                         profileSnapshot.temperature());
+                createdRun.resolvedProfile(resolvedProfile);
                 createdRun.fence(committed.run().fence());
                 createdRun.onCommittedEvents(committed.appendedEvents());
                 createdRun.registerObservers();
@@ -870,6 +926,15 @@ public final class AgentSession implements AutoCloseable {
                             + runKey.runId() + "'");
         }
         RunState targetState = plan.targetState();
+        if (!remainingUnknown && !targetState.isTerminal()) {
+            // Operator resolution is a new authorization boundary, not a way to bypass a
+            // profile/model/tool/MCP revocation while the run was parked.
+            RecoveryValidationResult authorization = deps.recoveryValidator()
+                    .validateActiveAuthorization(stored, checkpoint.profile(), checkpoint);
+            if (authorization instanceof RecoveryValidationResult.Rejected rejected) {
+                throw recoveryRejectionException(runKey, rejected);
+            }
+        }
         ExecutionPhase nextPhase = remainingUnknown ? checkpoint.phase() : plan.nextPhase();
         RunCheckpoint nextCheckpoint = new RunCheckpoint(
                 checkpoint.key(),
@@ -1029,10 +1094,13 @@ public final class AgentSession implements AutoCloseable {
                 ? OperationKeys.requireValidOperationKey(request.operationKey())
                 : null;
         String fingerprint = compactionRequestFingerprint(request);
-        RunProfile profile = deps.defaultProfile();
+        ResolvedRunProfile operationProfile = activeOrDefaultResolvedProfile();
+        RunProfile profile = operationProfile.definition();
+        RunProfileSnapshot profileSnapshot = operationProfile.snapshot();
+        ContextPolicy effectiveContextPolicy = operationProfile.effectiveContextPolicy();
         long startNanos = System.nanoTime();
         Instant operationStartedAt = deps.clock().instant();
-        RunBudget budget = profile.defaultBudget();
+        RunBudget budget = profileSnapshot.budget();
         Instant absoluteDeadline = computeAbsoluteDeadline(budget, operationStartedAt);
         BudgetTracker budgetTracker = new BudgetTracker(
                 budget,
@@ -1089,13 +1157,13 @@ public final class AgentSession implements AutoCloseable {
             String systemPrompt = effectiveSystemPrompt(profile);
             List<PromptSection> promptSections = resolvePromptSections(profile);
             List<ToolDefinition> tools = deps.toolCatalogSupplier().get().tools().stream()
-                    .filter(profile::permits)
+                    .filter(profileSnapshot::permits)
                     .map(AgentTool::definition)
                     .toList();
             ContextUsage usage = contextManager.measure(
                     readView,
-                    deps.contextPolicy(),
-                    profile.defaultModel(),
+                    effectiveContextPolicy,
+                    profileSnapshot.defaultModel(),
                     systemPrompt,
                     promptSections,
                     tools,
@@ -1117,13 +1185,6 @@ public final class AgentSession implements AutoCloseable {
             String operationKey = callerOperationKey != null
                     ? callerOperationKey
                     : COMPACT_OPERATION_PREFIX + compactionRunId;
-            RunProfileSnapshot profileSnapshot = RunProfileSnapshot.fromProfile(
-                    profile,
-                    PROFILE_VERSION,
-                    RunFingerprints.profile(profile),
-                    key,
-                    deps.maxTokens(),
-                    deps.temperature());
             ExecutionFence initialFence = new ExecutionFence(
                     deps.instanceId(), 0L, nowBeforeReserve.plus(deps.leaseDuration()));
             RunAccounting initialAccounting = RunAccounting.ZERO.withUnknownUsage();
@@ -1275,7 +1336,7 @@ public final class AgentSession implements AutoCloseable {
                 try {
                     outcome = deps.compactionStrategy().compact(
                             tree,
-                            deps.contextPolicy(),
+                            effectiveContextPolicy,
                             request,
                             fixedRequestTokens,
                             usage.effectiveInputTokens(),
@@ -1407,7 +1468,8 @@ public final class AgentSession implements AutoCloseable {
                 if (budgetTracker.snapshot(elapsed).modelCalls() == modelCallsBefore
                         && outcome.summaryUsage() != null
                         && outcome.summaryUsage().totalTokens() > 0) {
-                    budgetTracker.recordCompactionUsage(profile.defaultModel(), outcome.summaryUsage());
+                    budgetTracker.recordCompactionUsage(
+                            profileSnapshot.defaultModel(), outcome.summaryUsage());
                 }
                 RunAccounting accounting = snapshotCompactionAccounting(
                         budgetTracker, elapsed, modelCallsBefore, deadlineFired.get());
@@ -1542,15 +1604,17 @@ public final class AgentSession implements AutoCloseable {
      */
     public ContextUsage contextUsage() {
         SessionReadView readView = deps.sessionStore().readActive(key);
-        RunProfile profile = deps.defaultProfile();
+        ResolvedRunProfile operationProfile = activeOrDefaultResolvedProfile();
+        RunProfile profile = operationProfile.definition();
+        RunProfileSnapshot snapshot = operationProfile.snapshot();
         List<ToolDefinition> tools = deps.toolCatalogSupplier().get().tools().stream()
-                .filter(profile::permits)
+                .filter(snapshot::permits)
                 .map(AgentTool::definition)
                 .toList();
         return contextManager.measure(
                 readView,
-                deps.contextPolicy(),
-                profile.defaultModel(),
+                operationProfile.effectiveContextPolicy(),
+                snapshot.defaultModel(),
                 effectiveSystemPrompt(profile),
                 resolvePromptSections(profile),
                 tools,
@@ -1561,7 +1625,7 @@ public final class AgentSession implements AutoCloseable {
     /** Enqueues one inner-loop steering message; rejected while a suspension owns the session. */
     public void steer(UserMessage message) {
         Objects.requireNonNull(message, "message");
-        validateAndDecodeAttachments(List.of(message), deps.defaultProfile().defaultModel());
+        validateAndDecodeAttachments(List.of(message), sessionOperationModel());
         if (lifecycle.isClosing() || lifecycle.isClosed()) {
             throw JaException.invalidArgument("Session is closed: " + sessionId());
         }
@@ -1594,7 +1658,7 @@ public final class AgentSession implements AutoCloseable {
     /** Enqueues one outer-loop follow-up message; rejected while a suspension owns the session. */
     public void followUp(UserMessage message) {
         Objects.requireNonNull(message, "message");
-        validateAndDecodeAttachments(List.of(message), deps.defaultProfile().defaultModel());
+        validateAndDecodeAttachments(List.of(message), sessionOperationModel());
         if (lifecycle.isClosing() || lifecycle.isClosed()) {
             throw JaException.invalidArgument("Session is closed: " + sessionId());
         }
@@ -1644,7 +1708,7 @@ public final class AgentSession implements AutoCloseable {
     private void enqueueForRun(String runId, UserMessage message, boolean steering) {
         Objects.requireNonNull(runId, "runId");
         Objects.requireNonNull(message, "message");
-        validateAndDecodeAttachments(List.of(message), deps.defaultProfile().defaultModel());
+        validateAndDecodeAttachments(List.of(message), sessionOperationModel(runId));
         if (lifecycle.isClosing() || lifecycle.isClosed()) {
             throw new SessionConflictException(sessionId(), "Session is closed: " + sessionId());
         }
@@ -2997,7 +3061,8 @@ public final class AgentSession implements AutoCloseable {
                 throw closed;
             }
             TraceContext traceContext = deps.runDispatcher().captureTraceContext();
-            RunProfile profile = resolveProfileOrDefault(effectiveProfile.profileId());
+            ResolvedRunProfile resolvedProfile = resolvedProfileFor(effectiveProfile);
+            RunProfile profile = resolvedProfile.definition();
             Integer effectiveMaxTokens = effectiveProfile.maxTokens() != null
                     ? effectiveProfile.maxTokens()
                     : deps.maxTokens();
@@ -3012,6 +3077,7 @@ public final class AgentSession implements AutoCloseable {
                     profile,
                     effectiveMaxTokens,
                     effectiveTemperature);
+            run.resolvedProfile(resolvedProfile);
             run.fence(fence);
             run.registerObservers();
             ExecutionSegment segment = new ExecutionSegment(
@@ -3038,6 +3104,87 @@ public final class AgentSession implements AutoCloseable {
                 closePermitsSafely(permit, runPermit);
             }
         }
+    }
+
+    /**
+     * Reattaches an idempotent child retry to its original run, resuming durable work only when
+     * no live owner already exists. This avoids creating a second child after a profile hot-update.
+     */
+    <T> CompletionStage<io.github.kongweiguang.ja.agent.subrun.ChildRunResult<T>> resumeChildRun(
+            RunKey runKey,
+            OutputContract<T> output,
+            CancellationTokenSource childCancellation) {
+        Objects.requireNonNull(runKey, "runKey");
+        Objects.requireNonNull(childCancellation, "childCancellation");
+        if (!key.equals(runKey.sessionKey())) {
+            throw JaException.invalidArgument("Child run key does not belong to this session");
+        }
+        StoredRun stored = deps.runStore().findRun(runKey)
+                .orElseThrow(() -> JaException.invalidArgument("Unknown child run: " + runKey.runId()));
+        if (stored.state().isTerminal()) {
+            AgentResult<T> result = deps.resultResolver().resolveStrict(stored, output);
+            return CompletableFuture.completedFuture(new io.github.kongweiguang.ja.agent.subrun.ChildRunResult<>(
+                    runKey,
+                    result.state(),
+                    result.finalMessage() == null ? "" : result.finalMessage().text(),
+                    result.value(),
+                    result.usage(),
+                    result.failure()));
+        }
+        if (stored.state() == RunState.OUTCOME_UNKNOWN) {
+            throw JaException.runOutcomeUnknown(
+                    "Child run '" + runKey.runId() + "' requires operator resolution before retry");
+        }
+
+        Optional<AgentRun<?>> existing = findRun(runKey.runId());
+        if (existing.isPresent()
+                && existing.get() instanceof DefaultAgentRun<?> handle
+                && !handle.isRestoredSnapshot()
+                && !handle.state().isTerminal()) {
+            if (stored.state() != RunState.SUSPENDED) {
+                return childResultStage(runKey, existing.get());
+            }
+            // An OPEN wait still belongs to the original handle. READY/CANCELLED and missing
+            // batches go through the validator instead of being hidden by a live facade.
+            if (deps.suspensionStore().findOpen(runKey)
+                    .map(batch -> batch.state() == SuspensionState.OPEN)
+                    .orElse(false)) {
+                return childResultStage(runKey, existing.get());
+            }
+        }
+
+        try {
+            if (stored.state() == RunState.SUSPENDED) {
+                resumeReadyRun(runKey);
+            } else {
+                resumeRun(runKey);
+            }
+        } catch (SessionBusyException busy) {
+            // The winning admission may have acquired the child session permit between our
+            // durable replay read and this resume. Reattach to its observer rather than turning
+            // an idempotent retry into a second execution or a spurious conflict.
+            AgentRun<?> busyHandle = findRun(runKey.runId())
+                    .orElseGet(() -> existing.orElseThrow());
+            return childResultStage(runKey, busyHandle);
+        }
+        AgentRun<?> resumed = findRun(runKey.runId())
+                .orElseThrow(() -> JaException.runAdmissionOutcomeUnknown(
+                        "Child run '" + runKey.runId() + "' disappeared during retry reattachment",
+                        null));
+        return childResultStage(runKey, resumed);
+    }
+
+    /** Maps a typed or wildcard run result onto the child facade without losing its identity. */
+    @SuppressWarnings("unchecked")
+    private <T> CompletionStage<io.github.kongweiguang.ja.agent.subrun.ChildRunResult<T>> childResultStage(
+            RunKey runKey, AgentRun<?> run) {
+        return run.result().thenApply(result -> new io.github.kongweiguang.ja.agent.subrun.ChildRunResult<>(
+                runKey,
+                result.state(),
+                result.finalMessage() == null ? "" : result.finalMessage().text(),
+                (T) result.value(),
+                result.usage(),
+                result.failure()));
     }
 
     /**
@@ -4337,6 +4484,7 @@ public final class AgentSession implements AutoCloseable {
      */
     private DefaultAgentRun<?> reuseOrCreateLiveRun(
             StoredRun stored, CancellationToken permitCancellation) {
+        ResolvedRunProfile resolvedProfile = resolvedProfileFor(stored.profile());
         DefaultAgentRun<?> existing;
         synchronized (stateLock) {
             existing = suspendedRunsById.remove(stored.runId());
@@ -4354,12 +4502,13 @@ public final class AgentSession implements AutoCloseable {
                 && !existing.state().isTerminal()
                 && !existing.cancellation().isCancelled()) {
             DefaultAgentRun<?> reused = existing;
+            reused.resolvedProfile(resolvedProfile);
             permitCancellation.onCancel(
                     () -> reused.cancellationSource().cancel(permitCancellation.reason()));
             return reused;
         }
         OutputContract<?> contract = resolveEffectiveContract(stored);
-        RunProfile profile = resolveProfileOrDefault(stored.profile().profileId());
+        RunProfile profile = resolvedProfile.definition();
         Integer effectiveMaxTokens = stored.profile().maxTokens() != null
                 ? stored.profile().maxTokens()
                 : deps.maxTokens();
@@ -4374,6 +4523,7 @@ public final class AgentSession implements AutoCloseable {
                 profile,
                 effectiveMaxTokens,
                 effectiveTemperature);
+        fresh.resolvedProfile(resolvedProfile);
         synchronized (stateLock) {
             registerObserverLocked(fresh);
         }
@@ -4402,14 +4552,6 @@ public final class AgentSession implements AutoCloseable {
                 .filter(contract -> Objects.equals(
                         contract.fingerprint(), stored.outputContractFingerprint()))
                 .orElse(null);
-    }
-
-    /** Resolves a registered profile id for resumed or child runs, falling back to the default profile. */
-    private RunProfile resolveProfileOrDefault(String profileId) {
-        if (profileId == null || profileId.isBlank()) {
-            return deps.defaultProfile();
-        }
-        return deps.profileResolver().apply(profileId).orElse(deps.defaultProfile());
     }
 
     /** Selects the profile's system prompt when non-blank, otherwise inheriting the runtime default. */
@@ -5161,12 +5303,24 @@ public final class AgentSession implements AutoCloseable {
                 try {
                     String tipEntryId = snapshot().tipEntryId();
                     RunCheckpoint existingCp = deps.runStore().findCheckpoint(runKey).orElse(null);
-                    ToolCatalog toolCatalog = resolveToolCatalogOrNull(existingCp, stored);
-                    ToolIntent ambiguousIntent =
-                            findAmbiguousSideEffectIntent(runKey, existingCp, toolCatalog);
+                    AbortToolContext toolContext = resolveToolCatalogOrNull(existingCp, stored);
+                    ToolCatalog toolCatalog = toolContext == null
+                            ? null
+                            : toolContext.toolCatalog();
+                    ApprovalPolicy abortApprovalPolicy = toolContext == null
+                            ? null
+                            : toolContext.approvalPolicy();
+                    ToolIntent ambiguousIntent = findAmbiguousSideEffectIntent(
+                            runKey, existingCp, toolCatalog, abortApprovalPolicy);
                     if (ambiguousIntent != null) {
                         parkAsOutcomeUnknown(
-                                run, stored, existingCp, tipEntryId, effectiveFence, toolCatalog);
+                                run,
+                                stored,
+                                existingCp,
+                                tipEntryId,
+                                effectiveFence,
+                                toolCatalog,
+                                abortApprovalPolicy);
                         throw JaException.runOutcomeUnknown(
                                 "Cannot cancel run '" + runKey.runId()
                                         + "' while non-replay-safe tool intent '"
@@ -5330,22 +5484,27 @@ public final class AgentSession implements AutoCloseable {
         }
     }
 
+    /** Catalog and effective approval policy captured together for one durable abort attempt. */
+    private record AbortToolContext(ToolCatalog toolCatalog, ApprovalPolicy approvalPolicy) {
+    }
+
     /**
-     * Resolves the active merged tool catalog once per abort attempt; returns {@code null} on
-     * lookup failure so callers fail closed and treat {@code RUNNING} intents as ambiguous.
+     * Resolves the pinned profile, active authorization, and merged catalog once per abort attempt.
+     * Lookup failure returns {@code null} so callers fail closed and treat running intents as ambiguous.
      */
-    private ToolCatalog resolveToolCatalogOrNull(RunCheckpoint checkpoint, StoredRun stored) {
+    private AbortToolContext resolveToolCatalogOrNull(RunCheckpoint checkpoint, StoredRun stored) {
         try {
-            String profileId = null;
-            if (checkpoint != null && checkpoint.profile() != null) {
-                profileId = checkpoint.profile().profileId();
-            } else if (stored.profile() != null) {
-                profileId = stored.profile().profileId();
-            }
-            RunProfile profile = resolveProfileOrDefault(profileId);
+            RunProfileSnapshot snapshot = checkpoint != null
+                    ? checkpoint.profile()
+                    : stored.profile();
+            ResolvedRunProfile resolvedProfile = resolvedProfileFor(snapshot);
             RunEngine.TurnCatalogSnapshot catalogSnapshot =
-                    deps.turnCatalogSnapshotSupplier().apply(profile);
-            return catalogSnapshot == null ? null : catalogSnapshot.toolCatalog();
+                    deps.turnCatalogSnapshotSupplier().apply(resolvedProfile.definition());
+            return catalogSnapshot == null
+                    ? null
+                    : new AbortToolContext(
+                            catalogSnapshot.toolCatalog(),
+                            resolvedProfile.effectiveApprovalPolicy());
         } catch (RuntimeException error) {
             LOGGER.debug(
                     "Failed to resolve tool catalog during durable abort for run {}: {}",
@@ -5361,7 +5520,8 @@ public final class AgentSession implements AutoCloseable {
      * {@link ToolIntent#canSafeReplay} contract; missing catalogs, missing tools, or drifted
      * fingerprints fail closed as ambiguous.
      */
-    private boolean isAmbiguousSideEffectIntent(ToolIntent intent, ToolCatalog toolCatalog) {
+    private boolean isAmbiguousSideEffectIntent(
+            ToolIntent intent, ToolCatalog toolCatalog, ApprovalPolicy approvalPolicy) {
         if (intent.state() == ToolIntentState.OUTCOME_UNKNOWN) {
             return true;
         }
@@ -5377,18 +5537,24 @@ public final class AgentSession implements AutoCloseable {
         if (tool == null) {
             return true;
         }
-        String fingerprint = ToolBatchPreflight.computeToolFingerprint(tool, deps.approvalPolicy());
+        if (approvalPolicy == null) {
+            return true;
+        }
+        String fingerprint = ToolBatchPreflight.computeToolFingerprint(tool, approvalPolicy);
         return !intent.canSafeReplay(tool.flags().replayPolicy(), fingerprint, true);
     }
 
     /** Returns the first tool intent that is {@code OUTCOME_UNKNOWN} or not replay-safe. */
     private ToolIntent findAmbiguousSideEffectIntent(
-            RunKey runKey, RunCheckpoint checkpoint, ToolCatalog toolCatalog) {
+            RunKey runKey,
+            RunCheckpoint checkpoint,
+            ToolCatalog toolCatalog,
+            ApprovalPolicy approvalPolicy) {
         if (checkpoint == null || checkpoint.batchId() == null) {
             return null;
         }
         for (ToolIntent intent : deps.runStore().findIntents(runKey, checkpoint.batchId())) {
-            if (isAmbiguousSideEffectIntent(intent, toolCatalog)) {
+            if (isAmbiguousSideEffectIntent(intent, toolCatalog, approvalPolicy)) {
                 return intent;
             }
         }
@@ -5406,7 +5572,8 @@ public final class AgentSession implements AutoCloseable {
             RunCheckpoint existingCp,
             String tipEntryId,
             ExecutionFence effectiveFence,
-            ToolCatalog toolCatalog) {
+            ToolCatalog toolCatalog,
+            ApprovalPolicy approvalPolicy) {
         StoredRun current = stored;
         String batchId = existingCp != null ? existingCp.batchId() : null;
         List<ToolIntent> unknownIntents = new ArrayList<>();
@@ -5419,7 +5586,7 @@ public final class AgentSession implements AutoCloseable {
                     continue;
                 }
                 if (intent.state() == ToolIntentState.RUNNING
-                        && isAmbiguousSideEffectIntent(intent, toolCatalog)) {
+                        && isAmbiguousSideEffectIntent(intent, toolCatalog, approvalPolicy)) {
                     CommitResult intentCommit = deps.runStore().commit(
                             new RunCommit.CommitToolIntentResult(
                                     current.key(),
@@ -6132,13 +6299,105 @@ public final class AgentSession implements AutoCloseable {
         }
     }
 
-    /** Resolves the requested registered profile, falling back to the default profile when null. */
+    /** Resolves the requested profile in this session scope, using only the configured default id. */
     private RunProfile resolveProfile(String profileId) {
-        if (profileId == null) {
-            return deps.defaultProfile();
+        String effectiveId = profileId == null || profileId.isBlank()
+                ? deps.defaultProfileId()
+                : profileId;
+        return deps.profileResolver().resolve(key, effectiveId)
+                .orElseThrow(() -> JaException.invalidArgument(
+                        "Unknown run profile: " + effectiveId));
+    }
+
+    /** Resolves the exact pinned definition and verifies its declared fingerprint version. */
+    private RunProfile resolvePinnedProfile(RunProfileSnapshot snapshot) {
+        RunProfile pinned = deps.profileResolver().resolveForRecovery(
+                        key,
+                        snapshot.profileId(),
+                        snapshot.version(),
+                        snapshot.fingerprint())
+                .orElseThrow(() -> JaException.executionRejected(
+                        "Pinned run profile '" + snapshot.profileId() + "' version '"
+                                + snapshot.version() + "' is missing or revoked"));
+        if (!RunFingerprints.matches(pinned, snapshot)) {
+            throw JaException.executionRejected(
+                    "Pinned run profile '" + snapshot.profileId()
+                            + "' fingerprint does not match the frozen snapshot");
         }
-        return deps.profileResolver().apply(profileId)
-                .orElseThrow(() -> JaException.invalidArgument("Unknown run profile: " + profileId));
+        return pinned;
+    }
+
+    /** Resolves current active authorization without falling back to another profile. */
+    private RunProfile resolveActiveProfile(String profileId) {
+        return deps.profileResolver().resolve(key, profileId)
+                .orElseThrow(() -> JaException.executionRejected(
+                        "Active run profile '" + profileId + "' is missing or revoked"));
+    }
+
+    /** Builds the recovered policy view from the pinned definition and current active constraints. */
+    private ResolvedRunProfile resolvedProfileFor(RunProfileSnapshot snapshot) {
+        RunProfile pinned = resolvePinnedProfile(snapshot);
+        RunProfile active = resolveActiveProfile(snapshot.profileId());
+        return ResolvedRunProfile.from(
+                pinned,
+                snapshot,
+                deps.approvalPolicy(),
+                deps.contextPolicy(),
+                deps.maxTurns(),
+                deps.profileCeiling(),
+                active);
+    }
+
+    /** Returns the active run's frozen policy view, or resolves the scoped default when idle. */
+    private ResolvedRunProfile activeOrDefaultResolvedProfile() {
+        DefaultAgentRun<?> run;
+        synchronized (stateLock) {
+            run = activeRun;
+        }
+        if (run != null) {
+            return resolvedProfileForRun(run);
+        }
+        RunProfile profile = resolveProfile(null);
+        RunProfileSnapshot snapshot = freezeEffectiveProfile(profile, RunOptions.empty(), null);
+        return ResolvedRunProfile.from(
+                profile,
+                snapshot,
+                deps.approvalPolicy(),
+                deps.contextPolicy(),
+                deps.maxTurns(),
+                deps.profileCeiling(),
+                profile);
+    }
+
+    /** Returns a live run's bound policy, restoring it from durable state only when necessary. */
+    private ResolvedRunProfile resolvedProfileForRun(DefaultAgentRun<?> run) {
+        ResolvedRunProfile resolved = run.resolvedProfile();
+        if (resolved != null) {
+            return resolved;
+        }
+        StoredRun stored = deps.runStore().findRun(run.runKey())
+                .orElseThrow(() -> JaException.executionRejected(
+                        "Active run '" + run.runId() + "' has no durable profile"));
+        resolved = resolvedProfileFor(stored.profile());
+        run.resolvedProfile(resolved);
+        return resolved;
+    }
+
+    /** Returns the model used to validate attachments for the current session operation. */
+    private ModelRef sessionOperationModel() {
+        return activeOrDefaultResolvedProfile().snapshot().defaultModel();
+    }
+
+    /** Returns the target run's frozen model, falling back to the idle scoped default only if absent. */
+    private ModelRef sessionOperationModel(String runId) {
+        DefaultAgentRun<?> run;
+        synchronized (stateLock) {
+            run = liveOrSuspendedLocked(runId);
+            if (run == null) {
+                run = reconcilableRunsById.get(runId);
+            }
+        }
+        return run == null ? sessionOperationModel() : resolvedProfileForRun(run).snapshot().defaultModel();
     }
 
     /** Resolves a stored structured-output contract only when registered with an exact fingerprint. */
@@ -6153,37 +6412,67 @@ public final class AgentSession implements AutoCloseable {
     }
 
     /**
-     * Merges per-run narrowing options onto the registered profile without ever permitting model
-     * or tool escalation beyond the profile ceiling.
+     * Freezes caller narrowing against both the profile and runtime ceiling.
+     *
+     * <p>Explicit allowlists may not escalate beyond either layer. An empty non-null tool
+     * allowlist retains the legacy no-op behavior; explicit {@link AccessScope#none()} never does.
+     * Budget and turn caps are narrowed rather than replaced so a caller cannot remove a cap.
      */
     private RunProfileSnapshot freezeEffectiveProfile(
             RunProfile profile, RunOptions options, OutputContract<?> output) {
         RunOptions effectiveOptions = options == null ? RunOptions.empty() : options;
+        ProfileCeiling ceiling = deps.profileCeiling();
         ModelRef defaultModel = profile.defaultModel();
         List<ModelRef> candidateModels = profile.candidateModels();
+        for (ModelRef candidate : candidateModels) {
+            if (!ceiling.permitsModel(candidate)) {
+                throw JaException.executionRejected(
+                        "Profile model '" + candidate.model() + "' is outside the runtime ceiling");
+            }
+        }
         if (effectiveOptions.model() != null) {
             if (!profile.isModelAllowed(effectiveOptions.model())) {
                 throw JaException.executionRejected(
                         "Requested model is outside profile '" + profile.id() + "' candidateModels");
             }
+            if (!ceiling.permitsModel(effectiveOptions.model())) {
+                throw JaException.executionRejected(
+                        "Requested model is outside the runtime profile ceiling");
+            }
             defaultModel = effectiveOptions.model();
             candidateModels = List.of(defaultModel);
         }
-        Set<String> allowedTools = profile.allowedTools();
-        if (effectiveOptions.toolAllowlist() != null && !effectiveOptions.toolAllowlist().isEmpty()) {
-            if (!profile.allowedTools().isEmpty()) {
-                for (String tool : effectiveOptions.toolAllowlist()) {
-                    if (!profile.allowedTools().contains(tool)) {
-                        throw JaException.executionRejected(
-                                "Requested tool '" + tool + "' is outside profile '"
-                                        + profile.id() + "' allowedTools");
-                    }
+
+        if (profile.toolScope().mode() == AccessScope.Mode.ONLY
+                && !profile.toolScope().isSubsetOf(ceiling.toolScope())) {
+            throw JaException.executionRejected(
+                    "Profile tool scope exceeds the runtime ceiling");
+        }
+        AccessScope effectiveToolScope = profile.toolScope().intersect(ceiling.toolScope());
+        if (effectiveOptions.toolAllowlist() != null
+                && !effectiveOptions.toolAllowlist().isEmpty()) {
+            for (String tool : effectiveOptions.toolAllowlist()) {
+                if (!effectiveToolScope.permits(tool)) {
+                    throw JaException.executionRejected(
+                            "Requested tool '" + tool + "' is outside profile '"
+                                    + profile.id() + "' effective tool scope");
                 }
             }
-            allowedTools = effectiveOptions.toolAllowlist();
+            effectiveToolScope = effectiveToolScope.intersect(
+                    AccessScope.only(effectiveOptions.toolAllowlist()));
         }
+        if (profile.mcpServerScope().mode() == AccessScope.Mode.ONLY
+                && !profile.mcpServerScope().isSubsetOf(ceiling.mcpServerScope())) {
+            throw JaException.executionRejected(
+                    "Profile MCP server scope exceeds the runtime ceiling");
+        }
+        AccessScope effectiveMcpScope =
+                profile.mcpServerScope().intersect(ceiling.mcpServerScope());
+
         String outputContractId = output != null ? output.id() : null;
-        RunBudget budget = RunBudget.narrow(profile.defaultBudget(), effectiveOptions.budget());
+        RunBudget budget = RunBudget.narrow(
+                ceiling.budget(),
+                RunBudget.narrow(profile.defaultBudget(), effectiveOptions.budget()));
         PromptCachePolicy cachePolicy = effectiveOptions.cachePolicy() != null
                 ? effectiveOptions.cachePolicy()
                 : profile.cachePolicy();
@@ -6196,16 +6485,19 @@ public final class AgentSession implements AutoCloseable {
         Double effectiveTemperature = effectiveOptions.temperature() != null
                 ? effectiveOptions.temperature()
                 : deps.temperature();
+        ApprovalConstraints frozenApprovalConstraints = ApprovalConstraints.merge(
+                ceiling.approvalConstraints(), profile.approvalConstraints());
+        Integer frozenMaxTurns = minNullable(ceiling.maxTurns(), profile.maxTurns());
         String fingerprint = RunFingerprints.profile(profile);
         return new RunProfileSnapshot(
                 profile.id(),
-                PROFILE_VERSION,
+                profile.version(),
                 fingerprint,
                 key,
                 defaultModel,
                 candidateModels,
-                allowedTools,
-                profile.mcpServerIds(),
+                scopeProjection(effectiveToolScope),
+                scopeProjection(effectiveMcpScope),
                 budget,
                 profile.toolExecutionPolicy(),
                 profile.loopGuardPolicy(),
@@ -6214,7 +6506,29 @@ public final class AgentSession implements AutoCloseable {
                 profile.subRunPolicy(),
                 outputContractId,
                 effectiveMaxTokens,
-                effectiveTemperature);
+                effectiveTemperature,
+                effectiveToolScope,
+                effectiveMcpScope,
+                profile.contextPolicy(),
+                frozenApprovalConstraints,
+                frozenMaxTurns,
+                "v3");
+    }
+
+    /** Projects an explicit scope into the legacy collection without changing its meaning. */
+    private static Set<String> scopeProjection(AccessScope scope) {
+        return scope.mode() == AccessScope.Mode.ONLY ? scope.allowedIds() : Set.of();
+    }
+
+    /** Returns the smallest non-null integer cap, or null when every layer is uncapped. */
+    private static Integer minNullable(Integer first, Integer second) {
+        if (first == null) {
+            return second;
+        }
+        if (second == null) {
+            return first;
+        }
+        return Math.min(first, second);
     }
 
     /**

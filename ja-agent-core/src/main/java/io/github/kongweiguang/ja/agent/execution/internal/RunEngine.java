@@ -49,7 +49,12 @@ import io.github.kongweiguang.ja.agent.output.OutputStrategyMode;
 import io.github.kongweiguang.ja.agent.output.OutputViolation;
 import io.github.kongweiguang.ja.agent.output.StructuredOutputStrategy;
 import io.github.kongweiguang.ja.agent.profile.PlannedRequest;
+import io.github.kongweiguang.ja.agent.profile.ProfileCeiling;
+import io.github.kongweiguang.ja.agent.profile.RunFingerprints;
+import io.github.kongweiguang.ja.agent.profile.RunProfile;
+import io.github.kongweiguang.ja.agent.profile.RunProfileResolver;
 import io.github.kongweiguang.ja.agent.profile.RunProfileSnapshot;
+import io.github.kongweiguang.ja.agent.profile.ResolvedRunProfile;
 import io.github.kongweiguang.ja.agent.run.AgentResult;
 import io.github.kongweiguang.ja.agent.run.ExecutionFence;
 import io.github.kongweiguang.ja.agent.run.RunKey;
@@ -77,6 +82,7 @@ import io.github.kongweiguang.ja.agent.store.SuspensionStore;
 import io.github.kongweiguang.ja.agent.subrun.SubRunToolSupport;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalAnswer;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalPolicy;
+import io.github.kongweiguang.ja.agent.suspension.ApprovalRequest;
 import io.github.kongweiguang.ja.agent.suspension.ChildWaitResult;
 import io.github.kongweiguang.ja.agent.suspension.InputSubmission;
 import io.github.kongweiguang.ja.agent.suspension.ItemState;
@@ -140,6 +146,7 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -255,7 +262,10 @@ public final class RunEngine {
             int maxTurns,
             QueueDrainMode steeringMode,
             QueueDrainMode followUpMode,
-            PendingQueuePolicy pendingQueuePolicy) {
+            PendingQueuePolicy pendingQueuePolicy,
+            RunProfileResolver profileResolver,
+            ProfileCeiling profileCeiling,
+            Supplier<ToolCatalog> toolCatalogSupplier) {
         /** Backward-compatible constructor defaulting queue bounds to {@link PendingQueuePolicy#defaults()}. */
         public Dependencies(
                 SessionStore sessionStore,
@@ -306,6 +316,60 @@ public final class RunEngine {
                     PendingQueuePolicy.defaults());
         }
 
+        /** Retains the original dependency signature with no live profile resolver. */
+        public Dependencies(
+                SessionStore sessionStore,
+                RunExecutionStore runExecutionStore,
+                SuspensionStore suspensionStore,
+                ProviderRegistry providerRegistry,
+                ModelRouter modelRouter,
+                RequestPlanner requestPlanner,
+                ContextManager contextManager,
+                CompactionStrategy compactionStrategy,
+                ContextPolicy contextPolicy,
+                ToolBatchPreflight toolBatchPreflight,
+                ToolBatchExecutor toolBatchExecutor,
+                StructuredOutputCoordinator structuredOutputCoordinator,
+                List<AgentMiddleware> middlewares,
+                ApprovalPolicy approvalPolicy,
+                CostEstimator costEstimator,
+                ExecutionAdmissionController admissionController,
+                ExecutionTraceBridge traceBridge,
+                Clock clock,
+                Duration leaseDuration,
+                int maxTurns,
+                QueueDrainMode steeringMode,
+                QueueDrainMode followUpMode,
+                PendingQueuePolicy pendingQueuePolicy) {
+            this(
+                    sessionStore,
+                    runExecutionStore,
+                    suspensionStore,
+                    providerRegistry,
+                    modelRouter,
+                    requestPlanner,
+                    contextManager,
+                    compactionStrategy,
+                    contextPolicy,
+                    toolBatchPreflight,
+                    toolBatchExecutor,
+                    structuredOutputCoordinator,
+                    middlewares,
+                    approvalPolicy,
+                    costEstimator,
+                    admissionController,
+                    traceBridge,
+                    clock,
+                    leaseDuration,
+                    maxTurns,
+                    steeringMode,
+                    followUpMode,
+                    pendingQueuePolicy,
+                    null,
+                    ProfileCeiling.unrestricted(),
+                    null);
+        }
+
         /** Validates required collaborators, fills safe defaults, and freezes middleware order. */
         public Dependencies {
             Objects.requireNonNull(sessionStore, "sessionStore");
@@ -338,6 +402,9 @@ public final class RunEngine {
             pendingQueuePolicy = pendingQueuePolicy == null
                     ? PendingQueuePolicy.defaults()
                     : pendingQueuePolicy;
+            profileCeiling = profileCeiling == null
+                    ? ProfileCeiling.unrestricted()
+                    : profileCeiling;
         }
     }
 
@@ -470,6 +537,14 @@ public final class RunEngine {
 
         /** Returns the active structured-output contract, or {@code null} when unconstrained. */
         OutputContract<?> outputContract();
+
+        /**
+         * Returns the pinned definition and effective per-run policies when supplied by a session.
+         * Direct legacy engine handles may return {@code null} and use dependency defaults.
+         */
+        default ResolvedRunProfile resolvedProfile() {
+            return null;
+        }
 
         /** Returns the current immutable tool catalog snapshot visible to this run. */
         ToolCatalog currentToolCatalog();
@@ -690,6 +765,15 @@ public final class RunEngine {
                     execSegment.requestLeaseReacquireAfterExit();
                 }
             }
+        } catch (TransientProfileResolutionException transientFailure) {
+            if (ownedResource instanceof ExecutionSegment execSegment) {
+                execSegment.requestLeaseReacquireAfterExit();
+            }
+            LOGGER.info(
+                    "Pausing run {} after transient profile resolver failure: {}",
+                    runKey.runId(),
+                    safeError(transientFailure.error().getMessage()));
+            return;
         } catch (SessionConflictException conflict) {
             if (ownedResource instanceof ExecutionSegment execSegment) {
                 execSegment.requestLeaseReacquireAfterExit();
@@ -805,6 +889,163 @@ public final class RunEngine {
         }
     }
 
+    /** Marks a retryable registry outage without confusing it with permanent revocation. */
+    private static final class TransientProfileResolutionException extends RuntimeException {
+        private final JaException error;
+
+        private TransientProfileResolutionException(JaException error) {
+            super(error.getMessage(), error);
+            this.error = error;
+        }
+
+        private JaException error() {
+            return error;
+        }
+    }
+
+    /** Returns a retryable resolver failure as a pause signal, preserving other failures. */
+    private static RuntimeException profileResolutionError(JaException error) {
+        return error.isRetryable() ? new TransientProfileResolutionException(error) : error;
+    }
+
+    /** Resolves the exact pinned definition and current active constraints for a new segment. */
+    private ResolvedRunProfile resolveInitialProfile(
+            RunHandle handle, RunProfileSnapshot snapshot) {
+        ResolvedRunProfile bound = handle.resolvedProfile();
+        RunProfile definition = bound != null && Objects.equals(bound.snapshot(), snapshot)
+                ? bound.definition()
+                : null;
+        if (deps.profileResolver() != null) {
+            Optional<RunProfile> pinned;
+            try {
+                pinned = deps.profileResolver().resolveForRecovery(
+                        handle.runKey().sessionKey(),
+                        snapshot.profileId(),
+                        snapshot.version(),
+                        snapshot.fingerprint());
+            } catch (JaException error) {
+                throw profileResolutionError(error);
+            }
+            if (pinned.isEmpty()) {
+                throw JaException.executionRejected(
+                        "Pinned run profile '" + snapshot.profileId() + "' version '"
+                                + snapshot.version() + "' is missing or revoked");
+            }
+            definition = pinned.get();
+            if (!RunFingerprints.matches(definition, snapshot)) {
+                throw JaException.executionRejected(
+                        "Pinned run profile fingerprint does not match the frozen snapshot");
+            }
+            RunProfile active = resolveActiveProfile(handle.runKey(), snapshot);
+            return ResolvedRunProfile.from(
+                    definition,
+                    snapshot,
+                    deps.approvalPolicy(),
+                    deps.contextPolicy(),
+                    deps.maxTurns(),
+                    deps.profileCeiling(),
+                    active);
+        }
+        if (definition != null) {
+            return ResolvedRunProfile.from(
+                    definition,
+                    snapshot,
+                    deps.approvalPolicy(),
+                    deps.contextPolicy(),
+                    deps.maxTurns(),
+                    deps.profileCeiling());
+        }
+        return ResolvedRunProfile.fromSnapshot(
+                snapshot,
+                deps.approvalPolicy(),
+                deps.contextPolicy(),
+                deps.maxTurns(),
+                deps.profileCeiling());
+    }
+
+    /** Resolves current active authorization, failing closed on absence or permanent errors. */
+    private RunProfile resolveActiveProfile(RunKey runKey, RunProfileSnapshot snapshot) {
+        Optional<RunProfile> active;
+        try {
+            active = deps.profileResolver().resolve(runKey.sessionKey(), snapshot.profileId());
+        } catch (JaException error) {
+            throw profileResolutionError(error);
+        }
+        return active.orElseThrow(() -> JaException.executionRejected(
+                "Active run profile '" + snapshot.profileId() + "' is missing or revoked"));
+    }
+
+    /** Recomputes effective approval policy from the base layers after an active-profile change. */
+    private RunProfile refreshActiveAuthorization(SegmentState segment) {
+        RunProfile active = resolveActiveProfile(segment.runKey, segment.checkpoint.profile());
+        segment.resolvedProfile = ResolvedRunProfile.from(
+                segment.resolvedProfile.definition(),
+                segment.checkpoint.profile(),
+                deps.approvalPolicy(),
+                deps.contextPolicy(),
+                deps.maxTurns(),
+                deps.profileCeiling(),
+                active);
+        return active;
+    }
+
+    /** Checks a candidate against the frozen snapshot, current ceiling, and active profile. */
+    private void verifyModelAuthorization(SegmentState segment, ModelRef candidate) {
+        if (!segment.checkpoint.profile().isModelAllowed(candidate)
+                || !deps.profileCeiling().permitsModel(candidate)) {
+            throw JaException.executionRejected(
+                    "Model '" + candidate.model() + "' is no longer authorized for this run");
+        }
+        if (deps.profileResolver() != null) {
+            RunProfile active = refreshActiveAuthorization(segment);
+            if (!active.isModelAllowed(candidate)) {
+                throw JaException.executionRejected(
+                        "Model '" + candidate.model() + "' was revoked by the active profile");
+            }
+        }
+    }
+
+    /** Checks tool name and authoritative origin against frozen, ceiling, and active scopes. */
+    private void verifyToolAuthorization(SegmentState segment, AgentTool tool) {
+        String toolName = tool.definition().name();
+        if (!segment.checkpoint.profile().permits(tool)
+                || !deps.profileCeiling().permits(toolName, tool.origin())) {
+            throw JaException.executionRejected(
+                    "Tool '" + toolName + "' or its origin is no longer authorized for this run");
+        }
+        if (deps.profileResolver() != null) {
+            RunProfile active = refreshActiveAuthorization(segment);
+            if (!active.permits(tool)) {
+                throw JaException.executionRejected(
+                        "Tool '" + toolName + "' or its origin was revoked by the active profile");
+            }
+        }
+    }
+
+    /** Verifies every still-executable intent against the frozen, ceiling, and active scopes. */
+    private void verifyIntentAuthorizations(
+            SegmentState segment, List<ToolIntent> intents, ToolCatalog toolCatalog) {
+        for (ToolIntent intent : intents) {
+            if (intent.state().isTerminal() || intent.state() == ToolIntentState.OUTCOME_UNKNOWN) {
+                continue;
+            }
+            AgentTool tool = toolCatalog.find(intent.toolName()).orElse(null);
+            if (tool != null) {
+                verifyToolAuthorization(segment, tool);
+            }
+        }
+    }
+
+    /** Re-clamps the frozen turn cap against current runtime and ceiling limits. */
+    private int effectiveMaxTurns(SegmentState segment) {
+        int effective = Math.min(
+                segment.resolvedProfile.effectiveMaxTurns(), deps.maxTurns());
+        if (deps.profileCeiling().maxTurns() != null) {
+            effective = Math.min(effective, deps.profileCeiling().maxTurns());
+        }
+        return effective;
+    }
+
     /** Loads authoritative run, checkpoint, and session state and announces segment start or resume. */
     private SegmentState loadSegmentState(
             RunHandle handle,
@@ -859,6 +1100,7 @@ public final class RunEngine {
         RunAccounting initialAccounting = mergeCarriedAccounting(
                 checkpoint.accounting(),
                 executionSegment == null ? null : executionSegment.seededInitialAccounting());
+        ResolvedRunProfile resolvedProfile = resolveInitialProfile(handle, checkpoint.profile());
         SegmentState segment = new SegmentState(
                 handle,
                 runKey,
@@ -876,6 +1118,7 @@ public final class RunEngine {
                 new LoopGuardEngine(checkpoint.profile().loopGuardPolicy()),
                 segmentStartNanos,
                 initialAccounting.activeDuration(),
+                resolvedProfile,
                 executionSegment);
 
         boolean resuming = lease.currentFence().generation() > 1L
@@ -950,6 +1193,16 @@ public final class RunEngine {
                             "Unsupported ExecutionPhase: " + phase, null);
                 }
             }
+        } catch (TransientProfileResolutionException transientFailure) {
+            segment.finished = true;
+            if (segment.executionSegment != null) {
+                segment.executionSegment.requestLeaseReacquireAfterExit();
+            }
+            LOGGER.info(
+                    "Pausing run {} after transient profile resolver failure: {}",
+                    segment.runKey.runId(),
+                    safeError(transientFailure.error().getMessage()));
+            return;
         } catch (SessionConflictException conflict) {
             if (segment.executionSegment != null) {
                 segment.executionSegment.requestLeaseReacquireAfterExit();
@@ -1015,11 +1268,16 @@ public final class RunEngine {
             transitionToFinalizeCancelled(segment);
             return;
         }
+        if (deps.profileResolver() != null) {
+            // A retryable registry failure escapes as a pause signal; permanent revocation fails closed.
+            refreshActiveAuthorization(segment);
+        }
         segment.budgetTracker.checkDeadline(segment.currentActiveDuration());
         int turnIndex = segment.checkpoint.turnIndex();
-        if (turnIndex >= deps.maxTurns()) {
+        int turnLimit = effectiveMaxTurns(segment);
+        if (turnIndex >= turnLimit) {
             throw JaException.budgetExceeded(
-                    "Run exceeded maximum turn limit: " + deps.maxTurns());
+                    "Run exceeded maximum turn limit: " + turnLimit);
         }
 
         preparePendingTurnMessages(segment);
@@ -1031,6 +1289,8 @@ public final class RunEngine {
         ModelRef planningModel = segment.checkpoint.turn().model() != null
                 ? segment.checkpoint.turn().model()
                 : profile.defaultModel();
+        // RequestPlanner resolves provider capabilities, so authorization must precede that lookup.
+        verifyModelAuthorization(segment, planningModel);
         TurnContext turnContext = new TurnContext(
                 segment.runKey.sessionKey(),
                 segment.runKey,
@@ -1050,7 +1310,7 @@ public final class RunEngine {
         }
 
         PlannedRequest planned = planTurnRequest(segment, turnContext, planningView, turnCatalog);
-        if (deps.contextPolicy().autoEnabled()
+        if (segment.resolvedProfile.effectiveContextPolicy().autoEnabled()
                 && !segment.thresholdCompactionAttempted
                 && planned.estimatedUsage().exceedsTrigger()) {
             segment.thresholdCompactionAttempted = true;
@@ -1139,7 +1399,7 @@ public final class RunEngine {
         segment.budgetTracker.checkDeadline(segment.currentActiveDuration());
         PlannedRequest planned = ensurePlannedRequest(segment);
         RunProfileSnapshot profile = segment.checkpoint.profile();
-        List<ModelRef> candidates = selectAuthorizedCandidates(planned.request().model(), profile);
+        List<ModelRef> candidates = selectAuthorizedCandidates(segment, planned.request().model());
         OutputContract<?> contract = segment.handle.outputContract();
 
         String previousAttemptId = null;
@@ -1166,6 +1426,8 @@ public final class RunEngine {
                             attemptId,
                             lastError == null ? "Retrying model call" : safeError(lastError.getMessage())));
                 }
+                // Re-check live authorization before resolving or invoking each routed provider.
+                verifyModelAuthorization(segment, candidate);
                 ModelProvider provider = deps.providerRegistry().resolve(candidate);
                 ModelCapabilities candidateCaps =
                         provider.capabilities(candidate).intersect(candidate.capabilities());
@@ -1218,6 +1480,8 @@ public final class RunEngine {
                                 segment, attemptCancel, deadlineExceeded);
                         AutoCloseable ttftTimer = scheduleTtftTimer(
                                 attemptCancel, firstOutputSeen, ttftExceeded)) {
+                    // Close the race between candidate selection and the actual provider call.
+                    verifyModelAuthorization(segment, candidate);
                     assistant = executeModelStream(
                             segment,
                             provider,
@@ -1233,6 +1497,11 @@ public final class RunEngine {
                         segment.budgetTracker.release(reservation);
                         segment.finished = true;
                         throw conflict;
+                    }
+                    if (rawError instanceof TransientProfileResolutionException transientFailure) {
+                        // Authorization refresh is a pause boundary, not a provider failure.
+                        segment.budgetTracker.release(reservation);
+                        throw transientFailure;
                     }
                     Duration duration = elapsedSince(callStartNanos);
                     JaException error;
@@ -1347,6 +1616,19 @@ public final class RunEngine {
             return;
         }
         TurnCatalogSnapshot turnCatalog = ensureTurnCatalog(segment);
+        if (deps.profileResolver() != null) {
+            refreshActiveAuthorization(segment);
+        }
+        // Preflight is side-effect free, but revoked tools must never reach approval creation.
+        for (ToolCall call : assistant.toolCalls()) {
+            AgentTool tool = turnCatalog.toolCatalog().find(call.name()).orElse(null);
+            if (tool == null && AskUserTool.TOOL_NAME.equals(call.name())) {
+                tool = AskUserTool.instance();
+            }
+            if (tool != null) {
+                verifyToolAuthorization(segment, tool);
+            }
+        }
         String batchId = "batch-" + UUID.randomUUID();
         PreparedToolBatch prepared = deps.toolBatchPreflight().prepare(
                 segment.runKey,
@@ -1355,7 +1637,8 @@ public final class RunEngine {
                 assistant,
                 batchId,
                 segment.checkpoint.turn().executableTools(),
-                segment.cancelToken);
+                segment.cancelToken,
+                segment.resolvedProfile.effectiveApprovalPolicy());
         if (segment.lease.isFenceLost()) {
             return;
         }
@@ -1483,6 +1766,13 @@ public final class RunEngine {
                 return;
             }
             if (suspension.state() == SuspensionState.READY) {
+                // Direct input/child-wait answers also persist outcomes. Authorize before applying
+                // them so a revocation cannot be bypassed through a non-dispatch resolution path.
+                if (deps.profileResolver() != null) {
+                    refreshActiveAuthorization(segment);
+                }
+                verifyIntentAuthorizations(
+                        segment, batchIntents, ensureTurnCatalog(segment).toolCatalog());
                 consumedSuspensionBatchId = suspension.batchId();
                 batchIntents = applySuspensionAnswers(segment, batchIntents, suspension);
             }
@@ -1497,9 +1787,19 @@ public final class RunEngine {
             return;
         }
 
+        if (deps.profileResolver() != null) {
+            refreshActiveAuthorization(segment);
+        }
         ToolCatalog toolCatalog = ensureTurnCatalog(segment).toolCatalog();
+        // Authorize every still-executable intent again after resume and before any dispatch.
+        verifyIntentAuthorizations(segment, batchIntents, toolCatalog);
+        ApprovalPolicy effectiveApprovalPolicy = segment.resolvedProfile.effectiveApprovalPolicy();
         batchIntents = enforceApprovalDefenseInDepth(
-                segment, batchIntents, toolCatalog, suspensionOpt.orElse(null));
+                segment,
+                batchIntents,
+                toolCatalog,
+                suspensionOpt.orElse(null),
+                effectiveApprovalPolicy);
 
         Set<Integer> confirmedDispatchedCalls = ConcurrentHashMap.newKeySet();
         Map<Integer, ToolIntent> intentByCallIndex = new LinkedHashMap<>();
@@ -1511,7 +1811,12 @@ public final class RunEngine {
         boolean authorized = !segment.isCancelled() && !segment.lease.isFenceLost();
         ToolExecutionPolicy execPolicy = segment.checkpoint.profile().toolExecutionPolicy();
         Map<Integer, Integer> executableAttempts =
-                collectExecutableAttempts(batchIntents, toolCatalog, execPolicy, authorized);
+                collectExecutableAttempts(
+                        batchIntents,
+                        toolCatalog,
+                        execPolicy,
+                        authorized,
+                        effectiveApprovalPolicy);
         BudgetReservation toolReservation = null;
         if (!executableAttempts.isEmpty()) {
             try {
@@ -1547,7 +1852,8 @@ public final class RunEngine {
                                     null);
                         }
                         return segment.budgetTracker.remainingBudgetDuration(segment.currentActiveDuration());
-                    });
+                    },
+                    effectiveApprovalPolicy);
         } catch (ToolBatchExecutor.IntentFenceLostException fenceLost) {
             segment.budgetTracker.release(toolReservation);
             LOGGER.info("Aborting tool batch execution after losing fence for run {}", segment.runKey);
@@ -2131,8 +2437,27 @@ public final class RunEngine {
                 effectiveMaxTokens,
                 schemaTokens,
                 segment.cancelToken);
-        return deps.requestPlanner().prepare(
+        PlannedRequest planned = deps.requestPlanner().prepare(
                 input, contextManager(segment), turnCatalog.contextContributors());
+        // TurnPlanner and ModelRouter are untrusted narrowing hooks. Re-check their actual
+        // output before the planned request can reach a provider stream or tool preflight.
+        try {
+            verifyModelAuthorization(segment, planned.request().model());
+            for (var definition : planned.request().tools()) {
+                AgentTool tool = turnCatalog.toolCatalog().find(definition.name()).orElse(null);
+                if (tool != null) {
+                    verifyToolAuthorization(segment, tool);
+                }
+            }
+            return planned;
+        } catch (RuntimeException error) {
+            // Planner reservations are owned by this segment; do not leak them when live
+            // authorization rejects the planned route or a transient resolver pauses the run.
+            if (planned.budgetReservation() != null) {
+                segment.budgetTracker.release(planned.budgetReservation());
+            }
+            throw error;
+        }
     }
 
     /** Rebuilds the {@link PlannedRequest} when a segment recovers directly into {@code CALL_MODEL}. */
@@ -2148,6 +2473,10 @@ public final class RunEngine {
         ModelRef model = segment.checkpoint.turn().model() != null
                 ? segment.checkpoint.turn().model()
                 : profile.defaultModel();
+        if (deps.profileResolver() != null) {
+            refreshActiveAuthorization(segment);
+        }
+        verifyModelAuthorization(segment, model);
         TurnContext turnContext = new TurnContext(
                 segment.runKey.sessionKey(),
                 segment.runKey,
@@ -2215,7 +2544,7 @@ public final class RunEngine {
                         segment, compactionCancel, deadlineExceeded)) {
             outcome = deps.compactionStrategy().compact(
                     tree,
-                    deps.contextPolicy(),
+                    segment.resolvedProfile.effectiveContextPolicy(),
                     request,
                     fixedTokens,
                     usage.effectiveInputTokens(),
@@ -2336,11 +2665,12 @@ public final class RunEngine {
     /** Attempts bounded reactive compaction when the provider rejects a prompt as overflowing. */
     private boolean tryReactiveOverflowCompaction(
             SegmentState segment, PlannedRequest planned, String attemptId) {
-        if (!deps.contextPolicy().overflowRecoveryEnabled()) {
+        if (!segment.resolvedProfile.effectiveContextPolicy().overflowRecoveryEnabled()) {
             return false;
         }
         int attempts = segment.checkpoint.turn().overflowRecoveryAttempts();
-        if (attempts >= deps.contextPolicy().maxOverflowRecoveryAttempts()) {
+        if (attempts >= segment.resolvedProfile.effectiveContextPolicy()
+                .maxOverflowRecoveryAttempts()) {
             return false;
         }
         segment.handle.emit(new AgentEvent.DraftReset(
@@ -2385,15 +2715,23 @@ public final class RunEngine {
     }
 
     /** Selects deduplicated candidate models constrained to the frozen run profile ceiling. */
-    private List<ModelRef> selectAuthorizedCandidates(ModelRef primary, RunProfileSnapshot profile) {
+    private List<ModelRef> selectAuthorizedCandidates(SegmentState segment, ModelRef primary) {
+        RunProfileSnapshot profile = segment.checkpoint.profile();
         List<ModelRef> routed = deps.modelRouter().selectCandidates(primary, profile.candidateModels());
         if (routed == null || routed.isEmpty()) {
             throw JaException.executionRejected(
                     "ModelRouter returned no candidates for profile '" + profile.profileId() + "'");
         }
+        RunProfile active = deps.profileResolver() == null
+                ? null
+                : refreshActiveAuthorization(segment);
         List<ModelRef> allowed = new ArrayList<>(routed.size());
         for (ModelRef model : routed) {
-            if (profile.isModelAllowed(model)) {
+            // Filter rather than accidentally falling back to a revoked router candidate.
+            if (profile.isModelAllowed(model)
+                    && deps.profileCeiling().permitsModel(model)
+                    && (active == null || active.isModelAllowed(model))
+                    && !allowed.contains(model)) {
                 allowed.add(model);
             }
         }
@@ -2455,7 +2793,7 @@ public final class RunEngine {
         }
         long outputReserve = request.maxTokens() != null
                 ? request.maxTokens()
-                : deps.contextPolicy().budget().outputReserveTokens();
+                : segment.resolvedProfile.effectiveContextPolicy().budget().outputReserveTokens();
         return segment.budgetTracker.reserveModel(
                 request.model(),
                 planned.estimatedUsage().effectiveInputTokens(),
@@ -2796,7 +3134,8 @@ public final class RunEngine {
             SegmentState segment,
             List<ToolIntent> intents,
             ToolCatalog toolCatalog,
-            SuspensionBatch suspension) {
+            SuspensionBatch suspension,
+            ApprovalPolicy effectiveApprovalPolicy) {
         Map<String, SuspensionItem> itemsByIntentId = new LinkedHashMap<>();
         if (suspension != null) {
             for (SuspensionItem item : suspension.items()) {
@@ -2813,35 +3152,75 @@ public final class RunEngine {
                 continue;
             }
             AgentTool tool = toolCatalog.find(intent.toolName()).orElse(null);
-            if (tool == null || !deps.approvalPolicy().requiresApproval(tool)) {
+            if (tool == null) {
+                // The executor applies the established missing-tool/unknown-outcome rules.
+                checked.add(intent);
+                continue;
+            }
+            String currentFingerprint = ToolBatchPreflight.computeToolFingerprint(
+                    tool, effectiveApprovalPolicy);
+            if (!effectiveApprovalPolicy.requiresApproval(tool)) {
                 checked.add(intent);
                 continue;
             }
             SuspensionItem item = itemsByIntentId.get(intent.intentId());
+            Instant tightenedDeadline = tightenedApprovalDeadline(
+                    suspension, item, intent.toolName(), effectiveApprovalPolicy);
+            boolean expired = tightenedDeadline != null && !now.isBefore(tightenedDeadline);
+            boolean fingerprintMatches = Objects.equals(intent.toolFingerprint(), currentFingerprint);
             boolean explicitlyApproved = item != null
                     && item.state() == ItemState.ANSWERED
                     && item.answer() instanceof ApprovalAnswer approval
-                    && approval.approved();
+                    && approval.approved()
+                    && fingerprintMatches
+                    && !expired;
             if (explicitlyApproved) {
                 checked.add(intent);
                 continue;
             }
+            String reason;
+            if (expired) {
+                reason = "Approval for tool '" + intent.toolName()
+                        + "' expired under the effective policy deadline";
+            } else if (!fingerprintMatches) {
+                reason = "Approval for tool '" + intent.toolName()
+                        + "' is stale after the effective approval policy changed";
+            } else {
+                reason = "Tool '" + intent.toolName()
+                        + "' requires explicit approval before execution";
+            }
             if (intent.state() == ToolIntentState.RUNNING) {
-                String reason = "In-flight tool '" + intent.toolName()
-                        + "' requires explicit approval that is missing";
                 ToolIntent unknown = persistAndEmitOutcomeUnknown(
                         segment, intent, safeError(reason), now);
                 checked.add(unknown);
             } else {
-                String reason = safeError(
-                        "Tool '" + intent.toolName() + "' requires explicit approval before execution");
-                ToolResult rejectedResult = ToolResult.error(reason);
+                ToolResult rejectedResult = ToolResult.error(safeError(reason));
                 ToolIntent rejected = persistAndEmitToolClosed(
                         segment, intent, ToolIntentState.REJECTED, rejectedResult, now);
                 checked.add(rejected);
             }
         }
         return checked;
+    }
+
+    /**
+     * Caps an existing approval by both its original expiry and the currently effective timeout.
+     * The batch creation timestamp is intentional: resuming must never restart or extend a wait.
+     */
+    private static Instant tightenedApprovalDeadline(
+            SuspensionBatch batch,
+            SuspensionItem item,
+            String toolName,
+            ApprovalPolicy effectiveApprovalPolicy) {
+        if (batch == null || item == null || !(item.request() instanceof ApprovalRequest)) {
+            return null;
+        }
+        Instant policyDeadline = batch.createdAt().plus(
+                effectiveApprovalPolicy.timeoutFor(toolName));
+        Instant originalDeadline = item.expiresAt();
+        return originalDeadline == null || policyDeadline.isBefore(originalDeadline)
+                ? policyDeadline
+                : originalDeadline;
     }
 
     /** Translates resolved {@link SuspensionItem} payloads onto their linked {@link ToolIntent}s. */
@@ -3439,7 +3818,8 @@ public final class RunEngine {
                 continue;
             }
             if (intent.state() == ToolIntentState.RUNNING) {
-                if (!isSafeToCloseInFlightIntent(intent, toolCatalog)) {
+                if (!isSafeToCloseInFlightIntent(
+                        segment, intent, toolCatalog, segment.resolvedProfile.effectiveApprovalPolicy())) {
                     hasOutcomeUnknown = true;
                     String reason = "Operation aborted while unsafe in-flight tool '"
                             + intent.toolName() + "' was running; outcome may be unknown";
@@ -3571,7 +3951,11 @@ public final class RunEngine {
                         hasUnknownIntent = true;
                         unknownIntents.add(intent);
                     } else if (intent.state() == ToolIntentState.RUNNING
-                            && !isSafeToCloseInFlightIntent(intent, toolCatalog)) {
+                            && !isSafeToCloseInFlightIntent(
+                                    segment,
+                                    intent,
+                                    toolCatalog,
+                                    segment.resolvedProfile.effectiveApprovalPolicy())) {
                         ToolIntent unknown = persistAndEmitOutcomeUnknown(
                                 segment, intent, safeError(cause.getMessage()), now);
                         hasUnknownIntent = true;
@@ -3663,7 +4047,8 @@ public final class RunEngine {
                         return true;
                     }
                 }
-                if (!isSafeToCloseInFlightIntent(intent, toolCatalog)) {
+                if (!isSafeToCloseInFlightIntent(
+                        segment, intent, toolCatalog, segment.resolvedProfile.effectiveApprovalPolicy())) {
                     return true;
                 }
             }
@@ -3676,7 +4061,11 @@ public final class RunEngine {
      * reconciliation. Requires both the frozen intent policy and the registered live tool policy
      * to be {@link ReplayPolicy#SAFE} with an unchanged tool fingerprint.
      */
-    private boolean isSafeToCloseInFlightIntent(ToolIntent intent, ToolCatalog toolCatalog) {
+    private boolean isSafeToCloseInFlightIntent(
+            SegmentState segment,
+            ToolIntent intent,
+            ToolCatalog toolCatalog,
+            ApprovalPolicy effectiveApprovalPolicy) {
         if (intent.state() != ToolIntentState.RUNNING || intent.replayPolicy() != ReplayPolicy.SAFE) {
             return false;
         }
@@ -3684,8 +4073,15 @@ public final class RunEngine {
         if (tool == null) {
             return false;
         }
+        try {
+            // Revocation during cancellation is also a fail-closed boundary; a formerly SAFE
+            // tool must not be closed as though its side-effect outcome were still known.
+            verifyToolAuthorization(segment, tool);
+        } catch (JaException revoked) {
+            return false;
+        }
         String currentFingerprint =
-                ToolBatchPreflight.computeToolFingerprint(tool, deps.approvalPolicy());
+                ToolBatchPreflight.computeToolFingerprint(tool, effectiveApprovalPolicy);
         return Objects.equals(intent.origin(), tool.origin())
                 && intent.canSafeReplay(tool.flags().replayPolicy(), currentFingerprint, true);
     }
@@ -4045,7 +4441,8 @@ public final class RunEngine {
             List<ToolIntent> intents,
             ToolCatalog toolCatalog,
             ToolExecutionPolicy policy,
-            boolean authorized) {
+            boolean authorized,
+            ApprovalPolicy effectiveApprovalPolicy) {
         Map<Integer, Integer> executable = new LinkedHashMap<>();
         for (ToolIntent intent : intents) {
             ToolIntentState state = intent.state();
@@ -4057,7 +4454,7 @@ public final class RunEngine {
                 continue;
             }
             String currentFingerprint =
-                    ToolBatchPreflight.computeToolFingerprint(tool, deps.approvalPolicy());
+                    ToolBatchPreflight.computeToolFingerprint(tool, effectiveApprovalPolicy);
             if (!Objects.equals(intent.origin(), tool.origin())) {
                 continue;
             }
@@ -4112,7 +4509,8 @@ public final class RunEngine {
                 continue;
             }
             if (intent.state() == ToolIntentState.RUNNING) {
-                if (!isSafeToCloseInFlightIntent(intent, toolCatalog)) {
+                if (!isSafeToCloseInFlightIntent(
+                        segment, intent, toolCatalog, segment.resolvedProfile.effectiveApprovalPolicy())) {
                     hasOutcomeUnknown = true;
                     String unknownReason = "Tool budget exceeded while unsafe in-flight tool '"
                             + intent.toolName() + "' was running; outcome may be unknown";
@@ -4378,6 +4776,7 @@ public final class RunEngine {
         private final LoopGuardEngine loopGuard;
         private final long segmentStartNanos;
         private final Duration priorActiveDuration;
+        private volatile ResolvedRunProfile resolvedProfile;
 
         private volatile SessionSnapshot session;
         private volatile StoredRun run;
@@ -4417,6 +4816,7 @@ public final class RunEngine {
                 LoopGuardEngine loopGuard,
                 long segmentStartNanos,
                 Duration priorActiveDuration,
+                ResolvedRunProfile resolvedProfile,
                 ExecutionSegment executionSegment) {
             this.handle = handle;
             this.runKey = runKey;
@@ -4430,6 +4830,7 @@ public final class RunEngine {
             this.loopGuard = loopGuard;
             this.segmentStartNanos = segmentStartNanos;
             this.priorActiveDuration = priorActiveDuration;
+            this.resolvedProfile = Objects.requireNonNull(resolvedProfile, "resolvedProfile");
         }
 
         private Duration currentActiveDuration() {
