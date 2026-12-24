@@ -3,12 +3,14 @@
 # Ja（驾）
 
 <p align="left">
-  <a href="README.md">English</a> | <strong>简体中文</strong> · <a href="https://kongweiguang.github.io/ja-docs/">📖 在线文档</a>
+  <a href="README.md">English</a> | <strong>简体中文</strong> · <a href="https://kongweiguang.github.io/ja-docs/">📖 在线文档</a> · <a href="https://kongweiguang.github.io/ja-docs/guide/cookbook/">实战 Cookbook</a> · <a href="https://kongweiguang.github.io/ja-docs/reference/error-codes/">错误码</a> · <a href="https://kongweiguang.github.io/ja-docs/llms.txt">llms.txt</a>
 </p>
 
 [![CI](https://github.com/kongweiguang/Ja/actions/workflows/ci.yml/badge.svg)](https://github.com/kongweiguang/Ja/actions/workflows/ci.yml)
 [![Maven Central](https://img.shields.io/maven-central/v/io.github.kongweiguang/ja-agent-core.svg?label=Maven%20Central)](https://central.sonatype.com/artifact/io.github.kongweiguang/ja-agent-core)
-[![Docs](https://img.shields.io/badge/Docs-ja--docs-6366f1.svg)](https://kongweiguang.github.io/ja-docs/)
+[![Docs](https://img.shields.io/badge/Docs-Starlight-111827.svg)](https://kongweiguang.github.io/ja-docs/)
+[![llms.txt](https://img.shields.io/badge/AI-llms.txt-6366f1.svg)](https://kongweiguang.github.io/ja-docs/llms.txt)
+[![Agent Skill](https://img.shields.io/badge/Skill-npx%20skills%20add-10b981.svg)](#ai-编程-skillskillsja-agent-与-skillmd)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![JDK](https://img.shields.io/badge/JDK-21%2B-blue.svg)](#环境要求)
 [![Modules](https://img.shields.io/badge/Modules-12-blue.svg)](#模块总览)
@@ -20,7 +22,7 @@
 
 核心库（`ja-ai`、`ja-agent-core`）**不依赖 Spring、Solon 或 Micrometer**；可选扩展模块提供 PostgreSQL / MySQL / H2 多租户 JDBC 持久化、Streamable HTTP MCP 客户端、懒加载 `SKILL.md` 与单表 JDBC Skills、纯 JDK 本地 Workspace、CLI 驱动的 Docker 沙箱、Micrometer 可观测性，以及支持断线重连 SSE 的 Spring Boot 3.5 与 Solon 4.1 Starter。
 
-[为什么选择 Ja？](#为什么选择-ja) · [整体架构](#整体架构) · [模块总览](#模块总览) · [安装依赖](#安装依赖) · [快速开始](#快速开始) · [进阶示例](#进阶示例) · [AI 编程 Skill](#ai-编程-skillskillmd) · [核心不变量](#运行时与并发不变量) · [构建与测试](#构建与测试) · [在线文档](https://kongweiguang.github.io/ja-docs/)
+[为什么选择 Ja？](#为什么选择-ja) · [整体架构](#整体架构) · [模块总览](#模块总览) · [安装依赖](#安装依赖) · [快速开始](#快速开始) · [进阶示例](#进阶示例) · [AI 编程 Skill](#ai-编程-skillskillsja-agent-与-skillmd) · [核心不变量](#运行时与并发不变量) · [构建与测试](#构建与测试) · [在线文档](https://kongweiguang.github.io/ja-docs/)
 
 ---
 
@@ -103,7 +105,7 @@ flowchart TB
 | `extensions/ja-agent-skills-jdbc` | `io.github.kongweiguang:ja-agent-skills-jdbc:1.0.0` | 单表 `ja_skill` JDBC `SkillSource`（`JdbcSkillSource`）、版本化建表与校验（`JdbcSkillSchema`，含 `ja_schema_version` 与 `ddlScript(Dialect)`）及读写分离的 `JdbcSkillWriter`（支持 H2 / PostgreSQL 16 / MySQL 8.4 `utf8mb4_0900_bin`）。 |
 | `extensions/ja-agent-workspace` | `io.github.kongweiguang:ja-agent-workspace:1.0.0` | 纯 JDK `Workspace` SPI、`LocalWorkspaceProvider`（`SANDBOXED`/`ROOTED`、SHA-256 `SessionKey` 隔离、`maxScannedEntries` 有界扫描、默认关闭本地命令）与单一策略来源的 `WorkspaceExtension(provider)`。 |
 | `extensions/ja-agent-sandbox-docker` | `io.github.kongweiguang:ja-agent-sandbox-docker:1.0.0` | 零重依赖 Docker CLI 沙箱后端（`DockerSecurityPolicy` 默认 `--cap-drop=ALL`/`no-new-privileges`/`--pids-limit=256`、默认 `network=none`、`ja.namespace`/`ja.owner` 标签、引用计数复用、断连/超时转 `OUTCOME_UNKNOWN`）。 |
-| `extensions/ja-agent-observability` | `io.github.kongweiguang:ja-agent-observability:1.0.0` | 可选 Micrometer 指标（含租约续期失败、恢复扫描/积压、准入等待、SSE、MCP 与沙箱运维指标）、`Observation` 中间件、低基数标签与 `OtelExecutionTraceBridge`。 |
+| `extensions/ja-agent-observability` | `io.github.kongweiguang:ja-agent-observability:1.0.0` | 可选 **37 项**低基数 Micrometer 指标（30 项事件 + 7 项实时运维：租约续期失败、恢复扫描/积压、准入等待、SSE、MCP 与沙箱）、**7 项** `Observation` 中间件与 `OtelExecutionTraceBridge`。 |
 | `starters/ja-agent-spring-boot-starter` | `io.github.kongweiguang:ja-agent-spring-boot-starter:1.0.0` | Spring Boot `3.5.14` 自动装配 `AgentRuntime`、Memory/JSONL/JDBC `AgentStore`、`ModelRouteResolver`、`@JaTool` Bean 扫描、可选 `OtelExecutionTraceBridge`、Actuator `JaAgentHealthIndicator` 以及支持断线重连的 `AgentSseBridge`。 |
 | `starters/ja-agent-solon-starter` | `io.github.kongweiguang:ja-agent-solon-starter:1.0.0` | Solon `4.1.1` SPI 插件自动装配、显式 `ja.agent.*` `Props` 绑定（Memory/JSONL/JDBC、`temperature`、`http.*`、`sse.max-timeout`、三态 `autoRecovery`）、`ModelRouteResolver`、`@JaTool` Bean 扫描、可选 `OtelExecutionTraceBridge` 以及 `solon-web-sse` `AgentSseBridge`。 |
 | `ja-agent-testkit` | `io.github.kongweiguang:ja-agent-testkit:1.0.0` | `test` scope 确定性测试工具集（`ScriptedModelScenario`、`RecordingTool`、`ApprovalScenario`、`ManualClock`、`FaultInjectingStore`、`StoreContract`）。 |
@@ -113,6 +115,22 @@ flowchart TB
 ## 安装依赖
 
 ### Maven
+
+推荐先导入 `ja-bom` 统一管理 Ja 全系列模块版本（不污染 Spring / Jackson 等第三方依赖管理）：
+
+```xml
+<dependencyManagement>
+  <dependencies>
+    <dependency>
+      <groupId>io.github.kongweiguang</groupId>
+      <artifactId>ja-bom</artifactId>
+      <version>1.0.0</version>
+      <type>pom</type>
+      <scope>import</scope>
+    </dependency>
+  </dependencies>
+</dependencyManagement>
+```
 
 ```xml
 <!-- 纯 Java 独立接入核心运行时（无需 Spring） -->
@@ -178,17 +196,18 @@ flowchart TB
 
 ```kotlin
 dependencies {
-    implementation("io.github.kongweiguang:ja-agent-core:1.0.0")
+    implementation(platform("io.github.kongweiguang:ja-bom:1.0.0"))
+    implementation("io.github.kongweiguang:ja-agent-core")
     // 可选扩展模块：
-    // implementation("io.github.kongweiguang:ja-agent-spring-boot-starter:1.0.0")
-    // implementation("io.github.kongweiguang:ja-agent-solon-starter:1.0.0")
-    // implementation("io.github.kongweiguang:ja-agent-store-jdbc:1.0.0")
-    // implementation("io.github.kongweiguang:ja-agent-mcp:1.0.0")
-    // implementation("io.github.kongweiguang:ja-agent-skills:1.0.0")
-    // implementation("io.github.kongweiguang:ja-agent-skills-jdbc:1.0.0")
-    // implementation("io.github.kongweiguang:ja-agent-workspace:1.0.0")
-    // implementation("io.github.kongweiguang:ja-agent-sandbox-docker:1.0.0")
-    // implementation("io.github.kongweiguang:ja-agent-observability:1.0.0")
+    // implementation("io.github.kongweiguang:ja-agent-spring-boot-starter")
+    // implementation("io.github.kongweiguang:ja-agent-solon-starter")
+    // implementation("io.github.kongweiguang:ja-agent-store-jdbc")
+    // implementation("io.github.kongweiguang:ja-agent-mcp")
+    // implementation("io.github.kongweiguang:ja-agent-skills")
+    // implementation("io.github.kongweiguang:ja-agent-skills-jdbc")
+    // implementation("io.github.kongweiguang:ja-agent-workspace")
+    // implementation("io.github.kongweiguang:ja-agent-sandbox-docker")
+    // implementation("io.github.kongweiguang:ja-agent-observability")
 }
 ```
 
@@ -196,17 +215,18 @@ dependencies {
 
 ```groovy
 dependencies {
-    implementation 'io.github.kongweiguang:ja-agent-core:1.0.0'
+    implementation platform('io.github.kongweiguang:ja-bom:1.0.0')
+    implementation 'io.github.kongweiguang:ja-agent-core'
     // 可选扩展模块：
-    // implementation 'io.github.kongweiguang:ja-agent-spring-boot-starter:1.0.0'
-    // implementation 'io.github.kongweiguang:ja-agent-solon-starter:1.0.0'
-    // implementation 'io.github.kongweiguang:ja-agent-store-jdbc:1.0.0'
-    // implementation 'io.github.kongweiguang:ja-agent-mcp:1.0.0'
-    // implementation 'io.github.kongweiguang:ja-agent-skills:1.0.0'
-    // implementation 'io.github.kongweiguang:ja-agent-skills-jdbc:1.0.0'
-    // implementation 'io.github.kongweiguang:ja-agent-workspace:1.0.0'
-    // implementation 'io.github.kongweiguang:ja-agent-sandbox-docker:1.0.0'
-    // implementation 'io.github.kongweiguang:ja-agent-observability:1.0.0'
+    // implementation 'io.github.kongweiguang:ja-agent-spring-boot-starter'
+    // implementation 'io.github.kongweiguang:ja-agent-solon-starter'
+    // implementation 'io.github.kongweiguang:ja-agent-store-jdbc'
+    // implementation 'io.github.kongweiguang:ja-agent-mcp'
+    // implementation 'io.github.kongweiguang:ja-agent-skills'
+    // implementation 'io.github.kongweiguang:ja-agent-skills-jdbc'
+    // implementation 'io.github.kongweiguang:ja-agent-workspace'
+    // implementation 'io.github.kongweiguang:ja-agent-sandbox-docker'
+    // implementation 'io.github.kongweiguang:ja-agent-observability'
 }
 ```
 
@@ -664,9 +684,16 @@ try (McpExtension mcp = new McpExtension(
 
 </details>
 
-## AI 编程 Skill（`SKILL.md`）
+## AI 编程 Skill（`skills/ja-agent/` 与 `SKILL.md`）
 
-仓库根目录提供了面向 AI 编程助手的 [`SKILL.md`](SKILL.md)，涵盖 Ja `1.0.0` 的全部模块坐标、常见 API 防错清单以及纯 Java / Spring Boot / Solon / HITL / 结构化输出代码模板。将其复制到业务仓库的 `.agents/skills/ja-agent/SKILL.md`（或 `.claude/skills/ja-agent/SKILL.md`），即可让 Claude Code、Cursor、Codex、Antigravity 按最新约定生成正确的 Ja 代码。
+推荐一键安装符合 Agent Skills 规范的多文件渐进披露 Skill（按需加载 `references/`，节省上下文 Token），支持 Claude Code、Cursor、Codex、Antigravity、Windsurf 与 Cline：
+
+```bash
+# 推荐：安装模块化 Skill（skills/ja-agent/）
+npx skills add kongweiguang/Ja
+```
+
+如需单文件版，可将根目录 [`SKILL.md`](SKILL.md) 复制到业务项目的 `.agents/skills/ja-agent/SKILL.md`（或 `.claude/skills/ja-agent/SKILL.md`）。全站文档也自动输出标准 [`llms.txt`](https://kongweiguang.github.io/ja-docs/llms.txt) 与 [`llms-full.txt`](https://kongweiguang.github.io/ja-docs/llms-full.txt)。
 
 ## 运行时与并发不变量
 
@@ -721,7 +748,7 @@ MySQL 8.4 将 `-Dja.jdbc.it.dialect=MYSQL` 且 `-Dja.jdbc.it.url='jdbc:mysql://1
 
 ## 参考应用与历史分支
 
-- **官方文档站点**：[https://kongweiguang.github.io/ja-docs/](https://kongweiguang.github.io/ja-docs/)（源码位于 [`kongweiguang/ja-docs`](https://github.com/kongweiguang/ja-docs)）
+- **官方文档站点**：[https://kongweiguang.github.io/ja-docs/](https://kongweiguang.github.io/ja-docs/)（源码位于 [`kongweiguang/ja-docs`](https://github.com/kongweiguang/ja-docs)）— 含 [实战 Cookbook](https://kongweiguang.github.io/ja-docs/guide/cookbook/)、[错误码手册](https://kongweiguang.github.io/ja-docs/reference/error-codes/)、[`llms.txt`](https://kongweiguang.github.io/ja-docs/llms.txt) 与 [`llms-full.txt`](https://kongweiguang.github.io/ja-docs/llms-full.txt)
 - **参考应用**：`ja-agent-demo` 作为独立的 Spring Boot 3.5 + React 19 参考应用维护，保证本仓库保持纯粹的 Java 库形态。
 - **历史桌面/CLI 版本**：完整归档保留在 [`old`](https://github.com/kongweiguang/Ja/tree/old) 分支。
 

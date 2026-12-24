@@ -3,12 +3,14 @@
 # Ja
 
 <p align="left">
-  <strong>English</strong> | <a href="README_zh.md">简体中文</a> · <a href="https://kongweiguang.github.io/ja-docs/">📖 Documentation</a>
+  <strong>English</strong> | <a href="README_zh.md">简体中文</a> · <a href="https://kongweiguang.github.io/ja-docs/en/">📖 Docs</a> · <a href="https://kongweiguang.github.io/ja-docs/en/guide/cookbook/">Cookbook</a> · <a href="https://kongweiguang.github.io/ja-docs/en/reference/error-codes/">Error Codes</a> · <a href="https://kongweiguang.github.io/ja-docs/llms.txt">llms.txt</a>
 </p>
 
 [![CI](https://github.com/kongweiguang/Ja/actions/workflows/ci.yml/badge.svg)](https://github.com/kongweiguang/Ja/actions/workflows/ci.yml)
 [![Maven Central](https://img.shields.io/maven-central/v/io.github.kongweiguang/ja-agent-core.svg?label=Maven%20Central)](https://central.sonatype.com/artifact/io.github.kongweiguang/ja-agent-core)
-[![Docs](https://img.shields.io/badge/Docs-ja--docs-6366f1.svg)](https://kongweiguang.github.io/ja-docs/)
+[![Docs](https://img.shields.io/badge/Docs-Starlight-111827.svg)](https://kongweiguang.github.io/ja-docs/en/)
+[![llms.txt](https://img.shields.io/badge/AI-llms.txt-6366f1.svg)](https://kongweiguang.github.io/ja-docs/llms.txt)
+[![Agent Skill](https://img.shields.io/badge/Skill-npx%20skills%20add-10b981.svg)](#ai-coding-skill-skillsja-agent--skillmd)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![JDK](https://img.shields.io/badge/JDK-21%2B-blue.svg)](#requirements)
 [![Modules](https://img.shields.io/badge/Modules-12-blue.svg)](#modules)
@@ -27,7 +29,7 @@ companion modules add PostgreSQL/MySQL/H2 JDBC persistence, Streamable HTTP MCP,
 and JDBC Skills catalogs, pure-JDK local Workspaces, CLI-backed Docker sandboxes, Micrometer
 observability, a Spring Boot 3.5 starter, and a Solon 4.1 starter with reconnectable SSE.
 
-[Why Ja?](#why-ja) · [Architecture](#architecture) · [Modules](#modules) · [Installation](#installation) · [Quick Start](#quick-start) · [Recipes](#recipes) · [AI Coding Skill](#ai-coding-skill-skillmd) · [Runtime Invariants](#runtime--concurrency-invariants) · [Building & Testing](#building--testing) · [CI & Release](#continuous-integration--release)
+[Why Ja?](#why-ja) · [Architecture](#architecture) · [Modules](#modules) · [Installation](#installation) · [Quick Start](#quick-start) · [Recipes](#recipes) · [AI Coding Skill](#ai-coding-skill-skillsja-agent--skillmd) · [Runtime Invariants](#runtime--concurrency-invariants) · [Building & Testing](#building--testing) · [CI & Release](#continuous-integration--release)
 
 ---
 
@@ -123,7 +125,7 @@ flowchart TB
 | `extensions/ja-agent-skills-jdbc` | `io.github.kongweiguang:ja-agent-skills-jdbc:1.0.0` | Single-table `ja_skill` JDBC `SkillSource` (`JdbcSkillSource`), versioned schema installer/verifier (`JdbcSkillSchema` with `ja_schema_version` and `ddlScript(Dialect)`), and separate admin `JdbcSkillWriter` over JDK `DataSource` (H2, PostgreSQL 16, MySQL 8.4 `utf8mb4_0900_bin`). |
 | `extensions/ja-agent-workspace` | `io.github.kongweiguang:ja-agent-workspace:1.0.0` | Pure-JDK `Workspace` SPI, `LocalWorkspaceProvider` (`SANDBOXED`/`ROOTED`, SHA-256 `SessionKey` isolation, bounded `maxScannedEntries`, commands disabled by default), and approval-aware `WorkspaceExtension(provider)`. |
 | `extensions/ja-agent-sandbox-docker` | `io.github.kongweiguang:ja-agent-sandbox-docker:1.0.0` | Zero-heavy-dependency CLI-backed Docker sandbox (`DockerWorkspaceProvider`, `DockerSecurityPolicy` with `--cap-drop=ALL`/`no-new-privileges`/`--pids-limit=256`, `network=none` default, `ja.namespace`/`ja.owner` labels, ref-counted reuse, `OUTCOME_UNKNOWN` mapping). |
-| `extensions/ja-agent-observability` | `io.github.kongweiguang:ja-agent-observability:1.0.0` | Optional Micrometer metrics (including lease, recovery, admission wait, SSE, MCP, and sandbox operational metrics), `Observation` middleware, low-cardinality tags, and `OtelExecutionTraceBridge`. |
+| `extensions/ja-agent-observability` | `io.github.kongweiguang:ja-agent-observability:1.0.0` | Optional **37** low-cardinality Micrometer metrics (30 event + 7 operational: lease, recovery, admission wait, SSE, MCP, sandbox), **7** `Observation` spans, and `OtelExecutionTraceBridge`. |
 | `starters/ja-agent-spring-boot-starter` | `io.github.kongweiguang:ja-agent-spring-boot-starter:1.0.0` | Spring Boot `3.5.14` auto-configuration for `AgentRuntime`, Memory/JSONL/JDBC `AgentStore`, `ModelRouteResolver`, `@JaTool` bean scanning, optional `OtelExecutionTraceBridge`, Spring Actuator `JaAgentHealthIndicator`, and reconnectable `AgentSseBridge`. |
 | `starters/ja-agent-solon-starter` | `io.github.kongweiguang:ja-agent-solon-starter:1.0.0` | Solon `4.1.1` SPI plugin auto-configuration, explicit `ja.agent.*` `Props` binding (Memory/JSONL/JDBC, `temperature`, `http.*`, `sse.max-timeout`, tri-state `autoRecovery`), `ModelRouteResolver`, `@JaTool` bean scanning, optional `OtelExecutionTraceBridge`, and reconnectable `solon-web-sse` `AgentSseBridge`. |
 | `ja-agent-testkit` | `io.github.kongweiguang:ja-agent-testkit:1.0.0` | Test-scope deterministic DSL (`ScriptedModelScenario`, `RecordingTool`, `ApprovalScenario`, `ManualClock`, `FaultInjectingStore`, `StoreContract`). |
@@ -133,6 +135,22 @@ flowchart TB
 ## Installation
 
 ### Maven
+
+Import `ja-bom` to align all Ja module versions without affecting third-party dependency management (Spring, Jackson, etc.):
+
+```xml
+<dependencyManagement>
+  <dependencies>
+    <dependency>
+      <groupId>io.github.kongweiguang</groupId>
+      <artifactId>ja-bom</artifactId>
+      <version>1.0.0</version>
+      <type>pom</type>
+      <scope>import</scope>
+    </dependency>
+  </dependencies>
+</dependencyManagement>
+```
 
 ```xml
 <!-- Standalone core runtime (no Spring required) -->
@@ -198,17 +216,18 @@ flowchart TB
 
 ```kotlin
 dependencies {
-    implementation("io.github.kongweiguang:ja-agent-core:1.0.0")
+    implementation(platform("io.github.kongweiguang:ja-bom:1.0.0"))
+    implementation("io.github.kongweiguang:ja-agent-core")
     // Optional modules:
-    // implementation("io.github.kongweiguang:ja-agent-spring-boot-starter:1.0.0")
-    // implementation("io.github.kongweiguang:ja-agent-solon-starter:1.0.0")
-    // implementation("io.github.kongweiguang:ja-agent-store-jdbc:1.0.0")
-    // implementation("io.github.kongweiguang:ja-agent-mcp:1.0.0")
-    // implementation("io.github.kongweiguang:ja-agent-skills:1.0.0")
-    // implementation("io.github.kongweiguang:ja-agent-skills-jdbc:1.0.0")
-    // implementation("io.github.kongweiguang:ja-agent-workspace:1.0.0")
-    // implementation("io.github.kongweiguang:ja-agent-sandbox-docker:1.0.0")
-    // implementation("io.github.kongweiguang:ja-agent-observability:1.0.0")
+    // implementation("io.github.kongweiguang:ja-agent-spring-boot-starter")
+    // implementation("io.github.kongweiguang:ja-agent-solon-starter")
+    // implementation("io.github.kongweiguang:ja-agent-store-jdbc")
+    // implementation("io.github.kongweiguang:ja-agent-mcp")
+    // implementation("io.github.kongweiguang:ja-agent-skills")
+    // implementation("io.github.kongweiguang:ja-agent-skills-jdbc")
+    // implementation("io.github.kongweiguang:ja-agent-workspace")
+    // implementation("io.github.kongweiguang:ja-agent-sandbox-docker")
+    // implementation("io.github.kongweiguang:ja-agent-observability")
 }
 ```
 
@@ -216,17 +235,18 @@ dependencies {
 
 ```groovy
 dependencies {
-    implementation 'io.github.kongweiguang:ja-agent-core:1.0.0'
+    implementation platform('io.github.kongweiguang:ja-bom:1.0.0')
+    implementation 'io.github.kongweiguang:ja-agent-core'
     // Optional modules:
-    // implementation 'io.github.kongweiguang:ja-agent-spring-boot-starter:1.0.0'
-    // implementation 'io.github.kongweiguang:ja-agent-solon-starter:1.0.0'
-    // implementation 'io.github.kongweiguang:ja-agent-store-jdbc:1.0.0'
-    // implementation 'io.github.kongweiguang:ja-agent-mcp:1.0.0'
-    // implementation 'io.github.kongweiguang:ja-agent-skills:1.0.0'
-    // implementation 'io.github.kongweiguang:ja-agent-skills-jdbc:1.0.0'
-    // implementation 'io.github.kongweiguang:ja-agent-workspace:1.0.0'
-    // implementation 'io.github.kongweiguang:ja-agent-sandbox-docker:1.0.0'
-    // implementation 'io.github.kongweiguang:ja-agent-observability:1.0.0'
+    // implementation 'io.github.kongweiguang:ja-agent-spring-boot-starter'
+    // implementation 'io.github.kongweiguang:ja-agent-solon-starter'
+    // implementation 'io.github.kongweiguang:ja-agent-store-jdbc'
+    // implementation 'io.github.kongweiguang:ja-agent-mcp'
+    // implementation 'io.github.kongweiguang:ja-agent-skills'
+    // implementation 'io.github.kongweiguang:ja-agent-skills-jdbc'
+    // implementation 'io.github.kongweiguang:ja-agent-workspace'
+    // implementation 'io.github.kongweiguang:ja-agent-sandbox-docker'
+    // implementation 'io.github.kongweiguang:ja-agent-observability'
 }
 ```
 
@@ -707,12 +727,16 @@ try (McpExtension mcp = new McpExtension(
 
 </details>
 
-## AI Coding Skill (`SKILL.md`)
+## AI Coding Skill (`skills/ja-agent/` & `SKILL.md`)
 
-Ja ships a ready-to-use AI coding skill at [`SKILL.md`](SKILL.md) with verified `1.0.0` coordinates,
-API pitfall checks, and copy-pasteable recipes for Claude Code, Cursor, Codex, and Antigravity. Copy
-it into your project's `.agents/skills/ja-agent/SKILL.md` (or `.claude/skills/ja-agent/SKILL.md`) to
-give coding assistants accurate Ja conventions out of the box.
+Install the official progressive-disclosure Ja `1.0.0` coding skill (verified coordinates, anti-hallucination checklist, and on-demand recipes) into Claude Code, Cursor, Codex, Antigravity, Windsurf, or Cline:
+
+```bash
+# Recommended: modular progressive-disclosure skill (skills/ja-agent/)
+npx skills add kongweiguang/Ja
+```
+
+For single-file usage, copy [`SKILL.md`](SKILL.md) into `.agents/skills/ja-agent/SKILL.md` (or `.claude/skills/ja-agent/SKILL.md`). Full AI-ready documentation is also published at [`llms.txt`](https://kongweiguang.github.io/ja-docs/llms.txt) and [`llms-full.txt`](https://kongweiguang.github.io/ja-docs/llms-full.txt).
 
 ## Runtime & Concurrency Invariants
 
@@ -796,12 +820,11 @@ For MySQL 8.4, set `-Dja.jdbc.it.dialect=MYSQL` and
   verified bundle to the Sonatype Central Portal API (polling until `PUBLISHED`, skipped on
   `dry_run`), and creates a GitHub Release.
 
-## Reference Application
+## Documentation & Reference Application
 
-`ja-agent-demo` is maintained as an **independent reference application** (Spring Boot 3.5 + React
-19 + SSE) consuming the published Ja libraries — keeping this repository strictly library-only.
-The legacy desktop/CLI codebase is preserved on the [`old`](https://github.com/kongweiguang/Ja/tree/old)
-branch.
+- **Official documentation**: [https://kongweiguang.github.io/ja-docs/en/](https://kongweiguang.github.io/ja-docs/en/) (source: [`kongweiguang/ja-docs`](https://github.com/kongweiguang/ja-docs)) — includes [Cookbook](https://kongweiguang.github.io/ja-docs/en/guide/cookbook/), [Error Codes](https://kongweiguang.github.io/ja-docs/en/reference/error-codes/), [`llms.txt`](https://kongweiguang.github.io/ja-docs/llms.txt), and [`llms-full.txt`](https://kongweiguang.github.io/ja-docs/llms-full.txt).
+- **Reference application**: `ja-agent-demo` is maintained as an **independent reference application** (Spring Boot 3.5 + React 19 + SSE) consuming the published Ja libraries — keeping this repository strictly library-only.
+- **Legacy codebase**: The previous desktop/CLI implementation is preserved on the [`old`](https://github.com/kongweiguang/Ja/tree/old) branch.
 
 ## License
 
